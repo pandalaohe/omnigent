@@ -36,6 +36,7 @@ from omnigent.tools.builtins.spawn import (
     _CLOSED_TITLE_INFIX,
     _HISTORY_DEFAULT_TAIL,
     _HISTORY_MAX_TAIL,
+    _HISTORY_MAX_TOTAL_BYTES,
     _HISTORY_MAX_TOTAL_CHARS,
     SysSessionCloseTool,
     SysSessionGetHistoryTool,
@@ -596,13 +597,7 @@ _HISTORY_CONTENT_SCENARIOS = [
     # An explicit limit recovers one long item in full (a sub-agent
     # handoff longer than the inbox delivery cap stays reachable).
     pytest.param(13000, 50000, "R" * 13000, id="explicit-limit-recovers-long-item"),
-    # The total prompt budget still bounds a single read.
-    pytest.param(
-        _HISTORY_MAX_TOTAL_CHARS + 50,
-        _HISTORY_MAX_TOTAL_CHARS * 2,
-        "R" * _HISTORY_MAX_TOTAL_CHARS + " [truncated]",
-        id="budget-ceiling",
-    ),
+    pytest.param(20000, 20000, "R" * 20000, id="20k-ascii-handoff-fits-single-call"),
     # No stored item is needed because validation rejects before projection.
     pytest.param(None, 0, "content_max_chars must be >= 1", id="non-positive"),
 ]
@@ -826,8 +821,7 @@ def test_peek_accepts_integral_float_content_limit(session_fixture: _Fixture) ->
 
 
 def test_peek_combined_limits_preserve_total_prompt_bound(session_fixture: _Fixture) -> None:
-    """The per-item override scales down when a large tail is requested."""
-    long_review = "R" * 3000
+    """Large tails stay within the UTF-8 byte budget and set ``has_more``."""
     session_fixture.conv_store.append(
         session_fixture.child_conv_id,
         [
@@ -836,10 +830,11 @@ def test_peek_combined_limits_preserve_total_prompt_bound(session_fixture: _Fixt
                 response_id="resp_bounded_review",
                 data=MessageData(
                     role="assistant",
-                    content=[{"type": "output_text", "text": long_review}],
+                    content=[{"type": "output_text", "text": f"item-{i}-" + ("R" * 3000)}],
                     agent="researcher",
                 ),
             )
+            for i in range(15)
         ],
     )
 
@@ -853,8 +848,147 @@ def test_peek_combined_limits_preserve_total_prompt_bound(session_fixture: _Fixt
         ),
         session_fixture.ctx,
     )
-    content = json.loads(raw)["items"][-1]["content"]
-    assert content == long_review[:2000] + " [truncated]"
+    assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+    payload = json.loads(raw)
+    assert payload["has_more"] is True
+    assert payload["items"][-1]["content"].startswith("item-14-")
+    assert len(payload["items"]) < 15
+    assert "next_content_offset_chars" not in payload
+
+
+def test_peek_byte_budget_pages_long_cjk_item_with_continuation_offset(
+    session_fixture: _Fixture,
+) -> None:
+    """
+    A long CJK item is bounded to ``_HISTORY_MAX_TOTAL_BYTES`` UTF-8 bytes
+    per call and exposes ``next_content_offset_chars`` for lossless paging.
+    """
+    full_text = "开始|" + ("中文测试文本内容" * 2500) + "|结束"
+    assert len(full_text.encode("utf-8")) > _HISTORY_MAX_TOTAL_BYTES * 2
+    _append_assistant_text(session_fixture, full_text)
+
+    chunks: list[str] = []
+    offset = 0
+    while True:
+        raw = SysSessionGetHistoryTool().invoke(
+            json.dumps(
+                {
+                    "conversation_id": session_fixture.child_conv_id,
+                    "tail_items": 1,
+                    "content_max_chars": _HISTORY_MAX_TOTAL_CHARS * 2,
+                    "content_offset_chars": offset,
+                }
+            ),
+            session_fixture.ctx,
+        )
+        assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+        # Serialized with ensure_ascii=False so CJK is not doubled to \uXXXX.
+        assert "\\u" not in raw
+        payload = json.loads(raw)
+        content = payload["items"][0]["content"]
+        next_offset = payload.get("next_content_offset_chars")
+        if next_offset is None:
+            assert not content.endswith(" [truncated]")
+            chunks.append(content)
+            break
+        assert content.endswith(" [truncated]")
+        chunk = content.removesuffix(" [truncated]")
+        assert next_offset == offset + len(chunk)
+        chunks.append(chunk)
+        offset = next_offset
+
+    assert len(chunks) >= 2
+    assert "".join(chunks) == full_text
+
+
+def test_peek_byte_budget_trims_older_cjk_items_and_pages_via_before_item(
+    session_fixture: _Fixture,
+) -> None:
+    """
+    Default multi-item reads on CJK transcripts stay within the 30 KB UTF-8
+    budget, mark ``has_more=True``, and walk all items via ``before_item``.
+    """
+    expected_prefixes = [f"msg-{i:02d}|" for i in range(10)]
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_cjk_multi",
+                data=MessageData(
+                    role="assistant",
+                    content=[{"type": "output_text", "text": f"{prefix}" + ("汉" * 1950)}],
+                    agent="researcher",
+                ),
+            )
+            for prefix in expected_prefixes
+        ],
+    )
+
+    seen_ids: list[str] = []
+    seen_prefixes: list[str] = []
+    before_item: str | None = None
+    pages = 0
+    while True:
+        args: dict[str, object] = {
+            "conversation_id": session_fixture.child_conv_id,
+            "tail_items": 10,
+        }
+        if before_item is not None:
+            args["before_item"] = before_item
+        raw = SysSessionGetHistoryTool().invoke(json.dumps(args), session_fixture.ctx)
+        assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+        payload = json.loads(raw)
+        pages += 1
+        assert payload["items"]
+        seen_ids = [item["id"] for item in payload["items"]] + seen_ids
+        seen_prefixes = [
+            item["content"][:7] for item in payload["items"] if item["content"].startswith("msg-")
+        ] + seen_prefixes
+        if not payload["has_more"]:
+            break
+        before_item = payload["items"][0]["id"]
+
+    assert pages >= 2
+    assert seen_prefixes == expected_prefixes
+    assert len(seen_ids) == len(set(seen_ids))
+
+
+def test_peek_byte_budget_bounds_large_pending_elicitation_and_stored_item(
+    session_fixture: _Fixture,
+) -> None:
+    """Large pending elicitations and stored items share the same 30 KB UTF-8 cap."""
+    _append_assistant_text(session_fixture, "A" * 20000)
+    pending_elicitations.record_publish(
+        session_fixture.child_conv_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_large",
+            "params": {
+                "mode": "form",
+                "message": "请确认以下内容：" + ("中文问题" * 2000),
+                "requestedSchema": {"properties": {"answer": {}}},
+            },
+        },
+    )
+
+    raw = SysSessionGetHistoryTool().invoke(
+        json.dumps(
+            {
+                "conversation_id": session_fixture.child_conv_id,
+                "tail_items": 1,
+                "content_max_chars": 20000,
+            }
+        ),
+        session_fixture.ctx,
+    )
+    assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+    payload = json.loads(raw)
+    assert payload["items"][-1]["type"] == "pending_elicitation"
+    assert payload["items"][-1]["prompt"].endswith(" [truncated]")
+    assert payload["items"][0]["content"].endswith(" [truncated]")
+    assert isinstance(payload["next_content_offset_chars"], int)
+    assert payload["next_content_offset_chars"] > 0
 
 
 def test_peek_surfaces_pending_elicitation_after_stored_items(
