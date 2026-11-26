@@ -74,6 +74,20 @@ class VoiceTestRequest(BaseModel):
 
 
 def _test_error(exc: Exception, status: str) -> str:
+    from omnigent.server.dictation_hosted_streaming import HostedStreamingError
+
+    if isinstance(exc, HostedStreamingError):
+        if exc.code == "timeout":
+            return "timeout"
+        if exc.code == "unreachable":
+            return "unreachable"
+        if exc.code == "auth" or exc.status_code in (401, 403):
+            return "key_rejected"
+        if exc.status_code == 404 and status in ("gone", "not_listed"):
+            return "gone"
+        if exc.status_code in (400, 404, 422):
+            return "wrong_type"
+        return "rejected"
     if isinstance(exc, (PermanentLLMError, RetryableLLMError)):
         if exc.code == "timeout":
             return "timeout"

@@ -1935,6 +1935,55 @@ it("keeps a third-party take active after recognition failure without switching 
   expect(button).toHaveAttribute("aria-pressed", "false");
 });
 
+it("streams live partials and finals for third-party streaming on desktop Electron and pins partial on error", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "third",
+  });
+  sessionStartMock = vi.fn(async (events: DictationSessionEvents) => {
+    sessionEvents = events;
+    return {
+      isWholeTake: false,
+      stop: sessionStopMock,
+      cancel: sessionCancelMock,
+      retry: sessionRetryMock,
+    } as unknown as SessionStub;
+  });
+  const onInterim = vi.fn();
+  const onTranscript = vi.fn();
+  await inElectronShell(async () => {
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onInterim={onInterim} onTranscript={onTranscript} />
+      </CapabilitiesContext.Provider>,
+    );
+    await act(async () => {});
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    await act(async () => fireEvent.click(button));
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    // Live partials and finals appear while still speaking (before stop).
+    act(() => sessionEvents?.onPartial("正在说"));
+    expect(onInterim).toHaveBeenCalledWith("正在说");
+    act(() => sessionEvents?.onFinal("正在说话。"));
+    expect(onTranscript).toHaveBeenCalledWith("正在说话。");
+
+    // A mid-take failure on a true streaming session pins any visible partial and ends cleanly.
+    act(() => sessionEvents?.onPartial("未完待续"));
+    await act(async () =>
+      sessionEvents?.onError("Third-party recognition failed", {
+        code: "third_party_failed",
+        undelivered: { segments: 1, seconds: 0.5 },
+      }),
+    );
+    expect(onTranscript).toHaveBeenCalledWith("未完待续");
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(showToastMock).toHaveBeenCalledWith(
+      "Third-party recognition failed. 1 phrase(s) (~0.5 s) were not transcribed.",
+    );
+  });
+});
+
 it("cancels pending hosted transcription through the microphone control", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,

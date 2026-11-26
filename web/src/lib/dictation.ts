@@ -290,6 +290,11 @@ export class DictationSession {
   private closed = false;
   private stopTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** True when the server negotiated whole-take upload instead of live streaming. */
+  get isWholeTake(): boolean {
+    return this.wholeTake;
+  }
+
   private constructor(
     events: DictationSessionEvents,
     ws: WebSocket,
@@ -386,6 +391,8 @@ export class DictationSession {
       } catch {
         audioContext = new AudioContext();
       }
+      // iOS Safari may construct AudioContext suspended after async handshakes.
+      if (audioContext.state === "suspended") await audioContext.resume?.();
       await audioContext.audioWorklet.addModule(workletUrl());
       const source = audioContext.createMediaStreamSource(mediaStream);
       const node = new AudioWorkletNode(audioContext, "omnigent-pcm16-downsampler");

@@ -268,3 +268,47 @@ it("marks streaming stop as failed on abrupt disconnect or timeout, not clean em
     vi.useRealTimers();
   }
 });
+
+it("exposes isWholeTake and delivers live partials and finals immediately when streaming", async () => {
+  const onPartial = vi.fn();
+  const onFinal = vi.fn();
+  const socket = {
+    readyState: 1,
+    send: vi.fn(),
+    close: vi.fn(),
+    onmessage: null as ((msg: { data: string }) => void) | null,
+    onclose: null as (() => void) | null,
+  };
+  const port = {
+    onmessage: null as ((msg: { data: null }) => void) | null,
+    postMessage: () => port.onmessage?.({ data: null }),
+  };
+  const streamingTake: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial, onFinal, onError: vi.fn() },
+    socket,
+    { getTracks: () => [{ stop: vi.fn() }] },
+    { state: "closed" },
+    { port },
+    false,
+  ]);
+  expect(streamingTake.isWholeTake).toBe(false);
+  socket.onmessage?.({ data: '{"type":"partial","text":"你好 wor"}' });
+  expect(onPartial).toHaveBeenCalledWith("你好 wor");
+  socket.onmessage?.({ data: '{"type":"final","text":"你好 world。"}' });
+  expect(onFinal).toHaveBeenCalledWith("你好 world。", { type: "final", text: "你好 world。" });
+  const stopped = streamingTake.stop();
+  await Promise.resolve();
+  socket.onmessage?.({ data: '{"type":"stopped","text":"收尾。"}' });
+  await expect(stopped).resolves.toMatchObject({ text: "收尾。" });
+
+  const wholeTake: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+    socket,
+    { getTracks: () => [{ stop: vi.fn() }] },
+    { state: "closed" },
+    { port },
+    true,
+  ]);
+  expect(wholeTake.isWholeTake).toBe(true);
+  wholeTake.cancel();
+});

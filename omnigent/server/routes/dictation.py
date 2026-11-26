@@ -282,7 +282,16 @@ def create_dictation_router(
             # close on the way out is enough.
             try:
                 await websocket.send_text(
-                    json.dumps({"type": "ready", **({"whole_take": True} if third else {})})
+                    json.dumps(
+                        {
+                            "type": "ready",
+                            **(
+                                {"whole_take": True}
+                                if getattr(handle, "whole_take", False)
+                                else {}
+                            ),
+                        }
+                    )
                 )
                 await _pump_dictation(websocket, handle)
             finally:

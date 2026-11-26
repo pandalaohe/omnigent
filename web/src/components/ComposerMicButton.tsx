@@ -892,7 +892,12 @@ export const ComposerMicButton = ({
           },
           onError: (_message, meta) => {
             if (generation !== takeGenerationRef.current || !mountedRef.current) return;
-            if (thirdSelected && sessionRef.current && !serverBusyRef.current) {
+            if (
+              thirdSelected &&
+              sessionRef.current &&
+              sessionRef.current.isWholeTake !== false &&
+              !serverBusyRef.current
+            ) {
               reportError("Recognition connection failed. Stop to retry the recorded audio.");
               return;
             }
