@@ -25,6 +25,9 @@ import contextlib
 import json
 import logging
 import os
+import re
+import select
+import socket
 import threading
 import time
 import uuid
@@ -44,6 +47,13 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# Silence websockets wire logging on provider connections so DEBUG logs never
+# record Authorization headers (e.g. Deepgram Token) or transcript JSON frames.
+_WS_NULL_LOGGER = logging.getLogger(f"{__name__}.ws")
+_WS_NULL_LOGGER.propagate = False
+_WS_NULL_LOGGER.disabled = True
+_WS_NULL_LOGGER.addHandler(logging.NullHandler())
+
 StreamingProtocol = Literal[
     "openai_realtime",
     "dashscope_realtime",
@@ -61,6 +71,8 @@ _HTTP_ONLY_HOSTS = frozenset(
     }
 )
 
+_OPENAI_RT_MODEL_RE = re.compile(r"^gpt-[a-z0-9.-]*-transcribe(?:$|-)")
+
 _DASHSCOPE_INFERENCE_MODEL_PREFIXES = (
     "paraformer-realtime",
     "fun-asr-realtime",
@@ -69,6 +81,7 @@ _DASHSCOPE_INFERENCE_MODEL_PREFIXES = (
 
 # OpenAI Realtime requires >= 100 ms of 24 kHz mono PCM16 (4800 bytes) to commit.
 _OPENAI_MIN_COMMIT_BYTES_24K = 24000 * 2 // 10
+_WRITE_TIMEOUT_S = 5.0
 
 _CJK_PUNCT = frozenset("，。？！；：、")
 _TRAILING_PUNCT = frozenset(",.!?;:，。？！；：、")
@@ -176,9 +189,10 @@ def resolve_streaming_spec(base_url: str, model: str, method: str) -> StreamingS
             fallback_to_whole_take=False,
         )
 
-    if host in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com") or host.endswith(
-        ".maas.aliyuncs.com"
-    ):
+    is_dashscope_host = (
+        host.startswith("dashscope") and host.endswith(".aliyuncs.com")
+    ) or host.endswith(".maas.aliyuncs.com")
+    if is_dashscope_host:
         if model_lower.startswith("qwen") and "realtime" in model_lower:
             query = urlencode({"model": model_name})
             return StreamingSpec(
@@ -188,7 +202,7 @@ def resolve_streaming_spec(base_url: str, model: str, method: str) -> StreamingS
             )
         if (
             model_lower.startswith(_DASHSCOPE_INFERENCE_MODEL_PREFIXES)
-            or model_lower.endswith("-streaming")
+            or "-streaming" in model_lower
             or ("realtime" in model_lower and not model_lower.startswith("qwen"))
         ):
             return StreamingSpec(
@@ -199,7 +213,7 @@ def resolve_streaming_spec(base_url: str, model: str, method: str) -> StreamingS
         return None
 
     is_openai_host = host == "api.openai.com" or host.endswith(".openai.com")
-    is_openai_rt_model = "-transcribe" in model_lower
+    is_openai_rt_model = _OPENAI_RT_MODEL_RE.match(model_lower) is not None
     if is_openai_host or is_openai_rt_model:
         path = parsed.path.rstrip("/")
         if not path:
@@ -303,27 +317,24 @@ class _StreamState:
     stopping: bool = False
     finished: bool = False
     dead: bool = False
-    error_code: str | None = None
+    timed_out: bool = False
     lost_segments: int = 0
     lost_seconds: float = 0.0
     transcript_chars: int = 0
-    first_text_at: float | None = None
-    unacked_bytes: int = 0
+    sent_bytes: int = 0
+    acked_bytes: int = 0
 
     def record_partial(self, text: str) -> None:
         self.partial = text
-        if text and self.first_text_at is None:
-            self.first_text_at = time.monotonic()
 
-    def record_final(self, text: str) -> None:
+    def record_final(self, text: str, *, acked_up_to: int | None = None) -> None:
         stripped = text.strip()
         if not stripped:
             return
         self.finals.append(stripped)
         self.transcript_chars += len(stripped)
-        self.unacked_bytes = 0
-        if self.first_text_at is None:
-            self.first_text_at = time.monotonic()
+        if acked_up_to is not None:
+            self.acked_bytes = max(self.acked_bytes, acked_up_to)
 
 
 def _prompt_text(engine: HostedTranscriptionEngine) -> str:
@@ -357,8 +368,25 @@ def _extract_error_code(payload: dict[str, Any]) -> str:
     return str(payload.get("code") or "").lower()
 
 
+def _bounded_send(ws: ClientConnection, payload: str | bytes, timeout_s: float) -> None:
+    """Wait for socket writability within timeout_s before sending a WS frame."""
+    sock = getattr(ws, "socket", None)
+    if sock is not None:
+        try:
+            fd = sock.fileno()
+        except OSError:
+            fd = -1
+        if fd >= 0:
+            _, writable, _ = select.select([], [sock], [], max(0.05, timeout_s))
+            if not writable:
+                raise TimeoutError("WebSocket write timed out")
+    ws.send(payload)
+
+
 class _StreamingAdapter:
     """Protocol-specific framing over a shared synchronous WebSocket take."""
+
+    accepts_clean_close_on_stop: bool = False
 
     def headers(self, api_key: str) -> dict[str, str]:
         raise NotImplementedError
@@ -366,10 +394,10 @@ class _StreamingAdapter:
     def handshake(self, ws: ClientConnection, deadline: float) -> None:
         raise NotImplementedError
 
-    def send_audio(self, ws: ClientConnection, pcm16: bytes) -> None:
+    def send_audio(self, ws: ClientConnection, pcm16: bytes, timeout_s: float) -> None:
         raise NotImplementedError
 
-    def send_stop(self, ws: ClientConnection, state: _StreamState) -> bool:
+    def send_stop(self, ws: ClientConnection, state: _StreamState, timeout_s: float) -> bool:
         """Send end-of-speech markers. Return True if caller should wait for completion."""
         raise NotImplementedError
 
@@ -380,11 +408,16 @@ class _StreamingAdapter:
 class _OpenAIRealtimeAdapter(_StreamingAdapter):
     def __init__(self, engine: HostedTranscriptionEngine) -> None:
         self._model = engine.model
+        self._use_vad = "live-transcribe" not in engine.model.lower()
         self._prompt = _prompt_text(engine)
         self._upsampler = _Pcm16Upsampler16To24()
         self._lock = threading.Lock()
         self._audio_since_commit_24k = 0
         self._pending_item_ids: set[str] = set()
+        self._committed_order: deque[str] = deque()
+        self._completed_by_item: dict[str, str | None] = {}
+        self._item_end_bytes: dict[str, int] = {}
+        self._vad_item_ids: set[str] = set()
         self._item_partials: dict[str, str] = {}
         self._stop_commit_awaiting_ack = False
 
@@ -395,7 +428,18 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
         transcription: dict[str, Any] = {"model": self._model}
         if self._prompt:
             transcription["prompt"] = self._prompt
-        ws.send(
+        turn_detection: dict[str, Any] | None = (
+            {
+                "type": "server_vad",
+                "threshold": 0.5,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": 500,
+            }
+            if self._use_vad
+            else None
+        )
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "type": "session.update",
@@ -405,17 +449,13 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                             "input": {
                                 "format": {"type": "audio/pcm", "rate": 24000},
                                 "transcription": transcription,
-                                "turn_detection": {
-                                    "type": "server_vad",
-                                    "threshold": 0.5,
-                                    "prefix_padding_ms": 300,
-                                    "silence_duration_ms": 500,
-                                },
+                                "turn_detection": turn_detection,
                             }
                         },
                     },
                 }
-            )
+            ),
+            max(0.1, deadline - time.monotonic()),
         )
         while True:
             remaining = deadline - time.monotonic()
@@ -439,27 +479,29 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                     raise HostedStreamingError("auth", status_code=401)
                 raise HostedStreamingError("unsupported", status_code=400)
 
-    def _append_24k(self, ws: ClientConnection, pcm24: bytes) -> None:
+    def _append_24k(self, ws: ClientConnection, pcm24: bytes, timeout_s: float) -> None:
         if not pcm24:
             return
-        ws.send(
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "type": "input_audio_buffer.append",
                     "audio": base64.b64encode(pcm24).decode("ascii"),
                 }
-            )
+            ),
+            timeout_s,
         )
         with self._lock:
             self._audio_since_commit_24k += len(pcm24)
 
-    def send_audio(self, ws: ClientConnection, pcm16: bytes) -> None:
+    def send_audio(self, ws: ClientConnection, pcm16: bytes, timeout_s: float) -> None:
         pcm24 = self._upsampler.process(pcm16)
-        self._append_24k(ws, pcm24)
+        self._append_24k(ws, pcm24, timeout_s)
 
-    def send_stop(self, ws: ClientConnection, state: _StreamState) -> bool:
+    def send_stop(self, ws: ClientConnection, state: _StreamState, timeout_s: float) -> bool:
         del state
-        self._append_24k(ws, self._upsampler.flush())
+        self._append_24k(ws, self._upsampler.flush(), timeout_s)
         pad = 0
         need_commit = False
         has_pending = False
@@ -474,17 +516,29 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                 has_pending = bool(self._pending_item_ids)
         if need_commit:
             if pad > 0:
-                ws.send(
+                _bounded_send(
+                    ws,
                     json.dumps(
                         {
                             "type": "input_audio_buffer.append",
                             "audio": base64.b64encode(bytes(pad)).decode("ascii"),
                         }
-                    )
+                    ),
+                    timeout_s,
                 )
-            ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            _bounded_send(ws, json.dumps({"type": "input_audio_buffer.commit"}), timeout_s)
             return True
         return has_pending
+
+    def _drain_ordered_finals(self, state: _StreamState) -> None:
+        while self._committed_order and self._committed_order[0] in self._completed_by_item:
+            item_id = self._committed_order.popleft()
+            transcript = self._completed_by_item.pop(item_id)
+            end_bytes = self._item_end_bytes.pop(item_id, None)
+            if transcript:
+                state.record_final(transcript, acked_up_to=end_bytes)
+            elif end_bytes is not None:
+                state.acked_bytes = max(state.acked_bytes, end_bytes)
 
     def handle_message(self, message: str | bytes, state: _StreamState) -> None:
         if not isinstance(message, str):
@@ -497,12 +551,20 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
             return
         kind = event.get("type")
         with self._lock:
-            if kind == "input_audio_buffer.committed":
-                self._audio_since_commit_24k = 0
-                self._stop_commit_awaiting_ack = False
+            if kind == "input_audio_buffer.speech_stopped":
                 item_id = event.get("item_id")
                 if isinstance(item_id, str) and item_id:
+                    self._vad_item_ids.add(item_id)
+            elif kind == "input_audio_buffer.committed":
+                self._audio_since_commit_24k = 0
+                item_id = event.get("item_id")
+                is_vad = isinstance(item_id, str) and item_id in self._vad_item_ids
+                if not is_vad:
+                    self._stop_commit_awaiting_ack = False
+                if isinstance(item_id, str) and item_id and item_id not in self._pending_item_ids:
                     self._pending_item_ids.add(item_id)
+                    self._committed_order.append(item_id)
+                    self._item_end_bytes[item_id] = state.sent_bytes
             elif kind == "conversation.item.input_audio_transcription.delta":
                 item_id = str(event.get("item_id") or "")
                 delta = str(event.get("delta") or "")
@@ -513,9 +575,13 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                 item_id = str(event.get("item_id") or "")
                 was_known = item_id in self._pending_item_ids
                 self._pending_item_ids.discard(item_id)
+                self._vad_item_ids.discard(item_id)
                 self._item_partials.pop(item_id, None)
                 transcript = str(event.get("transcript") or "").strip()
-                if transcript:
+                if was_known:
+                    self._completed_by_item[item_id] = transcript or None
+                    self._drain_ordered_finals(state)
+                elif transcript:
                     state.record_final(transcript)
                 state.partial = join_transcripts(list(self._item_partials.values()))
                 if state.stopping and not was_known:
@@ -530,7 +596,11 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                 item_id = str(event.get("item_id") or "")
                 was_known = item_id in self._pending_item_ids
                 self._pending_item_ids.discard(item_id)
+                self._vad_item_ids.discard(item_id)
                 self._item_partials.pop(item_id, None)
+                if was_known:
+                    self._completed_by_item[item_id] = None
+                    self._drain_ordered_finals(state)
                 state.partial = join_transcripts(list(self._item_partials.values()))
                 state.lost_segments += 1
                 if state.stopping and not was_known:
@@ -549,15 +619,12 @@ class _OpenAIRealtimeAdapter(_StreamingAdapter):
                         state.finished = True
                     return
                 state.dead = True
-                state.error_code = code or "provider_error"
 
 
 class _DashScopeRealtimeAdapter(_StreamingAdapter):
     def __init__(self, engine: HostedTranscriptionEngine) -> None:
         self._corpus = engine.dictionary.strip()[:800]
         self._aligner = _Pcm16ByteAligner()
-        self._lock = threading.Lock()
-        self._audio_since_commit = 0
         self._delta_buf = ""
 
     def headers(self, api_key: str) -> dict[str, str]:
@@ -570,7 +637,8 @@ class _DashScopeRealtimeAdapter(_StreamingAdapter):
         transcription: dict[str, Any] = {}
         if self._corpus:
             transcription["corpus"] = {"text": self._corpus}
-        ws.send(
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "type": "session.update",
@@ -587,7 +655,8 @@ class _DashScopeRealtimeAdapter(_StreamingAdapter):
                         },
                     },
                 }
-            )
+            ),
+            max(0.1, deadline - time.monotonic()),
         )
         while True:
             remaining = deadline - time.monotonic()
@@ -611,43 +680,34 @@ class _DashScopeRealtimeAdapter(_StreamingAdapter):
                     raise HostedStreamingError("auth", status_code=401)
                 raise HostedStreamingError("unsupported", status_code=400)
 
-    def send_audio(self, ws: ClientConnection, pcm16: bytes) -> None:
+    def send_audio(self, ws: ClientConnection, pcm16: bytes, timeout_s: float) -> None:
         aligned = self._aligner.align(pcm16)
         if not aligned:
             return
-        ws.send(
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "type": "input_audio_buffer.append",
                     "event_id": f"evt_{uuid.uuid4().hex[:12]}",
                     "audio": base64.b64encode(aligned).decode("ascii"),
                 }
-            )
+            ),
+            timeout_s,
         )
-        with self._lock:
-            self._audio_since_commit += len(aligned)
 
-    def send_stop(self, ws: ClientConnection, state: _StreamState) -> bool:
+    def send_stop(self, ws: ClientConnection, state: _StreamState, timeout_s: float) -> bool:
         del state
-        with self._lock:
-            need_commit = self._audio_since_commit > 0
-            self._audio_since_commit = 0
-        if need_commit:
-            ws.send(
-                json.dumps(
-                    {
-                        "type": "input_audio_buffer.commit",
-                        "event_id": f"evt_{uuid.uuid4().hex[:12]}",
-                    }
-                )
-            )
-        ws.send(
+        # DashScope server_vad mode forbids input_audio_buffer.commit; session.finish flushes.
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "type": "session.finish",
                     "event_id": f"evt_{uuid.uuid4().hex[:12]}",
                 }
-            )
+            ),
+            timeout_s,
         )
         return True
 
@@ -661,37 +721,32 @@ class _DashScopeRealtimeAdapter(_StreamingAdapter):
         if not isinstance(event, dict):
             return
         kind = event.get("type")
-        with self._lock:
-            if kind == "input_audio_buffer.committed":
-                self._audio_since_commit = 0
-            elif kind == "conversation.item.input_audio_transcription.text":
-                confirmed = str(event.get("text") or "")
-                stash = str(event.get("stash") or "")
-                state.record_partial((confirmed + stash).strip())
-            elif kind == "conversation.item.input_audio_transcription.delta":
-                delta = str(event.get("delta") or "")
-                if delta:
-                    self._delta_buf += delta
-                    state.record_partial(self._delta_buf.strip())
-            elif kind == "conversation.item.input_audio_transcription.completed":
-                self._delta_buf = ""
-                transcript = str(event.get("transcript") or "").strip()
-                if transcript:
-                    state.record_final(transcript)
-                state.partial = ""
-            elif kind == "session.finished":
-                state.finished = True
-            elif kind == "error":
-                code = _extract_error_code(event)
-                if state.stopping and "commit_empty" in code:
-                    return
-                state.dead = True
-                state.error_code = code or "provider_error"
+        if kind == "conversation.item.input_audio_transcription.text":
+            confirmed = str(event.get("text") or "")
+            stash = str(event.get("stash") or "")
+            state.record_partial((confirmed + stash).strip())
+        elif kind == "conversation.item.input_audio_transcription.delta":
+            delta = str(event.get("delta") or "")
+            if delta:
+                self._delta_buf += delta
+                state.record_partial(self._delta_buf.strip())
+        elif kind == "conversation.item.input_audio_transcription.completed":
+            self._delta_buf = ""
+            transcript = str(event.get("transcript") or "").strip()
+            if transcript:
+                state.record_final(transcript)
+            state.partial = ""
+        elif kind == "session.finished":
+            state.acked_bytes = state.sent_bytes
+            state.finished = True
+        elif kind == "error":
+            state.dead = True
 
 
 class _DashScopeInferenceAdapter(_StreamingAdapter):
     def __init__(self, engine: HostedTranscriptionEngine) -> None:
         self._model = engine.model
+        self._is_gummy = engine.model.strip().lower().startswith("gummy")
         self._task_id = uuid.uuid4().hex
         self._aligner = _Pcm16ByteAligner()
 
@@ -699,7 +754,15 @@ class _DashScopeInferenceAdapter(_StreamingAdapter):
         return {"Authorization": f"Bearer {api_key}"}
 
     def handshake(self, ws: ClientConnection, deadline: float) -> None:
-        ws.send(
+        parameters: dict[str, Any] = {
+            "format": "pcm",
+            "sample_rate": 16000,
+        }
+        if self._is_gummy:
+            parameters["transcription_enabled"] = True
+            parameters["translation_enabled"] = False
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "header": {
@@ -709,17 +772,15 @@ class _DashScopeInferenceAdapter(_StreamingAdapter):
                     },
                     "payload": {
                         "task_group": "audio",
-                        "task": "asr",
+                        "task": "translation-recognizer" if self._is_gummy else "asr",
                         "function": "recognition",
                         "model": self._model,
-                        "parameters": {
-                            "format": "pcm",
-                            "sample_rate": 16000,
-                        },
+                        "parameters": parameters,
                         "input": {},
                     },
                 }
-            )
+            ),
+            max(0.1, deadline - time.monotonic()),
         )
         while True:
             remaining = deadline - time.monotonic()
@@ -746,14 +807,15 @@ class _DashScopeInferenceAdapter(_StreamingAdapter):
                     raise HostedStreamingError("auth", status_code=401)
                 raise HostedStreamingError("unsupported", status_code=400)
 
-    def send_audio(self, ws: ClientConnection, pcm16: bytes) -> None:
+    def send_audio(self, ws: ClientConnection, pcm16: bytes, timeout_s: float) -> None:
         aligned = self._aligner.align(pcm16)
         if aligned:
-            ws.send(aligned)
+            _bounded_send(ws, aligned, timeout_s)
 
-    def send_stop(self, ws: ClientConnection, state: _StreamState) -> bool:
+    def send_stop(self, ws: ClientConnection, state: _StreamState, timeout_s: float) -> bool:
         del state
-        ws.send(
+        _bounded_send(
+            ws,
             json.dumps(
                 {
                     "header": {
@@ -763,7 +825,8 @@ class _DashScopeInferenceAdapter(_StreamingAdapter):
                     },
                     "payload": {"input": {}},
                 }
-            )
+            ),
+            timeout_s,
         )
         return True
 
@@ -798,13 +861,15 @@ class _DashScopeInferenceAdapter(_StreamingAdapter):
             else:
                 state.record_partial(text)
         elif kind == "task-finished":
+            state.acked_bytes = state.sent_bytes
             state.finished = True
         elif kind == "task-failed":
             state.dead = True
-            state.error_code = str(header.get("error_code") or "task_failed")
 
 
 class _DeepgramAdapter(_StreamingAdapter):
+    accepts_clean_close_on_stop = True
+
     def __init__(self, engine: HostedTranscriptionEngine) -> None:
         del engine
         self._aligner = _Pcm16ByteAligner()
@@ -815,15 +880,15 @@ class _DeepgramAdapter(_StreamingAdapter):
     def handshake(self, ws: ClientConnection, deadline: float) -> None:
         del ws, deadline
 
-    def send_audio(self, ws: ClientConnection, pcm16: bytes) -> None:
+    def send_audio(self, ws: ClientConnection, pcm16: bytes, timeout_s: float) -> None:
         aligned = self._aligner.align(pcm16)
         if aligned:
-            ws.send(aligned)
+            _bounded_send(ws, aligned, timeout_s)
 
-    def send_stop(self, ws: ClientConnection, state: _StreamState) -> bool:
+    def send_stop(self, ws: ClientConnection, state: _StreamState, timeout_s: float) -> bool:
         del state
-        ws.send(json.dumps({"type": "Finalize"}))
-        ws.send(json.dumps({"type": "CloseStream"}))
+        # CloseStream flushes remaining audio, emits final Results + Metadata, then closes.
+        _bounded_send(ws, json.dumps({"type": "CloseStream"}), timeout_s)
         return True
 
     def handle_message(self, message: str | bytes, state: _StreamState) -> None:
@@ -851,10 +916,10 @@ class _DeepgramAdapter(_StreamingAdapter):
                 state.record_partial(transcript)
         elif kind == "Metadata":
             if state.stopping:
+                state.acked_bytes = state.sent_bytes
                 state.finished = True
         elif kind == "Error":
             state.dead = True
-            state.error_code = str(event.get("err_code") or "provider_error")
 
 
 def _build_adapter(engine: HostedTranscriptionEngine, spec: StreamingSpec) -> _StreamingAdapter:
@@ -867,7 +932,7 @@ def _build_adapter(engine: HostedTranscriptionEngine, spec: StreamingSpec) -> _S
     return _DeepgramAdapter(engine)
 
 
-class _HostedStreamingStream:
+class HostedStreamingStream:
     """Live bidirectional WebSocket dictation stream for a third-party provider."""
 
     def __init__(
@@ -892,13 +957,11 @@ class _HostedStreamingStream:
             if stop_timeout_s is not None
             else _env_timeout("OMNIGENT_DICTATION_HOSTED_STREAM_STOP_S", 10.0)
         )
+        self._write_timeout_s = min(_WRITE_TIMEOUT_S, self._stop_timeout_s)
         self._condition = threading.Condition()
         self._send_lock = threading.Lock()
         self._state = _StreamState()
-        self._connected_at = time.monotonic()
-        self._first_frame_delay: float | None = None
         self._frames_received = 0
-        self._audio_bytes = 0
         self._cancelled = False
         self._closed = False
         self._logged = False
@@ -919,6 +982,7 @@ class _HostedStreamingStream:
                 additional_headers=headers,
                 open_timeout=timeout_s,
                 close_timeout=2.0,
+                logger=_WS_NULL_LOGGER,
             )
         except Exception as exc:  # noqa: BLE001 - map to redacted static category
             raise _classify_ws_error(exc) from None
@@ -926,9 +990,17 @@ class _HostedStreamingStream:
             self._adapter.handshake(ws, deadline)
             return ws
         except Exception as exc:  # noqa: BLE001 - ensure socket closes on handshake failure
-            with contextlib.suppress(Exception):
-                ws.close()
+            self._abort_socket(ws)
             raise _classify_ws_error(exc) from None
+
+    @staticmethod
+    def _abort_socket(ws: ClientConnection) -> None:
+        sock = getattr(ws, "socket", None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(Exception):
+            ws.close()
 
     def _read_loop(self) -> None:
         try:
@@ -944,9 +1016,12 @@ class _HostedStreamingStream:
                     self._condition.notify_all()
         except ConnectionClosedOK:
             with self._condition:
-                if self._state.stopping or self._cancelled:
+                if self._cancelled or (
+                    self._state.stopping and self._adapter.accepts_clean_close_on_stop
+                ):
+                    self._state.acked_bytes = self._state.sent_bytes
                     self._state.finished = True
-                else:
+                elif not self._state.finished:
                     self._state.dead = True
                 self._condition.notify_all()
         except ConnectionClosed:
@@ -960,12 +1035,15 @@ class _HostedStreamingStream:
                     self._state.dead = True
                 self._condition.notify_all()
 
-    def _undelivered_payload(self) -> dict[str, int | float] | None:
-        lost_s = self._state.lost_seconds
+    def _undelivered_payload(
+        self, *, force_segment: bool = False
+    ) -> dict[str, int | float] | None:
         segments = self._state.lost_segments
-        if self._state.dead and self._state.unacked_bytes > 0:
+        outstanding_bytes = max(0, self._state.sent_bytes - self._state.acked_bytes)
+        lost_s = self._state.lost_seconds
+        if force_segment or (self._state.dead and outstanding_bytes > 0):
             segments = max(1, segments)
-            lost_s = max(lost_s, self._state.unacked_bytes / 32000)
+            lost_s = max(lost_s, outstanding_bytes / 32000)
         if segments <= 0:
             return None
         return {"segments": segments, "seconds": round(lost_s, 2)}
@@ -975,24 +1053,24 @@ class _HostedStreamingStream:
             if self._cancelled or self._state.stopping:
                 return DictationUpdate(partial="")
             if self._state.dead:
-                undelivered = self._undelivered_payload() or {"segments": 1, "seconds": 0.0}
+                undelivered = self._undelivered_payload(force_segment=True) or {
+                    "segments": 1,
+                    "seconds": 0.0,
+                }
                 raise DictationTakeError("third_party_failed", undelivered)
             if data:
-                if self._first_frame_delay is None:
-                    self._first_frame_delay = time.monotonic() - self._connected_at
                 self._frames_received += 1
-                self._audio_bytes += len(data)
-                self._state.unacked_bytes += len(data)
+                self._state.sent_bytes += len(data)
 
         if data:
             try:
                 with self._send_lock:
-                    self._adapter.send_audio(self._ws, data)
+                    self._adapter.send_audio(self._ws, data, self._write_timeout_s)
             except Exception:  # noqa: BLE001 - redact provider/transport details
                 with self._condition:
                     self._state.dead = True
                     self._condition.notify_all()
-                    undelivered = self._undelivered_payload() or {
+                    undelivered = self._undelivered_payload(force_segment=True) or {
                         "segments": 1,
                         "seconds": round(len(data) / 32000, 2),
                     }
@@ -1000,7 +1078,10 @@ class _HostedStreamingStream:
 
         with self._condition:
             if self._state.dead and not self._state.finals:
-                undelivered = self._undelivered_payload() or {"segments": 1, "seconds": 0.0}
+                undelivered = self._undelivered_payload(force_segment=True) or {
+                    "segments": 1,
+                    "seconds": 0.0,
+                }
                 raise DictationTakeError("third_party_failed", undelivered)
             finals = list(self._state.finals)
             self._state.finals.clear()
@@ -1023,9 +1104,12 @@ class _HostedStreamingStream:
         if not dead_before_stop and not cancelled:
             try:
                 with self._send_lock:
-                    should_wait = self._adapter.send_stop(self._ws, self._state)
+                    should_wait = self._adapter.send_stop(
+                        self._ws, self._state, self._write_timeout_s
+                    )
                 if not should_wait:
                     with self._condition:
+                        self._state.acked_bytes = self._state.sent_bytes
                         self._state.finished = True
                         self._condition.notify_all()
             except Exception:  # noqa: BLE001 - preserve any text already received
@@ -1035,10 +1119,13 @@ class _HostedStreamingStream:
 
         with self._condition:
             if should_wait and not self._cancelled and not self._state.finished:
-                self._condition.wait_for(
+                completed = self._condition.wait_for(
                     lambda: self._cancelled or self._state.finished or self._state.dead,
                     timeout=self._stop_timeout_s,
                 )
+                if not completed and not self._cancelled:
+                    self._state.timed_out = True
+                    self._state.dead = True
             finals = list(self._state.finals)
             self._state.finals.clear()
             if self._state.partial.strip():
@@ -1046,18 +1133,17 @@ class _HostedStreamingStream:
                 self._state.transcript_chars += len(self._state.partial.strip())
                 self._state.partial = ""
             tail = join_transcripts(finals) or None
-            if tail:
-                self._state.unacked_bytes = 0
-            undelivered = self._undelivered_payload()
-            had_error = self._state.dead and not self._cancelled
+            incomplete = (self._state.dead or not self._state.finished) and not self._cancelled
+            undelivered = self._undelivered_payload(force_segment=incomplete)
             outcome = "cancelled" if self._cancelled else "stopped"
             self._log_take(outcome)
 
-        self._close_socket()
-        if had_error and tail is None and self._state.transcript_chars == 0:
+        self._abort_socket(self._ws)
+        if incomplete and tail is None and self._state.transcript_chars == 0:
             raise DictationTakeError(
                 "third_party_failed",
-                undelivered or {"segments": 1, "seconds": round(self._audio_bytes / 32000, 2)},
+                undelivered
+                or {"segments": 1, "seconds": round(self._state.sent_bytes / 32000, 2)},
             )
         return DictationUpdate(
             partial="",
@@ -1068,19 +1154,10 @@ class _HostedStreamingStream:
     def finish(self) -> str:
         return self.finish_update().finalized or ""
 
-    def _close_socket(self) -> None:
-        with contextlib.suppress(Exception):
-            self._ws.close()
-
     def _log_take(self, outcome: str) -> None:
         if self._logged:
             return
         self._logged = True
-        first_text_delay = (
-            round(self._state.first_text_at - self._connected_at, 3)
-            if self._state.first_text_at is not None
-            else None
-        )
         _logger.info(
             "hosted dictation take %s",
             json.dumps(
@@ -1088,13 +1165,7 @@ class _HostedStreamingStream:
                     "transport": "streaming",
                     "protocol": self.spec.protocol,
                     "outcome": outcome,
-                    "take_seconds": round(self._audio_bytes / 32000, 3),
-                    "first_frame_delay_s": (
-                        round(self._first_frame_delay, 3)
-                        if self._first_frame_delay is not None
-                        else None
-                    ),
-                    "first_text_delay_s": first_text_delay,
+                    "take_seconds": round(self._state.sent_bytes / 32000, 3),
                     "frames_received": self._frames_received,
                     "transcript_chars": self._state.transcript_chars,
                     "undelivered_segments": self._state.lost_segments,
@@ -1112,20 +1183,13 @@ class _HostedStreamingStream:
                 self._log_take("cancelled")
             self._condition.notify_all()
         try:
-            self._close_socket()
+            self._abort_socket(self._ws)
         finally:
             self._reader.join(timeout=0.1)
 
     def wait_closed(self) -> None:
         """Retain the router's capacity lease until the reader thread exits."""
         self._reader.join()
-
-
-def create_hosted_streaming_stream(
-    engine: HostedTranscriptionEngine,
-    spec: StreamingSpec,
-) -> _HostedStreamingStream:
-    return _HostedStreamingStream(engine, spec)
 
 
 def transcribe_once_streaming(
@@ -1136,7 +1200,7 @@ def transcribe_once_streaming(
     timeout: float = 10.0,
 ) -> str:
     """Run a bounded streaming round-trip for the settings Test button."""
-    stream = _HostedStreamingStream(
+    stream = HostedStreamingStream(
         engine,
         spec,
         handshake_timeout_s=min(5.0, timeout),
@@ -1152,6 +1216,10 @@ def transcribe_once_streaming(
         final_update = stream.finish_update()
         if final_update.finalized:
             parts.append(final_update.finalized)
+        if final_update.undelivered or stream._state.timed_out or not stream._state.finished:
+            raise HostedStreamingError("timeout" if stream._state.timed_out else "protocol")
+    except DictationTakeError:
+        raise HostedStreamingError("timeout" if stream._state.timed_out else "protocol") from None
     finally:
         stream.close()
         stream.wait_closed()

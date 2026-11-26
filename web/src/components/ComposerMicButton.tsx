@@ -846,9 +846,13 @@ export const ComposerMicButton = ({
         }
         if (generation !== takeGenerationRef.current) return;
         if (typeof stopped !== "string" && stopped.undelivered?.segments) {
-          failedSessionRef.current = session;
           const message = `${stopped.undelivered.segments} phrase(s) (~${stopped.undelivered.seconds} s) were not transcribed.`;
-          reportRetainedFailure(message);
+          if (session.hasRetainedAudio !== false) {
+            failedSessionRef.current = session;
+            reportRetainedFailure(message);
+          } else {
+            reportError(message);
+          }
         }
         sessionRef.current = null;
         setIsListening(false);

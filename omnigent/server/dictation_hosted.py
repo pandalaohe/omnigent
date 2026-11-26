@@ -27,8 +27,7 @@ from omnigent.server.admin_list import resolve_data_dir
 from omnigent.server.dictation import DictationTakeError, DictationUpdate
 from omnigent.server.dictation_hosted_streaming import (
     HostedStreamingError,
-    _HostedStreamingStream,
-    create_hosted_streaming_stream,
+    HostedStreamingStream,
     resolve_streaming_spec,
     transcribe_once_streaming,
 )
@@ -99,18 +98,21 @@ class HostedTranscriptionEngine:
         self.dictionary = dictionary
         self.cleanup_instructions = cleanup_instructions or CLEANUP_RULES
 
-    def create_stream(self) -> _HostedStreamingStream | _HostedStream:
-        spec = resolve_streaming_spec(self.connection.base_url, self.model, self.method)
-        if spec is not None:
-            try:
-                return create_hosted_streaming_stream(self, spec)
-            except HostedStreamingError as exc:
-                if not spec.fallback_to_whole_take or exc.status_code == 401:
-                    raise
-                _logger.warning(
-                    "hosted streaming unavailable (%s); falling back to whole-take",
-                    exc.code,
-                )
+    def create_stream(
+        self, *, force_whole_take: bool = False
+    ) -> HostedStreamingStream | _HostedStream:
+        if not force_whole_take:
+            spec = resolve_streaming_spec(self.connection.base_url, self.model, self.method)
+            if spec is not None:
+                try:
+                    return HostedStreamingStream(self, spec)
+                except HostedStreamingError as exc:
+                    if not spec.fallback_to_whole_take or exc.status_code == 401:
+                        raise
+                    _logger.warning(
+                        "hosted streaming unavailable (%s); falling back to whole-take",
+                        exc.code,
+                    )
         return _HostedStream(self)
 
 

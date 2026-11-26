@@ -34,13 +34,16 @@ import { modalHostId } from "@/lib/sessionHost";
  * finer-grained than per-tenant. Omitted on an unsharded server and until the
  * modal host resolves (→ no key → default route).
  */
-function buildDictationUrl(): string {
+function buildDictationUrl(wholeTakeRetry = false): string {
   const path = "/v1/dictation/stream";
-  if (!getOmnigentHostConfig().fetcher) return resolveWebSocketUrl(path);
-  const sliceKey = modalHostId();
-  return resolveWebSocketUrl(
-    sliceKey ? `${path}?omnigent_slice_key=${encodeURIComponent(sliceKey)}` : path,
-  );
+  const params = new URLSearchParams();
+  if (getOmnigentHostConfig().fetcher) {
+    const sliceKey = modalHostId();
+    if (sliceKey) params.set("omnigent_slice_key", sliceKey);
+  }
+  if (wholeTakeRetry) params.set("mode", "whole_take");
+  const query = params.toString();
+  return resolveWebSocketUrl(query ? `${path}?${query}` : path);
 }
 
 /** A transcript event pushed by the server over the dictation stream. */
@@ -295,6 +298,11 @@ export class DictationSession {
     return this.wholeTake;
   }
 
+  /** True when retained whole-take PCM is available for an explicit Retry. */
+  get hasRetainedAudio(): boolean {
+    return this.wholeTake && this.audio.length > 0;
+  }
+
   private constructor(
     events: DictationSessionEvents,
     ws: WebSocket,
@@ -378,8 +386,13 @@ export class DictationSession {
       // handler-swap in the constructor would otherwise never see it and
       // start() would resolve a dead session that silently drops audio.
       let closedDuringSetup = false;
+      let resolveClosed!: () => void;
+      const closedSignal = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
       const markClosed = () => {
         closedDuringSetup = true;
+        resolveClosed();
       };
       ws.addEventListener("close", markClosed);
 
@@ -391,8 +404,27 @@ export class DictationSession {
       } catch {
         audioContext = new AudioContext();
       }
-      // iOS Safari may construct AudioContext suspended after async handshakes.
-      if (audioContext.state === "suspended") await audioContext.resume?.();
+      // iOS Safari may construct AudioContext suspended after async handshakes;
+      // bound resume so blocked audio policy or socket close can never hang startup.
+      if (audioContext.state === "suspended" && typeof audioContext.resume === "function") {
+        let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            audioContext.resume(),
+            closedSignal,
+            new Promise<void>((resolve) => {
+              resumeTimer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
+            }),
+          ]);
+        } catch {
+          /* Best-effort resume; capture still proceeds if allowed. */
+        } finally {
+          clearTimeout(resumeTimer);
+        }
+      }
+      if (closedDuringSetup || ws.readyState !== WebSocket.OPEN) {
+        throw new Error("dictation connection closed during setup");
+      }
       await audioContext.audioWorklet.addModule(workletUrl());
       const source = audioContext.createMediaStreamSource(mediaStream);
       const node = new AudioWorkletNode(audioContext, "omnigent-pcm16-downsampler");
@@ -453,16 +485,18 @@ export class DictationSession {
   /** Replay only retained failed audio, without opening the microphone again. */
   async retry(): Promise<DictationTail> {
     if (!this.audio.length) return { text: "" };
-    const ws = new WebSocket(buildDictationUrl());
+    const ws = new WebSocket(buildDictationUrl(true));
     this.ws = ws;
     this.closed = false;
     this.pendingFinals = [];
     try {
-      await waitForReady(ws);
+      const ready = await waitForReady(ws);
       if (this.closed) return { text: "" };
       this.bindSocket();
       for (const data of this.audio) ws.send(data);
-      return await this.stop();
+      const stopPromise = this.stop();
+      if (ready.whole_take !== true) this.waitForStop(STOP_TIMEOUT_MS);
+      return await stopPromise;
     } catch (error) {
       ws.close();
       throw error;

@@ -5,16 +5,19 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import logging
 import threading
 from array import array
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import openai
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIWebSocketRoute
 from fastapi.testclient import TestClient
 from websockets.datastructures import Headers
 from websockets.http11 import Response as WsResponse
@@ -34,13 +37,25 @@ from tests._helpers.polling import poll_until
 SPEECH_100MS = array("h", [1200, -1200] * 800).tobytes()  # 1600 samples = 3200 bytes
 
 
+_FAKE_SERVER_LOGGER = logging.getLogger("test_dictation_hosted_streaming.fake_server")
+_FAKE_SERVER_LOGGER.propagate = False
+_FAKE_SERVER_LOGGER.disabled = True
+_FAKE_SERVER_LOGGER.addHandler(logging.NullHandler())
+
+
 @contextlib.contextmanager
 def fake_ws_server(
     handler: Callable[[ServerConnection], None],
     *,
     process_request: Callable[[ServerConnection, object], WsResponse | None] | None = None,
 ) -> Iterator[int]:
-    with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:
+    with serve(
+        handler,
+        "127.0.0.1",
+        0,
+        process_request=process_request,
+        logger=_FAKE_SERVER_LOGGER,
+    ) as server:
         port = server.socket.getsockname()[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -76,6 +91,20 @@ def fake_ws_server(
             True,
         ),
         (
+            "https://gateway.example/v1",
+            "gpt-live-transcribe",
+            "transcription",
+            "openai_realtime",
+            True,
+        ),
+        (
+            "https://gateway.example/v1",
+            "custom-transcribe",
+            "transcription",
+            None,
+            None,
+        ),
+        (
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "qwen3-asr-flash-realtime",
             "transcription",
@@ -92,6 +121,20 @@ def fake_ws_server(
         (
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "paraformer-realtime-v2",
+            "transcription",
+            "dashscope_inference",
+            False,
+        ),
+        (
+            "https://dashscope-finance.aliyuncs.com/compatible-mode/v1",
+            "qwen-audio-3.1-asr-flash-streaming-v1",
+            "transcription",
+            "dashscope_inference",
+            False,
+        ),
+        (
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "gummy-realtime-v1",
             "transcription",
             "dashscope_inference",
             False,
@@ -183,7 +226,7 @@ def test_join_transcripts_handles_english_chinese_and_mixed() -> None:
 
 
 def _poll_stream(
-    take: streaming._HostedStreamingStream,
+    take: streaming.HostedStreamingStream | hosted._HostedStream,
     predicate: Callable[[streaming.DictationUpdate], bool],
     *,
     timeout_s: float = 3.0,
@@ -202,7 +245,7 @@ def _poll_stream(
 def test_openai_realtime_streams_partials_finals_tail_and_redacts_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    seen: dict[str, object] = {"audio_bytes_24k": 0, "commits": 0}
+    seen: dict[str, Any] = {"audio_bytes_24k": 0, "commits": 0}
 
     def server_handler(ws: ServerConnection) -> None:
         assert ws.request is not None
@@ -277,9 +320,9 @@ def test_openai_realtime_streams_partials_finals_tail_and_redacts_logs(
             "gpt-4o-transcribe",
             dictionary="Omnigent",
         )
-        with caplog.at_level("INFO", logger=streaming.__name__):
+        with caplog.at_level("DEBUG"):
             take = engine.create_stream()
-            assert isinstance(take, streaming._HostedStreamingStream)
+            assert isinstance(take, streaming.HostedStreamingStream)
             assert take.whole_take is False
             try:
                 take.feed_pcm16(SPEECH_100MS)
@@ -310,11 +353,11 @@ def test_openai_realtime_streams_partials_finals_tail_and_redacts_logs(
     assert seen["commits"] == 1
     assert int(seen["audio_bytes_24k"]) >= 4800
 
+    assert "fake-secret-token" not in caplog.text
+    assert "secret tail phrase" not in caplog.text
+    assert "你好" not in caplog.text
     records = [r.getMessage() for r in caplog.records if "hosted dictation take" in r.getMessage()]
     assert len(records) == 1
-    assert "fake-secret-token" not in records[0]
-    assert "secret tail phrase" not in records[0]
-    assert "你好" not in records[0]
     diag = json.loads(records[0].split("hosted dictation take ", 1)[1])
     assert diag["transport"] == "streaming"
     assert diag["protocol"] == "openai_realtime"
@@ -337,6 +380,17 @@ def test_dashscope_qwen_realtime_streams_text_stash_and_completed(
         ws.send(json.dumps({"type": "session.updated"}))
         for raw in ws:
             msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.commit":
+                # DashScope forbids manual commit while server_vad is active.
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"code": "invalid_request", "message": "commit forbidden"},
+                        }
+                    )
+                )
+                return
             if msg["type"] == "input_audio_buffer.append":
                 ws.send(
                     json.dumps(
@@ -389,7 +443,7 @@ def test_dashscope_qwen_realtime_streams_text_stash_and_completed(
 def test_dashscope_inference_streams_binary_pcm_and_sentence_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: dict[str, object] = {"binary_bytes": 0}
+    seen: dict[str, Any] = {"binary_bytes": 0}
 
     def server_handler(ws: ServerConnection) -> None:
         assert ws.request is not None
@@ -476,8 +530,11 @@ def test_dashscope_inference_streams_binary_pcm_and_sentence_events(
     assert seen["run_task"]["payload"]["model"] == "paraformer-realtime-v2"
 
 
-def test_deepgram_streams_binary_pcm_with_token_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, object] = {"binary_bytes": 0, "controls": []}
+def test_deepgram_streams_binary_pcm_with_token_auth_and_no_debug_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: dict[str, Any] = {"binary_bytes": 0, "controls": []}
 
     def server_handler(ws: ServerConnection) -> None:
         assert ws.request is not None
@@ -531,29 +588,33 @@ def test_deepgram_streams_binary_pcm_with_token_auth(monkeypatch: pytest.MonkeyP
         )
         monkeypatch.setattr(hosted, "resolve_streaming_spec", lambda *args: spec)
         engine = hosted.HostedTranscriptionEngine(
-            ResolvedConnection("https://api.deepgram.com/v1", "fake-dg-key"),
+            ResolvedConnection("https://api.deepgram.com/v1", "fake-dg-secret-key"),
             "nova-3",
         )
-        take = engine.create_stream()
-        try:
-            take.feed_pcm16(SPEECH_100MS)
-            assert (
-                _poll_stream(take, lambda u: u.partial == "streaming now").partial
-                == "streaming now"
-            )
-            take.feed_pcm16(SPEECH_100MS)
-            assert (
-                _poll_stream(take, lambda u: u.finalized == "Streaming now.").finalized
-                == "Streaming now."
-            )
-            assert take.finish_update().finalized == "All done."
-        finally:
-            take.close()
-            take.wait_closed()
+        with caplog.at_level("DEBUG"):
+            take = engine.create_stream()
+            try:
+                take.feed_pcm16(SPEECH_100MS)
+                assert (
+                    _poll_stream(take, lambda u: u.partial == "streaming now").partial
+                    == "streaming now"
+                )
+                take.feed_pcm16(SPEECH_100MS)
+                assert (
+                    _poll_stream(take, lambda u: u.finalized == "Streaming now.").finalized
+                    == "Streaming now."
+                )
+                assert take.finish_update().finalized == "All done."
+            finally:
+                take.close()
+                take.wait_closed()
 
-    assert seen["auth"] == "Token fake-dg-key"
+    assert seen["auth"] == "Token fake-dg-secret-key"
     assert seen["binary_bytes"] == len(SPEECH_100MS) * 2
-    assert seen["controls"] == ["Finalize", "CloseStream"]
+    assert seen["controls"] == ["CloseStream"]
+    assert "fake-dg-secret-key" not in caplog.text
+    assert "Streaming now." not in caplog.text
+    assert "All done." not in caplog.text
 
 
 def test_openai_handshake_404_falls_back_to_whole_take_while_401_fails_fast(
@@ -643,7 +704,7 @@ def test_dictation_ws_route_streams_live_third_party_partials_before_stop() -> N
                     )
                 )
 
-    captured: list[streaming._HostedStreamingStream] = []
+    captured: list[streaming.HostedStreamingStream] = []
 
     with fake_ws_server(server_handler) as port:
 
@@ -654,9 +715,9 @@ def test_dictation_ws_route_streams_live_third_party_partials_before_stop() -> N
             )
             orig_create = engine.create_stream
 
-            def capture_stream():
-                handle = orig_create()
-                assert isinstance(handle, streaming._HostedStreamingStream)
+            def capture_stream(*, force_whole_take: bool = False):
+                handle = orig_create(force_whole_take=force_whole_take)
+                assert isinstance(handle, streaming.HostedStreamingStream)
                 captured.append(handle)
                 return handle
 
@@ -938,3 +999,349 @@ def test_abrupt_disconnect_closes_upstream_ws_and_releases_hosted_slot(
             # Capacity slot must be freed for the next take.
             with client.websocket_connect("/v1/dictation/stream") as second:
                 assert second.receive_json() == {"type": "ready"}
+
+
+def test_dashscope_gummy_uses_translation_recognizer_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def server_handler(ws: ServerConnection) -> None:
+        run_task = json.loads(ws.recv())
+        seen["run_task"] = run_task
+        task_id = run_task["header"]["task_id"]
+        ws.send(json.dumps({"header": {"task_id": task_id, "event": "task-started"}}))
+        for raw in ws:
+            if isinstance(raw, bytes):
+                ws.send(
+                    json.dumps(
+                        {
+                            "header": {"task_id": task_id, "event": "result-generated"},
+                            "payload": {
+                                "output": {
+                                    "transcription": {"text": "实时识别", "sentence_end": False}
+                                }
+                            },
+                        }
+                    )
+                )
+            else:
+                msg = json.loads(raw)
+                if msg["header"]["action"] == "finish-task":
+                    ws.send(
+                        json.dumps(
+                            {
+                                "header": {"task_id": task_id, "event": "result-generated"},
+                                "payload": {
+                                    "output": {
+                                        "transcription": {
+                                            "text": "实时识别完成。",
+                                            "sentence_end": True,
+                                        }
+                                    }
+                                },
+                            }
+                        )
+                    )
+                    ws.send(json.dumps({"header": {"task_id": task_id, "event": "task-finished"}}))
+                    return
+
+    with fake_ws_server(server_handler) as port:
+        spec = streaming.StreamingSpec(
+            protocol="dashscope_inference",
+            ws_url=f"ws://127.0.0.1:{port}/api-ws/v1/inference/",
+            fallback_to_whole_take=False,
+        )
+        monkeypatch.setattr(hosted, "resolve_streaming_spec", lambda *args: spec)
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection("https://dashscope.aliyuncs.com/compatible-mode/v1", "fake-ds-key"),
+            "gummy-realtime-v1",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            assert _poll_stream(take, lambda u: u.partial == "实时识别").partial == "实时识别"
+            assert take.finish_update().finalized == "实时识别完成。"
+        finally:
+            take.close()
+            take.wait_closed()
+
+    payload = seen["run_task"]["payload"]
+    assert payload["task"] == "translation-recognizer"
+    assert payload["parameters"]["transcription_enabled"] is True
+    assert payload["parameters"]["translation_enabled"] is False
+
+
+def test_openai_live_transcribe_disables_vad_and_preserves_committed_order() -> None:
+    seen: dict[str, object] = {}
+
+    def live_handler(ws: ServerConnection) -> None:
+        update = json.loads(ws.recv())
+        seen["turn_detection"] = update["session"]["audio"]["input"]["turn_detection"]
+        ws.send(json.dumps({"type": "session.updated"}))
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.commit":
+                ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "only"}))
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "only",
+                            "transcript": "Live model.",
+                        }
+                    )
+                )
+                return
+
+    with fake_ws_server(live_handler) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-live-transcribe",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            assert take.finish_update().finalized == "Live model."
+        finally:
+            take.close()
+            take.wait_closed()
+    assert seen["turn_detection"] is None
+
+    def out_of_order_handler(ws: ServerConnection) -> None:
+        _ = ws.recv()
+        ws.send(json.dumps({"type": "session.updated"}))
+        chunks = 0
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.append":
+                chunks += 1
+                if chunks == 1:
+                    ws.send(
+                        json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "a1"})
+                    )
+                    ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "a1"}))
+                elif chunks == 2:
+                    ws.send(
+                        json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "a2"})
+                    )
+                    ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "a2"}))
+                    # Second item finishes before first item.
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "a2",
+                                "transcript": "Second.",
+                            }
+                        )
+                    )
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "a1",
+                                "transcript": "First.",
+                            }
+                        )
+                    )
+            elif msg["type"] == "input_audio_buffer.commit":
+                ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "a3"}))
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "a3",
+                            "transcript": "Third.",
+                        }
+                    )
+                )
+                return
+
+    with fake_ws_server(out_of_order_handler) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-4o-transcribe",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            take.feed_pcm16(SPEECH_100MS)
+            ordered = _poll_stream(take, lambda u: u.finalized == "First. Second.")
+            assert ordered.finalized == "First. Second."
+            take.feed_pcm16(SPEECH_100MS)
+            assert take.finish_update().finalized == "Third."
+        finally:
+            take.close()
+            take.wait_closed()
+
+
+def test_stop_timeout_reports_failure_and_blocks_settings_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DICTATION_HOSTED_STREAM_STOP_S", "0.25")
+    release = threading.Event()
+
+    def silent_stop_handler(ws: ServerConnection) -> None:
+        _ = ws.recv()
+        ws.send(json.dumps({"type": "session.updated"}))
+        chunks = 0
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.append":
+                chunks += 1
+                if chunks == 1:
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.delta",
+                                "item_id": "t1",
+                                "delta": "partial only",
+                            }
+                        )
+                    )
+            elif msg["type"] == "input_audio_buffer.commit":
+                release.wait(timeout=2.0)
+                return
+
+    with fake_ws_server(silent_stop_handler) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-4o-transcribe",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            _poll_stream(take, lambda u: u.partial == "partial only")
+            # Partial is preserved on timeout, AND undelivered loss metadata is reported.
+            result = take.finish_update()
+            assert result.finalized == "partial only"
+            assert result.undelivered is not None
+            assert result.undelivered["segments"] >= 1
+        finally:
+            release.set()
+            take.close()
+            take.wait_closed()
+
+        # Settings Test must NOT pass on a timed-out/partial round-trip.
+        release.clear()
+        spec = streaming.resolve_streaming_spec(
+            engine.connection.base_url, engine.model, engine.method
+        )
+        assert spec is not None
+        try:
+            with pytest.raises(streaming.HostedStreamingError) as exc_info:
+                streaming.transcribe_once_streaming(
+                    engine,
+                    spec,
+                    SPEECH_100MS,
+                    timeout=0.5,
+                )
+            assert exc_info.value.code == "timeout"
+        finally:
+            release.set()
+
+
+def test_whole_take_query_mode_forces_whole_take_even_when_streaming_available() -> None:
+    with fake_ws_server(lambda ws: None) as port:
+        app = FastAPI()
+        app.include_router(
+            create_dictation_router(
+                settings_loader=lambda _owner: VoiceInputSettings(speech_source="third"),
+                hosted_factory=lambda _settings: hosted.HostedTranscriptionEngine(
+                    ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+                    "gpt-4o-transcribe",
+                ),
+            ),
+            prefix="/v1",
+        )
+        with (
+            TestClient(app) as client,
+            client.websocket_connect("/v1/dictation/stream?mode=whole_take") as sock,
+        ):
+            assert sock.receive_json() == {"type": "ready", "whole_take": True}
+
+
+async def test_startup_cancellation_keeps_slot_until_late_handle_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setenv("OMNIGENT_DICTATION_HOSTED_MAX_STREAMS", "1")
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    wait_closed_done = threading.Event()
+
+    class SlowHandle:
+        whole_take = False
+
+        def feed_pcm16(self, data: bytes):
+            return streaming.DictationUpdate(partial="")
+
+        def finish(self) -> str:
+            return ""
+
+        def close(self) -> None:
+            closed.set()
+
+        def wait_closed(self) -> None:
+            wait_closed_done.set()
+
+    class SlowEngine:
+        def create_stream(self):
+            entered.set()
+            release.wait(timeout=5.0)
+            return SlowHandle()
+
+    router = create_dictation_router(
+        settings_loader=lambda _owner: VoiceInputSettings(speech_source="third"),
+        hosted_factory=lambda _settings: SlowEngine(),
+    )
+    endpoint = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIWebSocketRoute) and route.path == "/dictation/stream"
+    )
+
+    class FakeWS:
+        query_params: dict[str, str] = {}
+
+        def __init__(self) -> None:
+            self.closed_codes: list[int] = []
+
+        async def accept(self) -> None:
+            return None
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            del reason
+            self.closed_codes.append(code)
+
+    ws1 = FakeWS()
+    task1 = asyncio.create_task(endpoint(ws1))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+
+    # Cancel while create_stream is still blocked in worker thread.
+    task1.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task1
+
+    # Slot MUST stay leased until the late handle returns and closes.
+    ws2 = FakeWS()
+    await endpoint(ws2)
+    assert ws2.closed_codes == [1013]
+
+    # Release slow handshake -> late handle must be closed and slot released.
+    release.set()
+    assert await asyncio.to_thread(closed.wait, 2.0)
+    assert await asyncio.to_thread(wait_closed_done.wait, 2.0)
+    await asyncio.sleep(0.05)
+
+    # Now a new take is admitted (we can verify it enters create_stream).
+    entered.clear()
+    ws3 = FakeWS()
+    task3 = asyncio.create_task(endpoint(ws3))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+    task3.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task3

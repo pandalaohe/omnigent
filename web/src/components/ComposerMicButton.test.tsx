@@ -1984,6 +1984,30 @@ it("streams live partials and finals for third-party streaming on desktop Electr
   });
 });
 
+it("does not offer a Retry button when a streaming third-party take reports undelivered audio", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "third",
+  });
+  sessionStopMock.mockResolvedValue({ text: "", undelivered: { segments: 1, seconds: 1.2 } });
+  sessionStartMock = vi.fn(async (events: DictationSessionEvents) => {
+    sessionEvents = events;
+    return {
+      isWholeTake: false,
+      hasRetainedAudio: false,
+      stop: sessionStopMock,
+      cancel: sessionCancelMock,
+      retry: sessionRetryMock,
+    } as unknown as SessionStub;
+  });
+  render(<ComposerMicButton onTranscript={vi.fn()} />);
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  await act(async () => fireEvent.click(button));
+  await act(async () => fireEvent.click(button));
+  expect(showToastMock).toHaveBeenCalledWith("1 phrase(s) (~1.2 s) were not transcribed.");
+});
+
 it("cancels pending hosted transcription through the microphone control", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,

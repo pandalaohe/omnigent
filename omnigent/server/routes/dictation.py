@@ -157,6 +157,24 @@ def create_dictation_router(
         await asyncio.to_thread(wait_closed)
         take_slots.release()
 
+    async def release_after_init(
+        init_task: asyncio.Task[DictationStreamHandle],
+        take_slots: asyncio.Semaphore,
+    ) -> None:
+        late_handle: DictationStreamHandle | None = None
+        with contextlib.suppress(BaseException):
+            late_handle = await init_task
+        try:
+            if late_handle is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(late_handle.close)
+                wait_closed = getattr(late_handle, "wait_closed", None)
+                if wait_closed is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(wait_closed)
+        finally:
+            take_slots.release()
+
     async def restore_dictation_punctuation(
         request: Request,
         body: DictationPunctuationRequest,
@@ -247,17 +265,28 @@ def create_dictation_router(
             return
 
         await take_slots.acquire()
+        force_whole_take = third and websocket.query_params.get("mode") == "whole_take"
         handle: DictationStreamHandle | None = None
+        init_task: asyncio.Task[DictationStreamHandle] | None = None
         try:
             # Engine construction loads model weights — seconds on first
             # use. Run it off-loop; later takes reuse the shared engine.
-            try:
+            def _open_stream() -> DictationStreamHandle:
                 engine = (
-                    await asyncio.to_thread(hosted_factory or engine_for_settings, settings)
+                    (hosted_factory or engine_for_settings)(settings)
                     if third
-                    else await asyncio.to_thread(resolve_engine)
+                    else resolve_engine()
                 )
-                handle = await asyncio.to_thread(engine.create_stream)
+                if force_whole_take:
+                    try:
+                        return engine.create_stream(force_whole_take=True)  # type: ignore[call-arg]
+                    except TypeError:
+                        return engine.create_stream()
+                return engine.create_stream()
+
+            try:
+                init_task = asyncio.create_task(asyncio.to_thread(_open_stream))
+                handle = await asyncio.shield(init_task)
             except Exception as exc:  # noqa: BLE001 - contain initialization failures
                 _logger.error(
                     "dictation engine failed to initialize (%s)",
@@ -315,14 +344,28 @@ def create_dictation_router(
                         with contextlib.suppress(Exception):
                             handle.close()
         finally:
-            wait_closed = getattr(handle, "wait_closed", None)
-            if wait_closed is None:
-                take_slots.release()
-            else:
-                # Socket cleanup stays bounded; a blocked transport retains its slot.
-                task = asyncio.create_task(release_after_worker(wait_closed, take_slots))
+            if (
+                handle is None
+                and init_task is not None
+                and (
+                    not init_task.done()
+                    or (not init_task.cancelled() and init_task.exception() is None)
+                )
+            ):
+                # Cancellation raced engine initialization: retain the slot until
+                # the late handle closes cleanly.
+                task = asyncio.create_task(release_after_init(init_task, take_slots))
                 closing_tasks.add(task)
                 task.add_done_callback(closing_tasks.discard)
+            else:
+                wait_closed = getattr(handle, "wait_closed", None)
+                if wait_closed is None:
+                    take_slots.release()
+                else:
+                    # Socket cleanup stays bounded; a blocked transport retains its slot.
+                    task = asyncio.create_task(release_after_worker(wait_closed, take_slots))
+                    closing_tasks.add(task)
+                    task.add_done_callback(closing_tasks.discard)
 
     return router
 

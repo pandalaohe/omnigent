@@ -187,13 +187,15 @@ it.each([false, true])(
     const first = await stopped;
     if (disconnected) expect(first.text).toBe("");
     let replayMessage: (data: string) => void = () => {};
+    const replayUrls: string[] = [];
     vi.stubGlobal(
       "WebSocket",
       class {
         static OPEN = 1;
         readyState = 1;
         onmessage = null as ((msg: { data: string }) => void) | null;
-        constructor() {
+        constructor(url: string) {
+          replayUrls.push(url);
           replayMessage = (data) => this.onmessage?.({ data });
         }
         send(data: unknown) {
@@ -203,6 +205,7 @@ it.each([false, true])(
       },
     );
     const retried = take.retry();
+    expect(replayUrls[0]).toContain("mode=whole_take");
     replayMessage('{"type":"ready","whole_take":true}');
     await Promise.resolve();
     await Promise.resolve();
@@ -292,6 +295,7 @@ it("exposes isWholeTake and delivers live partials and finals immediately when s
     false,
   ]);
   expect(streamingTake.isWholeTake).toBe(false);
+  expect(streamingTake.hasRetainedAudio).toBe(false);
   socket.onmessage?.({ data: '{"type":"partial","text":"你好 wor"}' });
   expect(onPartial).toHaveBeenCalledWith("你好 wor");
   socket.onmessage?.({ data: '{"type":"final","text":"你好 world。"}' });
@@ -310,5 +314,72 @@ it("exposes isWholeTake and delivers live partials and finals immediately when s
     true,
   ]);
   expect(wholeTake.isWholeTake).toBe(true);
+  expect(wholeTake.hasRetainedAudio).toBe(false);
   wholeTake.cancel();
+});
+
+it("does not hang startup when a suspended AudioContext.resume never resolves", async () => {
+  vi.useFakeTimers();
+  const stopTrack = vi.fn();
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] })),
+    },
+  });
+  vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:worklet") });
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "arraybuffer";
+      onmessage: ((msg: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        queueMicrotask(() => this.onmessage?.({ data: '{"type":"ready"}' }));
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    },
+  );
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      state = "suspended";
+      destination = {};
+      audioWorklet = { addModule: vi.fn(async () => {}) };
+      resume = vi.fn(() => new Promise<void>(() => {}));
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn() }));
+      close = vi.fn(async () => {
+        this.state = "closed";
+      });
+    },
+  );
+  vi.stubGlobal(
+    "AudioWorkletNode",
+    class {
+      port = { onmessage: null, postMessage: vi.fn() };
+      connect = vi.fn();
+    },
+  );
+
+  try {
+    const startPromise = DictationSession.start({
+      onPartial: vi.fn(),
+      onFinal: vi.fn(),
+      onError: vi.fn(),
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    const session = await startPromise;
+    expect(session.isWholeTake).toBe(false);
+    session.cancel();
+  } finally {
+    vi.useRealTimers();
+  }
 });
