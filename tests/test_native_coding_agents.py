@@ -208,7 +208,7 @@ def test_native_shell_terminal_specs_posix_session_args_stay_empty(
 def test_native_shell_terminal_specs_windows_powershell_suppresses_banner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Windows runtime specs add -NoLogo to PowerShell but never to cmd."""
+    """Windows runtime specs add -NoLogo and UTF-8 init to PowerShell but never to cmd."""
     monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
     monkeypatch.setattr(
         "shutil.which",
@@ -218,8 +218,15 @@ def test_native_shell_terminal_specs_windows_powershell_suppresses_banner(
             "cmd": r"C:\Windows\System32\cmd.exe",
         }.get(name),
     )
+    expected = [
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        "[Console]::InputEncoding = [Console]::OutputEncoding = "
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    ]
     spec = native_shell_terminal_specs(["pwsh", "powershell", "cmd"])
-    assert spec["pwsh"].args == ["-NoLogo"]
-    assert spec["powershell"].args == ["-NoLogo"]
+    assert spec["pwsh"].args == expected
+    assert spec["powershell"].args == expected
     assert spec["cmd"].args == []
     assert spec["pwsh"].command == r"C:\Program Files\PowerShell\7\pwsh.exe"
