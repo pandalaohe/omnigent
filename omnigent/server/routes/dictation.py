@@ -238,7 +238,6 @@ def create_dictation_router(
         )
 
         from omnigent.server.auth import RESERVED_USER_LOCAL
-        from omnigent.server.dictation_hosted import engine_for_settings
         from omnigent.server.voice_input import VoiceInputSettings
 
         owner = auth_provider.get_user_id(websocket) if auth_provider else RESERVED_USER_LOCAL
@@ -272,11 +271,15 @@ def create_dictation_router(
             # Engine construction loads model weights — seconds on first
             # use. Run it off-loop; later takes reuse the shared engine.
             def _open_stream() -> DictationStreamHandle:
-                engine = (
-                    (hosted_factory or engine_for_settings)(settings)
-                    if third
-                    else resolve_engine()
-                )
+                if third:
+                    factory = hosted_factory
+                    if factory is None:
+                        from omnigent.server.dictation_hosted import engine_for_settings
+
+                        factory = engine_for_settings
+                    engine = factory(settings)
+                else:
+                    engine = resolve_engine()
                 if force_whole_take:
                     try:
                         return engine.create_stream(force_whole_take=True)  # type: ignore[call-arg]

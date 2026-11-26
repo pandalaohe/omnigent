@@ -318,9 +318,11 @@ it("exposes isWholeTake and delivers live partials and finals immediately when s
   wholeTake.cancel();
 });
 
-it("does not hang startup when a suspended AudioContext.resume never resolves", async () => {
+it("rejects and cleans up startup when a suspended AudioContext fails to resume", async () => {
   vi.useFakeTimers();
   const stopTrack = vi.fn();
+  const closeSocket = vi.fn();
+  const closeAudio = vi.fn(async () => {});
   vi.stubGlobal("navigator", {
     mediaDevices: {
       getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] })),
@@ -344,6 +346,7 @@ it("does not hang startup when a suspended AudioContext.resume never resolves", 
       send() {}
       close() {
         this.readyState = 3;
+        closeSocket();
       }
     },
   );
@@ -358,6 +361,7 @@ it("does not hang startup when a suspended AudioContext.resume never resolves", 
       createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn() }));
       close = vi.fn(async () => {
         this.state = "closed";
+        await closeAudio();
       });
     },
   );
@@ -375,11 +379,59 @@ it("does not hang startup when a suspended AudioContext.resume never resolves", 
       onFinal: vi.fn(),
       onError: vi.fn(),
     });
+    const rejection = expect(startPromise).rejects.toThrow("suspended");
     await vi.advanceTimersByTimeAsync(300);
-    const session = await startPromise;
-    expect(session.isWholeTake).toBe(false);
-    session.cancel();
+    await rejection;
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(closeSocket).toHaveBeenCalledTimes(1);
+    expect(closeAudio).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("preserves retained audio when retry negotiates a non-whole-take socket", async () => {
+  const sent: unknown[] = [];
+  const closed = vi.fn();
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((msg: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        // Server omits whole_take: true (mode mismatch).
+        queueMicrotask(() => this.onmessage?.({ data: '{"type":"ready"}' }));
+      }
+      send(data: unknown) {
+        sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+        closed();
+      }
+    },
+  );
+  const workletPort = {
+    onmessage: null as ((msg: { data: Int16Array | null }) => void) | null,
+    postMessage: vi.fn(),
+  };
+  const session: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+    { readyState: 3, send: vi.fn(), close: vi.fn(), onmessage: null, onclose: null },
+    { getTracks: () => [] },
+    { state: "closed" },
+    { port: workletPort },
+    true,
+  ]);
+  // Feed one PCM chunk so the session retains audio for retry.
+  workletPort.onmessage?.({ data: new Int16Array([100, -100, 200]) });
+  expect(session.hasRetainedAudio).toBe(true);
+
+  await expect(session.retry()).rejects.toThrow("whole-take");
+  expect(sent).toEqual([]);
+  expect(closed).toHaveBeenCalledTimes(1);
+  expect(session.hasRetainedAudio).toBe(true);
 });

@@ -136,7 +136,10 @@ def transcribe_once(engine: HostedTranscriptionEngine, pcm: bytes) -> OneStepOut
         try:
             return OneStepOutcome(transcribe_once_streaming(engine, spec, pcm, timeout=10.0))
         except HostedStreamingError as exc:
-            if not spec.fallback_to_whole_take or exc.status_code == 401:
+            if (
+                not (spec.fallback_to_whole_take and exc.during_handshake)
+                or exc.status_code == 401
+            ):
                 raise
             _logger.warning(
                 "hosted streaming test unavailable (%s); falling back to whole-take",

@@ -417,13 +417,16 @@ export class DictationSession {
             }),
           ]);
         } catch {
-          /* Best-effort resume; capture still proceeds if allowed. */
+          /* Fall through to the running-state check below so cleanup tears down resources. */
         } finally {
           clearTimeout(resumeTimer);
         }
       }
       if (closedDuringSetup || ws.readyState !== WebSocket.OPEN) {
         throw new Error("dictation connection closed during setup");
+      }
+      if (audioContext.state === "suspended") {
+        throw new Error("microphone audio capture remained suspended");
       }
       await audioContext.audioWorklet.addModule(workletUrl());
       const source = audioContext.createMediaStreamSource(mediaStream);
@@ -492,11 +495,12 @@ export class DictationSession {
     try {
       const ready = await waitForReady(ws);
       if (this.closed) return { text: "" };
+      if (ready.whole_take !== true) {
+        throw new Error("dictation retry requires whole-take mode");
+      }
       this.bindSocket();
       for (const data of this.audio) ws.send(data);
-      const stopPromise = this.stop();
-      if (ready.whole_take !== true) this.waitForStop(STOP_TIMEOUT_MS);
-      return await stopPromise;
+      return await this.stop();
     } catch (error) {
       ws.close();
       throw error;

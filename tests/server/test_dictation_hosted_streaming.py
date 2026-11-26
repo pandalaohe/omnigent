@@ -6,7 +6,9 @@ import base64
 import contextlib
 import json
 import logging
+import socket
 import threading
+import time
 from array import array
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
@@ -1001,7 +1003,7 @@ def test_abrupt_disconnect_closes_upstream_ws_and_releases_hosted_slot(
                 assert second.receive_json() == {"type": "ready"}
 
 
-def test_dashscope_gummy_uses_translation_recognizer_task(
+def test_dashscope_gummy_uses_asr_task_with_transcription_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: dict[str, Any] = {}
@@ -1067,7 +1069,8 @@ def test_dashscope_gummy_uses_translation_recognizer_task(
             take.wait_closed()
 
     payload = seen["run_task"]["payload"]
-    assert payload["task"] == "translation-recognizer"
+    assert payload["task"] == "asr"
+    assert payload["function"] == "recognition"
     assert payload["parameters"]["transcription_enabled"] is True
     assert payload["parameters"]["translation_enabled"] is False
 
@@ -1345,3 +1348,192 @@ async def test_startup_cancellation_keeps_slot_until_late_handle_closes(
     task3.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task3
+
+
+def test_bounded_send_aborts_blocked_sendall_within_deadline() -> None:
+    writer, reader = socket.socketpair()
+    try:
+        # Shrink buffers so a large blocking sendall stalls immediately in kernel wait.
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        payload = b"x" * (4 * 1024 * 1024)
+
+        class _BlockingSocketWS:
+            def __init__(self, sock: socket.socket) -> None:
+                self.socket = sock
+
+            def send(self, data: str | bytes) -> None:
+                raw = data.encode() if isinstance(data, str) else data
+                self.socket.sendall(raw)
+
+            def close(self) -> None:
+                with contextlib.suppress(OSError):
+                    self.socket.close()
+
+        ws = _BlockingSocketWS(writer)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            streaming._bounded_send(ws, payload, 0.08)  # type: ignore[arg-type]
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+    finally:
+        with contextlib.suppress(OSError):
+            writer.close()
+        with contextlib.suppress(OSError):
+            reader.close()
+
+
+def test_openai_stop_waits_for_stop_commit_even_when_earlier_vad_final_arrives_during_flush() -> (
+    None
+):
+    """An earlier VAD final during Stop flush must not finish before Stop's commit completes."""
+    seen_commit = threading.Event()
+
+    def handler(ws: ServerConnection) -> None:
+        _ = ws.recv()
+        ws.send(json.dumps({"type": "session.updated"}))
+        appends = 0
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.append":
+                appends += 1
+                if appends == 1:
+                    ws.send(
+                        json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "v1"})
+                    )
+                    ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "v1"}))
+                elif appends == 3:
+                    # Flush append during send_stop: emit v1 final BEFORE commit arrives.
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "v1",
+                                "transcript": "Earlier phrase.",
+                            }
+                        )
+                    )
+            elif msg["type"] == "input_audio_buffer.commit":
+                seen_commit.set()
+                ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "tail1"}))
+                ws.send(
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "tail1",
+                            "transcript": "Tail phrase.",
+                        }
+                    )
+                )
+                return
+
+    with fake_ws_server(handler) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-4o-transcribe",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            # Second chunk adds audio after VAD commit so Stop must flush + commit.
+            take.feed_pcm16(SPEECH_100MS)
+            result = take.finish_update()
+            assert seen_commit.is_set()
+            assert result.finalized == "Earlier phrase. Tail phrase."
+            assert result.undelivered is None
+        finally:
+            take.close()
+            take.wait_closed()
+
+
+def test_openai_out_of_order_partial_timeout_preserves_completed_later_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DICTATION_HOSTED_STREAM_STOP_S", "0.25")
+    release = threading.Event()
+
+    def handler(ws: ServerConnection) -> None:
+        _ = ws.recv()
+        ws.send(json.dumps({"type": "session.updated"}))
+        appends = 0
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.append":
+                appends += 1
+                if appends == 1:
+                    ws.send(
+                        json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "a1"})
+                    )
+                    ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "a1"}))
+                    ws.send(
+                        json.dumps({"type": "input_audio_buffer.speech_stopped", "item_id": "a2"})
+                    )
+                    ws.send(json.dumps({"type": "input_audio_buffer.committed", "item_id": "a2"}))
+                    # Item a2 completes while a1 never completes.
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "a2",
+                                "transcript": "Second survived.",
+                            }
+                        )
+                    )
+            elif msg["type"] == "input_audio_buffer.commit":
+                release.wait(timeout=2.0)
+                return
+
+    with fake_ws_server(handler) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-4o-transcribe",
+        )
+        take = engine.create_stream()
+        try:
+            take.feed_pcm16(SPEECH_100MS)
+            result = take.finish_update()
+            assert result.finalized == "Second survived."
+            assert result.undelivered is not None
+            assert result.undelivered["segments"] >= 1
+        finally:
+            release.set()
+            take.close()
+            take.wait_closed()
+
+
+def test_transcribe_once_does_not_fallback_to_http_after_streaming_stop_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DICTATION_HOSTED_STREAM_STOP_S", "0.25")
+    http_called = False
+    release = threading.Event()
+
+    def silent_stop(ws: ServerConnection) -> None:
+        _ = ws.recv()
+        ws.send(json.dumps({"type": "session.updated"}))
+        for raw in ws:
+            msg = json.loads(raw)
+            if msg["type"] == "input_audio_buffer.commit":
+                release.wait(timeout=2.0)
+                return
+
+    def fail_if_http(**_options):
+        nonlocal http_called
+        http_called = True
+        raise AssertionError("HTTP fallback must not run after streaming handshake succeeded")
+
+    monkeypatch.setattr(hosted.openai, "OpenAI", fail_if_http)
+
+    with fake_ws_server(silent_stop) as port:
+        engine = hosted.HostedTranscriptionEngine(
+            ResolvedConnection(f"http://127.0.0.1:{port}/v1", "fake-key"),
+            "gpt-4o-transcribe",
+        )
+        try:
+            with pytest.raises(streaming.HostedStreamingError) as exc_info:
+                hosted.transcribe_once(engine, SPEECH_100MS)
+            assert exc_info.value.code == "timeout"
+            assert exc_info.value.during_handshake is False
+            assert http_called is False
+        finally:
+            release.set()
