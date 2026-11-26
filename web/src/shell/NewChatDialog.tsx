@@ -9162,11 +9162,17 @@ function NewChatLandingContent({
                       disabled={creating}
                       onVoiceStart={() => {
                         voiceSnapshotRef.current = message;
+                        dictation.beginTake();
                       }}
-                      onVoiceDiscard={() => setMessage(voiceSnapshotRef.current)}
+                      onVoiceDiscard={() => {
+                        if (dictation.ownsDraft() || message === voiceSnapshotRef.current) {
+                          setMessage(voiceSnapshotRef.current);
+                        }
+                      }}
                       inputRef={textareaRef}
                       onTranscript={dictation.appendFinal}
                       onInterim={dictation.replaceInterim}
+                      onReplaceTranscript={dictation.replaceTail}
                     />
                     <TooltipProvider>
                       <Tooltip

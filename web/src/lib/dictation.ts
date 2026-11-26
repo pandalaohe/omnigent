@@ -59,6 +59,7 @@ export interface ErrorMeta {
 }
 export interface DictationTail extends FinalMeta {
   text: string;
+  failed?: boolean;
   undelivered?: Undelivered;
   retry_ranges?: [number, number][];
 }
@@ -429,7 +430,7 @@ export class DictationSession {
     this.teardownAudio();
     if (this.ws.readyState !== WebSocket.OPEN) {
       this.closed = true;
-      return this.wholeTake ? this.failedTail() : { text: "" };
+      return this.failedTail();
     }
     return new Promise<DictationTail>((resolve) => {
       this.stopResolve = resolve;
@@ -464,8 +465,8 @@ export class DictationSession {
   private failedTail(): DictationTail {
     const bytes = this.audio.reduce((sum, frame) => sum + frame.byteLength, 0);
     return bytes
-      ? { text: "", undelivered: { segments: 1, seconds: bytes / 32000 } }
-      : { text: "" };
+      ? { text: "", failed: true, undelivered: { segments: 1, seconds: bytes / 32000 } }
+      : { text: "", failed: true };
   }
 
   private retainFailedAudio(tail: DictationTail): void {
@@ -511,7 +512,7 @@ export class DictationSession {
 
   private waitForStop(timeoutMs: number): void {
     clearTimeout(this.stopTimer);
-    this.stopTimer = setTimeout(() => this.resolveStop({ text: "" }), timeoutMs);
+    this.stopTimer = setTimeout(() => this.resolveStop({ text: "", failed: true }), timeoutMs);
   }
 
   private resolveStop(value: DictationTail, commitFinals = false): void {

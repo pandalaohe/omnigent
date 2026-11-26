@@ -216,3 +216,55 @@ it.each([false, true])(
     take.cancel();
   },
 );
+
+it("marks streaming stop as failed on abrupt disconnect or timeout, not clean empty stopped", async () => {
+  vi.useFakeTimers();
+  const makeTake = () => {
+    const socket = {
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+      onmessage: null as ((msg: { data: string }) => void) | null,
+      onclose: null as (() => void) | null,
+    };
+    const port = {
+      onmessage: null as ((msg: { data: null }) => void) | null,
+      postMessage: () => port.onmessage?.({ data: null }),
+    };
+    const take: DictationSession = Reflect.construct(DictationSession, [
+      { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+      socket,
+      { getTracks: () => [{ stop: vi.fn() }] },
+      { state: "closed" },
+      { port },
+    ]);
+    return { take, socket };
+  };
+
+  try {
+    // 1. Abrupt socket close during stop → failed: true
+    const closed = makeTake();
+    const closedStop = closed.take.stop();
+    await Promise.resolve();
+    closed.socket.onclose?.();
+    await expect(closedStop).resolves.toMatchObject({ text: "", failed: true });
+
+    // 2. Stop timeout → failed: true
+    const timedOut = makeTake();
+    const timedOutStop = timedOut.take.stop();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(timedOutStop).resolves.toMatchObject({ text: "", failed: true });
+
+    // 3. Clean empty stopped frame → failed undefined
+    const clean = makeTake();
+    const cleanStop = clean.take.stop();
+    await Promise.resolve();
+    clean.socket.onmessage?.({ data: '{"type":"stopped","text":""}' });
+    const cleanTail = await cleanStop;
+    expect(cleanTail.text).toBe("");
+    expect(cleanTail.failed).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});

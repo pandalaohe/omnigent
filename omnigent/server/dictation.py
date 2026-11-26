@@ -90,6 +90,7 @@ MODEL_DIR_ENV = "OMNIGENT_DICTATION_MODEL_DIR"
 PUNCT_DIR_ENV = "OMNIGENT_DICTATION_PUNCT_DIR"
 FINAL_PUNCT_MODEL_ENV = "OMNIGENT_DICTATION_FINAL_PUNCT_MODEL"
 MAX_STREAMS_ENV = "OMNIGENT_DICTATION_MAX_STREAMS"
+NUM_THREADS_ENV = "OMNIGENT_DICTATION_THREADS"
 #: Worker stream URL for the ``remote`` engine, e.g.
 #: ``ws://venus:8100/v1/dictation/stream``.
 REMOTE_URL_ENV = "OMNIGENT_DICTATION_REMOTE_URL"
@@ -117,6 +118,7 @@ REASON_REMOTE_URL_MISSING = "remote_url_missing"
 REASON_PUNCTUATION_MODEL_MISSING = "punctuation_model_missing"
 
 DEFAULT_MAX_STREAMS = 2
+DEFAULT_NUM_THREADS = 4
 
 # Endpoint rules mirror sherpa-onnx defaults tuned for dictation: a long
 # hard stop (rule1, silence with no text yet), a shorter pause once
@@ -126,6 +128,10 @@ _RULE2_MIN_TRAILING_SILENCE_S = 1.6
 _RULE3_MIN_UTTERANCE_LENGTH_S = 30.0
 
 _PUNCT_STRIP_RE = re.compile(r"[.,?!:;…]+")
+_NATIVE_PUNCT_TOKENS = frozenset({",", ".", "?", "!", "，", "。", "？", "！"})
+# Strip stray BPE space after CJK punctuation before a CJK character while
+# keeping natural spacing around Latin/English words.
+_CJK_PUNCT_SPACE_RE = re.compile(r"([，。？！；：、])\s+(?=[\u4e00-\u9fff])")
 
 
 @dataclass(frozen=True)
@@ -266,6 +272,39 @@ def max_streams() -> int:
     except ValueError:
         return DEFAULT_MAX_STREAMS
     return value if value > 0 else DEFAULT_MAX_STREAMS
+
+
+def num_threads() -> int:
+    """ONNX intra-op threads per sherpa-onnx recognizer (positive integer)."""
+    raw = os.environ.get(NUM_THREADS_ENV, "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_NUM_THREADS
+    return value if value > 0 else DEFAULT_NUM_THREADS
+
+
+def _asr_has_punctuation(tokens_path: Path) -> bool:
+    """Report whether the ASR model vocabulary emits punctuation natively."""
+    try:
+        content = tokens_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for line in content.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        token = parts[0].lstrip("\u2581")
+        if token in _NATIVE_PUNCT_TOKENS:
+            return True
+    return False
+
+
+def _normalize_cjk_spacing(text: str) -> str:
+    """Collapse BPE whitespace between CJK punctuation and CJK characters."""
+    if not text:
+        return text
+    return _CJK_PUNCT_SPACE_RE.sub(r"\1", text)
 
 
 def _pick_model_file(model_dir: Path, stem: str) -> Path | None:
@@ -456,7 +495,7 @@ class SherpaDictationEngine:
             encoder=str(files["encoder"]),
             decoder=str(files["decoder"]),
             joiner=str(files["joiner"]),
-            num_threads=4,
+            num_threads=num_threads(),
             sample_rate=SAMPLE_RATE,
             feature_dim=80,
             enable_endpoint_detection=True,
@@ -466,9 +505,10 @@ class SherpaDictationEngine:
             decoding_method="greedy_search",
             provider="cpu",
         )
+        self._native_punctuation = _asr_has_punctuation(files["tokens"])
         self._punct: Any = None
-        self._final_punctuation = punctuation_restorer
-        punct_files = _punct_files(punct_dir)
+        self._final_punctuation = None if self._native_punctuation else punctuation_restorer
+        punct_files = None if self._native_punctuation else _punct_files(punct_dir)
         if punct_files is not None:
             try:
                 self._punct = sherpa_onnx.OnlinePunctuation(
@@ -496,8 +536,8 @@ class SherpaDictationEngine:
         """Add lightweight online punctuation to an in-progress transcript."""
         if not text:
             return text
-        if self._punct is None:
-            return text
+        if getattr(self, "_native_punctuation", False) or self._punct is None:
+            return _normalize_cjk_spacing(text)
         # The model expects lowercase, punctuation-free input.
         cleaned = _PUNCT_STRIP_RE.sub("", text.lower())
         try:
@@ -509,6 +549,8 @@ class SherpaDictationEngine:
 
     def _beautify_final(self, text: str) -> str:
         """Restore sentence punctuation after an utterance is finalized."""
+        if getattr(self, "_native_punctuation", False):
+            return _normalize_cjk_spacing(text)
         if self._final_punctuation is not None:
             try:
                 return self._final_punctuation.restore(text)
@@ -744,6 +786,18 @@ def _remote_available() -> tuple[bool, str | None]:
     return True, None
 
 
+def _build_sherpa_engine() -> SherpaDictationEngine:
+    """Build the local sherpa engine, skipping final punctuation when ASR punctuates natively."""
+    asr_dir = _asr_dir()
+    asr_files = _asr_files(asr_dir)
+    restorer = (
+        None
+        if asr_files is not None and _asr_has_punctuation(asr_files["tokens"])
+        else _optional_punctuation_restorer()
+    )
+    return SherpaDictationEngine(asr_dir, _punct_dir(), restorer)
+
+
 def _build_remote_engine() -> RemoteDictationEngine:
     """Factory for the remote engine, with a lazy local fallback.
 
@@ -754,17 +808,7 @@ def _build_remote_engine() -> RemoteDictationEngine:
     url = _remote_url()
     if not url:
         raise RuntimeError(f"dictation unavailable: {REASON_REMOTE_URL_MISSING}")
-    fallback = (
-        (
-            lambda: SherpaDictationEngine(
-                _asr_dir(),
-                _punct_dir(),
-                _optional_punctuation_restorer(),
-            )
-        )
-        if _sherpa_available()[0]
-        else None
-    )
+    fallback = _build_sherpa_engine if _sherpa_available()[0] else None
     return RemoteDictationEngine(url, fallback_factory=fallback)
 
 
@@ -864,11 +908,7 @@ register_engine("hosted", _build_hosted, available=_hosted_available)
 
 register_engine(
     ENGINE_SHERPA,
-    lambda: SherpaDictationEngine(
-        _asr_dir(),
-        _punct_dir(),
-        _optional_punctuation_restorer(),
-    ),
+    _build_sherpa_engine,
     available=_sherpa_available,
 )
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)

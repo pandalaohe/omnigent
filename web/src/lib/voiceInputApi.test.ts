@@ -11,6 +11,11 @@ vi.mock("./userPreferencesSync", () => ({
   refreshUserPreferencesFromServer: vi.fn(async () => {}),
 }));
 afterEach(() => vi.clearAllMocks());
+it("defaults to server-first speech and cleanup off", () => {
+  expect(defaultVoiceInputSettings.speech_source).toBe("server");
+  expect(defaultVoiceInputSettings.mode).toBe("off");
+});
+
 it("reads and saves through the existing user-preference namespace API", async () => {
   const settings = { ...defaultVoiceInputSettings, words: "ExampleApp", reasoning_effort: "low" };
   vi.mocked(authenticatedFetch)

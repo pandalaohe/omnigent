@@ -38,6 +38,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(api.getVoiceInputSettings).mockResolvedValue({
     ...api.defaultVoiceInputSettings,
+    mode: "automatic",
     model: "test-cleanup",
   });
   vi.mocked(api.cleanupDictation).mockResolvedValue({ text: "Some words." });
@@ -162,6 +163,7 @@ it("does not send one-step text to cleanup a second time", async () => {
 it("cleans the browser suffix after one-step recognition fails", async () => {
   vi.mocked(api.getVoiceInputSettings).mockResolvedValue({
     ...api.defaultVoiceInputSettings,
+    mode: "automatic",
     model: "test-cleanup",
     speech_source: "third",
     speech_method: "chat_audio",

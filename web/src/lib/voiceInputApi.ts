@@ -33,7 +33,7 @@ export interface VoiceInputSettings {
 }
 
 export const defaultVoiceInputSettings: VoiceInputSettings = {
-  speech_source: "browser",
+  speech_source: "server",
   speech_connection: "",
   speech_model: "",
   speech_row: "",
@@ -43,7 +43,7 @@ export const defaultVoiceInputSettings: VoiceInputSettings = {
   cleanup_row: "",
   instructions: defaultCleanupInstructions,
   words: "",
-  mode: "automatic",
+  mode: "off",
   model: "",
   timeout: 6,
   reasoning_effort: null,
