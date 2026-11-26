@@ -316,6 +316,13 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "browser_type": None,
     "browser_screenshot": None,
     "browser_fill_saved_login": None,
+    "browser_wait_for": None,
+    "browser_dialog": None,
+    "browser_press_key": None,
+    "browser_select_option": None,
+    "browser_upload": None,
+    "browser_set_viewport": None,
+    "browser_set_theme": None,
     # ``open_in_panel`` is framework-owned like the browser tools: always
     # auto-registered by ``ToolManager._register_panel_tools`` and reserved
     # here so user specs cannot shadow it. Execution is runner-dispatched.

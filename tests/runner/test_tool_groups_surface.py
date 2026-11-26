@@ -36,8 +36,17 @@ def _registered(spec: AgentSpec) -> set[str]:
 def _gated() -> frozenset[str]:
     """Tools the five groups control, derived from registration itself."""
     gated = frozenset(_registered(_spec(ToolGroupsConfig())) - _registered(_spec(_ALL_OFF)))
-    assert len(gated) == 17, sorted(gated)
-    assert "browser_fill_saved_login" in gated
+    assert len(gated) == 24, sorted(gated)
+    assert {
+        "browser_fill_saved_login",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
+    } <= gated
     return gated
 
 

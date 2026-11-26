@@ -10,6 +10,7 @@
 const crypto = require("node:crypto");
 const { captureCredentialSafePage } = require("./browserCredentialWatch");
 const { buildBrowserActionScriptForExecution } = require("./browserActionScript.mjs");
+const { EXTRA_BROWSER_ACTIONS, performExtraBrowserAction } = require("./browserExtraActions");
 const chromeCookieStoreModule = require("./chromeCookieStore");
 const { decodeLegacyBrowserAction } = require("./browserLegacyAction");
 const { buildDesignModeScript } = require("./designModeScript");
@@ -699,6 +700,29 @@ function registerBrowserIpc({
     if (g.error) return { ok: false, error: g.error };
     const { entry } = g;
     try {
+      if (!legacy && EXTRA_BROWSER_ACTIONS.has(args?.action)) {
+        if (args.action === "upload") {
+          const opts = args?.opts;
+          if (
+            opts?.sessionHostProtocol !== SESSION_HOST_PROTOCOL ||
+            typeof opts.sourceHostId !== "string" ||
+            !opts.sourceHostId
+          ) {
+            return {
+              ok: false,
+              error: "Current session host is required to upload local files",
+            };
+          }
+          const currentContext = getAgentContextForEvent(event, opts);
+          if (currentContext?.hostIsThisMachine !== true) {
+            return {
+              ok: false,
+              error: "browser_upload requires the session to run on this desktop machine",
+            };
+          }
+        }
+        return await performExtraBrowserAction(entry, g.registry, args.action, args.params ?? {});
+      }
       const { action, params } = legacy ? decodeLegacyBrowserAction(args?.js) : (args ?? {});
       const js = buildBrowserActionScriptForExecution(action, params);
       const result = await entry.view.webContents.executeJavaScript(js, false);

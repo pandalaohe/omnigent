@@ -15,13 +15,13 @@ function isCredentialField(el) {
 export const CREDENTIAL_FIELD_JS = isCredentialField.toString();
 /** Safely interpolate a string into a browser action JS payload — always
  *  `JSON.stringify` (handles the full escape table); never hand-roll. */
-function jsString(s) {
+export function jsString(s) {
   return JSON.stringify(s);
 }
 
 /** Same for numbers — stringify at the interpolation site so a caller that
  *  skips the shape guard still emits a valid in-page literal. */
-function jsNumber(n) {
+export function jsNumber(n) {
   return JSON.stringify(n);
 }
 
@@ -176,7 +176,7 @@ function actionErrorJs(message, structuredErrors) {
  *  matches `window.__omni_snapshot_id__` BEFORE looking up the ref — gives the
  *  agent a precise "snapshot superseded" error instead of a generic "ref is
  *  stale". */
-function findElJs(args, structuredErrors) {
+export function findElJs(args, structuredErrors) {
   const ref = typeof args.ref === "number" ? args.ref : undefined;
   const snapshotId = typeof args.snapshot_id === "string" ? args.snapshot_id : undefined;
   const selector = typeof args.selector === "string" ? args.selector : "";

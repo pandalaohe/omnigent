@@ -169,6 +169,13 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "browser_type",
         "browser_screenshot",
         "browser_fill_saved_login",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
         # The artifact-relay panel tool is always auto-registered
         # (framework-owned) like the browser tools. Schema-only;
         # runner-dispatched.
@@ -215,6 +222,13 @@ def _non_lifecycle_schemas(
         "sys_timer_set",
         "sys_timer_cancel",
         "browser_fill_saved_login",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
     ],
 )
 @pytest.mark.parametrize("peer_messaging", [True, False])

@@ -39,6 +39,23 @@ import {
   validBrowserTabId,
 } from "./useBrowserTabs";
 
+type ExtraBrowserAction =
+  "wait_for" | "dialog" | "press_key" | "select_option" | "upload" | "set_viewport" | "set_theme";
+
+type PerformBrowserAction = "snapshot" | "click" | "type" | ExtraBrowserAction;
+
+const EXTRA_BROWSER_ACTIONS = new Set<string>([
+  "wait_for",
+  "dialog",
+  "press_key",
+  "select_option",
+  "upload",
+  "set_viewport",
+  "set_theme",
+]);
+
+const REF_TARGET_EXTRA_ACTIONS = new Set<string>(["press_key", "select_option", "upload"]);
+
 /** Subset of `window.omnigentDesktop` the relay calls (typed locally, not via
  *  nativeBridge). All optional — an older shell may predate the feature, so the
  *  relay feature-detects before calling. */
@@ -75,7 +92,7 @@ interface BrowserDesktopBridge {
   }>;
   browserPerformAction?: (
     conversationId: string,
-    action: "snapshot" | "click" | "type",
+    action: PerformBrowserAction,
     args?: Record<string, unknown>,
     opts?: BrowserHostOptions,
   ) => Promise<{ ok: boolean; result?: string; error?: string }>;
@@ -384,6 +401,45 @@ async function dispatch(
         if (error) return { ok: false, error };
         return { ok: true };
       }
+      case "wait_for":
+      case "dialog":
+      case "press_key":
+      case "select_option":
+      case "upload":
+      case "set_viewport":
+      case "set_theme": {
+        if (
+          REF_TARGET_EXTRA_ACTIONS.has(action) &&
+          typeof args.ref === "number" &&
+          (typeof args.snapshot_id !== "string" || !args.snapshot_id)
+        ) {
+          return {
+            ok: false,
+            error: "snapshot_id is required with ref; call browser_snapshot again",
+          };
+        }
+        if (!desktop.browserPerformAction) {
+          return {
+            ok: false,
+            error: `This desktop app version does not support browser_${action}.`,
+          };
+        }
+        const r = readHostOptions
+          ? await desktop.browserPerformAction(target.viewId, action, pageArgs, readHostOptions)
+          : await desktop.browserPerformAction(target.viewId, action, pageArgs);
+        if (!r?.ok) return { ok: false, error: r?.error ?? `${action} failed` };
+        const error = lookupError(r.result);
+        if (error) return { ok: false, error };
+        if (typeof r.result === "string" && r.result.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(r.result) as Record<string, unknown>;
+            return { ok: true, data: { ...parsed, tab_id: target.tabId } };
+          } catch {
+            // Fall through to plain ok envelope if non-JSON.
+          }
+        }
+        return { ok: true, data: { tab_id: target.tabId } };
+      }
       default:
         return { ok: false, error: `Unknown browser action: ${action}` };
     }
@@ -501,11 +557,12 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         await postResult(sourceConversationId, evt.actionId, claimToken, target);
         return;
       }
-      const needsHostRevalidation = ["screenshot", "snapshot", "click", "type"].includes(
-        evt.action,
-      );
+      const needsHostRevalidation =
+        ["screenshot", "snapshot", "click", "type"].includes(evt.action) ||
+        EXTRA_BROWSER_ACTIONS.has(evt.action);
+      const alwaysRevalidateHost = evt.action === "upload";
       let privilegedView = true;
-      if (needsHostRevalidation && desktop.browserHasView) {
+      if (!alwaysRevalidateHost && needsHostRevalidation && desktop.browserHasView) {
         try {
           const view = await desktop.browserHasView(target.viewId);
           privilegedView = view.hostIsThisMachine === true;
@@ -513,7 +570,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           // A failed probe requires current host metadata before acting.
         }
       }
-      const revalidateHost = needsHostRevalidation && privilegedView;
+      const revalidateHost = alwaysRevalidateHost || (needsHostRevalidation && privilegedView);
       const sourceHostId =
         evt.action === "navigate" || revalidateHost
           ? await fetchSessionHostId(sourceConversationId, { queryClient })

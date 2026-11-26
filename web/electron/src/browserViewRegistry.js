@@ -31,6 +31,7 @@ const {
 } = require("./browserUrlPolicy");
 const crypto = require("node:crypto");
 const path = require("node:path");
+const { cleanupExtraActionState } = require("./browserExtraActions");
 
 const DEFAULT_CAP = 10;
 
@@ -233,6 +234,9 @@ function createBrowserViewRegistry({
       layoutReady: false,
       emulated: false,
       layoutSize: null,
+      // Explicit agent viewport override (browser_set_viewport); null restores
+      // default attach/hidden layout behavior.
+      viewportOverride: null,
       // Last URL we EXPLICITLY requested (not getURL(), which drifts as the page
       // navigates) — lets openOrNavigate skip reissuing loadURL on a re-mount.
       lastRequestedUrl: "",
@@ -258,6 +262,19 @@ function createBrowserViewRegistry({
     if (!wc || typeof wc.enableDeviceEmulation !== "function") return;
     if (wc.isDestroyed?.()) return;
     try {
+      if (entry.viewportOverride) {
+        const override = entry.viewportOverride;
+        wc.enableDeviceEmulation({
+          screenPosition: override.mobile ? "mobile" : "desktop",
+          screenSize: { width: override.width, height: override.height },
+          viewPosition: { x: 0, y: 0 },
+          deviceScaleFactor: override.deviceScaleFactor,
+          viewSize: { width: override.width, height: override.height },
+          scale: 1,
+        });
+        entry.emulated = true;
+        return;
+      }
       if (activeConversationId === entry.conversationId) {
         if (entry.emulated) {
           wc.disableDeviceEmulation();
@@ -278,6 +295,14 @@ function createBrowserViewRegistry({
     } catch {
       /* destroyed / native call unavailable */
     }
+  }
+
+  function setViewportOverride(conversationId, spec) {
+    const entry = entries.get(conversationId);
+    if (!entry) return { ok: false, error: "No browser view" };
+    entry.viewportOverride = spec ?? null;
+    syncHiddenLayout(entry);
+    return { ok: true };
   }
 
   // A renderer crash leaves no document to emulate against; only the next
@@ -863,6 +888,7 @@ function createBrowserViewRegistry({
       entry.designModeInputListener = null;
       entry.designModeWebContents = null;
     }
+    cleanupExtraActionState(entry);
     entry.boundsController.clear();
     try {
       entry.view.webContents.close();
@@ -910,6 +936,7 @@ function createBrowserViewRegistry({
     ownsWebContents,
     setActive,
     setSuppressed,
+    setViewportOverride,
     cancelRecentSessionSwitch,
     setRecentSessionSwitchSupported,
     close,

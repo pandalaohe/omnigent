@@ -492,6 +492,7 @@ def test_plan_visible_tools_only_include_registered_known_safe_names() -> None:
         "read_skill_file",
         "browser_snapshot",
         "browser_screenshot",
+        "browser_wait_for",
         "sys_terminal_read",
         "sys_terminal_list",
         "sys_child_cap",
@@ -533,6 +534,11 @@ def test_framework_reads_allow_every_tier_and_are_plan_visible(name: str) -> Non
         "browser_fill_saved_login",
         "browser_click",
         "browser_type",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_set_viewport",
+        "browser_set_theme",
         "sys_terminal_close",
     ],
 )
@@ -562,6 +568,33 @@ def test_panel_presentation_uses_operational_tiers_with_bound_target() -> None:
     assert decision("auto", "open_in_panel", args).action == Verdict.ALLOW
     assert decision("full", "open_in_panel", args).action == Verdict.ALLOW
     assert plan_visible_tool_names(("open_in_panel",)) == ()
+
+
+def test_browser_upload_uses_operational_tiers_with_bound_paths_and_refuses_credentials() -> None:
+    args = {"paths": ["/opt/work/project/sample.txt"], "selector": "#file"}
+    intent = adapt_tool_call("browser_upload", args, posix_host())
+    assert intent.upload_paths == (ResolvedPath("/opt/work/project/sample.txt", "new-file"),)
+    assert decision("ask", "browser_upload", args).action == Verdict.ASK
+    assert decision("plan", "browser_upload", args).action == Verdict.DENY
+    assert decision("accept-edits", "browser_upload", args).action == Verdict.ASK
+    assert decision("auto", "browser_upload", args).action == Verdict.ALLOW
+    assert decision("full", "browser_upload", args).action == Verdict.ALLOW
+    assert plan_visible_tool_names(("browser_upload",)) == ()
+
+    for blocked in (
+        "/opt/work/project/.env",
+        "/opt/work/project/prod.env",
+        "/opt/work/project/api_token.json",
+        "/opt/work/project/auth.json",
+        "/opt/home/.ssh/id_rsa",
+        "/etc/passwd",
+        "/opt/work/control/config.yaml",
+    ):
+        for tier in ("ask", "accept-edits", "auto", "plan"):
+            assert decision(tier, "browser_upload", {"paths": [blocked]}).action == Verdict.DENY, (
+                f"{blocked} must be denied in {tier}"
+            )
+    assert decision("auto", "browser_upload", {}).action == Verdict.DENY
 
 
 @pytest.mark.parametrize(

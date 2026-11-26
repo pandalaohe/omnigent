@@ -143,6 +143,7 @@ class ToolIntent:
     command_write_paths: tuple[str, ...] = ()
     command_delete_paths: tuple[str, ...] = ()
     target_text: str = ""
+    upload_paths: tuple[ResolvedPath, ...] = ()
     recursive_read_paths: tuple[str, ...] = ()
     command_read_only: bool = False
     unbound_write: bool = False
@@ -300,6 +301,7 @@ _READ_NO_PATH = frozenset(
         "read_skill_file",
         "browser_snapshot",
         "browser_screenshot",
+        "browser_wait_for",
         "sys_terminal_read",
         "sys_terminal_list",
         "command_status",
@@ -341,6 +343,11 @@ _OPERATIONAL_TOOLS = frozenset(
         "browser_fill_saved_login",
         "browser_click",
         "browser_type",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_set_viewport",
+        "browser_set_theme",
         "sys_terminal_close",
         "define_subagent",
         "schedule",
@@ -844,6 +851,26 @@ def _adapt_unbound_call(
             )
             return ToolIntent(
                 ToolKind.OTHER, name, digest, context, target=_resolve(target, context)
+            )
+        if name == "browser_upload":
+            raw_paths = arguments.get("paths")
+            if (
+                not isinstance(raw_paths, list)
+                or not raw_paths
+                or len(raw_paths) > 20
+                or any(
+                    not isinstance(item, str) or not item or "\x00" in item for item in raw_paths
+                )
+            ):
+                raise ValueError("browser_upload requires 1-20 non-empty file paths")
+            resolved_uploads = tuple(_resolve(item, context) for item in raw_paths)
+            return ToolIntent(
+                ToolKind.OTHER,
+                name,
+                digest,
+                context,
+                target=resolved_uploads[0],
+                upload_paths=resolved_uploads,
             )
         if name in _READ_PATH:
             path = _required_text(arguments, _READ_PATH[name])
@@ -3259,6 +3286,29 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
             )
             if refusal:
                 return TierDecision(Verdict.DENY, refusal, "control-path")
+        if intent.upload_paths:
+            sep = "\\" if windows else "/"
+            for candidate in intent.upload_paths:
+                if candidate.kind == "unknown":
+                    return TierDecision(
+                        Verdict.DENY, "Target type or final path cannot be confirmed"
+                    )
+                for control in intent.resolved_control_paths:
+                    if _under(candidate.path, control, windows):
+                        return TierDecision(Verdict.DENY, control_reason, "control-path")
+                if _key_name(candidate.path.rpartition(sep)[2]):
+                    return TierDecision(
+                        Verdict.DENY,
+                        _credential_refusal(credential_reason, candidate.path),
+                        "credential-path",
+                    )
+                if candidate.path in intent.protected_exact_paths or any(
+                    _under(candidate.path, prefix, windows)
+                    for prefix in intent.protected_prefix_paths
+                ):
+                    return TierDecision(
+                        Verdict.DENY, f"{protected_reason}: {candidate.path}", "protected-path"
+                    )
         if intent.unbound_write:
             return TierDecision(Verdict.DENY, intent.detail, "unbound-write")
         if intent.kind == ToolKind.EDIT and target is not None:
