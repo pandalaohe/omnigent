@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { ConversationItem } from "@/lib/conversationItems";
 import type { Bubble } from "@/lib/renderItems";
-import { bubbleKey } from "./chatBubbleParts";
+import { bubbleKey as partsBubbleKey } from "./chatBubbleParts";
 import {
+  bubbleKey,
   findLoadedThreadMatches,
   formatThreadFindCount,
+  markdownToSearchableText,
   mergeUnloadedServerMatches,
   stepThreadFindIndex,
-  threadBubbleKey,
 } from "./threadFind";
 
 function userBubble(itemId: string, text: string, stableKey?: string): Bubble {
@@ -40,7 +41,8 @@ function assistantBubble(
 }
 
 describe("threadFind", () => {
-  it("matches bubbleKey identically across bubble kinds", () => {
+  it("shares a single canonical bubbleKey with chatBubbleParts across bubble kinds", () => {
+    expect(bubbleKey).toBe(partsBubbleKey);
     const samples: Bubble[] = [
       userBubble("u-1", "hi"),
       userBubble("u-2", "hi", "tmp-2"),
@@ -51,8 +53,31 @@ describe("threadFind", () => {
       { kind: "compaction", itemId: "c-1" },
     ];
     for (const sample of samples) {
-      expect(threadBubbleKey(sample)).toBe(bubbleKey(sample));
+      expect(bubbleKey(sample)).toBeTruthy();
     }
+  });
+
+  it("aligns Markdown search with rendered text while keeping code spans literal", () => {
+    expect(markdownToSearchableText("alpha **beta** and [click here](https://example.com)")).toBe(
+      "alpha beta and click here",
+    );
+    expect(markdownToSearchableText("keep snake_case_name and `**literal**` intact")).toBe(
+      "keep snake_case_name and **literal** intact",
+    );
+    expect(markdownToSearchableText("```md\n**fenced**\n```")).toBe("**fenced**");
+
+    const bubbles: Bubble[] = [
+      assistantBubble("r-md", [
+        { itemId: "a-md-1", text: "alpha **beta** and *gamma*" },
+        { itemId: "a-md-2", text: "literal `**beta**` here" },
+      ]),
+    ];
+
+    expect(findLoadedThreadMatches(bubbles, "alpha beta")).toHaveLength(1);
+    const literalMatches = findLoadedThreadMatches(bubbles, "**beta**");
+    expect(literalMatches).toHaveLength(1);
+    expect(literalMatches[0]?.itemId).toBe("a-md-2");
+    expect(literalMatches[0]?.occurrenceInItem).toBe(0);
   });
 
   it("finds multiple non-overlapping case-insensitive matches across many virtualized bubbles", () => {
@@ -96,11 +121,17 @@ describe("threadFind", () => {
     expect(stepThreadFindIndex(0, 0, 1)).toBe(0);
   });
 
-  it("formats n of m counts, loading and no-results states", () => {
+  it("formats n of m counts, loading, error, and no-results states", () => {
     expect(formatThreadFindCount({ query: "", index: 0, total: 0 })).toBe("");
     expect(formatThreadFindCount({ query: "abc", index: 0, total: 0 })).toBe("No results");
     expect(formatThreadFindCount({ query: "abc", index: 0, total: 0, loadingOlder: true })).toBe(
       "Searching…",
+    );
+    expect(formatThreadFindCount({ query: "abc", index: 0, total: 0, olderError: "search" })).toBe(
+      "Older search failed",
+    );
+    expect(formatThreadFindCount({ query: "abc", index: 0, total: 0, olderError: "load" })).toBe(
+      "Load failed",
     );
     expect(formatThreadFindCount({ query: "abc", index: 1, total: 5 })).toBe("2 of 5");
     expect(formatThreadFindCount({ query: "abc", index: 1, total: 5, loadingOlder: true })).toBe(
@@ -108,6 +139,9 @@ describe("threadFind", () => {
     );
     expect(formatThreadFindCount({ query: "abc", index: 4, total: 5, hasMoreOlder: true })).toBe(
       "5 of 5+",
+    );
+    expect(formatThreadFindCount({ query: "abc", index: 0, total: 3, olderError: "search" })).toBe(
+      "1 of 3+",
     );
   });
 

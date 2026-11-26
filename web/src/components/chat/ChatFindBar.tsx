@@ -22,6 +22,8 @@ export interface ChatFindBarProps {
   total: number;
   loadingOlder?: boolean;
   hasMoreOlder?: boolean;
+  olderError?: "search" | "load" | null;
+  onRetryOlder?: () => void;
   inputRef: RefObject<HTMLInputElement | null>;
   onStep: (delta: 1 | -1) => void;
   onClose: () => void;
@@ -34,6 +36,8 @@ export function ChatFindBar({
   total,
   loadingOlder = false,
   hasMoreOlder = false,
+  olderError = null,
+  onRetryOlder,
   inputRef,
   onStep,
   onClose,
@@ -44,7 +48,10 @@ export function ChatFindBar({
     total,
     loadingOlder,
     hasMoreOlder,
+    olderError,
   });
+  const retryLabel =
+    olderError === "load" ? "Retry loading older history" : "Retry older history search";
 
   return (
     <div
@@ -86,6 +93,18 @@ export function ChatFindBar({
       >
         {statusText}
       </span>
+      {olderError && onRetryOlder && (
+        <button
+          type="button"
+          data-testid="chat-find-retry"
+          aria-label={retryLabel}
+          title={retryLabel}
+          className="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-foreground underline underline-offset-2 hover:bg-muted max-md:px-2 max-md:py-1"
+          onClick={onRetryOlder}
+        >
+          Retry
+        </button>
+      )}
       <button
         type="button"
         aria-label="Previous match"
@@ -147,34 +166,42 @@ function findActiveBubbleElement(
   return null;
 }
 
-function centerRangeInScroller(range: Range, scroller: HTMLElement): void {
-  if (typeof range.getBoundingClientRect !== "function") return;
+function centerRangeInScroller(range: Range, scroller: HTMLElement): boolean {
+  if (typeof range.getBoundingClientRect !== "function") return true;
   const rect = range.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return;
+  if (rect.width === 0 && rect.height === 0) return false;
   const box = scroller.getBoundingClientRect();
-  if (box.height === 0) return;
-  if (rect.top >= box.top + 24 && rect.bottom <= box.bottom - 24) return;
-  const targetTop = scroller.scrollTop + (rect.top - box.top) - box.height / 2 + rect.height / 2;
-  scroller.scrollTop = Math.max(0, targetTop);
+  if (box.height === 0) return false;
+  const topMargin = Math.min(72, box.height * 0.2);
+  const bottomMargin = Math.min(32, box.height * 0.15);
+  if (rect.top < box.top + topMargin || rect.bottom > box.bottom - bottomMargin) {
+    const targetTop = scroller.scrollTop + (rect.top - box.top) - box.height / 2 + rect.height / 2;
+    scroller.scrollTop = Math.max(0, targetTop);
+  }
+  return true;
 }
 
 /**
  * Paint all visible occurrences of `query` under `root` and promote the active
  * match's range. Repaints when the virtualizer mounts rows or folds expand, and
- * centers the active match inside the transcript scroller on each jump.
+ * centers the active match inside the transcript scroller once geometry settles.
  */
 export function useChatFindHighlight({
   query,
   activeBubbleKey,
   activeAnchorId,
+  activeItemId = null,
   activeOccurrence,
+  activeOccurrenceInItem = activeOccurrence,
   jumpNonce,
   root,
 }: {
   query: string;
   activeBubbleKey: string | null;
   activeAnchorId: string | null;
+  activeItemId?: string | null;
   activeOccurrence: number;
+  activeOccurrenceInItem?: number;
   jumpNonce: number;
   root: HTMLElement | null;
 }): void {
@@ -188,6 +215,8 @@ export function useChatFindHighlight({
 
     let frame = 0;
     let centeredThisJump = false;
+    let geometryRetries = 0;
+    const maxGeometryRetries = 6;
 
     const paint = () => {
       frame = 0;
@@ -197,10 +226,19 @@ export function useChatFindHighlight({
 
       let currentRange: Range | null = null;
       if (bubbleEl) {
-        const bubbleRanges = findTextRanges(bubbleEl, trimmed);
-        if (bubbleRanges.length > 0) {
-          const clamped = Math.min(Math.max(activeOccurrence, 0), bubbleRanges.length - 1);
-          currentRange = bubbleRanges[clamped] ?? null;
+        const itemEl = activeItemId
+          ? bubbleEl.querySelector<HTMLElement>(`[data-find-item-id="${CSS.escape(activeItemId)}"]`)
+          : null;
+        if (itemEl) {
+          const itemRanges = findTextRanges(itemEl, trimmed);
+          if (activeOccurrenceInItem >= 0 && activeOccurrenceInItem < itemRanges.length) {
+            currentRange = itemRanges[activeOccurrenceInItem] ?? null;
+          }
+        } else {
+          const bubbleRanges = findTextRanges(bubbleEl, trimmed);
+          if (activeOccurrence >= 0 && activeOccurrence < bubbleRanges.length) {
+            currentRange = bubbleRanges[activeOccurrence] ?? null;
+          }
         }
         if (!highlightsSupported() || currentRange === null) {
           bubbleEl.setAttribute(ACTIVE_BUBBLE_ATTR, "");
@@ -225,8 +263,12 @@ export function useChatFindHighlight({
       }
 
       if (!centeredThisJump && currentRange) {
-        centeredThisJump = true;
-        centerRangeInScroller(currentRange, root);
+        if (centerRangeInScroller(currentRange, root)) {
+          centeredThisJump = true;
+        } else if (geometryRetries < maxGeometryRetries) {
+          geometryRetries += 1;
+          if (!frame) frame = requestAnimationFrame(paint);
+        }
       }
     };
 
@@ -242,5 +284,14 @@ export function useChatFindHighlight({
       clearActiveBubbleMarker(root);
       clearChatFindHighlights();
     };
-  }, [query, activeBubbleKey, activeAnchorId, activeOccurrence, jumpNonce, root]);
+  }, [
+    query,
+    activeBubbleKey,
+    activeAnchorId,
+    activeItemId,
+    activeOccurrence,
+    activeOccurrenceInItem,
+    jumpNonce,
+    root,
+  ]);
 }

@@ -772,7 +772,10 @@ function TurnWorkedFold({
           content so the spacing and guide shrink with its existing
           height animation. */}
       <CollapsibleContent
-        className={cn("turn-fold-content", userOpened && "turn-fold-content-instant")}
+        className={cn(
+          "turn-fold-content",
+          (userOpened || findRevealed) && "turn-fold-content-instant",
+        )}
       >
         <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
           {!inPlace && (
@@ -914,6 +917,7 @@ function renderItem(
         <div
           key={key}
           data-testid="assistant-text-section"
+          data-find-item-id={item.itemId ?? undefined}
           className={cn("min-w-0", followsText && "mt-2")}
         >
           <FilePathAwareMessageResponse

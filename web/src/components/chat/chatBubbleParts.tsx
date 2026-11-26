@@ -103,7 +103,7 @@ import {
   ConversationScopeContext,
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
-import { ChatFindRevealContext, useRevealedOpen } from "@/components/chat/threadFind";
+import { ChatFindRevealContext, bubbleKey, useRevealedOpen } from "@/components/chat/threadFind";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   CONVERSATION_RESUME_SCROLL_EVENT,
@@ -522,20 +522,7 @@ export function computeIsWorking(sessionStatus: SessionStatus): boolean {
   return sessionStatus === "running" || sessionStatus === "waiting";
 }
 
-/** Stable React key per bubble. */
-export function bubbleKey(bubble: Bubble): string {
-  // Prefer stableKey (the optimistic temp id) for promoted user bubbles
-  // so the key holds steady across the optimistic→committed swap on
-  // `session.input.consumed` — a changing key remounts the node (flink).
-  if (bubble.kind === "user") return `user:${bubble.stableKey ?? bubble.itemId}`;
-  if (bubble.kind === "compaction_loading") return `compaction_loading:${bubble.itemId}`;
-  if (bubble.kind === "compaction") return `compaction:${bubble.itemId}`;
-  if (bubble.kind === "handover_note") return `handover_note:${bubble.itemId}`;
-  if (bubble.kind === "rotation_notice") return `rotation_notice:${bubble.itemId}`;
-  if (bubble.kind === "routing_decision") return `routing_decision:${bubble.itemId}`;
-  if (bubble.kind === "subagent_activity") return `subagent_activity:${bubble.itemId}`;
-  return `assistant:${bubble.stableId}`;
-}
+export { bubbleKey };
 
 /**
  * Playful labels the idle-but-busy indicator rotates through (one per

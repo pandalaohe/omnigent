@@ -19,6 +19,7 @@ export interface LoadedThreadFindMatch {
   readonly anchorId: string;
   readonly itemId: string | null;
   readonly occurrenceInBubble: number;
+  readonly occurrenceInItem: number;
 }
 
 export interface UnloadedThreadFindMatch {
@@ -52,8 +53,115 @@ function lowerPreservingLength(s: string): string {
   return out;
 }
 
-/** Stable bubble key matching `chatBubbleParts.bubbleKey`. */
-export function threadBubbleKey(bubble: Bubble): string {
+const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+const HR_RE = /^\s*(?:[-*_]\s*){3,}$/;
+
+function stripInlineMarkdownSegment(text: string): string {
+  // Unwrap images/links, paired emphasis/strikethrough, and backslash escapes
+  // without touching snake_case identifiers or spaced operators.
+  let out = text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/<br\s*\/?>/gi, "\n");
+  out = out
+    .replace(/(\*\*\*|___)(?=\S)(.+?)(?<=\S)\1/g, "$2")
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, "$1")
+    .replace(/(^|[^\w])__(?=\S)(.+?)(?<=\S)__(?=$|[^\w])/g, "$1$2")
+    .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "$1")
+    .replace(/\*(?=\S)([^*]+?)(?<=\S)\*/g, "$1")
+    .replace(/(^|[^\w])_(?=\S)([^_]+?)(?<=\S)_(?=$|[^\w])/g, "$1$2");
+  return out.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, "$1");
+}
+
+function stripInlineMarkdown(line: string): string {
+  // Preserve inline code spans verbatim (only removing enclosing backticks).
+  let out = "";
+  let i = 0;
+  let plainStart = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let ticks = 1;
+      while (i + ticks < line.length && line[i + ticks] === "`") ticks += 1;
+      const delim = "`".repeat(ticks);
+      const close = line.indexOf(delim, i + ticks);
+      if (close !== -1) {
+        out += stripInlineMarkdownSegment(line.slice(plainStart, i));
+        let code = line.slice(i + ticks, close);
+        if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
+          code = code.slice(1, -1);
+        }
+        out += code;
+        i = close + ticks;
+        plainStart = i;
+        continue;
+      }
+      i += ticks;
+      continue;
+    }
+    i += 1;
+  }
+  out += stripInlineMarkdownSegment(line.slice(plainStart));
+  return out;
+}
+
+/**
+ * Convert Markdown source to the visible plain text rendered in a bubble so
+ * off-screen data search stays aligned with DOM `findTextRanges`.
+ */
+export function markdownToSearchableText(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const out: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+
+  for (const rawLine of lines) {
+    const fenceMatch = FENCE_RE.exec(rawLine);
+    if (fenceChar !== null) {
+      if (
+        fenceMatch &&
+        fenceMatch[1]![0] === fenceChar &&
+        fenceMatch[1]!.length >= fenceLen &&
+        rawLine.slice(fenceMatch[0].length).trim() === ""
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      } else {
+        out.push(rawLine);
+      }
+      continue;
+    }
+    if (fenceMatch) {
+      fenceChar = fenceMatch[1]![0]!;
+      fenceLen = fenceMatch[1]!.length;
+      continue;
+    }
+    if (HR_RE.test(rawLine) || TABLE_SEP_RE.test(rawLine)) {
+      out.push("");
+      continue;
+    }
+    let line = rawLine.replace(/^(?:\s*>\s?)+/, "");
+    line = line.replace(/^\s*#{1,6}\s+(.*?)\s*#*$/, "$1");
+    line = line.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, "");
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      const cells = line
+        .trim()
+        .replace(/^\||\|$/g, "")
+        .split("|")
+        .map((cell) => stripInlineMarkdown(cell.trim()));
+      out.push(cells.join("\n"));
+      continue;
+    }
+    out.push(stripInlineMarkdown(line));
+  }
+  return out.join("\n");
+}
+
+/** Stable React key per bubble, shared by `chatBubbleParts` and find indexing. */
+export function bubbleKey(bubble: Bubble): string {
+  // Prefer stableKey (the optimistic temp id) for promoted user bubbles
+  // so the key holds steady across the optimistic→committed swap on
+  // `session.input.consumed` — a changing key remounts the node (flink).
   if (bubble.kind === "user") return `user:${bubble.stableKey ?? bubble.itemId}`;
   if (bubble.kind === "compaction_loading") return `compaction_loading:${bubble.itemId}`;
   if (bubble.kind === "compaction") return `compaction:${bubble.itemId}`;
@@ -77,13 +185,13 @@ function extractSearchableUserText(content: MessageContentBlock[]): string {
     .join("");
   const stripped = stripAutomationContext(raw);
   const body = splitSessionMessageOrigin(stripped)?.body ?? stripped;
-  return readableSentText(body).trimEnd();
+  return markdownToSearchableText(readableSentText(body).trimEnd());
 }
 
 function searchableRenderItemText(item: RenderItem): string {
   switch (item.kind) {
     case "text":
-      return item.text;
+      return markdownToSearchableText(item.text);
     case "error":
       return [item.title, item.message, item.cause, item.remediation].filter(Boolean).join("\n");
     case "policy_denied":
@@ -145,11 +253,12 @@ export function findLoadedThreadMatches(
 
   const matches: LoadedThreadFindMatch[] = [];
   for (const bubble of bubbles) {
-    const bKey = threadBubbleKey(bubble);
+    const bKey = bubbleKey(bubble);
     const anchorId = threadBubbleAnchorId(bubble);
     let occurrenceInBubble = 0;
     for (const segment of collectBubbleSearchSegments(bubble)) {
       const haystack = lowerPreservingLength(segment.text);
+      let occurrenceInItem = 0;
       let idx = haystack.indexOf(needle);
       while (idx !== -1) {
         matches.push({
@@ -159,8 +268,10 @@ export function findLoadedThreadMatches(
           anchorId,
           itemId: segment.itemId,
           occurrenceInBubble,
+          occurrenceInItem,
         });
         occurrenceInBubble += 1;
+        occurrenceInItem += 1;
         idx = haystack.indexOf(needle, idx + needle.length);
       }
     }
@@ -229,19 +340,23 @@ export function formatThreadFindCount({
   total,
   loadingOlder = false,
   hasMoreOlder = false,
+  olderError = null,
 }: {
   query: string;
   index: number;
   total: number;
   loadingOlder?: boolean;
   hasMoreOlder?: boolean;
+  olderError?: "search" | "load" | null;
 }): string {
   if (!query.trim()) return "";
   if (total > 0) {
-    const suffix = loadingOlder || hasMoreOlder ? "+" : "";
+    const suffix = loadingOlder || hasMoreOlder || olderError !== null ? "+" : "";
     return `${clampThreadFindIndex(index, total) + 1} of ${total}${suffix}`;
   }
   if (loadingOlder) return "Searching…";
+  if (olderError === "search") return "Older search failed";
+  if (olderError === "load") return "Load failed";
   return "No results";
 }
 

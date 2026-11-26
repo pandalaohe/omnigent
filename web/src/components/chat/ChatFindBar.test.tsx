@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -8,6 +9,10 @@ import {
   isEscapeOwnerOpen,
   requestChatFind,
 } from "@/lib/hotkeys";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { useChatStore } from "@/store/chatStore";
 import type { AnyBlock } from "@/lib/blocks";
 import {
@@ -24,8 +29,14 @@ import {
 } from "./ChatFindBar";
 import * as sessionsApi from "@/lib/sessionsApi";
 
-// Track virtualizer scrollToIndex calls so tests prove virtualized off-screen jumps work.
-const scrollToIndexMock = vi.fn();
+// Track virtualizer scrollToIndex calls and shift the mounted window on jump
+// so tests verify both off-screen indexing and real row mounting on jump.
+let virtualWindowStart: number | null = null;
+let notifyVirtualWindow: (() => void) | null = null;
+const scrollToIndexMock = vi.fn((index: number) => {
+  virtualWindowStart = index;
+  notifyVirtualWindow?.();
+});
 
 vi.mock("@tanstack/react-virtual", () => ({
   measureElement: () => 120,
@@ -36,23 +47,34 @@ vi.mock("@tanstack/react-virtual", () => ({
     count: number;
     getItemKey: (index: number) => string;
   }) => {
-    // Only mount the last 3 rows to simulate a virtualized long transcript where
-    // early rows are NOT rendered in the DOM.
-    const startIndex = Math.max(0, count - 3);
-    const virtualItems = Array.from({ length: count - startIndex }, (_, offset) => {
-      const index = startIndex + offset;
-      return {
-        index,
-        key: getItemKey(index),
-        start: index * 120,
-        end: (index + 1) * 120,
-        size: 120,
-      };
-    });
+    const [, setTick] = useState(0);
+    notifyVirtualWindow = () => setTick((t) => t + 1);
+    // Only mount 3 rows at a time to simulate a virtualized long transcript.
+    const startIndex =
+      virtualWindowStart === null
+        ? Math.max(0, count - 3)
+        : Math.min(Math.max(0, virtualWindowStart), Math.max(0, count - 3));
+    const endExclusive = Math.min(count, startIndex + 3);
+    const virtualItems = Array.from(
+      { length: Math.max(0, endExclusive - startIndex) },
+      (_, offset) => {
+        const index = startIndex + offset;
+        return {
+          index,
+          key: getItemKey(index),
+          start: index * 120,
+          end: (index + 1) * 120,
+          size: 120,
+        };
+      },
+    );
     return {
       getVirtualItems: () => virtualItems,
       getTotalSize: () => count * 120,
-      range: count > 0 ? { startIndex, endIndex: count - 1 } : null,
+      range:
+        virtualItems.length > 0
+          ? { startIndex: virtualItems[0]!.index, endIndex: virtualItems.at(-1)!.index }
+          : null,
       scrollOffset: startIndex * 120,
       scrollElement: null,
       itemSizeCache: new Map(),
@@ -125,6 +147,7 @@ function renderTranscript(overrides: Partial<TranscriptProps> = {}) {
 
 describe("findShortcutRoute & surface guards", () => {
   afterEach(() => {
+    resetShortcutPreference("searchWorkspaceContents");
     document.body.innerHTML = "";
   });
 
@@ -325,6 +348,92 @@ describe("findShortcutRoute & surface guards", () => {
       ),
     ).toBe("native");
   });
+
+  it("requires chat surface ownership when focus or last click is outside [data-chat-surface]", () => {
+    document.body.innerHTML =
+      '<aside aria-label="Conversations"><input id="sidebar-search" /></aside>' +
+      '<div data-chat-surface=""><textarea id="composer"></textarea></div>';
+    const sidebarInput = document.getElementById("sidebar-search")!;
+    const composer = document.getElementById("composer")!;
+    const cmdF = {
+      key: "f",
+      code: "KeyF",
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      defaultPrevented: false,
+    };
+
+    // Focused sidebar search input outside [data-chat-surface] must NOT open chat find.
+    expect(
+      findShortcutRoute(cmdF, {
+        showTerminal: false,
+        findInput: null,
+        fileOwnsFind: false,
+        activeElement: sidebarInput,
+        isMac: true,
+      }),
+    ).toBeNull();
+
+    // Focus dropped to body after clicking outside chat must NOT open chat find.
+    expect(
+      findShortcutRoute(cmdF, {
+        showTerminal: false,
+        findInput: null,
+        fileOwnsFind: false,
+        activeElement: document.body,
+        lastPointerOutsideChat: true,
+        isMac: true,
+      }),
+    ).toBeNull();
+
+    // Focus inside [data-chat-surface] or on body after interacting with chat opens chat find.
+    expect(
+      findShortcutRoute(cmdF, {
+        showTerminal: false,
+        findInput: null,
+        fileOwnsFind: false,
+        activeElement: composer,
+        isMac: true,
+      }),
+    ).toBe("chat");
+    expect(
+      findShortcutRoute(cmdF, {
+        showTerminal: false,
+        findInput: null,
+        fileOwnsFind: false,
+        activeElement: document.body,
+        lastPointerOutsideChat: false,
+        isMac: true,
+      }),
+    ).toBe("chat");
+  });
+
+  it("yields Mod+F when searchWorkspaceContents is remapped to Mod+F", () => {
+    writeShortcutPreference("searchWorkspaceContents", {
+      common: [{ code: "KeyF", modifiers: ["primary"] }],
+    });
+    expect(
+      findShortcutRoute(
+        {
+          key: "f",
+          code: "KeyF",
+          metaKey: true,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          defaultPrevented: false,
+        },
+        {
+          showTerminal: false,
+          findInput: null,
+          fileOwnsFind: false,
+          isMac: true,
+        },
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("ChatFindBar component", () => {
@@ -374,10 +483,12 @@ describe("ChatFindBar component", () => {
 
 describe("Transcript Find integration", () => {
   beforeEach(() => {
+    virtualWindowStart = null;
     scrollToIndexMock.mockClear();
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     useChatStore.setState({
       conversationId: "conv-find-1",
+      oldestItemId: "u-0",
       blocks: [
         makeUserBlock("u-0", "Early offscreen alpha needle"),
         makeAssistantBlock("r-1", "a-1", "Middle filler reply one"),
@@ -400,6 +511,7 @@ describe("Transcript Find integration", () => {
   });
 
   afterEach(() => {
+    notifyVirtualWindow = null;
     vi.restoreAllMocks();
     document.body.innerHTML = "";
   });
@@ -431,11 +543,12 @@ describe("Transcript Find integration", () => {
     expect(screen.getByTestId("chat-find-count")).toHaveTextContent("3 of 3");
     expect(scrollToIndexMock).toHaveBeenCalledWith(5, { align: "center" });
 
-    // Enter wraps from newest (index 5) to oldest off-screen bubble (index 0).
+    // Enter wraps from newest (index 5) to oldest off-screen bubble (index 0) and mounts it.
     scrollToIndexMock.mockClear();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 3");
     expect(scrollToIndexMock).toHaveBeenCalledWith(0, { align: "center" });
+    expect(screen.getByText(/Early offscreen alpha needle/)).toBeInTheDocument();
 
     // Shift+Enter wraps back to 3 of 3, then steps to 2 of 3.
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
@@ -479,8 +592,19 @@ describe("Transcript Find integration", () => {
     expect(screen.queryByTestId("chat-find-bar")).toBeNull();
   });
 
-  it("queries server /items/search and pages loadMoreHistory when stepping to an unloaded older match", async () => {
-    const loadMoreHistory = vi.fn().mockResolvedValue(undefined);
+  it("queries server /items/search, pages loadMoreHistory, and mounts the arrived older match", async () => {
+    const loadMoreHistory = vi.fn().mockImplementation(async () => {
+      const current = useChatStore.getState();
+      useChatStore.setState({
+        blocks: [
+          makeUserBlock("u-older-unloaded", "alpha from ancient history"),
+          ...current.blocks,
+        ],
+        oldestItemId: "u-older-unloaded",
+        hasMoreHistory: false,
+        loadingMoreHistory: false,
+      });
+    });
     useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
     const searchSpy = vi.spyOn(sessionsApi, "searchSessionItems").mockResolvedValue({
       items: [
@@ -506,12 +630,104 @@ describe("Transcript Find integration", () => {
     await waitFor(() => expect(searchSpy).toHaveBeenCalledWith("conv-find-1", "alpha"));
     await waitFor(() => expect(screen.getByTestId("chat-find-count")).toHaveTextContent("4 of 4"));
 
-    // Step Enter to wrap to index 0 (the unloaded older match), triggering loadMoreHistory().
+    // Step Enter to wrap to index 0 (unloaded match): triggers loadMoreHistory,
+    // prepends the page, resolves to the loaded match, and mounts it in the virtualizer.
+    scrollToIndexMock.mockClear();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 4");
     await waitFor(() => expect(loadMoreHistory).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/alpha from ancient history/)).toBeInTheDocument());
+    expect(scrollToIndexMock).toHaveBeenCalledWith(0, { align: "center" });
   });
-  it("paints CSS Custom Highlights for all matches and the current match, and clears on close", () => {
+
+  it("surfaces older search failures and retries cleanly on click", async () => {
+    useChatStore.setState({ hasMoreHistory: true });
+    const searchSpy = vi
+      .spyOn(sessionsApi, "searchSessionItems")
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: "u-older-retry",
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "only-in-older" }],
+            response_id: null,
+          } as unknown as sessionsApi.SessionItemSearchResult["items"][number],
+        ],
+        hasMore: false,
+      });
+
+    renderTranscript({ hasMoreHistory: true });
+    act(() => {
+      requestChatFind();
+    });
+
+    const input = screen.getByRole("textbox", { name: "Find in conversation" });
+    fireEvent.change(input, { target: { value: "only-in-older" } });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("chat-find-count")).toHaveTextContent("Older search failed"),
+    );
+    const retryBtn = screen.getByTestId("chat-find-retry");
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => expect(searchSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 1"));
+    expect(screen.queryByTestId("chat-find-retry")).toBeNull();
+  });
+
+  it("preserves selection and offers force-retry when loadMoreHistory fails", async () => {
+    const loadMoreHistory = vi.fn().mockImplementation(async (_sid, opts?: { force?: boolean }) => {
+      if (!opts?.force) {
+        useChatStore.setState({ hasMoreHistory: false, loadingMoreHistory: false });
+        return;
+      }
+      const current = useChatStore.getState();
+      useChatStore.setState({
+        blocks: [makeUserBlock("u-older-fail", "alpha recovered"), ...current.blocks],
+        oldestItemId: "u-older-fail",
+        hasMoreHistory: false,
+        loadingMoreHistory: false,
+      });
+    });
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
+    vi.spyOn(sessionsApi, "searchSessionItems").mockResolvedValue({
+      items: [
+        {
+          id: "u-older-fail",
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "alpha recovered" }],
+          response_id: null,
+        } as unknown as sessionsApi.SessionItemSearchResult["items"][number],
+      ],
+      hasMore: false,
+    });
+
+    renderTranscript({ hasMoreHistory: true });
+    act(() => {
+      requestChatFind();
+    });
+
+    const input = screen.getByRole("textbox", { name: "Find in conversation" });
+    fireEvent.change(input, { target: { value: "alpha" } });
+    await waitFor(() => expect(screen.getByTestId("chat-find-count")).toHaveTextContent("4 of 4"));
+
+    // Step to the unloaded match; first load fails and flips hasMoreHistory to false.
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByTestId("chat-find-retry")).toBeInTheDocument());
+    // Selection stays on the unloaded match instead of discarding server hits.
+    expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 4+");
+
+    fireEvent.click(screen.getByTestId("chat-find-retry"));
+    await waitFor(() =>
+      expect(loadMoreHistory).toHaveBeenCalledWith("conv-find-1", { force: true }),
+    );
+    await waitFor(() => expect(screen.getByText(/alpha recovered/)).toBeInTheDocument());
+  });
+
+  it("resolves active highlight by item id and occurrence, and retries centering until geometry settles", () => {
     const highlightsMap = new Map<string, unknown>();
     class FakeHighlight {
       ranges: Range[];
@@ -533,22 +749,45 @@ describe("Transcript Find integration", () => {
       value: FakeHighlight,
     });
 
+    let rectCalls = 0;
+    const origRangeProtoRect = Range.prototype.getBoundingClientRect;
+    Range.prototype.getBoundingClientRect = function () {
+      rectCalls += 1;
+      // First paint reports 0x0 (fold still measuring), second paint reports real geometry below viewport.
+      if (rectCalls === 1) {
+        return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 } as DOMRect;
+      }
+      return { top: 900, bottom: 920, left: 0, right: 80, width: 80, height: 20 } as DOMRect;
+    };
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
     function HighlightHarness({
       query,
       activeBubbleKey,
+      activeItemId,
       activeOccurrence,
+      activeOccurrenceInItem,
       root,
     }: {
       query: string;
       activeBubbleKey: string | null;
+      activeItemId?: string | null;
       activeOccurrence: number;
+      activeOccurrenceInItem?: number;
       root: HTMLElement | null;
     }) {
       useChatFindHighlight({
         query,
         activeBubbleKey,
         activeAnchorId: null,
+        activeItemId,
         activeOccurrence,
+        activeOccurrenceInItem,
         jumpNonce: 1,
         root,
       });
@@ -556,25 +795,42 @@ describe("Transcript Find integration", () => {
     }
 
     const root = document.createElement("div");
+    root.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 400, left: 0, right: 600, width: 600, height: 400 }) as DOMRect;
+    root.scrollTop = 0;
     root.innerHTML =
-      '<div data-bubble-key="user:u-1"><p>alpha one alpha two</p></div>' +
-      '<div data-bubble-key="assistant:r-1"><p>alpha three</p></div>';
+      '<div data-bubble-key="assistant:r-1">' +
+      '<div class="tool-header">alpha tool chrome</div>' +
+      '<div data-find-item-id="a-1"><p>alpha one alpha two</p></div>' +
+      "</div>";
     document.body.appendChild(root);
 
     try {
       const view = render(
         <HighlightHarness
           query="alpha"
-          activeBubbleKey="user:u-1"
+          activeBubbleKey="assistant:r-1"
+          activeItemId="a-1"
           activeOccurrence={1}
+          activeOccurrenceInItem={1}
           root={root}
         />,
       );
       const current = highlightsMap.get(CHAT_FIND_HIGHLIGHT_CURRENT) as FakeHighlight | undefined;
       const rest = highlightsMap.get(CHAT_FIND_HIGHLIGHT_ALL) as FakeHighlight | undefined;
       expect(current?.ranges).toHaveLength(1);
-      expect(current?.ranges[0]?.toString()).toBe("alpha");
+      // Selected the 2nd occurrence inside [data-find-item-id="a-1"], not tool chrome.
+      expect(current?.ranges[0]?.startOffset).toBe(10);
       expect(rest?.ranges).toHaveLength(2);
+      // First paint saw 0x0 geometry and scheduled a RAF retry instead of giving up.
+      expect(root.scrollTop).toBe(0);
+      expect(rafQueue.length).toBeGreaterThan(0);
+
+      act(() => {
+        rafQueue.shift()?.(16);
+      });
+      // Once geometry settled, the range was centered inside the 400px scroller.
+      expect(root.scrollTop).toBeGreaterThan(500);
 
       // Closing (empty query) clears both highlight layers.
       view.rerender(
@@ -583,6 +839,8 @@ describe("Transcript Find integration", () => {
       expect(highlightsMap.has(CHAT_FIND_HIGHLIGHT_CURRENT)).toBe(false);
       expect(highlightsMap.has(CHAT_FIND_HIGHLIGHT_ALL)).toBe(false);
     } finally {
+      rafSpy.mockRestore();
+      Range.prototype.getBoundingClientRect = origRangeProtoRect;
       Object.defineProperty(globalThis, "CSS", { configurable: true, value: origCss });
       if (origHighlight === undefined) {
         delete (globalThis as { Highlight?: unknown }).Highlight;

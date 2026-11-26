@@ -16,6 +16,7 @@ import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
+import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
 import {
   CHAT_FIND_REQUEST_EVENT,
   fileViewerOwnsFind,
@@ -162,6 +163,7 @@ export function isNativeFindShortcut(
 // workspace sidebar panels including PR Changes, and active file viewers).
 const FIND_BLOCKING_ANCESTORS =
   '[data-testid="terminal-view"], .xterm, .monaco-editor, .tiptap-md-content, aside[aria-label="Workspace"], [data-find-owner]';
+const CHAT_FIND_SURFACE_SELECTOR = '[data-chat-surface], [data-testid="chat-find-bar"]';
 
 /**
  * Decide where a Cmd/Ctrl+F press routes: the chat find bar, native browser find
@@ -169,19 +171,28 @@ const FIND_BLOCKING_ANCESTORS =
  * surface owns the shortcut.
  */
 export function findShortcutRoute(
-  event: Parameters<typeof isNativeFindShortcut>[0] & { isComposing?: boolean; keyCode?: number },
+  event: Parameters<typeof isNativeFindShortcut>[0] & {
+    code?: string;
+    isComposing?: boolean;
+    keyCode?: number;
+  },
   {
     showTerminal,
     findInput,
     fileOwnsFind,
     activeElement = typeof document !== "undefined" ? document.activeElement : null,
     isMac = isMacPlatform(),
+    chatSurfacePresent = typeof document !== "undefined" &&
+      document.querySelector("[data-chat-surface]") !== null,
+    lastPointerOutsideChat = false,
   }: {
     showTerminal: boolean;
     findInput: Element | null;
     fileOwnsFind: boolean;
     activeElement?: Element | null;
     isMac?: boolean;
+    chatSurfacePresent?: boolean;
+    lastPointerOutsideChat?: boolean;
   },
 ): "chat" | "native" | null {
   if (event.isComposing || event.keyCode === 229) return null;
@@ -190,7 +201,36 @@ export function findShortcutRoute(
   if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return null;
   if (activeElement?.closest(FIND_BLOCKING_ANCESTORS)) return null;
   if (!hasCommandModifier(event, isMac)) return null;
-  return activeElement === findInput ? "native" : "chat";
+  // Respect user-configured workspace search chord if remapped to Mod+F.
+  if (
+    eventMatchesShortcutAction(
+      {
+        code: event.code ?? (event.key.toLowerCase() === "f" ? "KeyF" : ""),
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey ?? false,
+        shiftKey: event.shiftKey ?? false,
+      },
+      "searchWorkspaceContents",
+      isMac ? "macos" : "linux",
+    )
+  ) {
+    return null;
+  }
+  if (activeElement === findInput) return "native";
+  if (chatSurfacePresent) {
+    const isDocumentBody =
+      activeElement === null ||
+      activeElement === document.body ||
+      activeElement === document.documentElement;
+    if (isDocumentBody) {
+      if (lastPointerOutsideChat) return null;
+    } else if (!activeElement.closest(CHAT_FIND_SURFACE_SELECTOR)) {
+      return null;
+    }
+  }
+  return "chat";
 }
 
 /**
@@ -417,7 +457,9 @@ function TranscriptImpl({
     query: chatFind.open ? chatFind.query : "",
     activeBubbleKey: chatFind.activeLoadedMatch?.bubbleKey ?? null,
     activeAnchorId: chatFind.activeLoadedMatch?.anchorId ?? null,
+    activeItemId: chatFind.activeLoadedMatch?.itemId ?? null,
     activeOccurrence: chatFind.activeLoadedMatch?.occurrenceInBubble ?? 0,
+    activeOccurrenceInItem: chatFind.activeLoadedMatch?.occurrenceInItem ?? 0,
     jumpNonce: chatFind.jumpNonce,
     root: scroller?.el ?? null,
   });
@@ -682,6 +724,8 @@ function TranscriptImpl({
               total={chatFind.total}
               loadingOlder={chatFind.loadingOlder}
               hasMoreOlder={chatFind.hasMoreOlder}
+              olderError={chatFind.olderError}
+              onRetryOlder={chatFind.retryOlder}
               inputRef={chatFind.findInputRef}
               onStep={chatFind.step}
               onClose={chatFind.closeFind}
@@ -1477,22 +1521,28 @@ export function useChatFind({
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [pendingItemId, setPendingItemId] = useState<string | null>(null);
   const [jumpNonce, setJumpNonce] = useState(0);
+  const [serverSearchNonce, setServerSearchNonce] = useState(0);
+  const [historyLoadError, setHistoryLoadError] = useState(false);
   const [serverSearch, setServerSearch] = useState<{
     query: string;
     items: readonly ConversationItem[];
     hasMore: boolean;
     loading: boolean;
+    error: boolean;
   } | null>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  const serverSearchQueryRef = useRef<string | null>(null);
+  serverSearchQueryRef.current = serverSearch?.query ?? null;
 
   useEffect(() => {
     setOpen(false);
     setQuery("");
     setActiveKey(null);
     setPendingItemId(null);
+    setHistoryLoadError(false);
     setServerSearch(null);
     previousFocusRef.current = null;
   }, [conversationId]);
@@ -1504,12 +1554,26 @@ export function useChatFind({
   );
 
   useEffect(() => {
-    if (!open || !conversationId || !trimmed || !hasMoreHistory) {
+    if (!open || !conversationId || !trimmed) {
       setServerSearch(null);
       return;
     }
+    if (!hasMoreHistory) {
+      // Preserve an existing result set for the active query if a page fetch
+      // error flipped hasMoreHistory to false mid-navigation.
+      if (serverSearchQueryRef.current !== trimmed) {
+        setServerSearch(null);
+      }
+      return;
+    }
     let cancelled = false;
-    setServerSearch({ query: trimmed, items: EMPTY_SERVER_ITEMS, hasMore: false, loading: true });
+    setServerSearch({
+      query: trimmed,
+      items: EMPTY_SERVER_ITEMS,
+      hasMore: false,
+      loading: true,
+      error: false,
+    });
     const timer = window.setTimeout(() => {
       searchSessionItems(conversationId, trimmed)
         .then((res) => {
@@ -1519,6 +1583,7 @@ export function useChatFind({
             items: res.items,
             hasMore: res.hasMore,
             loading: false,
+            error: false,
           });
         })
         .catch(() => {
@@ -1528,6 +1593,7 @@ export function useChatFind({
             items: EMPTY_SERVER_ITEMS,
             hasMore: false,
             loading: false,
+            error: true,
           });
         });
     }, FIND_SERVER_DEBOUNCE_MS);
@@ -1535,7 +1601,7 @@ export function useChatFind({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, conversationId, trimmed, hasMoreHistory]);
+  }, [open, conversationId, trimmed, hasMoreHistory, serverSearchNonce]);
 
   const serverItems = serverSearch?.query === trimmed ? serverSearch.items : EMPTY_SERVER_ITEMS;
   const matches = useMemo(
@@ -1579,6 +1645,7 @@ export function useChatFind({
       (activeMatchItemId === pendingItemId || activeAnchorId === pendingItemId)
     ) {
       setPendingItemId(null);
+      setHistoryLoadError(false);
       setActiveKey(activeMatchKey);
       setJumpNonce((n) => n + 1);
       return;
@@ -1596,6 +1663,27 @@ export function useChatFind({
     activeKey,
   ]);
 
+  const triggerLoadMoreHistory = useCallback(
+    (force: boolean) => {
+      if (!conversationId) return;
+      const before = useChatStore.getState();
+      const beforeOldest = before.oldestItemId;
+      const beforeBlockCount = before.blocks.length;
+      void Promise.resolve(before.loadMoreHistory(conversationId, { force })).then(() => {
+        const after = useChatStore.getState();
+        if (after.conversationId !== conversationId) return;
+        const madeProgress =
+          after.oldestItemId !== beforeOldest || after.blocks.length > beforeBlockCount;
+        if (!madeProgress && !after.hasMoreHistory) {
+          setHistoryLoadError(true);
+        } else {
+          setHistoryLoadError(false);
+        }
+      });
+    },
+    [conversationId],
+  );
+
   useEffect(() => {
     if (!open || !activeMatchKind) return;
     if (activeMatchKind === "loaded" && activeBubbleKey && activeAnchorId) {
@@ -1604,8 +1692,13 @@ export function useChatFind({
       }
       return;
     }
-    if (activeMatchKind === "unloaded" && hasMoreHistory && !loadingMoreHistory) {
-      void useChatStore.getState().loadMoreHistory();
+    if (
+      activeMatchKind === "unloaded" &&
+      hasMoreHistory &&
+      !loadingMoreHistory &&
+      !historyLoadError
+    ) {
+      triggerLoadMoreHistory(false);
     }
   }, [
     open,
@@ -1616,8 +1709,10 @@ export function useChatFind({
     jumpNonce,
     hasMoreHistory,
     loadingMoreHistory,
+    historyLoadError,
     scrollToBubbleKey,
     scrollToItem,
+    triggerLoadMoreHistory,
   ]);
 
   const openFind = useCallback(() => {
@@ -1639,6 +1734,7 @@ export function useChatFind({
     setQuery("");
     setActiveKey(null);
     setPendingItemId(null);
+    setHistoryLoadError(false);
     setServerSearch(null);
     if (focusInBar && previousFocusRef.current?.isConnected) {
       previousFocusRef.current.focus();
@@ -1650,6 +1746,7 @@ export function useChatFind({
     setQuery(nextQuery);
     setActiveKey(null);
     setPendingItemId(null);
+    setHistoryLoadError(false);
     setJumpNonce((n) => n + 1);
   }, []);
 
@@ -1661,10 +1758,29 @@ export function useChatFind({
       if (!nextMatch) return;
       setActiveKey(nextMatch.key);
       setPendingItemId(nextMatch.kind === "unloaded" ? nextMatch.itemId : null);
+      setHistoryLoadError(false);
       setJumpNonce((n) => n + 1);
     },
     [matches, activeIndex],
   );
+
+  const serverSearchError = serverSearch?.query === trimmed && serverSearch.error;
+  const olderError: "search" | "load" | null = historyLoadError
+    ? "load"
+    : serverSearchError
+      ? "search"
+      : null;
+
+  const retryOlder = useCallback(() => {
+    if (historyLoadError) {
+      setHistoryLoadError(false);
+      triggerLoadMoreHistory(true);
+      return;
+    }
+    if (serverSearchError) {
+      setServerSearchNonce((n) => n + 1);
+    }
+  }, [historyLoadError, serverSearchError, triggerLoadMoreHistory]);
 
   const reveal = useMemo<ChatFindReveal | null>(
     () =>
@@ -1685,6 +1801,8 @@ export function useChatFind({
     total: matches.length,
     loadingOlder: serverSearch?.query === trimmed && serverSearch.loading,
     hasMoreOlder: serverSearch?.query === trimmed && serverSearch.hasMore,
+    olderError,
+    retryOlder,
     activeLoadedMatch,
     jumpNonce,
     reveal,
@@ -1717,16 +1835,35 @@ export function useChatFindShortcut({
   onCloseFind: () => void;
   onNativeFind: () => void;
 }): void {
+  const lastPointerOutsideRef = useRef(false);
+
   useEffect(() => {
     if (!enabled) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (document.querySelector("[data-chat-surface]") === null) {
+        lastPointerOutsideRef.current = false;
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      lastPointerOutsideRef.current =
+        target !== null && target.closest(CHAT_FIND_SURFACE_SELECTOR) === null;
+    };
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(CHAT_FIND_SURFACE_SELECTOR)) {
+        lastPointerOutsideRef.current = false;
+      }
+    };
     const handleFind = (event: globalThis.KeyboardEvent) => {
       const route = findShortcutRoute(event, {
         showTerminal,
         findInput: findInputRef.current,
         fileOwnsFind: fileViewerOwnsFind(),
+        lastPointerOutsideChat: lastPointerOutsideRef.current,
       });
       if (route === "chat") {
         event.preventDefault();
+        lastPointerOutsideRef.current = false;
         onChatFind();
       } else if (route === "native") {
         onNativeFind();
@@ -1741,12 +1878,19 @@ export function useChatFindShortcut({
       onCloseFind();
     };
     const handleRequest = () => {
-      if (!showTerminal) onChatFind();
+      if (!showTerminal) {
+        lastPointerOutsideRef.current = false;
+        onChatFind();
+      }
     };
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("focusin", handleFocusIn, true);
     window.addEventListener("keydown", handleFind, true);
     window.addEventListener("keydown", handleEscape);
     window.addEventListener(CHAT_FIND_REQUEST_EVENT, handleRequest);
     return () => {
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("focusin", handleFocusIn, true);
       window.removeEventListener("keydown", handleFind, true);
       window.removeEventListener("keydown", handleEscape);
       window.removeEventListener(CHAT_FIND_REQUEST_EVENT, handleRequest);
