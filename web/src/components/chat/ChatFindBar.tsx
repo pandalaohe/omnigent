@@ -172,9 +172,15 @@ function centerRangeInScroller(range: Range, scroller: HTMLElement): boolean {
   if (rect.width === 0 && rect.height === 0) return false;
   const box = scroller.getBoundingClientRect();
   if (box.height === 0) return false;
-  const topMargin = Math.min(72, box.height * 0.2);
+  const findBarRect = document
+    .querySelector<HTMLElement>('[data-testid="chat-find-bar"]')
+    ?.getBoundingClientRect();
+  const topSafeEdge =
+    findBarRect && findBarRect.height > 0
+      ? Math.max(box.top + 24, findBarRect.bottom + 12)
+      : box.top + Math.min(72, box.height * 0.2);
   const bottomMargin = Math.min(32, box.height * 0.15);
-  if (rect.top < box.top + topMargin || rect.bottom > box.bottom - bottomMargin) {
+  if (rect.top < topSafeEdge || rect.bottom > box.bottom - bottomMargin) {
     const targetTop = scroller.scrollTop + (rect.top - box.top) - box.height / 2 + rect.height / 2;
     scroller.scrollTop = Math.max(0, targetTop);
   }

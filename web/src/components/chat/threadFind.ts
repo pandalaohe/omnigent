@@ -57,9 +57,25 @@ const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
 const HR_RE = /^\s*(?:[-*_]\s*){3,}$/;
 
+const HTML_ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+  "&apos;": "'",
+  "&nbsp;": " ",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/gi, (match) => {
+    return HTML_ENTITIES[match.toLowerCase()] ?? match;
+  });
+}
+
 function stripInlineMarkdownSegment(text: string): string {
-  // Unwrap images/links, paired emphasis/strikethrough, and backslash escapes
-  // without touching snake_case identifiers or spaced operators.
+  // Unwrap images/links, paired emphasis/strikethrough, HTML entities, and
+  // backslash escapes without touching snake_case identifiers or spaced operators.
   let out = text
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
@@ -71,12 +87,14 @@ function stripInlineMarkdownSegment(text: string): string {
     .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, "$1")
     .replace(/\*(?=\S)([^*]+?)(?<=\S)\*/g, "$1")
     .replace(/(^|[^\w])_(?=\S)([^_]+?)(?<=\S)_(?=$|[^\w])/g, "$1$2");
-  return out.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, "$1");
+  return decodeHtmlEntities(out.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, "$1"));
 }
 
 function stripInlineMarkdown(line: string): string {
-  // Preserve inline code spans verbatim (only removing enclosing backticks).
-  let out = "";
+  // Mask inline code spans with placeholders before unwrapping outer emphasis
+  // (e.g. `**\`needle\`**` -> `needle`) while preserving code text verbatim.
+  const codeSpans: string[] = [];
+  let masked = "";
   let i = 0;
   let plainStart = 0;
   while (i < line.length) {
@@ -86,12 +104,14 @@ function stripInlineMarkdown(line: string): string {
       const delim = "`".repeat(ticks);
       const close = line.indexOf(delim, i + ticks);
       if (close !== -1) {
-        out += stripInlineMarkdownSegment(line.slice(plainStart, i));
+        masked += line.slice(plainStart, i);
         let code = line.slice(i + ticks, close);
         if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
           code = code.slice(1, -1);
         }
-        out += code;
+        const token = `\uE000${codeSpans.length}\uE001`;
+        codeSpans.push(code);
+        masked += token;
         i = close + ticks;
         plainStart = i;
         continue;
@@ -101,8 +121,10 @@ function stripInlineMarkdown(line: string): string {
     }
     i += 1;
   }
-  out += stripInlineMarkdownSegment(line.slice(plainStart));
-  return out;
+  masked += line.slice(plainStart);
+  const stripped = stripInlineMarkdownSegment(masked);
+  if (codeSpans.length === 0) return stripped;
+  return stripped.replace(/\uE000(\d+)\uE001/g, (_, idx: string) => codeSpans[Number(idx)] ?? "");
 }
 
 /**

@@ -16,7 +16,10 @@ import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
-import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
+import {
+  currentShortcutPlatform,
+  eventMatchesShortcutAction,
+} from "@/lib/keyboardShortcutPreferences";
 import {
   CHAT_FIND_REQUEST_EVENT,
   fileViewerOwnsFind,
@@ -201,8 +204,18 @@ export function findShortcutRoute(
   if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return null;
   if (activeElement?.closest(FIND_BLOCKING_ANCESTORS)) return null;
   if (!hasCommandModifier(event, isMac)) return null;
-  // Respect user-configured workspace search chord if remapped to Mod+F.
+  // Respect user-configured workspace search chord if remapped to Mod+F while the workspace rail exists.
+  const workspaceRailPresent =
+    typeof document !== "undefined" &&
+    document.querySelector('aside[aria-label="Workspace"]') !== null;
+  const detectedPlatform = currentShortcutPlatform();
+  const shortcutPlatform = isMac
+    ? "macos"
+    : detectedPlatform === "macos"
+      ? "windows"
+      : detectedPlatform;
   if (
+    workspaceRailPresent &&
     eventMatchesShortcutAction(
       {
         code: event.code ?? (event.key.toLowerCase() === "f" ? "KeyF" : ""),
@@ -213,7 +226,7 @@ export function findShortcutRoute(
         shiftKey: event.shiftKey ?? false,
       },
       "searchWorkspaceContents",
-      isMac ? "macos" : "linux",
+      shortcutPlatform,
     )
   ) {
     return null;
@@ -1746,7 +1759,6 @@ export function useChatFind({
     setQuery(nextQuery);
     setActiveKey(null);
     setPendingItemId(null);
-    setHistoryLoadError(false);
     setJumpNonce((n) => n + 1);
   }, []);
 
@@ -1758,18 +1770,15 @@ export function useChatFind({
       if (!nextMatch) return;
       setActiveKey(nextMatch.key);
       setPendingItemId(nextMatch.kind === "unloaded" ? nextMatch.itemId : null);
-      setHistoryLoadError(false);
       setJumpNonce((n) => n + 1);
     },
     [matches, activeIndex],
   );
 
   const serverSearchError = serverSearch?.query === trimmed && serverSearch.error;
-  const olderError: "search" | "load" | null = historyLoadError
-    ? "load"
-    : serverSearchError
-      ? "search"
-      : null;
+  const hasUnloadedMatches = matches.some((m) => m.kind === "unloaded");
+  const olderError: "search" | "load" | null =
+    historyLoadError && hasUnloadedMatches ? "load" : serverSearchError ? "search" : null;
 
   const retryOlder = useCallback(() => {
     if (historyLoadError) {

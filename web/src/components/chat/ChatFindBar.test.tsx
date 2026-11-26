@@ -410,7 +410,8 @@ describe("findShortcutRoute & surface guards", () => {
     ).toBe("chat");
   });
 
-  it("yields Mod+F when searchWorkspaceContents is remapped to Mod+F", () => {
+  it("yields Mod+F when searchWorkspaceContents is remapped to Mod+F while workspace rail is mounted", () => {
+    document.body.innerHTML = '<aside aria-label="Workspace"></aside>';
     writeShortcutPreference("searchWorkspaceContents", {
       common: [{ code: "KeyF", modifiers: ["primary"] }],
     });
@@ -433,6 +434,28 @@ describe("findShortcutRoute & surface guards", () => {
         },
       ),
     ).toBeNull();
+
+    // Without the workspace rail mounted, chat keeps Mod+F.
+    document.body.innerHTML = "";
+    expect(
+      findShortcutRoute(
+        {
+          key: "f",
+          code: "KeyF",
+          metaKey: true,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          defaultPrevented: false,
+        },
+        {
+          showTerminal: false,
+          findInput: null,
+          fileOwnsFind: false,
+          isMac: true,
+        },
+      ),
+    ).toBe("chat");
   });
 });
 
@@ -719,6 +742,13 @@ describe("Transcript Find integration", () => {
     await waitFor(() => expect(screen.getByTestId("chat-find-retry")).toBeInTheDocument());
     // Selection stays on the unloaded match instead of discarding server hits.
     expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 4+");
+
+    // Stepping away and back to the unloaded match keeps Retry available until paging recovers.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByTestId("chat-find-count")).toHaveTextContent("2 of 4+");
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 4+");
+    expect(screen.getByTestId("chat-find-retry")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("chat-find-retry"));
     await waitFor(() =>

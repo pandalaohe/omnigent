@@ -61,6 +61,9 @@ describe("threadFind", () => {
     expect(markdownToSearchableText("alpha **beta** and [click here](https://example.com)")).toBe(
       "alpha beta and click here",
     );
+    expect(markdownToSearchableText("prefix **`needle`** suffix and A &amp; B")).toBe(
+      "prefix needle suffix and A & B",
+    );
     expect(markdownToSearchableText("keep snake_case_name and `**literal**` intact")).toBe(
       "keep snake_case_name and **literal** intact",
     );
