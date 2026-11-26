@@ -103,6 +103,7 @@ import {
   ConversationScopeContext,
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
+import { ChatFindRevealContext, useRevealedOpen } from "@/components/chat/threadFind";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   CONVERSATION_RESUME_SCROLL_EVENT,
@@ -1182,6 +1183,12 @@ function UserBubble({
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
   const [isCollapsed, setIsCollapsed] = useState(isLong);
+  const findReveal = useContext(ChatFindRevealContext);
+  const findRevealed = isLong && findReveal?.bubbleKey === bubbleKey(bubble);
+  const [shownExpanded, setShownExpanded] = useRevealedOpen(findRevealed, !isCollapsed, (next) =>
+    setIsCollapsed(!next),
+  );
+  const effectiveCollapsed = isLong && !shownExpanded;
   // Runtime-injected `[System: ...]` notifications ride in on role=user. When
   // the content is a pure system marker, swap in a muted centered indicator.
   // A review-comments message is a real turn even without images, so it skips
@@ -1262,7 +1269,7 @@ function UserBubble({
                     remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
                   />
                 );
-              let budget = isCollapsed ? COLLAPSE_THRESHOLD : Number.POSITIVE_INFINITY;
+              let budget = effectiveCollapsed ? COLLAPSE_THRESHOLD : Number.POSITIVE_INFINITY;
               const blocks = keyedContent.map(({ block, key }) => {
                 if (isTextBlock(block)) {
                   const full = isShellCommand
@@ -1331,21 +1338,21 @@ function UserBubble({
               });
               return (
                 <>
-                  <div className={cn("relative", isCollapsed && "max-h-64 overflow-hidden")}>
+                  <div className={cn("relative", effectiveCollapsed && "max-h-64 overflow-hidden")}>
                     {blocks}
                     {/* Gradient fade at the bottom of collapsed prompts to signal
                         there is more content below. */}
-                    {isCollapsed && isLong && (
+                    {effectiveCollapsed && isLong && (
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-muted to-transparent" />
                     )}
                   </div>
                   {isLong && (
                     <button
                       type="button"
-                      onClick={() => setIsCollapsed((c) => !c)}
+                      onClick={() => setShownExpanded(effectiveCollapsed)}
                       className="mt-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
                     >
-                      {isCollapsed
+                      {effectiveCollapsed
                         ? `Show full prompt (${text.length.toLocaleString()} chars)`
                         : "Collapse prompt"}
                     </button>
@@ -1531,10 +1538,13 @@ function AssistantBubble({
     [conversationId, scopedConversationId, isLastAssistant, queryClient],
   );
 
+  const findReveal = useContext(ChatFindRevealContext);
   if (bubble.items.length === 0) return null;
 
   const markdownText = collectBubbleMarkdown(bubble.items);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
+  const findRevealActive = findReveal?.bubbleKey === bubbleKey(bubble);
+  const findRevealItemId = findRevealActive ? (findReveal?.itemId ?? null) : null;
 
   // The bubble collapses to nothing but the "Worked for" row — its text all
   // sits inside the fold, and its answer lands in a later bubble.
@@ -1621,6 +1631,8 @@ function AssistantBubble({
             showsWorking={showsWorking}
             defaultExpanded={bubble.defaultExpanded}
             foldNarration={foldNarration}
+            findRevealActive={findRevealActive}
+            findRevealItemId={findRevealItemId}
             onRetryError={readOnly || recoveryDisabled ? undefined : handleRetryError}
           />
         </MessageContent>

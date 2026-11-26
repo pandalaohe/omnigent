@@ -16,7 +16,15 @@ import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
-import { hasCommandModifier } from "@/lib/hotkeys";
+import {
+  CHAT_FIND_REQUEST_EVENT,
+  fileViewerOwnsFind,
+  hasCommandModifier,
+  isFocusInDialogOrMenu,
+  isKeyOwningOverlayOpen,
+  isMacPlatform,
+} from "@/lib/hotkeys";
+import type { ConversationItem } from "@/lib/conversationItems";
 import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
 import { isTerminalCommandInput, isTextBlock } from "@/lib/blocks";
 import {
@@ -27,8 +35,17 @@ import {
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
 import { handleSessionEvent, sendableQueuedHead, useChatStore } from "@/store/chatStore";
-import { cancelStartup, getSession } from "@/lib/sessionsApi";
+import { cancelStartup, getSession, searchSessionItems } from "@/lib/sessionsApi";
 import { SessionStartupIndicator } from "./SessionStartupIndicator";
+import { ChatFindBar, useChatFindHighlight } from "./ChatFindBar";
+import {
+  type ChatFindReveal,
+  ChatFindRevealContext,
+  findLoadedThreadMatches,
+  mergeUnloadedServerMatches,
+  stepThreadFindIndex,
+} from "./threadFind";
+import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
@@ -129,14 +146,51 @@ export function isNativeFindShortcut(
   event: Pick<
     globalThis.KeyboardEvent,
     "altKey" | "ctrlKey" | "defaultPrevented" | "key" | "metaKey"
-  >,
+  > & { shiftKey?: boolean },
 ): boolean {
+  // Cmd/Ctrl+Shift+F is workspace content search, not find-in-chat.
   return (
     !event.defaultPrevented &&
     !event.altKey &&
+    !event.shiftKey &&
     event.key.toLowerCase() === "f" &&
     (event.metaKey || event.ctrlKey)
   );
+}
+
+// Surfaces that keep Cmd/Ctrl+F for themselves (terminals, code/markdown editors,
+// workspace sidebar panels including PR Changes, and active file viewers).
+const FIND_BLOCKING_ANCESTORS =
+  '[data-testid="terminal-view"], .xterm, .monaco-editor, .tiptap-md-content, aside[aria-label="Workspace"], [data-find-owner]';
+
+/**
+ * Decide where a Cmd/Ctrl+F press routes: the chat find bar, native browser find
+ * (when pressing Mod+F a second time inside the find input), or null when another
+ * surface owns the shortcut.
+ */
+export function findShortcutRoute(
+  event: Parameters<typeof isNativeFindShortcut>[0] & { isComposing?: boolean; keyCode?: number },
+  {
+    showTerminal,
+    findInput,
+    fileOwnsFind,
+    activeElement = typeof document !== "undefined" ? document.activeElement : null,
+    isMac = isMacPlatform(),
+  }: {
+    showTerminal: boolean;
+    findInput: Element | null;
+    fileOwnsFind: boolean;
+    activeElement?: Element | null;
+    isMac?: boolean;
+  },
+): "chat" | "native" | null {
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (!isNativeFindShortcut(event)) return null;
+  if (fileOwnsFind || showTerminal) return null;
+  if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return null;
+  if (activeElement?.closest(FIND_BLOCKING_ANCESTORS)) return null;
+  if (!hasCommandModifier(event, isMac)) return null;
+  return activeElement === findInput ? "native" : "chat";
 }
 
 /**
@@ -296,24 +350,23 @@ function TranscriptImpl({
       turnActive,
     ],
   );
+  const terminalFirst = useTerminalFirst();
+  const showTerminal =
+    !!terminalFirst?.isTerminalFirst &&
+    (terminalFirst.isShellView || terminalFirst.view === "terminal");
   const [nativeFindConversationId, setNativeFindConversationId] = useState<string | null>(null);
   useEffect(() => setNativeFindConversationId(null), [conversationId]);
+  const prepareNativeFind = useCallback(() => {
+    if (!display.conversationId) return;
+    // Native find runs after keydown dispatch. Commit every row before the
+    // browser scans the DOM so off-screen messages participate.
+    flushSync(() => setNativeFindConversationId(display.conversationId));
+  }, [display.conversationId]);
   useEffect(() => {
-    const handleFind = (event: globalThis.KeyboardEvent) => {
-      if (!display.conversationId || !isNativeFindShortcut(event)) return;
-      // Native find runs after keydown dispatch. Commit every row before the
-      // browser scans the DOM so off-screen messages participate.
-      flushSync(() => setNativeFindConversationId(display.conversationId));
-    };
-    window.addEventListener("keydown", handleFind);
     // The desktop Edit > Find… menu opens its find bar without a keydown.
-    const unsubscribeFindOpened = onFindOpened(() => {
+    return onFindOpened(() => {
       if (display.conversationId) setNativeFindConversationId(display.conversationId);
     });
-    return () => {
-      window.removeEventListener("keydown", handleFind);
-      unsubscribeFindOpened();
-    };
   }, [display.conversationId]);
   const disableVirtualization = nativeFindConversationId === display.conversationId;
   const [searchParams] = useSearchParams();
@@ -325,10 +378,12 @@ function TranscriptImpl({
   // windowed DOM. `scrollToItem` is held in a ref so `ensureItemVisible` keeps a
   // stable identity; the reactive fields are lifted to state.
   const scrollToItemRef = useRef<((itemId: string) => boolean) | null>(null);
+  const scrollToBubbleKeyRef = useRef<((key: string) => boolean) | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [spacerMeasureNonce, setSpacerMeasureNonce] = useState(0);
   const onGeometryChange = useCallback((geometry: TranscriptGeometry) => {
     scrollToItemRef.current = geometry.scrollToItem;
+    scrollToBubbleKeyRef.current = geometry.scrollToBubbleKey ?? null;
     setActiveTurnId(geometry.activeTurnId);
     setSpacerMeasureNonce(geometry.rangeNonce);
   }, []);
@@ -336,6 +391,36 @@ function TranscriptImpl({
     (itemId: string) => scrollToItemRef.current?.(itemId) ?? false,
     [],
   );
+  const ensureBubbleKeyVisible = useCallback(
+    (key: string) => scrollToBubbleKeyRef.current?.(key) ?? false,
+    [],
+  );
+
+  const chatFind = useChatFind({
+    conversationId: display.conversationId,
+    bubbles: display.streamBubbles,
+    hasMoreHistory: display.hasMoreHistory,
+    loadingMoreHistory: display.loadingMoreHistory,
+    scrollToBubbleKey: ensureBubbleKeyVisible,
+    scrollToItem: ensureItemVisible,
+  });
+  useChatFindShortcut({
+    enabled: !!display.conversationId,
+    open: chatFind.open,
+    showTerminal,
+    findInputRef: chatFind.findInputRef,
+    onChatFind: chatFind.openFind,
+    onCloseFind: chatFind.closeFind,
+    onNativeFind: prepareNativeFind,
+  });
+  useChatFindHighlight({
+    query: chatFind.open ? chatFind.query : "",
+    activeBubbleKey: chatFind.activeLoadedMatch?.bubbleKey ?? null,
+    activeAnchorId: chatFind.activeLoadedMatch?.anchorId ?? null,
+    activeOccurrence: chatFind.activeLoadedMatch?.occurrenceInBubble ?? 0,
+    jumpNonce: chatFind.jumpNonce,
+    root: scroller?.el ?? null,
+  });
 
   // Single nav instance shared by hotkey + buttons. System-message bubbles are
   // excluded — the hotkey is for navigating real user turns, not markers.
@@ -511,19 +596,21 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <VirtualBubbleList
-                  bubbles={display.streamBubbles}
-                  scrollEl={scroller?.el ?? null}
-                  lastAssistantIndex={lastAssistantIndex}
-                  showsWorking={display.replyLive}
-                  sessionIdle={sessionStatus === "idle"}
-                  conversationId={display.conversationId}
-                  hasTasks={display.hasTasks}
-                  disableVirtualization={disableVirtualization}
-                  messageId={messageId}
-                  onGeometryChange={onGeometryChange}
-                  pinRef={bottomPinRef}
-                />
+                <ChatFindRevealContext.Provider value={chatFind.reveal}>
+                  <VirtualBubbleList
+                    bubbles={display.streamBubbles}
+                    scrollEl={scroller?.el ?? null}
+                    lastAssistantIndex={lastAssistantIndex}
+                    showsWorking={display.replyLive}
+                    sessionIdle={sessionStatus === "idle"}
+                    conversationId={display.conversationId}
+                    hasTasks={display.hasTasks}
+                    disableVirtualization={disableVirtualization}
+                    messageId={messageId}
+                    onGeometryChange={onGeometryChange}
+                    pinRef={bottomPinRef}
+                  />
+                </ChatFindRevealContext.Provider>
                 {/* Working… shimmer, lit for the whole busy turn. */}
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}
@@ -587,6 +674,19 @@ function TranscriptImpl({
         />
         {/* Too-many-tabs, dbcert, and sandbox-launch warnings, siblings of Conversation. */}
         <FloatingBannerStack>
+          {chatFind.open && display.conversationId && (
+            <ChatFindBar
+              query={chatFind.query}
+              onQueryChange={chatFind.onQueryChange}
+              activeIndex={chatFind.activeIndex}
+              total={chatFind.total}
+              loadingOlder={chatFind.loadingOlder}
+              hasMoreOlder={chatFind.hasMoreOlder}
+              inputRef={chatFind.findInputRef}
+              onStep={chatFind.step}
+              onClose={chatFind.closeFind}
+            />
+          )}
           <StreamBudgetBanner />
           <DbcertBanner conversationId={conversationId} hostId={hostId} />
           <SandboxActionBanner />
@@ -647,6 +747,8 @@ export function activeTurnIdAtBubbleIndex(bubbles: Bubble[], midIndex: number): 
 export interface TranscriptGeometry {
   /** Pulls a turn's row into the mounted window; false if its id isn't found. */
   scrollToItem: (itemId: string) => boolean;
+  /** Pulls a specific bubble into the mounted window by `bubbleKey`; false if absent. */
+  scrollToBubbleKey?: (key: string) => boolean;
   /** itemId of the user turn owning the viewport midpoint, or null. */
   activeTurnId: string | null;
   /** Bumps whenever the mounted range changes, so the spacer can re-measure a
@@ -1142,13 +1244,7 @@ export function VirtualBubbleList({
     return finish;
   }, [conversationId, scrollEl, messageId]);
 
-  const scrollToItem = useCallback((itemId: string): boolean => {
-    const index = bubblesRef.current.findIndex(
-      (b) =>
-        (b.kind === "user" && b.itemId === itemId) ||
-        (b.kind === "handover_note" && (b.itemId === itemId || b.responseId === itemId)) ||
-        (b.kind === "assistant" && b.responseId === itemId),
-    );
+  const scrollToIndexCentered = useCallback((index: number): boolean => {
     if (index < 0) return false;
     const el = virtualizerRef.current.scrollElement;
     if (el) pauseQuestionCardScroll(el);
@@ -1159,6 +1255,27 @@ export function VirtualBubbleList({
     virtualizerRef.current.scrollToIndex(index, { align: "center" });
     return true;
   }, []);
+
+  const scrollToItem = useCallback(
+    (itemId: string): boolean => {
+      const index = bubblesRef.current.findIndex(
+        (b) =>
+          (b.kind === "user" && b.itemId === itemId) ||
+          (b.kind === "handover_note" && (b.itemId === itemId || b.responseId === itemId)) ||
+          (b.kind === "assistant" && b.responseId === itemId),
+      );
+      return scrollToIndexCentered(index);
+    },
+    [scrollToIndexCentered],
+  );
+
+  const scrollToBubbleKey = useCallback(
+    (targetKey: string): boolean => {
+      const index = bubblesRef.current.findIndex((b) => bubbleKey(b) === targetKey);
+      return scrollToIndexCentered(index);
+    },
+    [scrollToIndexCentered],
+  );
 
   const totalSize = virtualizer.getTotalSize();
   const range = virtualizer.range;
@@ -1269,22 +1386,23 @@ export function VirtualBubbleList({
   // spacer anchor that has remounted gets a fresh measure.
   const rangeNonce = (range?.startIndex ?? -1) * 100003 + (range?.endIndex ?? -1);
   useEffect(() => {
-    onGeometryChange({ scrollToItem, activeTurnId, rangeNonce });
-  }, [onGeometryChange, scrollToItem, activeTurnId, rangeNonce]);
+    onGeometryChange({ scrollToItem, scrollToBubbleKey, activeTurnId, rangeNonce });
+  }, [onGeometryChange, scrollToItem, scrollToBubbleKey, activeTurnId, rangeNonce]);
 
   if (disableVirtualization) {
     return (
       <div className="flex w-full flex-col gap-4">
         {bubbles.map((bubble, index) => (
-          <BubbleView
-            key={rowKey(bubble)}
-            bubble={bubble}
-            isLastAssistant={index === lastAssistantIndex}
-            showsWorking={showsWorking && index === lastAssistantIndex}
-            actionsPersistent={
-              index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
-            }
-          />
+          <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)}>
+            <BubbleView
+              bubble={bubble}
+              isLastAssistant={index === lastAssistantIndex}
+              showsWorking={showsWorking && index === lastAssistantIndex}
+              actionsPersistent={
+                index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
+              }
+            />
+          </div>
         ))}
       </div>
     );
@@ -1329,6 +1447,311 @@ export function VirtualBubbleList({
       })}
     </div>
   );
+}
+
+const FIND_SERVER_DEBOUNCE_MS = 250;
+const EMPTY_SERVER_ITEMS: readonly ConversationItem[] = [];
+
+/**
+ * State and scroll coordination for Find in chat. Searches loaded bubbles
+ * synchronously (including virtualized off-screen rows) and queries older
+ * unloaded history via `/items/search` when `hasMoreHistory` is true.
+ */
+export function useChatFind({
+  conversationId,
+  bubbles,
+  hasMoreHistory,
+  loadingMoreHistory,
+  scrollToBubbleKey,
+  scrollToItem,
+}: {
+  conversationId: string | null | undefined;
+  bubbles: readonly Bubble[];
+  hasMoreHistory: boolean;
+  loadingMoreHistory: boolean;
+  scrollToBubbleKey: (key: string) => boolean;
+  scrollToItem: (itemId: string) => boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [pendingItemId, setPendingItemId] = useState<string | null>(null);
+  const [jumpNonce, setJumpNonce] = useState(0);
+  const [serverSearch, setServerSearch] = useState<{
+    query: string;
+    items: readonly ConversationItem[];
+    hasMore: boolean;
+    loading: boolean;
+  } | null>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    setOpen(false);
+    setQuery("");
+    setActiveKey(null);
+    setPendingItemId(null);
+    setServerSearch(null);
+    previousFocusRef.current = null;
+  }, [conversationId]);
+
+  const trimmed = query.trim();
+  const loadedMatches = useMemo(
+    () => (open && trimmed ? findLoadedThreadMatches(bubbles, trimmed) : []),
+    [open, bubbles, trimmed],
+  );
+
+  useEffect(() => {
+    if (!open || !conversationId || !trimmed || !hasMoreHistory) {
+      setServerSearch(null);
+      return;
+    }
+    let cancelled = false;
+    setServerSearch({ query: trimmed, items: EMPTY_SERVER_ITEMS, hasMore: false, loading: true });
+    const timer = window.setTimeout(() => {
+      searchSessionItems(conversationId, trimmed)
+        .then((res) => {
+          if (cancelled) return;
+          setServerSearch({
+            query: trimmed,
+            items: res.items,
+            hasMore: res.hasMore,
+            loading: false,
+          });
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setServerSearch({
+            query: trimmed,
+            items: EMPTY_SERVER_ITEMS,
+            hasMore: false,
+            loading: false,
+          });
+        });
+    }, FIND_SERVER_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, conversationId, trimmed, hasMoreHistory]);
+
+  const serverItems = serverSearch?.query === trimmed ? serverSearch.items : EMPTY_SERVER_ITEMS;
+  const matches = useMemo(
+    () => mergeUnloadedServerMatches(bubbles, loadedMatches, serverItems),
+    [bubbles, loadedMatches, serverItems],
+  );
+
+  const activeIndex = useMemo(() => {
+    if (matches.length === 0) return 0;
+    if (pendingItemId) {
+      const loadedIdx = matches.findIndex(
+        (m) => m.kind === "loaded" && (m.itemId === pendingItemId || m.anchorId === pendingItemId),
+      );
+      if (loadedIdx >= 0) return loadedIdx;
+      const unloadedIdx = matches.findIndex(
+        (m) => m.kind === "unloaded" && m.itemId === pendingItemId,
+      );
+      if (unloadedIdx >= 0) return unloadedIdx;
+    }
+    if (activeKey !== null) {
+      const byKey = matches.findIndex((m) => m.key === activeKey);
+      if (byKey >= 0) return byKey;
+    }
+    return matches.length - 1;
+  }, [matches, pendingItemId, activeKey]);
+
+  const activeMatch = matches[activeIndex] ?? null;
+  const activeLoadedMatch = activeMatch?.kind === "loaded" ? activeMatch : null;
+
+  const activeMatchKind = activeMatch?.kind ?? null;
+  const activeMatchKey = activeMatch?.key ?? null;
+  const activeBubbleKey = activeLoadedMatch?.bubbleKey ?? null;
+  const activeAnchorId = activeLoadedMatch?.anchorId ?? null;
+  const activeMatchItemId = activeLoadedMatch?.itemId ?? null;
+
+  useEffect(() => {
+    if (!open || !activeMatchKey) return;
+    if (
+      pendingItemId &&
+      activeMatchKind === "loaded" &&
+      (activeMatchItemId === pendingItemId || activeAnchorId === pendingItemId)
+    ) {
+      setPendingItemId(null);
+      setActiveKey(activeMatchKey);
+      setJumpNonce((n) => n + 1);
+      return;
+    }
+    if (activeKey === null) {
+      setActiveKey(activeMatchKey);
+    }
+  }, [
+    open,
+    activeMatchKind,
+    activeMatchKey,
+    activeMatchItemId,
+    activeAnchorId,
+    pendingItemId,
+    activeKey,
+  ]);
+
+  useEffect(() => {
+    if (!open || !activeMatchKind) return;
+    if (activeMatchKind === "loaded" && activeBubbleKey && activeAnchorId) {
+      if (!scrollToBubbleKey(activeBubbleKey)) {
+        scrollToItem(activeAnchorId);
+      }
+      return;
+    }
+    if (activeMatchKind === "unloaded" && hasMoreHistory && !loadingMoreHistory) {
+      void useChatStore.getState().loadMoreHistory();
+    }
+  }, [
+    open,
+    activeMatchKind,
+    activeMatchKey,
+    activeBubbleKey,
+    activeAnchorId,
+    jumpNonce,
+    hasMoreHistory,
+    loadingMoreHistory,
+    scrollToBubbleKey,
+    scrollToItem,
+  ]);
+
+  const openFind = useCallback(() => {
+    if (!openRef.current && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement;
+    }
+    // Mount and focus synchronously inside the gesture so iOS opens the keyboard.
+    flushSync(() => setOpen(true));
+    findInputRef.current?.focus();
+    findInputRef.current?.select();
+  }, []);
+
+  const closeFind = useCallback(() => {
+    const active = document.activeElement;
+    const focusInBar =
+      active !== null &&
+      (active === findInputRef.current || active.closest('[data-testid="chat-find-bar"]') !== null);
+    setOpen(false);
+    setQuery("");
+    setActiveKey(null);
+    setPendingItemId(null);
+    setServerSearch(null);
+    if (focusInBar && previousFocusRef.current?.isConnected) {
+      previousFocusRef.current.focus();
+    }
+    previousFocusRef.current = null;
+  }, []);
+
+  const onQueryChange = useCallback((nextQuery: string) => {
+    setQuery(nextQuery);
+    setActiveKey(null);
+    setPendingItemId(null);
+    setJumpNonce((n) => n + 1);
+  }, []);
+
+  const step = useCallback(
+    (delta: 1 | -1) => {
+      if (matches.length === 0) return;
+      const nextIndex = stepThreadFindIndex(activeIndex, matches.length, delta);
+      const nextMatch = matches[nextIndex];
+      if (!nextMatch) return;
+      setActiveKey(nextMatch.key);
+      setPendingItemId(nextMatch.kind === "unloaded" ? nextMatch.itemId : null);
+      setJumpNonce((n) => n + 1);
+    },
+    [matches, activeIndex],
+  );
+
+  const reveal = useMemo<ChatFindReveal | null>(
+    () =>
+      open && trimmed && activeLoadedMatch
+        ? {
+            bubbleKey: activeLoadedMatch.bubbleKey,
+            itemId: activeLoadedMatch.itemId,
+            query: trimmed,
+          }
+        : null,
+    [open, trimmed, activeLoadedMatch],
+  );
+
+  return {
+    open,
+    query,
+    activeIndex,
+    total: matches.length,
+    loadingOlder: serverSearch?.query === trimmed && serverSearch.loading,
+    hasMoreOlder: serverSearch?.query === trimmed && serverSearch.hasMore,
+    activeLoadedMatch,
+    jumpNonce,
+    reveal,
+    findInputRef,
+    openFind,
+    closeFind,
+    onQueryChange,
+    step,
+  };
+}
+
+/**
+ * Route Cmd/Ctrl+F by `findShortcutRoute`, listen for header Find button events,
+ * and close the find bar on unhandled Escape while open.
+ */
+export function useChatFindShortcut({
+  enabled,
+  open,
+  showTerminal,
+  findInputRef,
+  onChatFind,
+  onCloseFind,
+  onNativeFind,
+}: {
+  enabled: boolean;
+  open: boolean;
+  showTerminal: boolean;
+  findInputRef: React.RefObject<HTMLInputElement | null>;
+  onChatFind: () => void;
+  onCloseFind: () => void;
+  onNativeFind: () => void;
+}): void {
+  useEffect(() => {
+    if (!enabled) return;
+    const handleFind = (event: globalThis.KeyboardEvent) => {
+      const route = findShortcutRoute(event, {
+        showTerminal,
+        findInput: findInputRef.current,
+        fileOwnsFind: fileViewerOwnsFind(),
+      });
+      if (route === "chat") {
+        event.preventDefault();
+        onChatFind();
+      } else if (route === "native") {
+        onNativeFind();
+      }
+    };
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return;
+      if (fileViewerOwnsFind()) return;
+      event.preventDefault();
+      onCloseFind();
+    };
+    const handleRequest = () => {
+      if (!showTerminal) onChatFind();
+    };
+    window.addEventListener("keydown", handleFind, true);
+    window.addEventListener("keydown", handleEscape);
+    window.addEventListener(CHAT_FIND_REQUEST_EVENT, handleRequest);
+    return () => {
+      window.removeEventListener("keydown", handleFind, true);
+      window.removeEventListener("keydown", handleEscape);
+      window.removeEventListener(CHAT_FIND_REQUEST_EVENT, handleRequest);
+    };
+  }, [enabled, open, showTerminal, findInputRef, onChatFind, onCloseFind, onNativeFind]);
 }
 
 export const Transcript = memo(TranscriptImpl);
