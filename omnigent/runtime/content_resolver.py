@@ -979,10 +979,15 @@ def _resolve_file_id_block(
 
     block_type = block.get("type")
     notice: dict[str, int] | None = None
-    if block_type == "input_image":
+    if block_type == "input_image" and content_type.startswith("image/"):
         resolved["image_url"] = f"data:{content_type};base64,{encoded}"
         notice = resize_dimensions(file_meta.source_metadata)
     else:
+        # Older clients (e.g. a lagging Codex forwarder) may tag a non-image
+        # attachment as input_image; normalize it to input_file from stored metadata.
+        if block_type == "input_image":
+            resolved["type"] = "input_file"
+            resolved.pop("image_url", None)
         # input_file and any future type: inline as file_data.
         # Uses a data: URI so providers (OpenAI, etc.) can parse
         # the media type alongside the payload. The Responses API

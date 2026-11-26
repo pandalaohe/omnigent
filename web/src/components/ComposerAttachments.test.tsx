@@ -5,7 +5,14 @@
 import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Database, File as FileIcon, FileCode2, FileImage, FileSpreadsheet } from "lucide-react";
+import {
+  Database,
+  File as FileIcon,
+  FileCode2,
+  FileImage,
+  FileSpreadsheet,
+  FileVideo,
+} from "lucide-react";
 
 vi.mock("@/lib/host", () => ({ getEmbedRoot: () => null }));
 
@@ -148,6 +155,7 @@ describe("iconForFile", () => {
     // No matching extension, so the image/* MIME wins (image without preview).
     expect(iconForFile(new File([], "photo.heic", { type: "image/heic" }))).toBe(FileImage);
     expect(iconForFile(new File([], "moving.gif"))).toBe(FileImage);
+    expect(iconForFile(new File([], "demo.mp4", { type: "" }))).toBe(FileVideo);
     expect(iconForFile(new File([], "mystery", { type: "" }))).toBe(FileIcon);
   });
 });

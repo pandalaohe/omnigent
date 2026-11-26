@@ -120,6 +120,11 @@ const EXTENSION_ICONS: Record<string, LucideIcon> = {
   otf: FileType,
   woff: FileType,
   woff2: FileType,
+  mp4: FileVideo,
+  mov: FileVideo,
+  webm: FileVideo,
+  mkv: FileVideo,
+  m4v: FileVideo,
 };
 
 /** Icon for a file: match by extension first, then MIME prefix, else generic. */
@@ -257,6 +262,7 @@ function RemoveButton({ name, onRemove }: { name: string; onRemove: () => void }
       type="button"
       onClick={onRemove}
       aria-label={`Remove ${name}`}
+      data-layout-overlay=""
       className="absolute -top-1 -right-1 grid size-6 cursor-pointer place-items-center rounded-full border border-border bg-background text-muted-foreground shadow-sm hover:text-foreground"
     >
       <XIcon className="size-3.5" />

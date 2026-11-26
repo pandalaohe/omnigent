@@ -50,9 +50,11 @@ export function useFileDropTarget(
 
     const drop = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
+      const handled = e.defaultPrevented;
       e.preventDefault();
       depth = 0;
       setIsDragActive(false);
+      if (handled) return;
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length > 0) onFilesRef.current(files, e);
     };
