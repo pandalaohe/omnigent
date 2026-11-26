@@ -90,7 +90,8 @@ import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
-import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
+import { ApiError, continueFailedTurn, postEvent, retrySession } from "@/lib/sessionsApi";
+import { McpAppSendContext } from "@/components/blocks/McpAppCard";
 import {
   retryFailedAttachmentSend,
   useChatStore,
@@ -1450,6 +1451,19 @@ function AssistantBubble({
   const scopedState = useConversationEntryState(scopedConversationId);
   const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationId = sessionId ?? scopedConversationId ?? activeConversationId;
+  const sendAppMessage = useCallback(
+    async (text: string) => {
+      if (!conversationId || readOnly) throw new Error("Session is unavailable");
+      const result = await postEvent(conversationId, {
+        type: "mcp_app_message",
+        data: { text },
+      });
+      if (result.denied || (result.queued && result.forwarded === false)) {
+        throw new Error("Message was not delivered");
+      }
+    },
+    [conversationId, readOnly],
+  );
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
   const rootHasPendingElicitation = useChatStore((s) =>
     s.blocks.some((b) => b.type === "elicitation" && b.status === "pending" && b.asyncKind == null),
@@ -1609,20 +1623,22 @@ function AssistantBubble({
             flashing && "animate-message-highlight rounded-lg",
           )}
         >
-          <BlockRenderer
-            items={mainItems}
-            sessionStatus={sessionStatus}
-            turnLifecycle={bubble.lifecycle}
-            workedForS={bubble.workedForS}
-            continued={bubble.continued}
-            isLastAssistant={isLastAssistant}
-            hasPendingElicitation={hasPendingElicitation}
-            lastActivityAtS={bubble.lastActivityAtS}
-            showsWorking={showsWorking}
-            defaultExpanded={bubble.defaultExpanded}
-            foldNarration={foldNarration}
-            onRetryError={readOnly || recoveryDisabled ? undefined : handleRetryError}
-          />
+          <McpAppSendContext.Provider value={conversationId && !readOnly ? sendAppMessage : null}>
+            <BlockRenderer
+              items={mainItems}
+              sessionStatus={sessionStatus}
+              turnLifecycle={bubble.lifecycle}
+              workedForS={bubble.workedForS}
+              continued={bubble.continued}
+              isLastAssistant={isLastAssistant}
+              hasPendingElicitation={hasPendingElicitation}
+              lastActivityAtS={bubble.lastActivityAtS}
+              showsWorking={showsWorking}
+              defaultExpanded={bubble.defaultExpanded}
+              foldNarration={foldNarration}
+              onRetryError={readOnly || recoveryDisabled ? undefined : handleRetryError}
+            />
+          </McpAppSendContext.Provider>
         </MessageContent>
         {bubble.lifecycle === "cancelled" && (
           <p

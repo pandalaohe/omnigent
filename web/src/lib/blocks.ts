@@ -1,5 +1,6 @@
 import type { AssistantMessagePhase } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
+import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { StoredReplyDraft } from "./replyDraft";
 import type { TerminalAccessRequest } from "./terminalAccess";
@@ -294,6 +295,12 @@ export interface NativeToolBlock {
   label: string;
   /** Raw provider data dict. */
   data: Record<string, unknown>;
+}
+
+export interface McpAppBlock {
+  type: "mcp_app";
+  ctx: BlockContext;
+  app: McpAppResource;
 }
 
 /**
@@ -823,6 +830,7 @@ export type AnyBlock =
   | ToolGroup
   | ToolResultBlock
   | NativeToolBlock
+  | McpAppBlock
   | SlashCommandBlock
   | RoutingDecisionBlock
   | TerminalCommandBlock

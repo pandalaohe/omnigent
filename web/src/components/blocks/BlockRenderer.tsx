@@ -42,6 +42,7 @@ import {
   RetryIndicator,
 } from "./StatusBlocks";
 import { ToolCard, ToolGroupSummary } from "./ToolCard";
+import { McpAppCard } from "./McpAppCard";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
@@ -845,6 +846,7 @@ const ADVISE_MODELS_NAMES = new Set(["sys_advise_models", "mcp__omnigent__sys_ad
 const SESSION_SEND_NAMES = new Set(["sys_session_send", "mcp__omnigent__sys_session_send"]);
 
 function isPersistentToolCard(item: RenderItem): boolean {
+  if (item.kind === "mcp_app") return true;
   return (
     item.kind === "tool" &&
     (ADVISE_MODELS_NAMES.has(item.execution.name) || SESSION_SEND_NAMES.has(item.execution.name))
@@ -955,6 +957,8 @@ function renderItem(
           duration={item.duration}
         />
       );
+    case "mcp_app":
+      return <McpAppCard key={key} {...item.app} />;
     case "native_tool":
       // Reuse the same tool card. Native tools are server-side
       // (provider-managed) so they're always "completed" by the

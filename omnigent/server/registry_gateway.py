@@ -9,7 +9,7 @@ from fastapi import Request
 
 from omnigent.entities import Conversation
 from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
-from omnigent.server.mcp_gateway import gateway_backend
+from omnigent.server.mcp_gateway import RegistryMcpBackend, gateway_backend
 from omnigent.server.mcp_registry import McpRegistry, McpUpstreamError
 from omnigent.server.routes.connections_base import ConnectionError
 from omnigent.spec.types import AgentSpec, MCPServerConfig
@@ -102,9 +102,12 @@ async def execute_registry_tool(
         service = registry.service(config.name, user)
         if tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
-        result = await gateway_backend(registry, request.app.state).call_tool(
-            service, user, tool, arguments
-        )
+        backend = gateway_backend(registry, request.app.state)
+        html = None
+        if service.apps_enabled and isinstance(backend, RegistryMcpBackend):
+            result, html = await backend.call_tool_with_app(service, user, tool, arguments)
+        else:
+            result = await backend.call_tool(service, user, tool, arguments)
         output = "\n".join(
             getattr(block, "text", None) or block.model_dump_json() for block in result.content
         )
@@ -115,7 +118,10 @@ async def execute_registry_tool(
             conv.id,
             result.isError,
         )
-        return {"result": {"output": output}, "isError": result.isError}
+        response = {"result": {"output": output}, "isError": result.isError}
+        if html is not None:
+            return {**response, "mcp_app_html": html}
+        return response
     except McpUpstreamError as exc:
         _logger.warning(
             "Registry MCP call failed service=%s tool=%s session=%s failure=%s http_status=%s",

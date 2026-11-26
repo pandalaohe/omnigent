@@ -38,6 +38,13 @@ class RegistryMcpBackend:
             service.id, user_id, self.app_state, tool=tool, arguments=arguments
         )
 
+    async def call_tool_with_app(
+        self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
+    ) -> tuple[CallToolResult, str | None]:
+        return await self.registry.execute(
+            service.id, user_id, self.app_state, tool=tool, arguments=arguments, with_app=True
+        )
+
 
 def gateway_backend(registry: McpRegistry, app_state: Any) -> McpGatewayBackend:
     return getattr(app_state, "mcp_gateway_backend", None) or RegistryMcpBackend(

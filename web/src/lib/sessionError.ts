@@ -84,6 +84,7 @@ export function latestActivityErrorWindow(
       case "compaction_loading":
       case "compaction":
       case "handover_note":
+      case "mcp_app":
         break;
       default: {
         const exhaustive: never = block;
