@@ -583,8 +583,13 @@ export function PdfViewer({
         const nextHeight = Math.max(1, Math.round(estimatedPageWidth * ratio));
         virtualizer.resizeItem(pageNumber - 1, nextHeight);
         const pending = pendingSelectionRef.current;
-        if (pending && pending.pageIndex === pageNumber - 1) {
-          scrollToHighlight(pending.pageIndex, pending.rect);
+        if (pending) {
+          if (pending.pageIndex === pageNumber - 1) {
+            scrollToHighlight(pending.pageIndex, pending.rect);
+          } else if (containerRef.current) {
+            // Keep expectedScrollTop synced with TanStack's resize compensation.
+            expectedScrollTopRef.current = containerRef.current.scrollTop;
+          }
         }
       }
     },
