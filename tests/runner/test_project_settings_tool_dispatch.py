@@ -147,3 +147,52 @@ async def test_session_choice_tools_registered_on_native_and_dispatch_routes(tmp
         ),
         ("POST", "/v1/me/session-choice/floor", {"tile": "account-a", "off": True, "keep": True}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_session_choice_update_rejects_invalid_and_oversized_before_server():
+    seen = []
+
+    def receive(request):
+        seen.append(request)
+        return httpx.Response(200, json={"revision": "next"})
+
+    filler = "a" * 4096
+    oversized = {
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": f"p{index}",
+                "name": f"Preset {index} {filler}",
+                "links": [{"agent": "agent-a"}],
+            }
+            for index in range(66)
+        ],
+        "limitRules": [],
+    }
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(receive)
+    ) as client:
+        for args, fragment in (
+            (
+                {
+                    "settings": {
+                        "workTypes": [{"id": "work", "label": "Work", "definition": "x" * 161}]
+                    },
+                    "expected_revision": "current",
+                },
+                "160",
+            ),
+            ({"settings": oversized, "expected_revision": "current"}, "256 KiB"),
+            ({"settings": {"schemaVersion": 2, "limitRules": []}}, "expected_revision"),
+        ):
+            result = await execute_tool(
+                tool_name="sys_session_choice_update",
+                arguments=json.dumps(args),
+                server_client=client,
+            )
+            payload = json.loads(result)
+            assert "error" in payload
+            assert fragment in payload["error"]
+    assert seen == []

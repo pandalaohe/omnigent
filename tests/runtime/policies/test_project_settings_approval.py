@@ -137,3 +137,83 @@ async def test_session_choice_update_approval_is_default_and_admin_configurable(
         phase=Phase.TOOL_CALL,
         tool_name="sys_session_choice_update",
     )
+
+
+@pytest.mark.asyncio
+async def test_session_choice_update_denies_invalid_and_oversized_before_asking(
+    conversation_store, db_uri
+):
+    conversation = conversation_store.create_conversation()
+    policies = SqlAlchemyPolicyStore(db_uri)
+    engine = build_policy_engine(
+        spec=AgentSpec(spec_version=1),
+        conversation_id=conversation.id,
+        conversation_store=conversation_store,
+        policy_store=policies,
+    )
+
+    def oversized_choice(target_bytes: int) -> dict[str, object]:
+        filler = "a" * 4096
+        count = (target_bytes // len(filler)) + 2
+        return {
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "presets": [
+                {
+                    "id": f"p{index}",
+                    "name": f"Preset {index} {filler}",
+                    "links": [{"agent": "agent-a"}],
+                }
+                for index in range(count)
+            ],
+            "limitRules": [],
+        }
+
+    for arguments, expected_fragment in (
+        (
+            {
+                "settings": {
+                    "workTypes": [{"id": "work", "label": "Work", "definition": "x" * 161}]
+                },
+                "expected_revision": "rev-1",
+            },
+            "160",
+        ),
+        (
+            {"settings": {"unknownField": True}, "expected_revision": "rev-1"},
+            "unknownField",
+        ),
+        (
+            {"settings": oversized_choice(260 * 1024), "expected_revision": "rev-1"},
+            "256 KiB",
+        ),
+        (
+            {"expected_revision": "rev-1"},
+            "settings",
+        ),
+    ):
+        result = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name="sys_session_choice_update",
+                content={"name": "sys_session_choice_update", "arguments": arguments},
+            )
+        )
+        assert result.action == PolicyAction.DENY
+        assert result.reason is not None
+        assert expected_fragment in result.reason
+
+    valid = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            tool_name="sys_session_choice_update",
+            content={
+                "name": "sys_session_choice_update",
+                "arguments": {
+                    "settings": oversized_choice(80 * 1024),
+                    "expected_revision": "rev-1",
+                },
+            },
+        )
+    )
+    assert valid.action == PolicyAction.ASK

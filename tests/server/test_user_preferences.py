@@ -514,6 +514,55 @@ def test_store_rejects_an_unpaired_unicode_surrogate_as_a_validation_error() -> 
         validate_preferences_envelope({"version": 1, "settings": {"usage_context": "\ud800"}})
 
 
+def test_validate_preferences_envelope_counts_session_choice_under_its_own_budget() -> None:
+    base_envelope: dict[str, Any] = {"version": 1, "settings": {"usage_context": {"pad": ""}}}
+    base_bytes = len(
+        json.dumps(
+            base_envelope,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    exact_pad = "x" * (65_536 - base_bytes)
+    large_choice = {"enabled": True, "blob": "c" * (80 * 1024)}
+    envelope = {
+        "version": 1,
+        "settings": {
+            "usage_context": {"pad": exact_pad},
+            "session_collab": {"sessionChoice": large_choice},
+        },
+    }
+    assert validate_preferences_envelope(envelope) == envelope
+
+    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+        validate_preferences_envelope(
+            {
+                "version": 1,
+                "settings": {
+                    "usage_context": {"pad": exact_pad},
+                    "session_collab": {"childCap": 2, "sessionChoice": large_choice},
+                },
+            }
+        )
+
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        validate_preferences_envelope(
+            {
+                "version": 1,
+                "settings": {
+                    "session_collab": {"sessionChoice": {"blob": "c" * (256 * 1024 + 1)}}
+                },
+            }
+        )
+
+    with pytest.raises(UserPreferencesValidationError, match="valid UTF-8"):
+        validate_preferences_envelope(
+            {"version": 1, "settings": {"session_collab": {"sessionChoice": {"bad": "\ud800"}}}}
+        )
+
+
 def test_terminal_bar_and_saved_preset_share_the_utf8_envelope_budget() -> None:
     """Legal per-key limits do not imply that a layout plus preset fits."""
     bar = {

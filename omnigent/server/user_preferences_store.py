@@ -50,18 +50,21 @@ from omnigent.models.model_reference import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
+    SESSION_CHOICE_MAX_BYTES,
     DrainLock,
     DrainLockKey,
     SessionChoice,
     choice_revision,
     parse_session_choice,
     revalidate_drain_locks,
+    validate_session_choice_size,
 )
 
 logger = logging.getLogger(__name__)
 
 USER_PREFERENCE_VERSION = 1
 USER_PREFERENCES_MAX_BYTES = 64 * 1024
+_SESSION_COLLAB_MAX_DECODED_BYTES = USER_PREFERENCES_MAX_BYTES + SESSION_CHOICE_MAX_BYTES
 _TERMINAL_KEYBOARD_PLATFORMS = ("macos", "windows", "linux")
 _TERMINAL_KEYBOARD_BINDINGS = {
     "lineStart": ("Move to start of line", "meta", ("ArrowLeft",)),
@@ -2126,11 +2129,31 @@ def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
         child_idle["checkinInstructions"] = normalize_checkin_instructions(
             child_idle["checkinInstructions"]
         )
+    collab = copied["settings"].get(SESSION_COLLAB_NAMESPACE)
+    if isinstance(collab, dict) and "sessionChoice" in collab:
+        try:
+            validate_session_choice_size(collab["sessionChoice"])
+        except ValueError as exc:
+            raise UserPreferencesValidationError(str(exc)) from exc
+    shared_settings: dict[str, Any] = {}
+    for key, value in copied["settings"].items():
+        if key == NAMESPACE:
+            continue
+        if (
+            key == SESSION_COLLAB_NAMESPACE
+            and isinstance(value, dict)
+            and "sessionChoice" in value
+        ):
+            stripped = {k: v for k, v in value.items() if k != "sessionChoice"}
+            if stripped:
+                shared_settings[key] = stripped
+        else:
+            shared_settings[key] = value
     try:
         serialized = json.dumps(
             {
                 **copied,
-                "settings": {k: v for k, v in copied["settings"].items() if k != NAMESPACE},
+                "settings": shared_settings,
             },
             ensure_ascii=False,
             allow_nan=False,
@@ -2164,6 +2187,16 @@ def _encode_namespace(namespace: str, value: Any) -> str:
     return _encode_value(value)
 
 
+def _namespace_max_decoded_bytes(namespace: str) -> int:
+    from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPTS_MAX_BYTES
+
+    if namespace == NAMESPACE:
+        return PROMPTS_MAX_BYTES
+    if namespace == SESSION_COLLAB_NAMESPACE:
+        return _SESSION_COLLAB_MAX_DECODED_BYTES
+    return USER_PREFERENCES_MAX_BYTES
+
+
 def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool]:
     """Read the user's namespace rows and whether an envelope was initialized.
 
@@ -2183,21 +2216,17 @@ def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool
     ).all()
     settings: dict[str, Any] = {}
     for key, raw in rows:
+        namespace = key[len(_SETTINGS_KEY_PREFIX) :]
         try:
-            from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPTS_MAX_BYTES
-
             text = decode(
                 raw,
-                max_decoded_bytes=PROMPTS_MAX_BYTES
-                if key == _settings_key(NAMESPACE)
-                else USER_PREFERENCES_MAX_BYTES,
+                max_decoded_bytes=_namespace_max_decoded_bytes(namespace),
             )
         except (ValueError, zstandard.ZstdError) as exc:
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
         if key == _ENVELOPE_VERSION_KEY:
             continue
         try:
-            namespace = key[len(_SETTINGS_KEY_PREFIX) :]
             value = json.loads(text or "")
             settings[namespace] = (
                 _approval_preference(value) if namespace == SESSION_COLLAB_NAMESPACE else value
@@ -2275,7 +2304,9 @@ def _read_choice_snapshot(session: Session, user_id: str) -> SessionChoiceSnapsh
         .all()
     )
     collab = (
-        json.loads(decode(rows[collab_key], max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "{}")
+        json.loads(
+            decode(rows[collab_key], max_decoded_bytes=_SESSION_COLLAB_MAX_DECODED_BYTES) or "{}"
+        )
         if collab_key in rows
         else {}
     )
@@ -2363,7 +2394,9 @@ class SqlAlchemyUserPreferencesStore:
         result = []
         for workspace, owner, raw in rows:
             try:
-                value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+                value = json.loads(
+                    decode(raw, max_decoded_bytes=_SESSION_COLLAB_MAX_DECODED_BYTES) or ""
+                )
                 settings = _parse_collab_settings(value).session_choice
                 if any(
                     cap.reserve and cap.reserve.stop_pct is not None
@@ -2394,9 +2427,10 @@ class SqlAlchemyUserPreferencesStore:
                 )
             ).all()
         values: list[tuple[str, Any]] = []
+        max_bytes = _namespace_max_decoded_bytes(namespace)
         for user_id, raw in rows:
             try:
-                text = decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES)
+                text = decode(raw, max_decoded_bytes=max_bytes)
                 values.append((user_id, json.loads(text or "")))
             except (ValueError, zstandard.ZstdError):
                 continue
@@ -2789,6 +2823,11 @@ class SqlAlchemyUserPreferencesStore:
         )
 
         incoming = parse_session_choice(value) if value is not None else None
+        if incoming is not None:
+            try:
+                validate_session_choice_size(choice_document(incoming))
+            except ValueError as exc:
+                raise UserPreferencesValidationError(str(exc)) from exc
 
         def write(session: Session) -> dict[str, Any]:
             _require_user_row(session, user_id, create_if_missing)

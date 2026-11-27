@@ -25,12 +25,14 @@ from omnigent.server.session_choice import (
     SessionChoice,
     TileLimits,
     active_on,
+    choice_document,
     choice_revision,
     floor_off_active,
     parse_session_choice,
     revalidate_drain_locks,
     state_for,
     tile_line,
+    validate_session_choice_size,
 )
 from omnigent.server.user_preferences_store import (
     ChoiceConversionPlanner,
@@ -470,9 +472,12 @@ def create_session_choice_router(
             if body.settings is not None:
                 from omnigent.server.session_choice_preview import validate_known_windows
 
-                await validate_known_windows(
-                    request.app, owner, parse_session_choice(body.settings)
-                )
+                parsed = parse_session_choice(body.settings)
+                try:
+                    validate_session_choice_size(choice_document(parsed))
+                except ValueError as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
+                await validate_known_windows(request.app, owner, parsed)
             async with request.app.state.child_cap_locks.hold(f"owner:{owner}"):
                 result = await asyncio.to_thread(
                     preferences().replace_session_choice,

@@ -891,13 +891,24 @@ function sortedForServer(value: unknown): unknown {
   return value;
 }
 
-/** Exact server rule: UTF-8 JSON, sorted keys, no spaces, prompt namespace excluded. */
+/** Exact server rule: UTF-8 JSON, sorted keys, no spaces, prompts and sessionChoice excluded. */
 export function preferencesEnvelopeBytes(envelope: {
   version: 1;
   settings: Record<string, unknown>;
 }): number {
-  const { builtin_agent_prompts: _excluded, ...settings } = envelope.settings;
+  const { builtin_agent_prompts: _excluded, ...rest } = envelope.settings;
   void _excluded;
+  const settings: Record<string, unknown> = { ...rest };
+  const collab = settings.session_collab;
+  if (collab && typeof collab === "object" && !Array.isArray(collab) && "sessionChoice" in collab) {
+    const { sessionChoice: _choice, ...otherCollab } = collab as Record<string, unknown>;
+    void _choice;
+    if (Object.keys(otherCollab).length > 0) {
+      settings.session_collab = otherCollab;
+    } else {
+      delete settings.session_collab;
+    }
+  }
   const serialized = JSON.stringify(sortedForServer({ version: envelope.version, settings }));
   return new TextEncoder().encode(serialized).length;
 }

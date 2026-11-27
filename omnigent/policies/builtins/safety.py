@@ -486,6 +486,14 @@ def ask_on_session_choice_update(event: PolicyEvent) -> PolicyResponse:
         }
     if event.get("target") != "sys_session_choice_update":
         return _ALLOW
+    from omnigent.server.session_choice import session_choice_update_error
+
+    error = session_choice_update_error(args, require_revision=False)
+    if error is not None:
+        return {
+            "result": "DENY",
+            "reason": f"Invalid session choice update: {error}",
+        }
     return {
         "result": "ASK",
         "reason": (

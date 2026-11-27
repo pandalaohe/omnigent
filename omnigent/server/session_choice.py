@@ -20,6 +20,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StrictStr,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -611,9 +612,72 @@ class SessionChoice(_DocumentModel):
         return self
 
 
+SESSION_CHOICE_MAX_BYTES = 256 * 1024
+_SESSION_CHOICE_UPDATE_KEYS = frozenset({"settings", "expected_revision", "conversion_proof"})
+
+
 def parse_session_choice(value: object) -> SessionChoice:
     """Validate the same document at the write and runtime boundaries."""
     return SessionChoice.model_validate(value)
+
+
+def validate_session_choice_size(value: object) -> bytes:
+    """Validate compact UTF-8 JSON size of a session choice document against its own budget."""
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("sessionChoice strings must be valid UTF-8") from exc
+    if len(serialized) > SESSION_CHOICE_MAX_BYTES:
+        raise ValueError("sessionChoice exceeds the 256 KiB limit")
+    return serialized
+
+
+def session_choice_update_error(args: Any, *, require_revision: bool = False) -> str | None:
+    """Return a validation error for sys_session_choice_update arguments, or None when valid."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return "malformed JSON arguments"
+    if not isinstance(args, Mapping):
+        return "arguments must be an object"
+    extra = sorted(set(args) - _SESSION_CHOICE_UPDATE_KEYS)
+    if extra:
+        return f"Extra inputs are not permitted: {', '.join(extra)}"
+    if "settings" not in args:
+        return "settings is required (pass a session choice document or null to clear)"
+    if "expected_revision" in args:
+        if not isinstance(args["expected_revision"], str):
+            return "expected_revision must be a string"
+    elif require_revision:
+        return "expected_revision is required"
+    conversion_proof = args.get("conversion_proof")
+    if conversion_proof is not None:
+        from omnigent.server.user_preferences_store import ChoiceConversionProof
+
+        try:
+            ChoiceConversionProof.model_validate(conversion_proof)
+        except ValidationError as exc:
+            return str(exc)
+    settings = args["settings"]
+    if settings is None:
+        if conversion_proof is not None:
+            return "A conversion cannot clear the choice document."
+        return None
+    if not isinstance(settings, dict):
+        return "settings must be an object or null"
+    try:
+        parsed = parse_session_choice(settings)
+        validate_session_choice_size(choice_document(parsed))
+    except (ValidationError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def choice_document(settings: SessionChoice) -> dict[str, object]:
