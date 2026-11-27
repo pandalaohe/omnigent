@@ -17,15 +17,34 @@ interface LoaderBehavior {
   // exercising the partial-init failure/teardown path.
   orbitThrows: boolean;
   // If set, the parsed object carries a mesh whose material references textures
-  // (as a textured 3MF does), so teardown's texture disposal can be asserted.
+  // (as a textured 3MF/GLB/FBX does), so teardown's texture disposal can be asserted.
   texturedMaterial: boolean;
+  // If set, the parsed object includes a SkinnedMesh skeleton so skeleton.dispose
+  // can be asserted on teardown.
+  skinnedMesh: boolean;
+  // Controls GLTF scene shape: default `scene` or missing.
+  gltfSceneMode: "scene" | "none";
+  // Optional resource URLs to pass through the loader's LoadingManager during parse.
+  loaderResourceUrls: string[];
+  // Optional deferred gate for async GLTFLoader.parseAsync (to test unmount mid-parse).
+  pendingGltf: { promise: Promise<void>; resolve: () => void } | null;
+  // Optional simulated FBX embedded binary image allocation during synchronous parse.
+  fbxCreateBlobUrl: boolean;
 }
 
 const behavior: LoaderBehavior = {
   mode: "valid",
   orbitThrows: false,
   texturedMaterial: false,
+  skinnedMesh: false,
+  gltfSceneMode: "scene",
+  loaderResourceUrls: [],
+  pendingGltf: null,
+  fbxCreateBlobUrl: false,
 };
+
+let skeletonDisposed = false;
+let lastResolvedUrls: string[] = [];
 
 // Textures the textured-material mesh references; disposed flags are asserted
 // by the teardown test to prove the material's textures are freed, not leaked.
@@ -59,20 +78,39 @@ let lastRenderer: RendererRecord | null = null;
 // the STL loader runs (the only format that builds its own material).
 let lastMaterial: { color: number } | null = null;
 
-function makeParsedObject() {
-  // A textured mesh mirrors what a 3MF loader yields: a material whose slots
-  // (map, normalMap) hold Texture instances. disposeObject must free those, so
-  // dispose() flips the shared records the teardown test asserts.
-  const child = behavior.texturedMaterial
-    ? {
-        geometry: { dispose: () => {} },
-        material: {
-          map: materialTextures.map,
-          normalMap: materialTextures.normalMap,
-          dispose: () => {},
-        },
+const MockSkinnedMesh = vi.hoisted(
+  () =>
+    class {
+      geometry: unknown;
+      material: unknown;
+      skeleton: { dispose: () => void };
+      constructor(geometry: unknown, material: unknown, skeleton: { dispose: () => void }) {
+        this.geometry = geometry;
+        this.material = material;
+        this.skeleton = skeleton;
       }
-    : { geometry: null, material: null };
+    },
+);
+
+function makeParsedObject() {
+  // A textured mesh mirrors what a 3MF/GLB/FBX loader yields: a material whose
+  // slots (map, normalMap) hold Texture instances. disposeObject must free
+  // those, so dispose() flips the shared records the teardown test asserts.
+  const geometry = behavior.texturedMaterial ? { dispose: () => {} } : null;
+  const material = behavior.texturedMaterial
+    ? {
+        map: materialTextures.map,
+        normalMap: materialTextures.normalMap,
+        dispose: () => {},
+      }
+    : null;
+  const child = behavior.skinnedMesh
+    ? new MockSkinnedMesh(geometry, material, {
+        dispose: () => {
+          skeletonDisposed = true;
+        },
+      })
+    : { geometry, material };
   // Object3D stand-in. Box3.setFromObject reads boxSpec to decide bounds.
   return {
     boxSpec:
@@ -86,19 +124,68 @@ function makeParsedObject() {
   };
 }
 
+interface ManagerLike {
+  resolveURL: (url: string) => string;
+}
+
 function loaderStub(name: string) {
   return class {
+    manager?: ManagerLike;
+    constructor(manager?: ManagerLike) {
+      this.manager = manager;
+    }
     parse() {
       parseCalls.push(name);
+      if (name === "fbx" && behavior.fbxCreateBlobUrl) {
+        const ownedUrl = URL.createObjectURL(new Blob([new Uint8Array([1, 2])]));
+        if (this.manager) lastResolvedUrls.push(this.manager.resolveURL(ownedUrl));
+      }
+      for (const url of behavior.loaderResourceUrls) {
+        if (this.manager) lastResolvedUrls.push(this.manager.resolveURL(url));
+      }
       if (behavior.mode === "throw") throw new Error("malformed model");
       return makeParsedObject();
     }
   };
 }
 
+type GltfPluginCallback = (parser: { json: Record<string, unknown> }) => {
+  beforeRoot?: () => unknown;
+};
+
 vi.mock("three/examples/jsm/loaders/STLLoader.js", () => ({ STLLoader: loaderStub("stl") }));
 vi.mock("three/examples/jsm/loaders/3MFLoader.js", () => ({ ThreeMFLoader: loaderStub("3mf") }));
 vi.mock("three/examples/jsm/loaders/OBJLoader.js", () => ({ OBJLoader: loaderStub("obj") }));
+vi.mock("three/examples/jsm/loaders/FBXLoader.js", () => ({ FBXLoader: loaderStub("fbx") }));
+vi.mock("three/examples/jsm/loaders/GLTFLoader.js", () => ({
+  GLTFLoader: class {
+    manager?: ManagerLike;
+    private pluginCallbacks: GltfPluginCallback[] = [];
+    constructor(manager?: ManagerLike) {
+      this.manager = manager;
+    }
+    register(cb: GltfPluginCallback) {
+      this.pluginCallbacks.push(cb);
+      return this;
+    }
+    async parseAsync() {
+      parseCalls.push("gltf");
+      for (const cb of this.pluginCallbacks) {
+        cb({ json: {} }).beforeRoot?.();
+      }
+      if (behavior.pendingGltf) {
+        await behavior.pendingGltf.promise;
+      }
+      for (const url of behavior.loaderResourceUrls) {
+        if (this.manager) lastResolvedUrls.push(this.manager.resolveURL(url));
+      }
+      if (behavior.mode === "throw") throw new Error("malformed gltf");
+      const obj = makeParsedObject();
+      if (behavior.gltfSceneMode === "none") return { scene: undefined, scenes: [] };
+      return { scene: obj, scenes: [obj] };
+    }
+  },
+}));
 
 vi.mock("three/examples/jsm/controls/OrbitControls.js", () => ({
   OrbitControls: class {
@@ -176,6 +263,16 @@ vi.mock("three", () => {
     add() {}
     remove() {}
   }
+  class LoadingManager {
+    private modifier: ((url: string) => string) | null = null;
+    setURLModifier(fn: (url: string) => string) {
+      this.modifier = fn;
+      return this;
+    }
+    resolveURL(url: string) {
+      return this.modifier ? this.modifier(url) : url;
+    }
+  }
   class Mesh {
     geometry = null;
     material = null;
@@ -190,7 +287,9 @@ vi.mock("three", () => {
     PerspectiveCamera,
     WebGLRenderer,
     Scene,
+    LoadingManager,
     Mesh,
+    SkinnedMesh: MockSkinnedMesh,
     MeshStandardMaterial: class {
       color: { setHex: (hex: number) => void };
       constructor(opts?: { color?: number }) {
@@ -251,6 +350,13 @@ beforeEach(() => {
   behavior.mode = "valid";
   behavior.orbitThrows = false;
   behavior.texturedMaterial = false;
+  behavior.skinnedMesh = false;
+  behavior.gltfSceneMode = "scene";
+  behavior.loaderResourceUrls = [];
+  behavior.pendingGltf = null;
+  behavior.fbxCreateBlobUrl = false;
+  skeletonDisposed = false;
+  lastResolvedUrls = [];
   materialTextures.map = makeTextureRecord();
   materialTextures.normalMap = makeTextureRecord();
   parseCalls.length = 0;
@@ -323,6 +429,130 @@ describe("ModelViewer loader selection (unified with dispatch)", () => {
     expect(atobSpy).not.toHaveBeenCalled();
     expect(screen.queryByText(/Unable to render/)).toBeNull();
     atobSpy.mockRestore();
+  });
+
+  it("selects GLTFLoader for .glb, .gltf, and glTF MIME types", async () => {
+    const glbBlob = new Blob([new Uint8Array([0x67, 0x6c, 0x54, 0x46])], {
+      type: "model/gltf-binary",
+    });
+    const { unmount } = render(
+      <ModelViewer blob={glbBlob} contentType="model/gltf-binary" path="scene.glb" />,
+    );
+    await waitFor(() => expect(parseCalls).toEqual(["gltf"]));
+    expect(screen.queryByText(/Unable to render/)).toBeNull();
+    unmount();
+
+    parseCalls.length = 0;
+    render(
+      <ModelViewer
+        data={makeData({ path: "scene.gltf", content_type: "application/json" })}
+        path="scene.gltf"
+      />,
+    );
+    await waitFor(() => expect(parseCalls).toEqual(["gltf"]));
+    expect(screen.queryByText(/Unable to render/)).toBeNull();
+  });
+
+  it("selects GLTFLoader by MIME when the extension is absent", async () => {
+    render(
+      <ModelViewer
+        data={makeData({ path: "download", content_type: "model/gltf-binary" })}
+        path="download"
+      />,
+    );
+    await waitFor(() => expect(parseCalls).toEqual(["gltf"]));
+    expect(screen.queryByText(/Unable to render/)).toBeNull();
+  });
+
+  it("errors when a glTF asset exposes no scene", async () => {
+    behavior.gltfSceneMode = "none";
+    render(<ModelViewer data={makeData({ path: "empty.gltf" })} path="empty.gltf" />);
+    expect(await screen.findByText(/Unable to render 3D model/)).toBeDefined();
+  });
+
+  it("selects FBXLoader for .fbx and FBX MIME types", async () => {
+    const fbxBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "model/vnd.fbx" });
+    const { unmount } = render(
+      <ModelViewer blob={fbxBlob} contentType="model/vnd.fbx" path="rig.fbx" />,
+    );
+    await waitFor(() => expect(parseCalls).toEqual(["fbx"]));
+    expect(screen.queryByText(/Unable to render/)).toBeNull();
+    unmount();
+
+    parseCalls.length = 0;
+    render(
+      <ModelViewer
+        data={makeData({ path: "download", content_type: "application/vnd.autodesk.fbx" })}
+        path="download"
+      />,
+    );
+    await waitFor(() => expect(parseCalls).toEqual(["fbx"]));
+    expect(screen.queryByText(/Unable to render/)).toBeNull();
+  });
+});
+
+describe("ModelViewer resource isolation and async cleanup", () => {
+  it("tracks FBX-allocated blob URLs, revokes them on unmount, and rejects foreign blob/external URIs", async () => {
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fbx-owned-tex");
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      behavior.fbxCreateBlobUrl = true;
+      behavior.loaderResourceUrls = ["data:image/png;base64,AAAA"];
+      const { unmount } = render(
+        <ModelViewer data={makeData({ path: "character.fbx" })} path="character.fbx" />,
+      );
+      await waitFor(() => expect(lastRenderer).not.toBeNull());
+      expect(lastResolvedUrls).toEqual(["blob:fbx-owned-tex", "data:image/png;base64,AAAA"]);
+      expect(revokeSpy).not.toHaveBeenCalled();
+      unmount();
+      expect(revokeSpy).toHaveBeenCalledWith("blob:fbx-owned-tex");
+
+      // A foreign blob URL not allocated by this FBX parse is rejected and never revoked.
+      revokeSpy.mockClear();
+      behavior.fbxCreateBlobUrl = false;
+      behavior.loaderResourceUrls = ["blob:foreign-preview-url"];
+      render(<ModelViewer data={makeData({ path: "hostile.fbx" })} path="hostile.fbx" />);
+      expect(await screen.findByText(/Unable to render 3D model/)).toBeDefined();
+      expect(revokeSpy).not.toHaveBeenCalledWith("blob:foreign-preview-url");
+    } finally {
+      createSpy.mockRestore();
+      revokeSpy.mockRestore();
+    }
+  });
+
+  it("disposes parsed object, skeleton, and owned blob URLs if unmounted while GLTFLoader is pending", async () => {
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      let resolveParse!: () => void;
+      behavior.pendingGltf = {
+        promise: new Promise<void>((resolve) => {
+          resolveParse = resolve;
+        }),
+        resolve: () => resolveParse(),
+      };
+      behavior.texturedMaterial = true;
+      behavior.skinnedMesh = true;
+      behavior.loaderResourceUrls = ["blob:late-gltf-tex"];
+
+      const { unmount } = render(
+        <ModelViewer data={makeData({ path: "slow.glb" })} path="slow.glb" />,
+      );
+      await waitFor(() => expect(parseCalls).toEqual(["gltf"]));
+
+      // Unmount before parseAsync finishes.
+      unmount();
+      expect(lastRenderer).toBeNull();
+
+      // Now let parseAsync resolve: resources must be disposed immediately.
+      behavior.pendingGltf.resolve();
+      await waitFor(() => expect(materialTextures.map.disposed).toBe(true));
+      expect(materialTextures.normalMap.disposed).toBe(true);
+      expect(skeletonDisposed).toBe(true);
+      expect(revokeSpy).toHaveBeenCalledWith("blob:late-gltf-tex");
+      expect(lastRenderer).toBeNull();
+    } finally {
+      revokeSpy.mockRestore();
+    }
   });
 });
 
