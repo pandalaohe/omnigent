@@ -425,7 +425,11 @@ def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_
     store.patch_namespace(OWNER, "agent_badges", {"ok": True})
     assert store.get(OWNER)["settings"]["agent_badges"] == {"ok": True}
     assert not any(owner == OWNER for _, owner, _ in store.stop_line_owners())
-    recovered = save(store, document(), snapshot["revision"])
+    recovered = save(
+        store,
+        {**document(), "schemaVersion": 2, "limitRules": []},
+        snapshot["revision"],
+    )
     assert recovered["settings"]["enabled"] is True
 
     # Intersection validation bounds rule count and selector matrix cells.

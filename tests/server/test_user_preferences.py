@@ -3163,6 +3163,7 @@ def test_keep_warm_convert_legacy_first_cold_only_and_null_guard(db_uri: str) ->
 
 def test_keep_warm_convert_size_refusal_is_atomic(db_uri: str) -> None:
     store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace("alice", "usage_context", {"blob": "u" * (192 * 1024)})
     before = store.patch_namespace("alice", "keep_warm", {"default": {"coldAfterSeconds": 0}})
     identities = [
         KeepWarmIdentity(f"agent_{number:04d}", "opencode-native") for number in range(200)
@@ -3817,6 +3818,7 @@ async def test_keep_warm_conversion_api_reports_size_counts_without_writing(
         hosts.upsert_on_connect(f"{number:032x}", f"host-{number}", owner)
     app = _preferences_app(db_uri, tmp_path, host_store=hosts, custom_agents_store=library)
     store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(owner, "usage_context", {"blob": "u" * (192 * 1024)})
     before = store.patch_namespace(owner, "keep_warm", {"default": {"coldAfterSeconds": 0}})
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
