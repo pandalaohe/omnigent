@@ -190,7 +190,7 @@ export function PdfViewer({
     pageIndex: number;
     rect?: { y: number; h: number };
   } | null>(null);
-  const programmaticScrollRef = useRef(false);
+  const expectedScrollTopRef = useRef<number | null>(null);
   const staleRetrySourceRef = useRef<unknown>(null);
   const docInstanceSeqRef = useRef(0);
   const lastKeyedSourceRef = useRef<unknown>(sourceIdentity);
@@ -479,21 +479,24 @@ export function PdfViewer({
 
   const scrollToHighlight = useCallback(
     (pageIndex: number, rect?: { y: number; h: number }) => {
-      virtualizer.getTotalSize();
+      const totalSize = virtualizer.getTotalSize();
       const scroller = containerRef.current;
       const item = virtualizer.measurementsCache[pageIndex];
-      programmaticScrollRef.current = true;
       if (rect && scroller && scroller.clientHeight > 0 && item) {
         const pageHeight = item.size || estimatePageHeightRef.current(pageIndex);
         const rectCenter = item.start + (rect.y + rect.h / 2) * pageHeight;
-        const targetOffset = Math.max(0, Math.round(rectCenter - scroller.clientHeight / 2));
+        const maxScroll = Math.max(0, totalSize - scroller.clientHeight);
+        const targetOffset = Math.max(
+          0,
+          Math.min(maxScroll, Math.round(rectCenter - scroller.clientHeight / 2)),
+        );
+        expectedScrollTopRef.current = targetOffset;
         virtualizer.scrollToOffset(targetOffset);
       } else {
+        const offsetInfo = virtualizer.getOffsetForIndex(pageIndex, "center");
+        expectedScrollTopRef.current = offsetInfo ? offsetInfo[0] : (scroller?.scrollTop ?? null);
         virtualizer.scrollToIndex(pageIndex, { align: "center" });
       }
-      queueMicrotask(() => {
-        programmaticScrollRef.current = false;
-      });
     },
     [virtualizer],
   );
@@ -534,14 +537,11 @@ export function PdfViewer({
     if (anchor) {
       zoomAnchorRef.current = null;
       pendingSelectionRef.current = null;
+      expectedScrollTopRef.current = null;
       const item = virtualizer.measurementsCache[anchor.pageIndex];
       if (item) {
-        programmaticScrollRef.current = true;
         const targetOffset = Math.max(0, item.start + Math.round(anchor.fraction * item.size));
         virtualizer.scrollToOffset(targetOffset);
-        queueMicrotask(() => {
-          programmaticScrollRef.current = false;
-        });
       }
     } else if (ratioChanged && pendingSelectionRef.current) {
       const pending = pendingSelectionRef.current;
@@ -646,17 +646,18 @@ export function PdfViewer({
     scrollToHighlight(pageIndex, firstRect);
   }, [activeSelection, docInstanceId, numPages, scrollToHighlight]);
 
-  // Clear pending comment re-alignment once the user manually scrolls away.
-  useEffect(() => {
+  // Clear pending comment re-alignment once the user manually scrolls away
+  // from our programmatic jump target. Bound via JSX `onScroll` so it survives
+  // error -> recovery remounts and handles async browser scroll event delivery.
+  const handleScrollerScroll = useCallback(() => {
     const scroller = containerRef.current;
-    if (!scroller) return;
-    const handleUserScroll = () => {
-      if (!programmaticScrollRef.current) {
-        pendingSelectionRef.current = null;
-      }
-    };
-    scroller.addEventListener("scroll", handleUserScroll, { passive: true });
-    return () => scroller.removeEventListener("scroll", handleUserScroll);
+    if (!scroller || !pendingSelectionRef.current) return;
+    const expected = expectedScrollTopRef.current;
+    if (expected !== null && Math.abs(scroller.scrollTop - expected) <= 2) {
+      return;
+    }
+    expectedScrollTopRef.current = null;
+    pendingSelectionRef.current = null;
   }, []);
 
   // Drop the native selection once our overlay covers it — otherwise the app
@@ -801,7 +802,11 @@ export function PdfViewer({
         </div>
       </div>
 
-      <div ref={containerRef} className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4">
+      <div
+        ref={containerRef}
+        onScroll={handleScrollerScroll}
+        className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4"
+      >
         <div className="react-pdf__Document w-full">
           {!loadedPdf ? (
             centered("Loading PDF…")

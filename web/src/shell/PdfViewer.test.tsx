@@ -532,13 +532,23 @@ describe("PdfViewer virtualization and range streaming", () => {
 
       await waitFor(() => expect(screen.getByText("200 pages")).toBeInTheDocument());
 
+      // Deliver the browser's async scroll event in a macrotask (after microtasks)
+      // BEFORE page-1 geometry settles, confirming our own scrollTo does not cancel
+      // the pending highlight re-alignment.
+      const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+
       // Now settle page-1 with a landscape aspect ratio (792x612 instead of default 612x792),
       // changing the whole document's row geometry after the initial comment jump.
       act(() => {
         resolvePage1({ getViewport: () => ({ width: 792, height: 612 }) });
       });
 
-      const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
       await waitFor(() => {
         act(() => {
           fireEvent.scroll(scroller);
