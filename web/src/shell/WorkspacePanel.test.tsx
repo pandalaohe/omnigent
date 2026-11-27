@@ -1518,6 +1518,27 @@ describe("WorkspacePanel hidden session handoff", () => {
       "conv_b",
     );
   });
+
+  it("still defers a collapsed frontmost shell even when rightRailTab is archive", async () => {
+    const term = { id: "terminal_zsh_s1", name: "zsh", session: "u-g9qopr", running: true };
+    const termKey = "terminal:terminal_zsh_s1";
+    useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      rightRailTab: "archive",
+      openTerminals: [termKey],
+      selectedTerminalKey: termKey,
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_zsh_s1");
+
+    rerender({ conversationId: "conv_b" });
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+  });
 });
 
 describe("WorkspacePanel content area", () => {

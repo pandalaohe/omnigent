@@ -27,7 +27,6 @@ const mocks = vi.hoisted(() => ({
   preference: vi.fn(),
   savePreference: vi.fn(),
   status: vi.fn(),
-  worktreeMark: vi.fn(),
 }));
 
 vi.mock("@/hooks/useConversations", async () => {
@@ -50,10 +49,7 @@ vi.mock("@/components/WorktreeStatusMark", async (original) => {
       sessionId: string | null | undefined;
       className?: string;
       enabled?: boolean;
-    }) => {
-      mocks.worktreeMark(props);
-      return useRealWorktreeMark.current ? <actual.WorktreeStatusMark {...props} /> : null;
-    },
+    }) => (useRealWorktreeMark.current ? <actual.WorktreeStatusMark {...props} /> : null),
   };
 });
 vi.mock("@/lib/archiveWorktreePreferences", () => ({

@@ -4869,8 +4869,13 @@ describe("chatStore — send (first-send ordering)", () => {
       // Another caller's refreshed read of the same session, which the server never answers.
       void client.fetchQuery({
         queryKey: ["session", "conv_joined_load"],
-        queryFn: () =>
-          trackRefreshedSessionRead(client, "conv_joined_load", () => new Promise(() => {})),
+        queryFn: ({ signal }) =>
+          trackRefreshedSessionRead(
+            client,
+            "conv_joined_load",
+            () => new Promise(() => {}),
+            signal,
+          ),
       });
 
       void useChatStore.getState().switchTo("conv_joined_load");
