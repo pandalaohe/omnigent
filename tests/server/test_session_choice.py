@@ -405,13 +405,46 @@ def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_
         save(store, _exact_bytes_choice_document(256 * 1024 + 1))
     assert store.session_choice(OWNER) == before
 
-    # A stored over-budget row stays visible for recovery but reports a configuration error.
+    # A stored over-budget row stays visible for recovery without breaking sibling preferences.
+    import json
+
     over_stored = _large_choice_document(260 * 1024, with_stop_line=True)
-    inject_stored_choice(store, over_stored)
+    with store._write_session("inject_oversized_choice_with_sibling") as session:
+        store._upsert_row(
+            session,
+            user_id=OWNER,
+            key="settings.session_collab",
+            value=json.dumps({"childCap": 4, "sessionChoice": over_stored}),
+        )
     snapshot = store.session_choice(OWNER)
     assert snapshot["configurationError"]["state"] == "invalid"
-    assert not read_collab_settings(store, OWNER).session_choice.enabled
+    collab = read_collab_settings(store, OWNER)
+    assert collab.child_cap == 4
+    assert not collab.session_choice.enabled
+    assert store.get(OWNER)["settings"]["session_collab"]["childCap"] == 4
+    store.patch_namespace(OWNER, "agent_badges", {"ok": True})
+    assert store.get(OWNER)["settings"]["agent_badges"] == {"ok": True}
     assert not any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+    recovered = save(store, document(), snapshot["revision"])
+    assert recovered["settings"]["enabled"] is True
+
+    # Intersection validation bounds rule count and selector matrix cells.
+    too_many_cells = {
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "limitRules": [
+            *[
+                {"id": f"h{i}", "agent": "agent-a", "host": f"host-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+            *[
+                {"id": f"m{i}", "agent": "agent-a", "model": f"model-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+        ],
+    }
+    with pytest.raises(ValidationError, match="intersection cell limit"):
+        parse_session_choice(too_many_cells)
 
 
 @pytest.mark.asyncio
@@ -448,6 +481,14 @@ async def test_session_choice_api_accepts_large_document_and_rejects_over_budget
         )
         assert oversized.status_code == 422
         assert "256 KiB" in oversized.text
+        huge_body = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _large_choice_document(540 * 1024),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert huge_body.status_code == 413
 
 
 def test_stop_owner_discovery_includes_scoped_zero_stop_across_workspaces(db_uri):

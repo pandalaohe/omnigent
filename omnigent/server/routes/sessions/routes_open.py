@@ -56,6 +56,7 @@ from omnigent.server.routes.sessions.routes_peer import (
     PeerRoutes,
     _runner_authorized_for_sender,
     effective_owner_id,
+    validate_peer_message_storage,
 )
 from omnigent.server.schemas import ProjectSessionCreateRequest, SessionGitOptions
 from omnigent.server.session_collab import COLLAB_DISABLED_MESSAGE, require_collab_enabled
@@ -122,6 +123,13 @@ class SessionOpenRequest(BaseModel):
         if value is None:
             return None
         return _normalized_path(value)
+
+    @field_validator("message")
+    @classmethod
+    def _message_fits_storage(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_peer_message_storage(value)
 
 
 def _problem(

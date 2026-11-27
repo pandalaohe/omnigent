@@ -496,9 +496,14 @@ def evaluate_binding_caps(
     return tuple(sorted(evaluated, key=_cap_tightness_key))
 
 
+SESSION_CHOICE_MAX_LIMIT_RULES = 256
+SESSION_CHOICE_MAX_INTERSECTION_CELLS = 4096
+
+
 def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
     """Check every selector equivalence cell, including unlisted host/model identities."""
     single_rules = [rule for rule in rules if not rule.is_multi_member]
+    total_cells = 0
     for agent in dict.fromkeys(rule.scopes[0].agent for rule in single_rules):
         agent_rules = [rule for rule in single_rules if rule.scopes[0].agent == agent]
         hosts = list(
@@ -511,6 +516,12 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
                 rule.scopes[0].model for rule in agent_rules if rule.scopes[0].model is not None
             )
         )
+        total_cells += (len(hosts) + 1) * (len(models) + 1)
+        if total_cells > SESSION_CHOICE_MAX_INTERSECTION_CELLS:
+            raise ValueError(
+                "limitRules exceed the "
+                f"{SESSION_CHOICE_MAX_INTERSECTION_CELLS} intersection cell limit"
+            )
         for host in [*hosts, None]:
             for model in [*models, None]:
                 fields = resolve_limit_rules(agent_rules, agent=agent, host=host, model=model)
@@ -549,7 +560,9 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
 
 class SessionChoice(_DocumentModel):
     schema_version: Annotated[int, Field(strict=True, ge=1, le=2)] = 1
-    limit_rules: tuple[LimitRule, ...] = ()
+    limit_rules: Annotated[
+        tuple[LimitRule, ...], Field(max_length=SESSION_CHOICE_MAX_LIMIT_RULES)
+    ] = ()
     enabled: StrictBool = False
     strategy: Literal["drain", "balance"] = "drain"
     default_work_type: Identifier | None = None

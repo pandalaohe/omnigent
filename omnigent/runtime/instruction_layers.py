@@ -19,7 +19,8 @@ from omnigent.stores.global_instructions_store import GlobalInstructionRevision
 _logger = logging.getLogger(__name__)
 
 INSTRUCTION_SIZE_REMINDER_CHARS = 10_000
-SESSION_PROMPT_MAX_BYTES = 64 * 1024
+# Fits MySQL TEXT (65,535 bytes max) without a migration.
+SESSION_PROMPT_MAX_BYTES = 60 * 1024
 
 
 def validate_session_prompt(text: str | None) -> str | None:

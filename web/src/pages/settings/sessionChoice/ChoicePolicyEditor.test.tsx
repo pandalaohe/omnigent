@@ -126,6 +126,17 @@ it("copies a work type to another and Undo restores all previous rows", () => {
   expect(value().workTypes[1].definition).toBe("Retain this edit");
 });
 
+it("counts work type definitions by Unicode code points up to 500", () => {
+  mount();
+  const field = screen.getByLabelText("Work type definition");
+  fireEvent.change(field, { target: { value: "😀".repeat(500) } });
+  expect(field).toHaveAttribute("aria-invalid", "false");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(field, { target: { value: "😀".repeat(501) } });
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(screen.getByRole("alert")).toHaveTextContent("500 characters");
+});
+
 it("renames work types, guards default deletion, and adds a fallback", () => {
   mount();
   fireEvent.click(screen.getByRole("button", { name: "Delete work type" }));

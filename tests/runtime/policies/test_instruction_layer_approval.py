@@ -57,7 +57,14 @@ async def test_update_approval_uses_existing_default_policy_setting(
             EvaluationContext(
                 phase=Phase.TOOL_CALL,
                 tool_name=name,
-                content={"name": name, "arguments": {"scope": "child", "text": "New"}},
+                content={
+                    "name": name,
+                    "arguments": {
+                        "scope": "child",
+                        "text": "New",
+                        "expected_revision_id": None,
+                    },
+                },
             )
         )
         expected = (
@@ -85,7 +92,14 @@ async def test_session_policy_cannot_disable_default_approval(conversation_store
         EvaluationContext(
             phase=Phase.TOOL_CALL,
             tool_name="sys_instruction_layer_update",
-            content={"name": "different_transformed_name", "arguments": {"scope": "shared"}},
+            content={
+                "name": "different_transformed_name",
+                "arguments": {
+                    "scope": "shared",
+                    "text": "New",
+                    "expected_revision_id": None,
+                },
+            },
         )
     )
     assert result.action == PolicyAction.ASK
@@ -109,7 +123,11 @@ async def test_child_keeps_default_update_approval(conversation_store, db_uri):
             tool_name="sys_instruction_layer_update",
             content={
                 "name": "sys_instruction_layer_update",
-                "arguments": {"scope": "parent", "text": "New"},
+                "arguments": {
+                    "scope": "parent",
+                    "text": "New",
+                    "expected_revision_id": None,
+                },
             },
         )
     )

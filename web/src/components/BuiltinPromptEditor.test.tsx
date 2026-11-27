@@ -91,3 +91,14 @@ it("labels agents that build their own prompt and explains it on click", async (
     await screen.findByText(/Agent Z builds its own prompt on the machine/),
   ).toBeInTheDocument();
 });
+
+it("enforces the 60 KiB UTF-8 byte cap in SessionPromptField", () => {
+  const { rerender } = render(
+    <SessionPromptField value={"a".repeat(61440)} onChange={vi.fn()} name="Agent A" />,
+  );
+  expect(screen.getByRole("textbox")).toHaveAttribute("aria-invalid", "false");
+  expect(screen.queryByRole("alert")).toBeNull();
+  rerender(<SessionPromptField value={"a".repeat(61441)} onChange={vi.fn()} name="Agent A" />);
+  expect(screen.getByRole("textbox")).toHaveAttribute("aria-invalid", "true");
+  expect(screen.getByRole("alert")).toHaveTextContent("60 KiB");
+});

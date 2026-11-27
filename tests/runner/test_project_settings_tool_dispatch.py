@@ -128,6 +128,8 @@ async def test_session_choice_update_rejects_invalid_and_oversized_before_server
 
 
 def test_peer_and_session_open_message_caps_match_session_message_max():
+    import random
+
     from pydantic import ValidationError
 
     from omnigent.server.routes.sessions.routes_open import SessionOpenRequest
@@ -140,6 +142,14 @@ def test_peer_and_session_open_message_caps_match_session_message_max():
         PeerSendRequest(sender_session_id="s1", text="x" * (SESSION_MESSAGE_MAX_CHARS + 1))
     with pytest.raises(ValidationError):
         SessionOpenRequest(project="p1", host="h1", message="x" * (SESSION_MESSAGE_MAX_CHARS + 1))
+
+    # Incompressible 4-byte Unicode text over MySQL BLOB (65,535 B compressed) fails early.
+    rng = random.Random(7)
+    incompressible = "".join(chr(rng.randint(0x10000, 0x10FFFF)) for _ in range(32_000))
+    with pytest.raises(ValidationError, match="compressed storage limit"):
+        PeerSendRequest(sender_session_id="s1", text=incompressible)
+    with pytest.raises(ValidationError, match="compressed storage limit"):
+        SessionOpenRequest(project="p1", host="h1", message=incompressible)
 
 
 @pytest.mark.asyncio

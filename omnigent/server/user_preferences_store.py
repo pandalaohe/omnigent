@@ -2077,13 +2077,15 @@ def _validate_json(value: Any, *, depth: int = 0) -> None:
     )
 
 
-def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
+def validate_preferences_envelope(
+    envelope: Any, *, validate_choice_size: bool = True
+) -> PreferencesEnvelope:
     """Validate and copy a version-1 preferences envelope.
 
     ``settings`` is deliberately namespaced and allowlisted. Namespace values
     remain client-versioned JSON (for example, ``context_indicator`` is a
     string while shortcut settings are objects); the server still guarantees
-    JSON-only content, bounded nesting, and a 64 KiB serialized cap.
+    JSON-only content, bounded nesting, and a 256 KiB serialized cap.
     """
     if not isinstance(envelope, dict) or set(envelope) != {"version", "settings"}:
         raise UserPreferencesValidationError(
@@ -2139,7 +2141,7 @@ def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
             child_idle["checkinInstructions"]
         )
     collab = copied["settings"].get(SESSION_COLLAB_NAMESPACE)
-    if isinstance(collab, dict) and "sessionChoice" in collab:
+    if validate_choice_size and isinstance(collab, dict) and "sessionChoice" in collab:
         try:
             validate_session_choice_size(collab["sessionChoice"])
         except ValueError as exc:
@@ -2247,10 +2249,13 @@ def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool
     return settings, bool(rows)
 
 
-def _assemble_envelope(settings: dict[str, Any]) -> PreferencesEnvelope:
+def _assemble_envelope(
+    settings: dict[str, Any], *, validate_choice_size: bool = True
+) -> PreferencesEnvelope:
     """Rebuild and validate the whole envelope from decoded namespace values."""
     return validate_preferences_envelope(
-        {"version": USER_PREFERENCE_VERSION, "settings": settings}
+        {"version": USER_PREFERENCE_VERSION, "settings": settings},
+        validate_choice_size=validate_choice_size,
     )
 
 
@@ -2390,7 +2395,7 @@ class SqlAlchemyUserPreferencesStore:
             settings, initialized = _read_settings(session, user_id)
             if not initialized:
                 return None
-            return _assemble_envelope(settings)
+            return _assemble_envelope(settings, validate_choice_size=False)
 
     def stop_line_owners(self) -> list[tuple[int, str, SessionChoice]]:
         """Find persisted stop lines across workspaces, including after a restart."""
@@ -2478,7 +2483,7 @@ class SqlAlchemyUserPreferencesStore:
             _require_user_row(session, user_id, create_if_missing)
             settings, initialized = _read_settings(session, user_id)
             if initialized:
-                return _assemble_envelope(settings)
+                return _assemble_envelope(settings, validate_choice_size=False)
             workspace_id = current_workspace_id()
             session.add(
                 SqlPreference(
@@ -2617,7 +2622,7 @@ class SqlAlchemyUserPreferencesStore:
                 settings[namespace] = {
                     key: row for key, row in settings[namespace].items() if row is not None
                 }
-            merged = _assemble_envelope(settings)
+            merged = _assemble_envelope(settings, validate_choice_size=False)
             if namespace in merged["settings"]:
                 self._upsert_row(
                     session,
@@ -2661,7 +2666,7 @@ class SqlAlchemyUserPreferencesStore:
             )
             settings, _ = _read_settings(session, user_id)
             settings[namespace] = transform(deepcopy(settings.get(namespace)))
-            envelope = _assemble_envelope(settings)
+            envelope = _assemble_envelope(settings, validate_choice_size=False)
             self._upsert_row(
                 session,
                 user_id=user_id,
@@ -2953,7 +2958,7 @@ class SqlAlchemyUserPreferencesStore:
                     value=_encode_value(USER_PREFERENCE_VERSION),
                 )
             namespaces, _ = _read_settings(session, user_id)
-            _assemble_envelope(namespaces)
+            _assemble_envelope(namespaces, validate_choice_size=False)
             namespace = namespaces.get(KEEP_WARM_NAMESPACE)
             if not isinstance(namespace, dict):
                 namespace = {}

@@ -29,13 +29,21 @@ async def test_session_prompt_create_fork_and_utf8_limit(client, db_uri):
     fork = store.fork_conversation(source.id)
     assert fork.session_prompt == source.session_prompt
     at_limit = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 21845}
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480}
     )
     assert at_limit.status_code == 201, at_limit.text
+    at_ascii_limit = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61440}
+    )
+    assert at_ascii_limit.status_code == 201, at_ascii_limit.text
     too_big = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 21846}
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480 + "a"}
     )
     assert too_big.status_code == 422
+    too_big_ascii = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61441}
+    )
+    assert too_big_ascii.status_code == 422
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, UnifiedAuthProvider
+from omnigent.server.preference_requests import read_preference_payload
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.session_choice import (
@@ -42,6 +43,8 @@ from omnigent.server.user_preferences_store import (
     UserPreferencesUserNotFoundError,
     UserPreferencesValidationError,
 )
+
+_SESSION_CHOICE_HTTP_MAX_BYTES = SESSION_CHOICE_MAX_BYTES * 2 + 16 * 1024
 
 
 class SessionChoiceUpdate(BaseModel):
@@ -462,14 +465,16 @@ def create_session_choice_router(
         }
 
     @router.put("/me/session-choice", dependencies=[Depends(require_json_content_type)])
-    async def update(request: Request, body: SessionChoiceUpdate) -> dict[str, Any]:
+    async def update(request: Request) -> dict[str, Any]:
         from omnigent.server.session_choice_conversion import require_conversion_plan
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         accounts_mode = (
             isinstance(auth_provider, UnifiedAuthProvider) and auth_provider._source == "accounts"
         )
+        payload = await read_preference_payload(request, _SESSION_CHOICE_HTTP_MAX_BYTES)
         try:
+            body = SessionChoiceUpdate.model_validate_json(payload)
             if body.settings is not None:
                 from omnigent.server.session_choice_preview import validate_known_windows
 

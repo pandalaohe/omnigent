@@ -47,4 +47,17 @@ describe("standing approval defaults", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove local preview" }));
     expect(readSessionCollabPreferences().standingPassDefault).toEqual(["merge"]);
   });
+
+  it("accepts up to 240 characters and rejects 241 characters", () => {
+    render(<StandingApprovalDefaults />);
+    const kind240 = "a".repeat(240);
+    fireEvent.change(screen.getByLabelText("Another action"), { target: { value: kind240 } });
+    fireEvent.click(screen.getByRole("button", { name: "Add kind" }));
+    expect(readSessionCollabPreferences().standingPassDefault).toEqual([kind240]);
+    fireEvent.change(screen.getByLabelText("Another action"), {
+      target: { value: "b".repeat(241) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add kind" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("1–240 characters");
+  });
 });
