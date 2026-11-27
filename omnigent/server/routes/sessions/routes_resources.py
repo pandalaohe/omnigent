@@ -797,6 +797,7 @@ def register_resources_routes(
                     "content-disposition",
                     "accept-ranges",
                     "content-range",
+                    "etag",
                     "cache-control",
                     "x-content-type-options",
                     # Present only when the caller sent ``within``; the artifact
@@ -810,6 +811,7 @@ def register_resources_routes(
                 for key, header in (
                     ("accept-ranges", "Accept-Ranges"),
                     ("content-range", "Content-Range"),
+                    ("etag", "ETag"),
                 )
                 if key in forwarded
             ]

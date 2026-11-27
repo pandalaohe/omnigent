@@ -1073,6 +1073,7 @@ export function CodeViewer({
               comments={previewComments}
               activeSelection={activeSelection}
               onSetActiveSelection={onSetActiveSelection}
+              onRangeStale={() => binaryQuery.refetch()}
             />
           </Suspense>
         );

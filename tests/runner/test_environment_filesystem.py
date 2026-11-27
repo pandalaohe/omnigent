@@ -1112,6 +1112,47 @@ async def test_download_falls_back_to_complete_file(
 
 
 @pytest.mark.asyncio
+async def test_download_honors_matching_if_range_and_falls_back_after_same_size_replacement(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    target = workspace / "doc.pdf"
+    target.write_bytes(b"AAAA1111BBBB2222")
+
+    probe = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=0-3"},
+    )
+    assert probe.status_code == 206
+    assert probe.content == b"AAAA"
+    etag = probe.headers["etag"]
+    assert etag.startswith('"') and etag.endswith('"')
+
+    matched = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert matched.status_code == 206
+    assert matched.content == b"1111"
+    assert matched.headers["etag"] == etag
+
+    # Replace via atomic rename with the exact same byte length (new inode).
+    replacement = workspace / "doc.pdf.tmp"
+    replacement.write_bytes(b"CCCC3333DDDD4444")
+    replacement.replace(target)
+
+    stale = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert stale.status_code == 200
+    assert stale.content == b"CCCC3333DDDD4444"
+    assert stale.headers["etag"] != etag
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "status", "code"),
     [("src", 400, "invalid_path"), ("nope.bin", 404, "path_not_found")],

@@ -2336,9 +2336,8 @@ def register_resource_routes(
                 environment_id,
                 relative_path,
                 within=within,
-                range_header=request.headers.get("range")
-                if "if-range" not in request.headers
-                else None,
+                range_header=request.headers.get("range"),
+                if_range_header=request.headers.get("if-range"),
                 follow_outward_links=follow_outward_links,
             )
         return await _fs_list_or_read(
@@ -2511,6 +2510,13 @@ def register_resource_routes(
             },
         )
 
+    def _download_etag(fobj: Any) -> str | None:
+        try:
+            st = os.fstat(fobj.fileno())
+        except (AttributeError, OSError, ValueError):
+            return None
+        return f'"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}"'
+
     async def _fs_download(
         session_id: str,
         environment_id: str,
@@ -2518,6 +2524,7 @@ def register_resource_routes(
         *,
         within: str | None = None,
         range_header: str | None = None,
+        if_range_header: str | None = None,
         follow_outward_links: bool = False,
     ) -> Response:
         """Serve complete or ranged file bytes from the authorized descriptor.
@@ -2533,6 +2540,9 @@ def register_resource_routes(
         :param within: Bundle root the resolved path must fall strictly
             inside (``""`` = environment root); refused otherwise.
         :param range_header: An optional HTTP byte range for media seeking.
+        :param if_range_header: Optional ``If-Range`` entity validator; when
+            present and not matching the opened file's ``ETag``, the full
+            resource is served with ``200`` instead of ``206``.
         :param follow_outward_links: Admit a workspace symlink whose target
             lies outside the workspace but within the environment's reach.
         :returns: The file streamed with ``Content-Disposition: attachment``
@@ -2550,11 +2560,21 @@ def register_resource_routes(
         fobj, resolved, size = await fs.open_download(path, within=within)
         media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
         headers = {"Accept-Ranges": "bytes"}
+        etag = _download_etag(fobj)
+        if etag is not None:
+            headers["ETag"] = etag
         if within is not None:
             # The server rejects responses from runners that ignore confinement.
             headers["X-Omnigent-Within"] = "enforced"
+        effective_range_header = range_header
+        if if_range_header is not None and (etag is None or if_range_header.strip() != etag):
+            effective_range_header = None
         try:
-            byte_range = _download_byte_range(range_header, size) if range_header else None
+            byte_range = (
+                _download_byte_range(effective_range_header, size)
+                if effective_range_header
+                else None
+            )
         except RangeNotSatisfiable:
             fobj.close()
             headers["Content-Range"] = f"bytes */{size}"

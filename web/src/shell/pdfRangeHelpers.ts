@@ -20,9 +20,12 @@ export interface PdfRangeSource {
   initialBytes: Uint8Array<ArrayBuffer>;
   /** Maximum bytes pdf.js requests per range call. */
   chunkSize: number;
+  /** Strong entity validator echoed in `If-Range` on follow-up range requests. */
+  etag?: string;
 }
 
 const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
+const EMPTY_CONTENT_RANGE_PATTERN = /^bytes\s+\*\/0$/i;
 
 /** Parse a `Content-Range: bytes start-end/total` header, or null if invalid. */
 export function parseContentRangeHeader(
@@ -45,4 +48,68 @@ export function parseContentRangeHeader(
     return null;
   }
   return { start, end, total };
+}
+
+/** Return true only for a `416` `Content-Range: bytes *\/0` empty-file response. */
+export function isEmptyContentRangeHeader(header: string | null | undefined): boolean {
+  return !!header && EMPTY_CONTENT_RANGE_PATTERN.test(header.trim());
+}
+
+/**
+ * Read a response body up to `maxBytes`, cancelling the stream immediately if
+ * it exceeds the cap or the signal aborts.
+ */
+export async function readBoundedRangeBytes(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; exceeded: boolean }> {
+  if (signal?.aborted) {
+    void res.body?.cancel().catch(() => {});
+    throw new DOMException("The PDF range request was cancelled.", "AbortError");
+  }
+  const reader = typeof res.body?.getReader === "function" ? res.body.getReader() : undefined;
+  if (!reader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (signal?.aborted) {
+      throw new DOMException("The PDF range request was cancelled.", "AbortError");
+    }
+    if (buf.byteLength > maxBytes) {
+      return { bytes: new Uint8Array(0), exceeded: true };
+    }
+    return { bytes: buf, exceeded: false };
+  }
+  const onAbort = () => void reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let received = 0;
+  try {
+    // Each read advances the same stream reader sequentially.
+    /* oxlint-disable no-await-in-loop */
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        throw new DOMException("The PDF range request was cancelled.", "AbortError");
+      }
+      if (done) break;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return { bytes: new Uint8Array(0), exceeded: true };
+      }
+      chunks.push(value);
+    }
+    /* oxlint-enable no-await-in-loop */
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  if (chunks.length === 0) return { bytes: new Uint8Array(0), exceeded: false };
+  if (chunks.length === 1) return { bytes: chunks[0], exceeded: false };
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes: merged, exceeded: false };
 }

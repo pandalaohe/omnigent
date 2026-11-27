@@ -5457,12 +5457,13 @@ async def test_filesystem_download_wake_false_serves_byte_range(
     assert resp.content == payload[:4096]
     assert resp.headers["content-range"] == f"bytes 0-4095/{len(payload)}"
     assert resp.headers["accept-ranges"] == "bytes"
+    assert resp.headers["etag"]
     assert resp.headers["content-length"] == "4096"
     assert "content-encoding" not in resp.headers
     expose_headers = {
         h.strip().lower() for h in resp.headers.get("access-control-expose-headers", "").split(",")
     }
-    assert {"accept-ranges", "content-range"} <= expose_headers
+    assert {"accept-ranges", "content-range", "etag"} <= expose_headers
 
 
 @pytest.mark.asyncio
