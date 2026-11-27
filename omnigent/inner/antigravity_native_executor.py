@@ -65,6 +65,7 @@ from pathlib import Path
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyControlDeadlineExpired,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
@@ -79,6 +80,7 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    InjectionDeliveryAmbiguous,
     Message,
     ToolSpec,
     TurnComplete,
@@ -135,21 +137,21 @@ class AntigravityNativeExecutor(Executor):
         """
         Steer an active native Antigravity turn by delivering another message.
 
-        Mid-turn web steering uses the exact same RPC turn-send path as
-        :meth:`run_turn` (``SendUserCascadeMessage``), so the two need no
-        special-casing.
-
         :param session_key: Adapter session key. Unused; the native bridge is
             per conversation.
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
             when there was no text to send or delivery failed.
+        :raises InjectionDeliveryAmbiguous: The deadline expired after agy may
+            have received the submit key.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
         outcome = await self._deliver(text)
+        if outcome is not None and outcome.preserve_session and not outcome.undelivered:
+            raise InjectionDeliveryAmbiguous(outcome.message)
         return outcome is None
 
     async def interrupt_session(self, session_key: str) -> bool:
@@ -235,13 +237,13 @@ class AntigravityNativeExecutor(Executor):
             text = wrap_agent_instructions(instructions, text)
         outcome = await self._deliver(text)
         if outcome is not None:
-            yield ExecutorError(message=outcome)
+            yield outcome
         else:
             if instructions:
                 clear_agent_instructions_preamble(self._bridge_dir)
             yield TurnComplete(response=None)
 
-    async def _deliver(self, text: str) -> str | None:
+    async def _deliver(self, text: str) -> ExecutorError | None:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -271,29 +273,52 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
-        :returns: ``None`` on success, or a human-readable error string when the
-            turn could not be delivered to the TUI (e.g. the agy pane exited).
+        :returns: ``None`` on success, or the delivery error.
         """
+        submit_attempted = False
+        observed_running = False
+
+        def note_submit_attempt() -> None:
+            nonlocal submit_attempted
+            submit_attempted = True
+
+        def note_running() -> None:
+            nonlocal observed_running
+            observed_running = True
+
         async with self._send_lock:
             # The runner seeds bridge state before launching the terminal, so a
             # missing file means broken wiring (not a first turn) and is surfaced
             # as such.
             state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
             if state is None:
-                return "Antigravity native bridge state is missing"
+                return ExecutorError(message="Antigravity native bridge state is missing")
             if not _session_is_active(state.session_id, self._request_session_id):
-                return "Antigravity native session is no longer active"
+                return ExecutorError(message="Antigravity native session is no longer active")
             try:
                 await asyncio.to_thread(
                     inject_user_message_via_tui,
                     self._bridge_dir,
                     content=text,
+                    on_submit_attempt=note_submit_attempt,
+                    on_running=note_running,
+                )
+            except AgyControlDeadlineExpired as exc:
+                return ExecutorError(
+                    message=(
+                        f"Could not confirm delivery to the agy TUI: {exc}"
+                        if submit_attempted
+                        else f"Could not deliver the message to the agy TUI: {exc}"
+                    ),
+                    code="agy_busy_control_deadline" if observed_running else exc.code,
+                    undelivered=not submit_attempted,
+                    preserve_session=True,
                 )
             except RuntimeError as exc:
                 # The TUI pane is gone / never advertised / the submit never
                 # started a turn. Surface it so the UI can prompt a restart
                 # rather than reporting a fake success the mirror never fills.
-                return f"Could not deliver the turn to the agy TUI: {exc}"
+                return ExecutorError(message=f"Could not deliver the turn to the agy TUI: {exc}")
             _logger.info(
                 "antigravity native delivered turn via TUI injection (session=%s)",
                 state.session_id,

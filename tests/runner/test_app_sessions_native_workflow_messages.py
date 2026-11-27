@@ -35,9 +35,11 @@ from tests.runner.conftest import (
     _ordered_user_texts,
     _runner_client,
     _ScriptedHarnessClient,
+    _spec_resolver_returning,
     _sse,
 )
 from tests.runner.helpers import NullServerClient
+from tests.runner.native_helpers import _harness_spec
 
 
 @pytest.mark.asyncio
@@ -157,6 +159,204 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     assert len(hc.posted_bodies) == 1
     request = MessageEvent.model_validate(hc.posted_bodies[0]).to_create_request()
     assert request.model_dump(include=set(identity)) == identity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_status", ["idle", "running", "running_then_idle"])
+@pytest.mark.parametrize("undelivered", [False, True])
+async def test_agy_delivery_deadline_preserves_forwarder_running_status(
+    native_status: str, undelivered: bool
+) -> None:
+    session_id = "a" * 32
+    response_id = "resp_agy_follow_up"
+    error = {
+        "code": "agy_control_deadline",
+        "message": "Antigravity control unavailable: deadline expired",
+        "undelivered": undelivered,
+    }
+    gate = asyncio.Event()
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": response_id}}),
+            _sse(
+                {
+                    "type": "response.failed",
+                    "response": {"id": response_id, "status": "failed", "error": error},
+                }
+            ),
+        ],
+        gate,
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(_harness_spec("antigravity-native")),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(),
+    )
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        initialized = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "a" * 32}
+        )
+        assert initialized.status_code == 201, initialized.text
+
+        async def post_status(status: str) -> None:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert response.status_code == 204, response.text
+
+        content = [{"type": "input_text", "text": "follow-up"}]
+        if native_status == "running":
+            await post_status("running")
+        delivery = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/events",
+                params={"stream": True},
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "harness": "antigravity-native",
+                    "content": content,
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(harness.post_seen.wait(), timeout=budget(5))
+            if native_status == "running_then_idle":
+                await post_status("running")
+                await post_status("idle")
+        finally:
+            gate.set()
+            response = await delivery
+        assert response.status_code == 200, response.text
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        [failure] = [
+            event for event in events if event["type"] in {"response.failed", "response.error"}
+        ]
+        observed_work = native_status != "idle"
+        if observed_work and not undelivered:
+            assert failure["type"] == "response.error"
+            assert failure["error"]["code"] == "native_input_delivery_uncertain"
+        else:
+            assert failure.get("input_only", False) is observed_work
+            assert failure["response"]["error"]["code"] == error["code"]
+        if observed_work and undelivered:
+            assert failure["response"]["id"] != response_id
+            assert failure["input_content"] == content
+        snapshot = await client.get(f"/v1/sessions/{session_id}")
+        assert snapshot.status_code == 200, snapshot.text
+        assert (
+            snapshot.json()["status"]
+            == {
+                "idle": "failed",
+                "running": "running",
+                "running_then_idle": "idle",
+            }[native_status]
+        )
+    assert len(harness.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_edge_during_submit", [False, True])
+async def test_agy_background_input_waits_for_the_real_native_turn_to_finish(
+    running_edge_during_submit: bool,
+) -> None:
+    session_id = "a" * 32
+    response_id = "resp_follow_up"
+    created = _sse({"type": "response.created", "response": {"id": response_id}})
+    completed = _sse(
+        {"type": "response.completed", "response": {"id": response_id, "status": "completed"}}
+    )
+    refused = _sse(
+        {
+            "type": "response.failed",
+            "response": {
+                "id": response_id,
+                "status": "failed",
+                "error": {
+                    "code": "agy_control_deadline",
+                    "message": "Antigravity control unavailable: deadline expired",
+                    "undelivered": True,
+                },
+            },
+        }
+    )
+    gate = asyncio.Event()
+
+    class CaptureAtSend(_BlockingHarnessClient):
+        latest_texts: list[str]
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            # The fake keeps the original history list, which grows after the request.
+            self.latest_texts.append(_ordered_user_texts(json)[-1])
+            return super().stream(method, url, json=json, timeout=timeout)
+
+    harness = CaptureAtSend([created, refused if running_edge_during_submit else completed], gate)
+    harness.latest_texts = []
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(_harness_spec("antigravity-native")),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(),
+    )
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        initialized = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "a" * 32}
+        )
+        assert initialized.status_code == 201, initialized.text
+        events_url = f"/v1/sessions/{session_id}/events"
+
+        async def post_status(status: str) -> None:
+            response = await client.post(
+                events_url,
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert response.status_code == 204, response.text
+
+        async def post_message(text: str, expected_status: str) -> None:
+            response = await client.post(
+                events_url,
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "harness": "antigravity-native",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            )
+            assert response.status_code == 202, response.text
+            assert response.json()["status"] == expected_status
+
+        if running_edge_during_submit:
+            await post_message("first follow-up", "accepted")
+            await asyncio.wait_for(harness.post_seen.wait(), timeout=budget(5))
+        await post_status("running")
+        if not running_edge_during_submit:
+            await post_message("first follow-up", "buffered")
+        await post_message("second follow-up", "buffered")
+        harness._sse_frames = [created, completed]
+        gate.set()
+        await poll_until_async(lambda: not app.state.active_turns, timeout_s=budget(5))
+        await app.state.check_and_start_next_turn(session_id)
+        attempts_while_running = int(running_edge_during_submit)
+        assert len(harness.posted_bodies) == attempts_while_running
+        assert (await client.get(f"/v1/sessions/{session_id}")).json()["status"] == "running"
+
+        await post_status("idle")
+        await poll_until_async(
+            lambda: (
+                len(harness.posted_bodies) == attempts_while_running + 2
+                and not app.state.active_turns
+            ),
+            timeout_s=budget(5),
+        )
+    assert harness.latest_texts[-2:] == ["first follow-up", "second follow-up"]
 
 
 def _build_blocking_app(

@@ -14,17 +14,24 @@ wiring — what text it delivers and how it maps success/failure to events.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+import omnigent.harnesses.antigravity_native.bridge as agy_bridge
 import omnigent.inner.antigravity_native_executor as executor_mod
 from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
     write_bridge_state,
 )
 from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
-from omnigent.inner.executor import ExecutorError, ExecutorEvent, TurnComplete
+from omnigent.inner.executor import (
+    ExecutorError,
+    ExecutorEvent,
+    InjectionDeliveryAmbiguous,
+    TurnComplete,
+)
 from omnigent.inner.native_attachments import attachment_cache_dir
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
@@ -380,6 +387,47 @@ def test_run_turn_tui_inject_error_surfaces(tmp_path: Path, injected: dict[str, 
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert "the agy TUI" in events[0].message
+    assert not events[0].preserve_session
+
+
+@pytest.mark.parametrize("submit_attempted", [False, True])
+@pytest.mark.parametrize("observed_running", [False, True])
+def test_control_deadline_reports_delivery_error_without_interrupting_agy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submit_attempted: bool, observed_running: bool
+) -> None:
+    _seed_state(tmp_path)
+
+    def expire_injection(
+        bridge_dir: Path,
+        *,
+        content: str,
+        on_submit_attempt: Callable[[], None] | None = None,
+        on_running: Callable[[], None] | None = None,
+    ) -> None:
+        del bridge_dir, content
+        if observed_running and on_running is not None:
+            on_running()
+        if submit_attempted and on_submit_attempt is not None:
+            on_submit_attempt()
+        with agy_bridge.agy_control_deadline(0.0):
+            agy_bridge._control_remaining(1.0)
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", expire_injection)
+    executor = _executor(tmp_path)
+    [event] = asyncio.run(_run(executor, "follow-up"))
+
+    assert isinstance(event, ExecutorError)
+    assert "deadline expired" in event.message
+    assert event.preserve_session
+    assert event.undelivered is not submit_attempted
+    assert event.code == (
+        "agy_busy_control_deadline" if observed_running else "agy_control_deadline"
+    )
+    if submit_attempted:
+        with pytest.raises(InjectionDeliveryAmbiguous, match="deadline expired"):
+            asyncio.run(executor.enqueue_session_message("main", "follow-up"))
+    else:
+        assert not asyncio.run(executor.enqueue_session_message("main", "follow-up"))
 
 
 # ---------------------------------------------------------------------------
