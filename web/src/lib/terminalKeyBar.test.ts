@@ -478,7 +478,7 @@ describe("terminalKeyBar resolve, canonical fields and size", () => {
       '{"settings":{"mobile_assistant":{"terminalBar":{"note":"😀"}},"session_collab":{"childCap":4}},"version":1}',
     ).length;
     expect(preferencesEnvelopeBytes(withSibling)).toBe(expectedWithSibling);
-    expect(MAX_PREFERENCE_ENVELOPE_BYTES).toBe(65_536);
+    expect(MAX_PREFERENCE_ENVELOPE_BYTES).toBe(262_144);
     expect(MAX_ROW_PAGES).toBe(5);
   });
 });

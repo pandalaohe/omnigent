@@ -336,7 +336,7 @@ export function ChoicePolicyEditor({
                     aria-label="Work type definition"
                     className="min-h-14 text-sm"
                     rows={2}
-                    maxLength={160}
+                    maxLength={500}
                     value={work.definition ?? ""}
                     placeholder="Optional, included at session start"
                     onChange={(e) =>

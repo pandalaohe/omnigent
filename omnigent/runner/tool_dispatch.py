@@ -8962,7 +8962,7 @@ async def _execute_session_choice_tool(
             if tool_name == "sys_session_choice_update":
                 from omnigent.server.session_choice import session_choice_update_error
 
-                error = session_choice_update_error(args, require_revision=True)
+                error = session_choice_update_error(args)
                 if error is not None:
                     return json.dumps({"error": f"{tool_name}: {error}"})
                 response = await server_client.put(url, json=args, timeout=60.0)

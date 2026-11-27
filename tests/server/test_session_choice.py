@@ -316,6 +316,140 @@ def test_bad_stored_choice_remains_visible_and_cannot_downgrade(db_uri, version,
     assert store.session_choice(OWNER) == result
 
 
+def _large_choice_document(target_bytes: int, *, with_stop_line: bool = False) -> dict[str, Any]:
+    filler = "a" * 4096
+    count = (target_bytes // len(filler)) + 2
+    limit_rules = (
+        [
+            {
+                "id": "stop-a",
+                "agent": "agent-a",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            }
+        ]
+        if with_stop_line
+        else []
+    )
+    return {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": f"p{index}",
+                "name": f"Preset {index} {filler}",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+            for index in range(count)
+        ],
+        "limitRules": limit_rules,
+    }
+
+
+def _exact_bytes_choice_document(target_bytes: int) -> dict[str, Any]:
+    import json
+
+    base = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+        ],
+        "limitRules": [],
+    }
+    encoded_base = len(
+        json.dumps(
+            choice_document(parse_session_choice(base)),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    base["presets"][0]["name"] = "P" + ("a" * (target_bytes - encoded_base))
+    return base
+
+
+def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_uri):
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(OWNER, "usage_context", {"blob": "u" * (200 * 1024)})
+
+    # 80 KiB doc pushes combined size past 256 KiB; exact 256 KiB doc also fits its own budget.
+    for large in (
+        _large_choice_document(80 * 1024, with_stop_line=True),
+        _exact_bytes_choice_document(256 * 1024),
+    ):
+        saved = save(store, large)
+        assert saved["settings"]["enabled"] is True
+        assert store.session_choice(OWNER)["revision"] == saved["revision"]
+        assert store.get(OWNER)["settings"]["session_collab"]["sessionChoice"] == saved["settings"]
+        assert read_collab_settings(store, OWNER).session_choice.enabled is True
+        assert any(user_id == OWNER for user_id, _ in store.namespace_values("session_collab"))
+        if large["limitRules"]:
+            assert any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+
+    # Sibling namespaces and sibling session_collab keys still save and still enforce 256 KiB.
+    store.patch_namespace(OWNER, "session_collab", {"childCap": 4})
+    assert read_collab_settings(store, OWNER).child_cap == 4
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        store.patch_namespace(OWNER, "calling_last", {"blob": "c" * (70 * 1024)})
+
+    # Session choice enforces its own exact 256 KiB budget without disturbing the saved document.
+    before = store.session_choice(OWNER)
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        save(store, _exact_bytes_choice_document(256 * 1024 + 1))
+    assert store.session_choice(OWNER) == before
+
+    # A stored over-budget row stays visible for recovery but reports a configuration error.
+    over_stored = _large_choice_document(260 * 1024, with_stop_line=True)
+    inject_stored_choice(store, over_stored)
+    snapshot = store.session_choice(OWNER)
+    assert snapshot["configurationError"]["state"] == "invalid"
+    assert not read_collab_settings(store, OWNER).session_choice.enabled
+    assert not any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+
+
+@pytest.mark.asyncio
+async def test_session_choice_api_accepts_large_document_and_rejects_over_budget(db_uri, tmp_path):
+    app = _preferences_app(db_uri, tmp_path)
+    headers = {"X-Test-User": OWNER}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    ) as client:
+        assert (
+            await client.patch(
+                "/v1/me/preferences/usage_context", json={"value": {"blob": "u" * (200 * 1024)}}
+            )
+        ).status_code == 200
+        initial = (await client.get("/v1/me/session-choice")).json()
+        large = _exact_bytes_choice_document(256 * 1024)
+        saved = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": large, "expected_revision": initial["revision"]},
+        )
+        assert saved.status_code == 200, saved.text
+        me = await client.get("/v1/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["preferences"]["settings"]["session_collab"]["sessionChoice"]["enabled"]
+        assert (
+            await client.patch("/v1/me/preferences/calling_last", json={"value": {"last": "ok"}})
+        ).status_code == 200
+        oversized = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _exact_bytes_choice_document(256 * 1024 + 1),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert oversized.status_code == 422
+        assert "256 KiB" in oversized.text
+
+
 def test_stop_owner_discovery_includes_scoped_zero_stop_across_workspaces(db_uri):
     from omnigent.db.db_models import workspace_scope
 
@@ -700,7 +834,7 @@ def test_normalizes_only_link_edits_and_keeps_unapplied_copies(db_uri):
         {"unknown": True},
         {"defaultWorkType": "missing"},
         {"workTypes": [{"id": "Bad id", "label": "Bad id"}]},
-        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 161}]},
+        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 501}]},
         {"presets": [{"id": "empty", "name": "Empty", "links": []}]},
     ],
 )
@@ -2769,97 +2903,3 @@ def test_link_permission_tier_schema_roundtrip_and_tool_docs():
     schema = SysSessionChoiceUpdateTool().get_schema()["function"]
     assert "members" in schema["description"]
     assert "permissionTier" in schema["description"]
-
-
-def _large_choice_document(target_bytes: int, *, with_stop_line: bool = False) -> dict[str, Any]:
-    filler = "a" * 4096
-    count = (target_bytes // len(filler)) + 2
-    limit_rules = (
-        [
-            {
-                "id": "stop-a",
-                "agent": "agent-a",
-                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
-            }
-        ]
-        if with_stop_line
-        else []
-    )
-    return {
-        "schemaVersion": 2,
-        "enabled": True,
-        "workTypes": [{"id": "work", "label": "Work"}],
-        "presets": [
-            {
-                "id": f"p{index}",
-                "name": f"Preset {index} {filler}",
-                "links": [{"agent": "agent-a", "model": "model-a"}],
-            }
-            for index in range(count)
-        ],
-        "limitRules": limit_rules,
-    }
-
-
-def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_uri):
-    store = SqlAlchemyUserPreferencesStore(db_uri)
-    store.patch_namespace(OWNER, "usage_context", {"blob": "u" * 50_000})
-
-    # ~24 KiB doc pushes combined size past 64 KiB, and ~80 KiB doc exceeds 64 KiB alone.
-    for size in (24 * 1024, 80 * 1024):
-        large = _large_choice_document(size, with_stop_line=True)
-        saved = save(store, large)
-        assert saved["settings"]["enabled"] is True
-        assert store.session_choice(OWNER)["revision"] == saved["revision"]
-        assert store.get(OWNER)["settings"]["session_collab"]["sessionChoice"] == saved["settings"]
-        assert read_collab_settings(store, OWNER).session_choice.enabled is True
-        assert any(owner == OWNER for _, owner, _ in store.stop_line_owners())
-        assert any(user_id == OWNER for user_id, _ in store.namespace_values("session_collab"))
-
-    # Sibling namespaces and sibling session_collab keys still save and still enforce 64 KiB.
-    store.patch_namespace(OWNER, "session_collab", {"childCap": 4})
-    assert read_collab_settings(store, OWNER).child_cap == 4
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
-        store.patch_namespace(OWNER, "calling_last", {"blob": "c" * 20_000})
-
-    # Session choice enforces its own 256 KiB budget without disturbing the saved document.
-    before = store.session_choice(OWNER)
-    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
-        save(store, _large_choice_document(260 * 1024))
-    assert store.session_choice(OWNER) == before
-
-
-@pytest.mark.asyncio
-async def test_session_choice_api_accepts_large_document_and_rejects_over_budget(db_uri, tmp_path):
-    app = _preferences_app(db_uri, tmp_path)
-    headers = {"X-Test-User": OWNER}
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
-    ) as client:
-        assert (
-            await client.patch(
-                "/v1/me/preferences/usage_context", json={"value": {"blob": "u" * 50_000}}
-            )
-        ).status_code == 200
-        initial = (await client.get("/v1/me/session-choice")).json()
-        large = _large_choice_document(80 * 1024)
-        saved = await client.put(
-            "/v1/me/session-choice",
-            json={"settings": large, "expected_revision": initial["revision"]},
-        )
-        assert saved.status_code == 200, saved.text
-        me = await client.get("/v1/me")
-        assert me.status_code == 200, me.text
-        assert me.json()["preferences"]["settings"]["session_collab"]["sessionChoice"]["enabled"]
-        assert (
-            await client.patch("/v1/me/preferences/calling_last", json={"value": {"last": "ok"}})
-        ).status_code == 200
-        oversized = await client.put(
-            "/v1/me/session-choice",
-            json={
-                "settings": _large_choice_document(260 * 1024),
-                "expected_revision": saved.json()["revision"],
-            },
-        )
-        assert oversized.status_code == 422
-        assert "256 KiB" in oversized.text

@@ -140,7 +140,7 @@ function remappedTerminalBindingLabels(
 function terminalSaveError(result: ReturnType<typeof writeTerminalKeyboardChange>) {
   if (result === "saved") return null;
   if (result === "too-large")
-    return "Too large to sync. Your preferences would exceed the 64 KiB limit.";
+    return "Too large to sync. Your preferences would exceed the 256 KiB limit.";
   return "Could not save terminal keyboard settings.";
 }
 

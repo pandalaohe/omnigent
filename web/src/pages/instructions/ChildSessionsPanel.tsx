@@ -87,8 +87,8 @@ export function ChildSessionsPanel({ openingControls }: { openingControls?: Reac
     setInstructionsSaved(false);
   };
   const saveInstructions = () => {
-    if (instructions !== null && [...instructions].length > 4000) {
-      setInstructionsError("Check-in instructions must be at most 4000 characters.");
+    if (instructions !== null && [...instructions].length > 16000) {
+      setInstructionsError("Check-in instructions must be at most 16000 characters.");
       return;
     }
     if (instructions && !instructions.trim()) {
@@ -209,7 +209,7 @@ export function ChildSessionsPanel({ openingControls }: { openingControls?: Reac
                 id={`${instructionsId}-count`}
                 className="ml-auto text-xs text-muted-foreground"
               >
-                {instructionsLength} / 4000 characters
+                {instructionsLength} / 16000 characters
               </span>
             </div>
             {defaultsError && (

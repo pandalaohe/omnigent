@@ -8,7 +8,7 @@ export const TERMINAL_KEY_HEIGHT_PX = 36;
 export const MAX_KEY_LABEL_LENGTH = 12;
 export const MAX_KEY_TEXT_LENGTH = 64;
 export const MAX_KEY_ID_LENGTH = 32;
-export const MAX_PREFERENCE_ENVELOPE_BYTES = 65_536;
+export const MAX_PREFERENCE_ENVELOPE_BYTES = 262_144;
 
 export const TERMINAL_KEY_ICONS = [
   { id: "escape", label: "Escape" },

@@ -63,8 +63,9 @@ from omnigent.server.session_choice import (
 logger = logging.getLogger(__name__)
 
 USER_PREFERENCE_VERSION = 1
-USER_PREFERENCES_MAX_BYTES = 64 * 1024
+USER_PREFERENCES_MAX_BYTES = 256 * 1024
 _SESSION_COLLAB_MAX_DECODED_BYTES = USER_PREFERENCES_MAX_BYTES + SESSION_CHOICE_MAX_BYTES
+CHECKIN_INSTRUCTIONS_MAX_CHARS = 16_000
 _TERMINAL_KEYBOARD_PLATFORMS = ("macos", "windows", "linux")
 _TERMINAL_KEYBOARD_BINDINGS = {
     "lineStart": ("Move to start of line", "meta", ("ArrowLeft",)),
@@ -377,9 +378,10 @@ def normalize_checkin_instructions(value: Any) -> str | None:
             "child_idle.checkinInstructions must be a string or null"
         )
     value = value.replace("\x00", "")
-    if len(value) > 4000:
+    if len(value) > CHECKIN_INSTRUCTIONS_MAX_CHARS:
         raise UserPreferencesValidationError(
-            "child_idle.checkinInstructions must be at most 4000 characters"
+            f"child_idle.checkinInstructions must be at most {CHECKIN_INSTRUCTIONS_MAX_CHARS} "
+            "characters"
         )
     if value and not value.strip():
         raise UserPreferencesValidationError(
@@ -764,10 +766,11 @@ def _choice_configuration_error(value: Any) -> dict[str, Any] | None:
 
     if value is None:
         return None
+    version = value.get("schemaVersion", 1) if isinstance(value, dict) else None
     try:
+        validate_session_choice_size(value)
         parse_session_choice(value)
     except ValidationError as exc:
-        version = value.get("schemaVersion", 1) if isinstance(value, dict) else None
         return {
             "state": "unsupported"
             if type(version) is int and version not in (1, 2)
@@ -776,6 +779,12 @@ def _choice_configuration_error(value: Any) -> dict[str, Any] | None:
             "issues": [
                 {"path": list(error["loc"]), "reason": error["msg"]} for error in exc.errors()
             ],
+        }
+    except ValueError as exc:
+        return {
+            "state": "invalid",
+            "schemaVersion": version,
+            "issues": [{"path": [], "reason": str(exc)}],
         }
     return None
 
@@ -2163,7 +2172,9 @@ def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
     except UnicodeEncodeError as exc:
         raise UserPreferencesValidationError("preferences strings must be valid UTF-8") from exc
     if len(serialized) > USER_PREFERENCES_MAX_BYTES:
-        raise UserPreferencesValidationError("preferences exceed the 64 KiB limit")
+        raise UserPreferencesValidationError(
+            f"preferences exceed the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
+        )
     return copied
 
 
@@ -2427,7 +2438,11 @@ class SqlAlchemyUserPreferencesStore:
                 )
             ).all()
         values: list[tuple[str, Any]] = []
-        max_bytes = _namespace_max_decoded_bytes(namespace)
+        max_bytes = (
+            _SESSION_COLLAB_MAX_DECODED_BYTES
+            if namespace == SESSION_COLLAB_NAMESPACE
+            else USER_PREFERENCES_MAX_BYTES
+        )
         for user_id, raw in rows:
             try:
                 text = decode(raw, max_decoded_bytes=max_bytes)
@@ -2966,7 +2981,8 @@ class SqlAlchemyUserPreferencesStore:
                     _assemble_envelope(namespaces)
                 except UserPreferencesValidationError as exc:
                     raise UserPreferencesValidationError(
-                        f"Keep-warm conversion exceeds the 64 KiB envelope: "
+                        f"Keep-warm conversion exceeds the "
+                        f"{USER_PREFERENCES_MAX_BYTES // 1024} KiB envelope: "
                         f"{len(set(hosts) | {''})} hosts, "
                         f"{sum(len(rows) for rows in layers['cells'].values())} cells; {exc}"
                     ) from exc
@@ -3014,7 +3030,8 @@ class SqlAlchemyUserPreferencesStore:
                 _assemble_envelope(namespaces)
             except UserPreferencesValidationError as exc:
                 raise UserPreferencesValidationError(
-                    f"Keep-warm conversion exceeds the 64 KiB envelope: "
+                    f"Keep-warm conversion exceeds the "
+                    f"{USER_PREFERENCES_MAX_BYTES // 1024} KiB envelope: "
                     f"{len(set(hosts) | {''})} hosts, {len(columns)} columns, "
                     f"{cell_count} cells; {exc}"
                 ) from exc

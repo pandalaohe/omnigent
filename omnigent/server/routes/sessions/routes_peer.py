@@ -812,7 +812,7 @@ class _PeerDeliveryRequest(BaseModel):
 class PeerSendRequest(_PeerDeliveryRequest):
     """Body of ``POST /sessions/{receiver_id}/peer-messages``."""
 
-    text: str = Field(min_length=1, max_length=16000)
+    text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
 
 
 class PeerActionRequest(BaseModel):

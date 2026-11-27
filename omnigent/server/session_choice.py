@@ -143,10 +143,13 @@ class Row(_DocumentModel):
     adjusted: StrictBool = False
 
 
+WORK_TYPE_DEFINITION_MAX_CHARS = 500
+
+
 class WorkType(_DocumentModel):
     id: Identifier
     label: Annotated[StrictStr, Field(min_length=1)]
-    definition: Annotated[StrictStr, Field(max_length=160)] = ""
+    definition: Annotated[StrictStr, Field(max_length=WORK_TYPE_DEFINITION_MAX_CHARS)] = ""
     aliases: tuple[Identifier, ...] = ()
     if_full: Literal["queue", "ask"] = "queue"
 
@@ -613,6 +616,8 @@ class SessionChoice(_DocumentModel):
 
 
 SESSION_CHOICE_MAX_BYTES = 256 * 1024
+# Raw pre-parse ceiling so an oversized document is rejected before Pydantic / intersection work.
+_SESSION_CHOICE_RAW_MAX_BYTES = SESSION_CHOICE_MAX_BYTES * 2
 _SESSION_CHOICE_UPDATE_KEYS = frozenset({"settings", "expected_revision", "conversion_proof"})
 
 
@@ -621,7 +626,9 @@ def parse_session_choice(value: object) -> SessionChoice:
     return SessionChoice.model_validate(value)
 
 
-def validate_session_choice_size(value: object) -> bytes:
+def validate_session_choice_size(
+    value: object, *, max_bytes: int = SESSION_CHOICE_MAX_BYTES
+) -> None:
     """Validate compact UTF-8 JSON size of a session choice document against its own budget."""
     try:
         serialized = json.dumps(
@@ -631,14 +638,13 @@ def validate_session_choice_size(value: object) -> bytes:
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("sessionChoice strings must be valid UTF-8") from exc
-    if len(serialized) > SESSION_CHOICE_MAX_BYTES:
-        raise ValueError("sessionChoice exceeds the 256 KiB limit")
-    return serialized
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError("sessionChoice must be valid UTF-8 JSON") from exc
+    if len(serialized) > max_bytes:
+        raise ValueError(f"sessionChoice exceeds the {SESSION_CHOICE_MAX_BYTES // 1024} KiB limit")
 
 
-def session_choice_update_error(args: Any, *, require_revision: bool = False) -> str | None:
+def session_choice_update_error(args: Any) -> str | None:
     """Return a validation error for sys_session_choice_update arguments, or None when valid."""
     if isinstance(args, str):
         try:
@@ -652,11 +658,10 @@ def session_choice_update_error(args: Any, *, require_revision: bool = False) ->
         return f"Extra inputs are not permitted: {', '.join(extra)}"
     if "settings" not in args:
         return "settings is required (pass a session choice document or null to clear)"
-    if "expected_revision" in args:
-        if not isinstance(args["expected_revision"], str):
-            return "expected_revision must be a string"
-    elif require_revision:
+    if "expected_revision" not in args:
         return "expected_revision is required"
+    if not isinstance(args["expected_revision"], str):
+        return "expected_revision must be a string"
     conversion_proof = args.get("conversion_proof")
     if conversion_proof is not None:
         from omnigent.server.user_preferences_store import ChoiceConversionProof
@@ -673,6 +678,7 @@ def session_choice_update_error(args: Any, *, require_revision: bool = False) ->
     if not isinstance(settings, dict):
         return "settings must be an object or null"
     try:
+        validate_session_choice_size(settings, max_bytes=_SESSION_CHOICE_RAW_MAX_BYTES)
         parsed = parse_session_choice(settings)
         validate_session_choice_size(choice_document(parsed))
     except (ValidationError, ValueError) as exc:

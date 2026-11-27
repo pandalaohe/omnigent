@@ -461,12 +461,12 @@ def test_store_patch_touches_only_its_namespace_row(db_uri: str) -> None:
 
 
 def test_store_size_limit_spans_namespaces(db_uri: str) -> None:
-    """The 64 KiB cap covers the merged envelope, not one namespace row."""
+    """The 256 KiB cap covers the merged envelope, not one namespace row."""
     store = SqlAlchemyUserPreferencesStore(db_uri)
-    padding = "x" * (40 * 1024)
+    padding = "x" * (150 * 1024)
     store.patch_namespace("alice@example.com", "usage_context", padding)
 
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
         store.patch_namespace("alice@example.com", "keyboard_shortcuts", padding)
 
     assert store.get("alice@example.com") == {
@@ -525,35 +525,35 @@ def test_validate_preferences_envelope_counts_session_choice_under_its_own_budge
             sort_keys=True,
         ).encode("utf-8")
     )
-    exact_pad = "x" * (65_536 - base_bytes)
-    large_choice = {"enabled": True, "blob": "c" * (80 * 1024)}
+    exact_pad = "x" * (256 * 1024 - base_bytes)
+    choice_base = len(b'{"blob":"","enabled":true}')
+    exact_choice = {"enabled": True, "blob": "c" * (256 * 1024 - choice_base)}
     envelope = {
         "version": 1,
         "settings": {
             "usage_context": {"pad": exact_pad},
-            "session_collab": {"sessionChoice": large_choice},
+            "session_collab": {"sessionChoice": exact_choice},
         },
     }
     assert validate_preferences_envelope(envelope) == envelope
-
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
-        validate_preferences_envelope(
-            {
-                "version": 1,
-                "settings": {
-                    "usage_context": {"pad": exact_pad},
-                    "session_collab": {"childCap": 2, "sessionChoice": large_choice},
-                },
-            }
-        )
 
     with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
         validate_preferences_envelope(
             {
                 "version": 1,
                 "settings": {
-                    "session_collab": {"sessionChoice": {"blob": "c" * (256 * 1024 + 1)}}
+                    "usage_context": {"pad": exact_pad},
+                    "session_collab": {"childCap": 2, "sessionChoice": exact_choice},
                 },
+            }
+        )
+
+    over_choice = {"enabled": True, "blob": "c" * (256 * 1024 - choice_base + 1)}
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        validate_preferences_envelope(
+            {
+                "version": 1,
+                "settings": {"session_collab": {"sessionChoice": over_choice}},
             }
         )
 
@@ -584,10 +584,13 @@ def test_terminal_bar_and_saved_preset_share_the_utf8_envelope_budget() -> None:
         for row in ("top", "bottom")
     }
     mobile = {"version": 2, "enabled": True, "buttons": [], "terminalBar": bar}
-    envelope = {"version": 1, "settings": {"mobile_assistant": mobile}}
+    envelope = {
+        "version": 1,
+        "settings": {"mobile_assistant": mobile, "usage_context": "u" * (200 * 1024)},
+    }
     assert validate_preferences_envelope(envelope) == envelope
     mobile["terminalBarPreset"] = bar
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
         validate_preferences_envelope(envelope)
 
 
@@ -605,10 +608,10 @@ def test_terminal_bar_size_fixtures_match_the_server_boundary() -> None:
             )
             == fixture["expected_bytes"]
         )
-        if fixture["expected_bytes"] == 65_536:
+        if fixture["expected_bytes"] == 262_144:
             assert validate_preferences_envelope(envelope) == envelope
         else:
-            with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+            with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
                 validate_preferences_envelope(envelope)
 
 
@@ -993,11 +996,11 @@ async def test_checkin_instructions_defaults_validation_and_reset(
             (None, 200),
             ("", 200),
             ("  custom\ntext  ", 200),
-            ("x" * 4000, 200),
-            ("x" * 4001, 422),
+            ("x" * 16_000, 200),
+            ("x" * 16_001, 422),
             ("   ", 422),
             (123, 422),
-            ("\x00" + "x" * 4000, 200),
+            ("\x00" + "x" * 16_000, 200),
             (None, 200),
         ]:
             response = await client.patch(
@@ -1061,7 +1064,7 @@ async def test_preferences_api_isolates_users_and_rejects_invalid_payloads(
             headers=alice,
             json={
                 "version": 1,
-                "settings": {"usage_context": {"padding": "x" * (64 * 1024)}},
+                "settings": {"usage_context": {"padding": "x" * (256 * 1024)}},
             },
         )
         assert oversized.status_code == 422

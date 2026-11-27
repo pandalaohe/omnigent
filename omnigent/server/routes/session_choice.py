@@ -21,6 +21,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, UnifiedAuthP
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.session_choice import (
+    SESSION_CHOICE_MAX_BYTES,
     ChoiceRevisionConflict,
     SessionChoice,
     TileLimits,
@@ -472,8 +473,11 @@ def create_session_choice_router(
             if body.settings is not None:
                 from omnigent.server.session_choice_preview import validate_known_windows
 
-                parsed = parse_session_choice(body.settings)
                 try:
+                    validate_session_choice_size(
+                        body.settings, max_bytes=SESSION_CHOICE_MAX_BYTES * 2
+                    )
+                    parsed = parse_session_choice(body.settings)
                     validate_session_choice_size(choice_document(parsed))
                 except ValueError as exc:
                     raise UserPreferencesValidationError(str(exc)) from exc

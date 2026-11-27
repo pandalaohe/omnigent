@@ -121,7 +121,10 @@ async def test_session_choice_update_approval_is_default_and_admin_configurable(
             EvaluationContext(
                 phase=Phase.TOOL_CALL,
                 tool_name=name,
-                content={"name": name, "arguments": {"settings": None}},
+                content={
+                    "name": name,
+                    "arguments": {"settings": None, "expected_revision": "rev-0"},
+                },
             )
         )
         assert result.action == (
@@ -173,11 +176,11 @@ async def test_session_choice_update_denies_invalid_and_oversized_before_asking(
         (
             {
                 "settings": {
-                    "workTypes": [{"id": "work", "label": "Work", "definition": "x" * 161}]
+                    "workTypes": [{"id": "work", "label": "Work", "definition": "x" * 501}]
                 },
                 "expected_revision": "rev-1",
             },
-            "160",
+            "500",
         ),
         (
             {"settings": {"unknownField": True}, "expected_revision": "rev-1"},
@@ -188,8 +191,16 @@ async def test_session_choice_update_denies_invalid_and_oversized_before_asking(
             "256 KiB",
         ),
         (
+            {"settings": oversized_choice(530 * 1024), "expected_revision": "rev-1"},
+            "256 KiB",
+        ),
+        (
             {"expected_revision": "rev-1"},
             "settings",
+        ),
+        (
+            {"settings": None},
+            "expected_revision",
         ),
     ):
         result = await engine.evaluate(
@@ -203,17 +214,80 @@ async def test_session_choice_update_denies_invalid_and_oversized_before_asking(
         assert result.reason is not None
         assert expected_fragment in result.reason
 
-    valid = await engine.evaluate(
-        EvaluationContext(
-            phase=Phase.TOOL_CALL,
-            tool_name="sys_session_choice_update",
-            content={
-                "name": "sys_session_choice_update",
-                "arguments": {
-                    "settings": oversized_choice(80 * 1024),
-                    "expected_revision": "rev-1",
+    for valid_settings in (
+        {
+            "workTypes": [{"id": "work", "label": "Work", "definition": "x" * 500}],
+        },
+        oversized_choice(80 * 1024),
+        None,
+    ):
+        valid = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name="sys_session_choice_update",
+                content={
+                    "name": "sys_session_choice_update",
+                    "arguments": {
+                        "settings": valid_settings,
+                        "expected_revision": "rev-1",
+                    },
+                },
+            )
+        )
+        assert valid.action == PolicyAction.ASK
+
+
+@pytest.mark.asyncio
+async def test_other_approval_tools_deny_over_cap_payloads_before_asking(
+    conversation_store, db_uri
+):
+    conversation = conversation_store.create_conversation()
+    policies = SqlAlchemyPolicyStore(db_uri)
+    engine = build_policy_engine(
+        spec=AgentSpec(spec_version=1),
+        conversation_id=conversation.id,
+        conversation_store=conversation_store,
+        policy_store=policies,
+    )
+
+    for tool_name, bad_args, good_args in (
+        (
+            "sys_standing_approval",
+            {"op": "grant", "kinds": ["x" * 241]},
+            {"op": "grant", "kinds": ["x" * 240]},
+        ),
+        (
+            "sys_project_settings_update",
+            {
+                "project_id": "project-a",
+                "orchestration": {"standing_approval": {"exceptions": ["e"] * 33}},
+            },
+            {
+                "project_id": "project-a",
+                "orchestration": {
+                    "standing_approval": {"exceptions": [f"e-{i}" for i in range(32)]}
                 },
             },
+        ),
+        (
+            "sys_instruction_layer_update",
+            {"scope": "agent", "agent_key": "a" * 65, "text": "hello"},
+            {"scope": "shared", "text": "hello"},
+        ),
+    ):
+        denied = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name=tool_name,
+                content={"name": tool_name, "arguments": bad_args},
+            )
         )
-    )
-    assert valid.action == PolicyAction.ASK
+        assert denied.action == PolicyAction.DENY
+        asked = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name=tool_name,
+                content={"name": tool_name, "arguments": good_args},
+            )
+        )
+        assert asked.action == PolicyAction.ASK
