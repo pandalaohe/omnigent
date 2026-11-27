@@ -26,6 +26,12 @@ export interface PdfRangeSource {
 
 const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const EMPTY_CONTENT_RANGE_PATTERN = /^bytes\s+\*\/0$/i;
+const STRONG_ETAG_PATTERN = /^"[^"]+"$/;
+
+/** Return true only for a strong quoted HTTP `ETag` (RFC 9110 §13.1.5). */
+export function isStrongEtag(etag: string | null | undefined): etag is string {
+  return typeof etag === "string" && STRONG_ETAG_PATTERN.test(etag.trim());
+}
 
 /** Parse a `Content-Range: bytes start-end/total` header, or null if invalid. */
 export function parseContentRangeHeader(
@@ -100,8 +106,16 @@ export async function readBoundedRangeBytes(
       chunks.push(value);
     }
     /* oxlint-enable no-await-in-loop */
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    throw err;
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released or errored.
+    }
   }
   if (chunks.length === 0) return { bytes: new Uint8Array(0), exceeded: false };
   if (chunks.length === 1) return { bytes: chunks[0], exceeded: false };

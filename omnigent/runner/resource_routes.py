@@ -2515,7 +2515,10 @@ def register_resource_routes(
             st = os.fstat(fobj.fileno())
         except (AttributeError, OSError, ValueError):
             return None
-        return f'"{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}"'
+        # Include st_ctime_ns so preserved-mtime in-place rewrites rotate the ETag.
+        return (
+            f'"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}"'
+        )
 
     async def _fs_download(
         session_id: str,

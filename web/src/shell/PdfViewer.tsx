@@ -16,8 +16,8 @@ import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { PDFDocumentProxy } from "pdfjs-dist";
-import { Page, pdfjs } from "react-pdf";
+import type { PDFDocumentProxy, PDFWorker } from "pdfjs-dist";
+import { Page, PasswordResponses, pdfjs } from "react-pdf";
 import DocumentContext from "react-pdf/dist/esm/DocumentContext.js";
 import LinkService from "react-pdf/dist/esm/LinkService.js";
 import "react-pdf/dist/Page/AnnotationLayer.css";
@@ -59,10 +59,17 @@ import "./pdfViewer.css";
 // CSP or a non-Worker environment (jsdom) throws on import — importing tests
 // must mock this module (CodeViewer.test.tsx already mocks ./PdfViewer).
 // The app's pdfjs-dist must match react-pdf's; Dependabot skips it (.github/dependabot.yml).
-pdfjs.GlobalWorkerOptions.workerPort = new Worker(
-  new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url),
-  { type: "module" },
-);
+// Own one module-scoped PDFWorker on the port and pass it explicitly to every
+// getDocument() call so destroying one loading task never marks the shared
+// worker `_pendingDestroy` while a replacement PDF starts loading.
+const pdfWorkerPort = new Worker(new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url), {
+  type: "module",
+});
+pdfjs.GlobalWorkerOptions.workerPort = pdfWorkerPort;
+const sharedPdfWorker: PDFWorker | undefined =
+  typeof pdfjs.PDFWorker?.fromPort === "function"
+    ? (pdfjs.PDFWorker.fromPort({ port: pdfWorkerPort }) as PDFWorker)
+    : undefined;
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
@@ -180,6 +187,13 @@ export function PdfViewer({
   const pageRatiosRef = useRef<Map<number, number>>(new Map());
   const zoomAnchorRef = useRef<ZoomScrollAnchor | null>(null);
   const staleRetrySourceRef = useRef<unknown>(null);
+  const docInstanceSeqRef = useRef(0);
+  const lastKeyedSourceRef = useRef<unknown>(sourceIdentity);
+  if (lastKeyedSourceRef.current !== sourceIdentity) {
+    lastKeyedSourceRef.current = sourceIdentity;
+    docInstanceSeqRef.current += 1;
+  }
+  const docInstanceId = docInstanceSeqRef.current;
   const linkServiceRef = useRef<LinkService | null>(null);
   if (!linkServiceRef.current) {
     linkServiceRef.current = new LinkService();
@@ -291,6 +305,7 @@ export function PdfViewer({
             },
           });
           loadingTask = pdfjs.getDocument({
+            ...(sharedPdfWorker ? { worker: sharedPdfWorker } : {}),
             range: transport,
             length: pdfRange.totalBytes,
             rangeChunkSize: pdfRange.chunkSize,
@@ -305,8 +320,27 @@ export function PdfViewer({
           }
           const bytes = new Uint8Array(await rawBlob.arrayBuffer());
           if (cancelled) return;
-          loadingTask = pdfjs.getDocument({ data: bytes });
+          loadingTask = pdfjs.getDocument({
+            ...(sharedPdfWorker ? { worker: sharedPdfWorker } : {}),
+            data: bytes,
+          });
         }
+
+        // Preserve react-pdf's password prompt behavior for encrypted PDFs.
+        loadingTask.onPassword = (callback: (password: string) => void, reason: number) => {
+          if (cancelled) return;
+          const promptText =
+            reason === PasswordResponses.INCORRECT_PASSWORD
+              ? "Invalid password. Please try again."
+              : "Enter the password to open this PDF file.";
+          const password = window.prompt(promptText);
+          if (cancelled) return;
+          if (password === null) {
+            failLoad();
+            return;
+          }
+          callback(password);
+        };
 
         const pdf = await loadingTask.promise;
         if (cancelled) {
@@ -382,8 +416,13 @@ export function PdfViewer({
     estimateSize: estimatePageHeight,
     gap: PAGE_GAP_PX,
     overscan: VIRTUAL_OVERSCAN,
-    getItemKey: (index) => index + 1,
+    // Scope item keys to the active document instance so measured row sizes
+    // from one PDF never bleed into a replacement PDF.
+    getItemKey: (index) => `${docInstanceId}:${index + 1}`,
   });
+
+  const estimatePageHeightRef = useRef(estimatePageHeight);
+  estimatePageHeightRef.current = estimatePageHeight;
 
   const handleItemClick = useCallback(
     ({ pageIndex }: { pageIndex: number }) => {
@@ -429,11 +468,25 @@ export function PdfViewer({
     [handleItemClick, loadedPdf, registerPage, unregisterPage],
   );
 
-  const prevLayoutRef = useRef({ width: estimatedPageWidth, ratio: defaultAspectRatio });
+  const prevLayoutRef = useRef({
+    docInstanceId,
+    width: estimatedPageWidth,
+    ratio: defaultAspectRatio,
+  });
   useLayoutEffect(() => {
     const prev = prevLayoutRef.current;
-    if (prev.width === estimatedPageWidth && prev.ratio === defaultAspectRatio) return;
-    prevLayoutRef.current = { width: estimatedPageWidth, ratio: defaultAspectRatio };
+    if (
+      prev.docInstanceId === docInstanceId &&
+      prev.width === estimatedPageWidth &&
+      prev.ratio === defaultAspectRatio
+    ) {
+      return;
+    }
+    prevLayoutRef.current = {
+      docInstanceId,
+      width: estimatedPageWidth,
+      ratio: defaultAspectRatio,
+    };
     if (numPages <= 0) return;
 
     virtualizer.measure();
@@ -444,17 +497,13 @@ export function PdfViewer({
     const anchor = zoomAnchorRef.current;
     if (anchor) {
       zoomAnchorRef.current = null;
-      const offsetInfo = virtualizer.getOffsetForIndex(anchor.pageIndex, "start");
-      if (offsetInfo) {
-        const nextPageHeight = estimatePageHeight(anchor.pageIndex);
-        const targetOffset = Math.max(
-          0,
-          offsetInfo[0] + Math.round(anchor.fraction * nextPageHeight),
-        );
+      const item = virtualizer.measurementsCache[anchor.pageIndex];
+      if (item) {
+        const targetOffset = Math.max(0, item.start + Math.round(anchor.fraction * item.size));
         virtualizer.scrollToOffset(targetOffset);
       }
     }
-  }, [estimatedPageWidth, defaultAspectRatio, estimatePageHeight, numPages, virtualizer]);
+  }, [docInstanceId, estimatedPageWidth, defaultAspectRatio, numPages, virtualizer]);
 
   const handlePageLoadSuccess = useCallback(
     (
@@ -522,6 +571,7 @@ export function PdfViewer({
   }, []);
 
   // Scroll the virtualized page (and target highlight rect) into the viewport.
+  // Keyed to selection + document only so zoom does not snap back to a prior comment.
   useEffect(() => {
     if (!activeSelection || numPages <= 0) return;
     const anchor = decodePdfAnchor(activeSelection.anchor_content);
@@ -530,16 +580,16 @@ export function PdfViewer({
     virtualizer.getTotalSize();
     const firstRect = anchor.rects[0];
     const scroller = containerRef.current;
-    const offsetInfo = virtualizer.getOffsetForIndex(pageIndex, "start");
-    if (firstRect && scroller && scroller.clientHeight > 0 && offsetInfo) {
-      const pageHeight = estimatePageHeight(pageIndex);
-      const rectCenter = offsetInfo[0] + (firstRect.y + firstRect.h / 2) * pageHeight;
+    const item = virtualizer.measurementsCache[pageIndex];
+    if (firstRect && scroller && scroller.clientHeight > 0 && item) {
+      const pageHeight = item.size || estimatePageHeightRef.current(pageIndex);
+      const rectCenter = item.start + (firstRect.y + firstRect.h / 2) * pageHeight;
       const targetOffset = Math.max(0, Math.round(rectCenter - scroller.clientHeight / 2));
       virtualizer.scrollToOffset(targetOffset);
     } else {
       virtualizer.scrollToIndex(pageIndex, { align: "center" });
     }
-  }, [activeSelection, estimatePageHeight, numPages, virtualizer]);
+  }, [activeSelection, docInstanceId, numPages, virtualizer]);
 
   // Drop the native selection once our overlay covers it — otherwise the app
   // theme's ::selection highlight stacks underneath and looks misaligned.

@@ -12,14 +12,17 @@ interface MockLoadingTask {
   promise: Promise<unknown>;
   destroy: ReturnType<typeof vi.fn>;
   destroyed: boolean;
+  onPassword: ((callback: (password: string) => void, reason: number) => void) | null;
   resolve: (pdf: unknown) => void;
   reject: (err: Error) => void;
 }
 
 const pdfjsSpy = vi.hoisted(() => ({
   tasks: [] as MockLoadingTask[],
+  sharedWorker: { id: "shared-pdf-worker", destroyed: false },
   numPagesToReport: 200,
   autoResolve: true,
+  viewportHeight: 900,
   pageViewportByNumber: new Map<number, { width: number; height: number }>(),
 }));
 
@@ -49,9 +52,16 @@ vi.mock("react-pdf", async () => {
   const React = await import("react");
   const { PDFDataRangeTransport } = await import("pdfjs-dist");
   return {
+    PasswordResponses: {
+      NEED_PASSWORD: 1,
+      INCORRECT_PASSWORD: 2,
+    },
     pdfjs: {
       GlobalWorkerOptions: { workerPort: null as Worker | null },
       PDFDataRangeTransport,
+      PDFWorker: {
+        fromPort: () => pdfjsSpy.sharedWorker,
+      },
       getDocument: (params: Record<string, unknown>) => {
         let resolve!: (pdf: unknown) => void;
         let reject!: (err: Error) => void;
@@ -63,6 +73,7 @@ vi.mock("react-pdf", async () => {
           params,
           promise,
           destroyed: false,
+          onPassword: null,
           destroy: vi.fn(async () => {
             task.destroyed = true;
             const range = params.range as { abort?: () => void } | undefined;
@@ -165,10 +176,12 @@ function installScrollToMock() {
   const scrollToSpy = vi.fn(function (this: HTMLElement, options: ScrollToOptions | number) {
     const top = typeof options === "number" ? undefined : options?.top;
     if (typeof top === "number") {
+      const maxScroll = Math.max(0, this.scrollHeight - this.clientHeight);
+      const clamped = Math.max(0, Math.min(top, maxScroll));
       Object.defineProperty(this, "scrollTop", {
         configurable: true,
         writable: true,
-        value: top,
+        value: clamped,
       });
       queueMicrotask(() => {
         this.dispatchEvent(new Event("scroll"));
@@ -191,6 +204,7 @@ describe("PdfViewer virtualization and range streaming", () => {
     pdfjsSpy.tasks = [];
     pdfjsSpy.numPagesToReport = 200;
     pdfjsSpy.autoResolve = true;
+    pdfjsSpy.viewportHeight = 900;
     pdfjsSpy.pageViewportByNumber.clear();
     globalThis.ResizeObserver = class {
       private cb: ResizeObserverCallback;
@@ -200,15 +214,16 @@ describe("PdfViewer virtualization and range streaming", () => {
       observe(target: Element) {
         const el = target as HTMLElement;
         if (el.classList.contains("pdf-viewer")) {
-          mockScrollContainerMetrics(el, { width: 644, height: 900 });
+          const height = pdfjsSpy.viewportHeight;
+          mockScrollContainerMetrics(el, { width: 644, height });
           this.cb(
             [
               {
                 target: el,
                 contentRect: el.getBoundingClientRect(),
-                borderBoxSize: [{ inlineSize: 644, blockSize: 900 }],
-                contentBoxSize: [{ inlineSize: 644, blockSize: 900 }],
-                devicePixelContentBoxSize: [{ inlineSize: 644, blockSize: 900 }],
+                borderBoxSize: [{ inlineSize: 644, blockSize: height }],
+                contentBoxSize: [{ inlineSize: 644, blockSize: height }],
+                devicePixelContentBoxSize: [{ inlineSize: 644, blockSize: height }],
               } as unknown as ResizeObserverEntry,
             ],
             this as unknown as ResizeObserver,
@@ -267,7 +282,7 @@ describe("PdfViewer virtualization and range streaming", () => {
     });
   });
 
-  it("destroys the pending PDF.js loading task immediately on unmount and isolates source switches", async () => {
+  it("passes the shared PDFWorker, destroys pending tasks on switch/unmount, and handles password and stale re-probe", async () => {
     pdfjsSpy.autoResolve = false;
     const rangeA: PdfRangeSource = {
       url: "/v1/sessions/conv_1/resources/environments/default/filesystem/a.pdf?download=true&wake=false",
@@ -283,24 +298,37 @@ describe("PdfViewer virtualization and range streaming", () => {
       chunkSize: PDF_RANGE_CHUNK_SIZE,
       etag: '"b"',
     };
+    const onRangeStale = vi.fn();
 
-    const { rerender, unmount } = render(<PdfViewer pdfRange={rangeA} conversationId="conv_1" />);
+    const { rerender, unmount } = render(
+      <PdfViewer pdfRange={rangeA} conversationId="conv_1" onRangeStale={onRangeStale} />,
+    );
 
     await waitFor(() => expect(pdfjsSpy.tasks).toHaveLength(1));
     const taskA = pdfjsSpy.tasks[0]!;
+    expect(taskA.params.worker).toBe(pdfjsSpy.sharedWorker);
     expect(taskA.params.range).toBeInstanceOf(AuthenticatedPdfRangeTransport);
     expect(taskA.params.length).toBe(rangeA.totalBytes);
     expect(taskA.params.rangeChunkSize).toBe(PDF_RANGE_CHUNK_SIZE);
     expect(taskA.params.disableAutoFetch).toBe(true);
     expect(taskA.params.disableStream).toBe(true);
 
-    // Switching sources destroys taskA immediately and pairs taskB only with rangeB.
-    rerender(<PdfViewer pdfRange={rangeB} conversationId="conv_1" />);
+    // Password prompt callback is installed and forwards user input.
+    const promptSpy = vi.spyOn(window, "prompt").mockReturnValueOnce("secret-pw");
+    const pwCallback = vi.fn();
+    taskA.onPassword?.(pwCallback, 1);
+    expect(promptSpy).toHaveBeenCalledWith("Enter the password to open this PDF file.");
+    expect(pwCallback).toHaveBeenCalledWith("secret-pw");
+    promptSpy.mockRestore();
+
+    // Switching sources destroys taskA immediately and passes the shared worker to taskB.
+    rerender(<PdfViewer pdfRange={rangeB} conversationId="conv_1" onRangeStale={onRangeStale} />);
     await waitFor(() => expect(pdfjsSpy.tasks).toHaveLength(2));
     expect(taskA.destroy).toHaveBeenCalled();
     expect(taskA.destroyed).toBe(true);
 
     const taskB = pdfjsSpy.tasks[1]!;
+    expect(taskB.params.worker).toBe(pdfjsSpy.sharedWorker);
     expect(taskB.params.range).toBeInstanceOf(AuthenticatedPdfRangeTransport);
     expect(taskB.params.range).not.toBe(taskA.params.range);
     expect(taskB.params.length).toBe(rangeB.totalBytes);
@@ -316,9 +344,52 @@ describe("PdfViewer virtualization and range streaming", () => {
     expect(taskB.destroyed).toBe(true);
   });
 
-  it("scrolls an off-screen comment highlight into the visible viewport on page 150", async () => {
+  it("triggers onRangeStale once and destroys the stale task when a ranged PDF changes mid-read", async () => {
+    pdfjsSpy.autoResolve = false;
+    const range: PdfRangeSource = {
+      url: "/v1/sessions/conv_1/resources/environments/default/filesystem/live.pdf?download=true&wake=false",
+      totalBytes: 200_000,
+      initialBytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+      chunkSize: PDF_RANGE_CHUNK_SIZE,
+      etag: '"v1"',
+    };
+    const staleRes = new Response(new Uint8Array(100), {
+      status: 200,
+      headers: { etag: '"v2"' },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(staleRes);
+    let resolveRefetch!: () => void;
+    const onRangeStale = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefetch = resolve;
+        }),
+    );
+
+    try {
+      render(<PdfViewer pdfRange={range} conversationId="conv_1" onRangeStale={onRangeStale} />);
+      await waitFor(() => expect(pdfjsSpy.tasks).toHaveLength(1));
+      const task = pdfjsSpy.tasks[0]!;
+      const transport = task.params.range as AuthenticatedPdfRangeTransport;
+      transport.requestDataRange(65536, 131072);
+
+      await waitFor(() => expect(onRangeStale).toHaveBeenCalledTimes(1));
+      expect(task.destroy).toHaveBeenCalled();
+
+      // If refetch settles without producing a new source, viewer surfaces error rather than hanging.
+      act(() => resolveRefetch());
+      await waitFor(() => expect(screen.getByText("Unable to render PDF.")).toBeInTheDocument());
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("scrolls a bottom highlight on the last page into a short viewport and keeps zoom position independent", async () => {
+    // Use a 400px viewport so centering a 792px page leaves y=0.92 offscreen;
+    // the highlight must still intersect [scrollTop, scrollTop + clientHeight].
+    pdfjsSpy.viewportHeight = 400;
     const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
-    const anchor = encodePdfAnchor(150, [{ x: 0.1, y: 0.8, w: 0.3, h: 0.04 }], "Late quote");
+    const anchor = encodePdfAnchor(200, [{ x: 0.1, y: 0.92, w: 0.3, h: 0.04 }], "Last-page footer");
     const { restore } = installScrollToMock();
     try {
       const { container } = render(
@@ -330,31 +401,51 @@ describe("PdfViewer virtualization and range streaming", () => {
       act(() => {
         fireEvent.scroll(scroller);
       });
-      await waitFor(() => expect(screen.getByTestId("pdf-page-150")).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByTestId("pdf-page-200")).toBeInTheDocument());
 
-      const row = container.querySelector<HTMLElement>("[data-index='149']");
+      const row = container.querySelector<HTMLElement>("[data-index='199']");
       expect(row).not.toBeNull();
       const translateMatch = /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(row!.style.transform);
       const rowTop = Number(translateMatch?.[1]);
       const rowHeight = Number.parseFloat(row!.style.height);
-      const highlightTop = rowTop + 0.8 * rowHeight;
-      const highlightBottom = rowTop + 0.84 * rowHeight;
+      const highlightTop = rowTop + 0.92 * rowHeight;
+      const highlightBottom = rowTop + 0.96 * rowHeight;
       const viewportTop = scroller.scrollTop;
       const viewportBottom = viewportTop + scroller.clientHeight;
       expect(highlightBottom).toBeGreaterThan(viewportTop);
       expect(highlightTop).toBeLessThan(viewportBottom);
+
+      // Scroll away to page 50 and zoom to 125%: activeSelection must NOT snap back to page 200.
+      act(() => {
+        Object.defineProperty(scroller, "scrollTop", {
+          configurable: true,
+          writable: true,
+          value: 49 * (792 + 16),
+        });
+        fireEvent.scroll(scroller);
+      });
+      await waitFor(() => expect(screen.getByTestId("pdf-page-50")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+      await waitFor(() => expect(screen.getByText("125%")).toBeInTheDocument());
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+      await waitFor(() => expect(screen.getByTestId("pdf-page-50")).toBeInTheDocument());
+      expect(screen.queryByTestId("pdf-page-200")).toBeNull();
     } finally {
       restore();
     }
   });
 
-  it("sizes rotated pages from getViewport without overlapping the next row and preserves reading position across zoom", async () => {
-    // Page 2 is rotated 90° (landscape 792x612 -> ratio 612/792 instead of 792/612).
+  it("sizes rotated pages from getViewport without overlap, resets row sizes across doc switch, and preserves zoom position", async () => {
+    // Doc A: Page 2 is rotated 90° (landscape 792x612 -> ~473px at 612px width).
     pdfjsSpy.pageViewportByNumber.set(2, { width: 792, height: 612 });
-    const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+    const blobA = new Blob(["%PDF-1.4-A"], { type: "application/pdf" });
+    const blobB = new Blob(["%PDF-1.4-B"], { type: "application/pdf" });
     const { restore } = installScrollToMock();
     try {
-      const { container } = render(<PdfViewer blob={blob} conversationId="conv_1" />);
+      const { container, rerender } = render(<PdfViewer blob={blobA} conversationId="conv_1" />);
       await waitFor(() => expect(screen.getByText("200 pages")).toBeInTheDocument());
 
       const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
@@ -362,8 +453,6 @@ describe("PdfViewer virtualization and range streaming", () => {
         fireEvent.scroll(scroller);
       });
 
-      // Wait for page 2's rotated viewport height to apply (~473px at 612px width)
-      // and verify row 3 starts strictly below row 2's bottom (no overlap).
       await waitFor(() => {
         const row2 = container.querySelector<HTMLElement>("[data-index='1']");
         const row3 = container.querySelector<HTMLElement>("[data-index='2']");
@@ -378,6 +467,15 @@ describe("PdfViewer virtualization and range streaming", () => {
         );
         expect(row2Height).toBeLessThan(550);
         expect(row3Top).toBeGreaterThanOrEqual(row2Top + row2Height + 16);
+      });
+
+      // Switch to Doc B where page 2 is normal portrait (792px): Doc A's 473px must not persist.
+      pdfjsSpy.pageViewportByNumber.clear();
+      rerender(<PdfViewer blob={blobB} conversationId="conv_1" />);
+      await waitFor(() => {
+        const row2 = container.querySelector<HTMLElement>("[data-index='1']");
+        expect(row2).not.toBeNull();
+        expect(Number.parseFloat(row2!.style.height)).toBe(792);
       });
 
       // Scroll to page 150, then zoom from 100% -> 125% and verify page 150 stays visible.

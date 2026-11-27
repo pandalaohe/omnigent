@@ -1573,4 +1573,65 @@ describe("useBinaryFilePreview", () => {
     );
     expect(retry206.cancelSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("falls back to full GET when multi-chunk 206 lacks a strong ETag or its stream errors mid-read", async () => {
+    // Missing ETag on a multi-chunk 206 cannot validate later ranges; fall back to full 200 GET.
+    const noEtag206 = streamResponse(
+      [new Uint8Array(65536).fill(0x25)],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+      },
+      206,
+    );
+    const full200A = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(noEtag206.response).mockResolvedValueOnce(full200A.response);
+    const resA = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/no-etag.pdf");
+    expect(noEtag206.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(resA.pdfRange).toBeUndefined();
+    expect(resA.blob?.size).toBe(4);
+
+    // Weak ETag also fails RFC 9110 strong If-Range validator requirement.
+    const weakEtag206 = streamResponse(
+      [new Uint8Array(65536).fill(0x25)],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+        etag: 'W/"weak-1"',
+      },
+      206,
+    );
+    const full200B = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(weakEtag206.response).mockResolvedValueOnce(full200B.response);
+    const resB = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/weak-etag.pdf");
+    expect(weakEtag206.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(resB.pdfRange).toBeUndefined();
+    expect(resB.blob?.size).toBe(4);
+
+    // Interrupted 206 stream (non-abort error) falls back once to full 200 GET.
+    const erroredStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new TypeError("network interrupted"));
+      },
+    });
+    const broken206 = new Response(erroredStream, {
+      status: 206,
+      headers: {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+        etag: '"strong-1"',
+      },
+    });
+    const full200C = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(broken206).mockResolvedValueOnce(full200C.response);
+    const resC = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/interrupted.pdf");
+    expect(resC.pdfRange).toBeUndefined();
+    expect(resC.blob?.size).toBe(4);
+  });
 });

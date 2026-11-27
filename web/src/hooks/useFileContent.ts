@@ -30,6 +30,7 @@ import {
 import {
   PDF_RANGE_CHUNK_SIZE,
   isEmptyContentRangeHeader,
+  isStrongEtag,
   parseContentRangeHeader,
   readBoundedRangeBytes,
   type PdfRangeSource,
@@ -345,18 +346,31 @@ export async function fetchWorkspaceBinaryPreview(
         const rawContentType = res.headers?.get("content-type");
         const resolvedKind = resolveBinaryPreviewKind(path, rawContentType);
         const expected = parsed.end - parsed.start + 1;
-        if (resolvedKind === "pdf" && expected <= PDF_RANGE_CHUNK_SIZE) {
-          const { bytes: initialBytes, exceeded } = await readBoundedRangeBytes(
-            res,
-            expected,
-            signal,
-          );
-          if (!exceeded && initialBytes.byteLength === expected) {
+        const rawEtag = res.headers?.get("etag")?.trim();
+        const strongEtag = isStrongEtag(rawEtag) ? rawEtag : undefined;
+        const fitsInProbe = parsed.end + 1 >= parsed.total;
+        // Multi-chunk ranged assembly requires a strong ETag validator so
+        // follow-up ranges cannot splice bytes across same-size replacements.
+        if (
+          resolvedKind === "pdf" &&
+          expected <= PDF_RANGE_CHUNK_SIZE &&
+          (fitsInProbe || strongEtag)
+        ) {
+          let probeRead: { bytes: Uint8Array<ArrayBuffer>; exceeded: boolean } | null = null;
+          try {
+            probeRead = await readBoundedRangeBytes(res, expected, signal);
+          } catch (err) {
+            if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+              throw err;
+            }
+            // Interrupted partial stream: fall through to one bounded full GET.
+          }
+          if (probeRead && !probeRead.exceeded && probeRead.bytes.byteLength === expected) {
+            const initialBytes = probeRead.bytes;
             const contentType = previewMimeTypeForPath(path, rawContentType);
-            const etag = res.headers?.get("etag")?.trim() || undefined;
             const baseFingerprint = fingerprintChunks([initialBytes], parsed.total, contentType);
-            const fingerprint = etag ? `${etag}:${baseFingerprint}` : baseFingerprint;
-            if (parsed.end + 1 >= parsed.total) {
+            const fingerprint = strongEtag ? `${strongEtag}:${baseFingerprint}` : baseFingerprint;
+            if (fitsInProbe) {
               return {
                 blob: new Blob([initialBytes], { type: contentType }),
                 contentType,
@@ -371,7 +385,7 @@ export async function fetchWorkspaceBinaryPreview(
                 totalBytes: parsed.total,
                 initialBytes,
                 chunkSize: PDF_RANGE_CHUNK_SIZE,
-                etag,
+                etag: strongEtag,
               },
               contentType,
               bytes: parsed.total,

@@ -1149,7 +1149,24 @@ async def test_download_honors_matching_if_range_and_falls_back_after_same_size_
     )
     assert stale.status_code == 200
     assert stale.content == b"CCCC3333DDDD4444"
-    assert stale.headers["etag"] != etag
+    etag2 = stale.headers["etag"]
+    assert etag2 != etag
+
+    # Same-size in-place rewrite that restores the previous mtime still rotates
+    # ETag via st_ctime_ns so stale If-Range cannot splice mixed revisions.
+    st_before = target.stat()
+    with target.open("r+b") as handle:
+        handle.write(b"EEEE5555FFFF6666")
+    os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+    stale_in_place = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag2},
+    )
+    assert stale_in_place.status_code == 200
+    assert stale_in_place.content == b"EEEE5555FFFF6666"
+    assert stale_in_place.headers["etag"] != etag2
 
 
 @pytest.mark.asyncio
