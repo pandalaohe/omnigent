@@ -3100,25 +3100,28 @@ function ConversationList({
   const startingId = useStartingConversationId(statusView);
   const mutedProjects = useMutedProjects();
   const { conversationId: activeId } = useParams<{ conversationId: string }>();
+  const activeRouteKey = activeId ?? "";
   const activeSessionHydrating = useChatStore((s) => {
     if (!activeId || isTempConvId(activeId)) return false;
     return s.loadingConversation || s.conversationId !== activeId;
   });
-  const [worktreeStatusReady, setWorktreeStatusReady] = useState(false);
+  const [worktreeStatusReadyRoute, setWorktreeStatusReadyRoute] = useState<string | null>(null);
   useEffect(() => {
     if (activeSessionHydrating) {
-      setWorktreeStatusReady(false);
+      setWorktreeStatusReadyRoute(null);
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const frame = requestAnimationFrame(() => {
-      timer = setTimeout(() => setWorktreeStatusReady(true), 0);
+      timer = setTimeout(() => setWorktreeStatusReadyRoute(activeRouteKey), 0);
     });
     return () => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
     };
-  }, [activeSessionHydrating]);
+  }, [activeSessionHydrating, activeRouteKey]);
+  const worktreeStatusReady =
+    !activeSessionHydrating && worktreeStatusReadyRoute === activeRouteKey;
   // Resolve the active conversation's top-level root once here (rows get a plain
   // `isActive` prop, not their own query). Falls back to the raw id while the
   // parent walk loads — a top-level session resolves to itself.
@@ -5679,10 +5682,7 @@ function ConversationList({
                                                               suppressScrollOnClick
                                                               favoriteItem={
                                                                 conversation.id === ref.id
-                                                                  ? {
-                                                                      sectionId: section.id,
-                                                                      index,
-                                                                    }
+                                                                  ? { sectionId: section.id, index }
                                                                   : undefined
                                                               }
                                                               isActive={

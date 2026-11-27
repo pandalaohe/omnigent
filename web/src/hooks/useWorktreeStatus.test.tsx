@@ -184,4 +184,21 @@ describe("useWorktreeStatus", () => {
     expect(second.result.current.data?.aggregate.state).toBe("clean");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the shared queryFn intact when a disabled observer shares a key with an enabled observer", async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(response(status)));
+    const { client, wrapper } = setup();
+    const live = renderHook(() => useWorktreeStatus("one", { enabled: true }), { wrapper });
+    const deferred = renderHook(() => useWorktreeStatus("one", { enabled: false }), { wrapper });
+    await waitFor(() => expect(live.result.current.data?.aggregate.state).toBe("clean"));
+    expect(deferred.result.current.data).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["session-worktree-status"] });
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(live.result.current.isError).toBe(false);
+    expect(live.result.current.data?.aggregate.state).toBe("clean");
+  });
 });

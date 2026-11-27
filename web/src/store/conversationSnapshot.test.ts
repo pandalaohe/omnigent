@@ -1,5 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { trackRefreshedSessionRead } from "@/hooks/useSession";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { fetchSessionItemsPage, getSessionSlim, INITIAL_WINDOW_ITEMS } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
@@ -96,14 +97,14 @@ describe("fetchConversationSnapshot", () => {
     expect(signals[0]?.aborted).toBe(true);
   });
 
-  it("reads directly after timing out on another caller's read, and leaves that read running", async () => {
+  it("reads directly after timing out on another caller's refreshed read, and leaves that read running", async () => {
     let otherCallerSignal: AbortSignal | undefined;
-    // Another caller already has the session read in flight; it never answers.
+    // Another caller already has a refreshed session read in flight; it never answers.
     const otherCallersRead = client.fetchQuery({
       queryKey: ["session", "conv-1"],
       queryFn: ({ signal }) => {
         otherCallerSignal = signal;
-        return new Promise<Session>(() => {});
+        return trackRefreshedSessionRead(client, "conv-1", () => new Promise<Session>(() => {}));
       },
     });
     // Teardown cancels it; that rejection belongs to the other caller.
@@ -116,5 +117,31 @@ describe("fetchConversationSnapshot", () => {
     expect(getSession).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(["session", "conv-1"])).toEqual(session("direct"));
     expect(otherCallerSignal?.aborted).toBe(false);
+  });
+
+  it("does not join an in-flight metadata-only read on ['session', id]", async () => {
+    let metadataSignal: AbortSignal | undefined;
+    let resolveMetadata!: (value: Session) => void;
+    const metadataRead = client.fetchQuery({
+      queryKey: ["session", "conv-1"],
+      queryFn: ({ signal }) => {
+        metadataSignal = signal;
+        return new Promise<Session>((resolve) => {
+          resolveMetadata = resolve;
+        });
+      },
+    });
+    getSession.mockResolvedValue(session("refreshed"));
+
+    const snapshot = await fetchConversationSnapshot(client, "conv-1", policy());
+
+    expect(snapshot.session).toEqual(session("refreshed"));
+    expect(getSession).toHaveBeenCalledWith(
+      "conv-1",
+      expect.objectContaining({ refreshState: true }),
+    );
+    expect(metadataSignal?.aborted).toBe(false);
+    resolveMetadata(session("metadata-only"));
+    await metadataRead;
   });
 });

@@ -160,7 +160,7 @@ export function useWorktreeStatus(
   const query = useQuery({
     queryKey: ["session-worktree-status", server, generation, sessionId],
     queryFn:
-      enabled && sessionId
+      supported && sessionId
         ? ({ signal }) => fetchSessionWorktreeStatus(sessionId, false, signal)
         : skipToken,
     enabled,

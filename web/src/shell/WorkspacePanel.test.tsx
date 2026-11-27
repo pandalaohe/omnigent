@@ -164,7 +164,11 @@ vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   ),
 }));
 vi.mock("@/components/archive/ArchiveLibraryRail", () => ({
-  ArchiveLibraryRail: () => <div data-testid="archive-library-rail-stub" />,
+  ArchiveLibraryRail: ({ activeConversationId }: { activeConversationId?: string }) => (
+    <div data-testid="archive-library-rail-stub" data-session={activeConversationId ?? ""}>
+      <input aria-label="Archive search" />
+    </div>
+  ),
 }));
 // The rail terminal view mounts a real xterm/WebSocket; stub it to a marker
 // echoing the terminal id it was asked to attach so we can prove the right
@@ -1495,6 +1499,24 @@ describe("WorkspacePanel hidden session handoff", () => {
     } finally {
       clearCommentDraft("conv_a", "notes.md");
     }
+  });
+
+  it("preserves ArchiveLibraryRail search state across collapsed session switches", () => {
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      rightRailTab: "archive",
+    });
+    const search = screen.getByRole("textbox", { name: "Archive search", hidden: true });
+    fireEvent.change(search, { target: { value: "release notes" } });
+
+    rerender({ conversationId: "conv_b" });
+    expect(screen.getByRole("textbox", { name: "Archive search", hidden: true })).toBe(search);
+    expect(search).toHaveValue("release notes");
+    expect(screen.getByTestId("archive-library-rail-stub")).toHaveAttribute(
+      "data-session",
+      "conv_b",
+    );
   });
 });
 

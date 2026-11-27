@@ -2387,7 +2387,7 @@ function WorkspacePanelImpl({
                 ? fileViewerInFront && mobileFileTarget !== null
                 : open && !inert && (maximized || width > 0)
             }
-            preserve={unsafeToUnmount}
+            preserve={unsafeToUnmount || rightRailTab === "archive"}
           >
             <RenderErrorBoundary
               name="this workspace pane"

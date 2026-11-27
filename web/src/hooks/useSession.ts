@@ -36,6 +36,34 @@ const MAX_ROOT_WALK_HOPS = 8;
 // Bound cold host-routing lookups, including malformed acyclic ancestry.
 const MAX_HOST_CHAIN_READS = 16;
 
+// Tracks in-flight `["session", id]` fetches that requested `refreshState: true`
+// per QueryClient so cold bind only joins shared reads with equivalent freshness.
+const inFlightRefreshedSessionReads = new WeakMap<QueryClient, Map<string, number>>();
+
+export async function trackRefreshedSessionRead<T>(
+  client: QueryClient,
+  sessionId: string,
+  read: () => Promise<T>,
+): Promise<T> {
+  let counts = inFlightRefreshedSessionReads.get(client);
+  if (!counts) {
+    counts = new Map();
+    inFlightRefreshedSessionReads.set(client, counts);
+  }
+  counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1);
+  try {
+    return await read();
+  } finally {
+    const remaining = (counts.get(sessionId) ?? 1) - 1;
+    if (remaining <= 0) counts.delete(sessionId);
+    else counts.set(sessionId, remaining);
+  }
+}
+
+export function hasInFlightRefreshedSessionRead(client: QueryClient, sessionId: string): boolean {
+  return (inFlightRefreshedSessionReads.get(client)?.get(sessionId) ?? 0) > 0;
+}
+
 interface UseSessionResult {
   session: Session | null;
   isLoading: boolean;
@@ -64,11 +92,13 @@ export function isCachedAncestor(
 export function sessionQueryOptions(sessionId: string | null) {
   return {
     queryKey: ["session", sessionId] as const,
-    queryFn: async () => {
+    queryFn: async ({ client }: { client: QueryClient }) => {
       const id = sessionId as string;
-      const before = streamModelDisplayRevisions(id);
-      const session = await getSessionSlim(id, { refreshState: true });
-      return preserveStreamModelDisplay(session, before);
+      return trackRefreshedSessionRead(client, id, async () => {
+        const before = streamModelDisplayRevisions(id);
+        const session = await getSessionSlim(id, { refreshState: true });
+        return preserveStreamModelDisplay(session, before);
+      });
     },
     enabled: sessionId !== null,
     staleTime: Infinity,
