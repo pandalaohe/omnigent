@@ -321,9 +321,12 @@ describe("PdfViewer virtualization and range streaming", () => {
     expect(pwCallback).toHaveBeenCalledWith("secret-pw");
     promptSpy.mockRestore();
 
-    // Switching sources destroys taskA immediately and passes the shared worker to taskB.
+    // Switching sources clears onPassword and destroys taskA immediately.
+    const savedOnPassword = taskA.onPassword;
     rerender(<PdfViewer pdfRange={rangeB} conversationId="conv_1" onRangeStale={onRangeStale} />);
     await waitFor(() => expect(pdfjsSpy.tasks).toHaveLength(2));
+    expect(taskA.onPassword).toBeNull();
+    expect(() => savedOnPassword?.(vi.fn(), 1)).toThrow();
     expect(taskA.destroy).toHaveBeenCalled();
     expect(taskA.destroyed).toBe(true);
 
@@ -496,6 +499,60 @@ describe("PdfViewer virtualization and range streaming", () => {
         fireEvent.scroll(scroller);
       });
       await waitFor(() => expect(screen.getByTestId("pdf-page-150")).toBeInTheDocument());
+    } finally {
+      restore();
+    }
+  });
+
+  it("repositions a pending comment highlight jump when delayed page-1 geometry settles", async () => {
+    pdfjsSpy.viewportHeight = 400;
+    pdfjsSpy.autoResolve = false;
+    pdfjsSpy.pageViewportByNumber.set(200, { width: 792, height: 612 });
+    const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+    const anchor = encodePdfAnchor(200, [{ x: 0.1, y: 0.92, w: 0.3, h: 0.04 }], "Delayed jump");
+    const { restore } = installScrollToMock();
+    try {
+      const { container } = render(
+        <PdfViewer blob={blob} conversationId="conv_1" activeSelection={anchor} />,
+      );
+      await waitFor(() => expect(pdfjsSpy.tasks).toHaveLength(1));
+      let resolvePage1!: (page: { getViewport: () => { width: number; height: number } }) => void;
+      const page1Promise = new Promise<{ getViewport: () => { width: number; height: number } }>(
+        (resolve) => {
+          resolvePage1 = resolve;
+        },
+      );
+      act(() => {
+        pdfjsSpy.tasks[0]!.resolve({
+          numPages: 200,
+          destroy: vi.fn(async () => {}),
+          getPage: async () => page1Promise,
+        });
+      });
+
+      await waitFor(() => expect(screen.getByText("200 pages")).toBeInTheDocument());
+
+      // Now settle page-1 with a landscape aspect ratio (792x612 instead of default 612x792),
+      // changing the whole document's row geometry after the initial comment jump.
+      act(() => {
+        resolvePage1({ getViewport: () => ({ width: 792, height: 612 }) });
+      });
+
+      const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
+      await waitFor(() => {
+        act(() => {
+          fireEvent.scroll(scroller);
+        });
+        const row = container.querySelector<HTMLElement>("[data-index='199']");
+        expect(row).not.toBeNull();
+        const rowHeight = Number.parseFloat(row!.style.height);
+        expect(rowHeight).toBeLessThan(550);
+        const rowTop = Number(/translateY\((-?\d+(?:\.\d+)?)px\)/.exec(row!.style.transform)?.[1]);
+        const highlightTop = rowTop + 0.92 * rowHeight;
+        const highlightBottom = rowTop + 0.96 * rowHeight;
+        expect(highlightBottom).toBeGreaterThan(scroller.scrollTop);
+        expect(highlightTop).toBeLessThan(scroller.scrollTop + scroller.clientHeight);
+      });
     } finally {
       restore();
     }

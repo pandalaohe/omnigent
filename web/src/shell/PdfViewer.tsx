@@ -186,6 +186,11 @@ export function PdfViewer({
   const virtualColumnRef = useRef<HTMLDivElement>(null);
   const pageRatiosRef = useRef<Map<number, number>>(new Map());
   const zoomAnchorRef = useRef<ZoomScrollAnchor | null>(null);
+  const pendingSelectionRef = useRef<{
+    pageIndex: number;
+    rect?: { y: number; h: number };
+  } | null>(null);
+  const programmaticScrollRef = useRef(false);
   const staleRetrySourceRef = useRef<unknown>(null);
   const docInstanceSeqRef = useRef(0);
   const lastKeyedSourceRef = useRef<unknown>(sourceIdentity);
@@ -255,6 +260,7 @@ export function PdfViewer({
       const pdf = resolvedPdf;
       resolvedPdf = null;
       if (task) {
+        (task as { onPassword: unknown }).onPassword = null;
         void task.destroy().catch(() => {});
       } else if (pdf) {
         void pdf.destroy().catch(() => {});
@@ -327,17 +333,20 @@ export function PdfViewer({
         }
 
         // Preserve react-pdf's password prompt behavior for encrypted PDFs.
+        // Throw when cancelled or dismissed so pdf.js rejects #passwordCapability
+        // instead of stranding loadingTask.destroy().
         loadingTask.onPassword = (callback: (password: string) => void, reason: number) => {
-          if (cancelled) return;
+          if (cancelled) {
+            throw new Error("PDF load cancelled");
+          }
           const promptText =
             reason === PasswordResponses.INCORRECT_PASSWORD
               ? "Invalid password. Please try again."
               : "Enter the password to open this PDF file.";
           const password = window.prompt(promptText);
-          if (cancelled) return;
-          if (password === null) {
-            failLoad();
-            return;
+          if (cancelled || password === null) {
+            if (!cancelled) failLoad();
+            throw new Error("Password prompt cancelled");
           }
           callback(password);
         };
@@ -468,6 +477,27 @@ export function PdfViewer({
     [handleItemClick, loadedPdf, registerPage, unregisterPage],
   );
 
+  const scrollToHighlight = useCallback(
+    (pageIndex: number, rect?: { y: number; h: number }) => {
+      virtualizer.getTotalSize();
+      const scroller = containerRef.current;
+      const item = virtualizer.measurementsCache[pageIndex];
+      programmaticScrollRef.current = true;
+      if (rect && scroller && scroller.clientHeight > 0 && item) {
+        const pageHeight = item.size || estimatePageHeightRef.current(pageIndex);
+        const rectCenter = item.start + (rect.y + rect.h / 2) * pageHeight;
+        const targetOffset = Math.max(0, Math.round(rectCenter - scroller.clientHeight / 2));
+        virtualizer.scrollToOffset(targetOffset);
+      } else {
+        virtualizer.scrollToIndex(pageIndex, { align: "center" });
+      }
+      queueMicrotask(() => {
+        programmaticScrollRef.current = false;
+      });
+    },
+    [virtualizer],
+  );
+
   const prevLayoutRef = useRef({
     docInstanceId,
     width: estimatedPageWidth,
@@ -475,11 +505,10 @@ export function PdfViewer({
   });
   useLayoutEffect(() => {
     const prev = prevLayoutRef.current;
-    if (
-      prev.docInstanceId === docInstanceId &&
-      prev.width === estimatedPageWidth &&
-      prev.ratio === defaultAspectRatio
-    ) {
+    const docChanged = prev.docInstanceId !== docInstanceId;
+    const ratioChanged = prev.ratio !== defaultAspectRatio;
+    const widthChanged = prev.width !== estimatedPageWidth;
+    if (!docChanged && !widthChanged && !ratioChanged) {
       return;
     }
     prevLayoutRef.current = {
@@ -487,9 +516,16 @@ export function PdfViewer({
       width: estimatedPageWidth,
       ratio: defaultAspectRatio,
     };
+    // Always clear TanStack's cached item sizes on source switch (even while
+    // numPages is still 0) so old document keys do not accumulate.
+    if (docChanged) {
+      pendingSelectionRef.current = null;
+      virtualizer.measure();
+    }
     if (numPages <= 0) return;
-
-    virtualizer.measure();
+    if (!docChanged) {
+      virtualizer.measure();
+    }
     const nextTotalSize = virtualizer.getTotalSize();
     if (virtualColumnRef.current) {
       virtualColumnRef.current.style.height = `${nextTotalSize}px`;
@@ -497,13 +533,30 @@ export function PdfViewer({
     const anchor = zoomAnchorRef.current;
     if (anchor) {
       zoomAnchorRef.current = null;
+      pendingSelectionRef.current = null;
       const item = virtualizer.measurementsCache[anchor.pageIndex];
       if (item) {
+        programmaticScrollRef.current = true;
         const targetOffset = Math.max(0, item.start + Math.round(anchor.fraction * item.size));
         virtualizer.scrollToOffset(targetOffset);
+        queueMicrotask(() => {
+          programmaticScrollRef.current = false;
+        });
+      }
+    } else if (ratioChanged && pendingSelectionRef.current) {
+      const pending = pendingSelectionRef.current;
+      if (pending.pageIndex < numPages) {
+        scrollToHighlight(pending.pageIndex, pending.rect);
       }
     }
-  }, [docInstanceId, estimatedPageWidth, defaultAspectRatio, numPages, virtualizer]);
+  }, [
+    docInstanceId,
+    estimatedPageWidth,
+    defaultAspectRatio,
+    numPages,
+    scrollToHighlight,
+    virtualizer,
+  ]);
 
   const handlePageLoadSuccess = useCallback(
     (
@@ -529,13 +582,18 @@ export function PdfViewer({
       if (Math.abs(ratio - prev) > 0.005) {
         const nextHeight = Math.max(1, Math.round(estimatedPageWidth * ratio));
         virtualizer.resizeItem(pageNumber - 1, nextHeight);
+        const pending = pendingSelectionRef.current;
+        if (pending && pending.pageIndex === pageNumber - 1) {
+          scrollToHighlight(pending.pageIndex, pending.rect);
+        }
       }
     },
-    [defaultAspectRatio, estimatedPageWidth, virtualizer],
+    [defaultAspectRatio, estimatedPageWidth, scrollToHighlight, virtualizer],
   );
 
   const applyScale = useCallback(
     (nextScale: (current: number) => number) => {
+      pendingSelectionRef.current = null;
       const scroller = containerRef.current;
       if (scroller && numPages > 0) {
         const scrollTop = scroller.scrollTop;
@@ -573,23 +631,33 @@ export function PdfViewer({
   // Scroll the virtualized page (and target highlight rect) into the viewport.
   // Keyed to selection + document only so zoom does not snap back to a prior comment.
   useEffect(() => {
-    if (!activeSelection || numPages <= 0) return;
-    const anchor = decodePdfAnchor(activeSelection.anchor_content);
-    if (!anchor || anchor.page < 1 || anchor.page > numPages) return;
-    const pageIndex = anchor.page - 1;
-    virtualizer.getTotalSize();
-    const firstRect = anchor.rects[0];
-    const scroller = containerRef.current;
-    const item = virtualizer.measurementsCache[pageIndex];
-    if (firstRect && scroller && scroller.clientHeight > 0 && item) {
-      const pageHeight = item.size || estimatePageHeightRef.current(pageIndex);
-      const rectCenter = item.start + (firstRect.y + firstRect.h / 2) * pageHeight;
-      const targetOffset = Math.max(0, Math.round(rectCenter - scroller.clientHeight / 2));
-      virtualizer.scrollToOffset(targetOffset);
-    } else {
-      virtualizer.scrollToIndex(pageIndex, { align: "center" });
+    if (!activeSelection || numPages <= 0) {
+      pendingSelectionRef.current = null;
+      return;
     }
-  }, [activeSelection, docInstanceId, numPages, virtualizer]);
+    const anchor = decodePdfAnchor(activeSelection.anchor_content);
+    if (!anchor || anchor.page < 1 || anchor.page > numPages) {
+      pendingSelectionRef.current = null;
+      return;
+    }
+    const pageIndex = anchor.page - 1;
+    const firstRect = anchor.rects[0];
+    pendingSelectionRef.current = { pageIndex, rect: firstRect };
+    scrollToHighlight(pageIndex, firstRect);
+  }, [activeSelection, docInstanceId, numPages, scrollToHighlight]);
+
+  // Clear pending comment re-alignment once the user manually scrolls away.
+  useEffect(() => {
+    const scroller = containerRef.current;
+    if (!scroller) return;
+    const handleUserScroll = () => {
+      if (!programmaticScrollRef.current) {
+        pendingSelectionRef.current = null;
+      }
+    };
+    scroller.addEventListener("scroll", handleUserScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", handleUserScroll);
+  }, []);
 
   // Drop the native selection once our overlay covers it — otherwise the app
   // theme's ::selection highlight stacks underneath and looks misaligned.

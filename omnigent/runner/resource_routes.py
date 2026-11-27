@@ -2608,6 +2608,14 @@ def register_resource_routes(
                             length,
                         )
                         raise RuntimeError(f"{resolved.name} shrank during download")
+                    if byte_range is not None and etag is not None:
+                        current_etag = await asyncio.to_thread(_download_etag, fobj)
+                        if current_etag != etag:
+                            _logger.warning(
+                                "Range download of %s aborted: file changed while streaming",
+                                resolved.name,
+                            )
+                            raise RuntimeError(f"{resolved.name} changed during range download")
                     remaining -= len(chunk)
                     yield chunk
             finally:
