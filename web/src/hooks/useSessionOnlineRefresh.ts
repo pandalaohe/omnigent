@@ -19,11 +19,12 @@ export function useRefreshSessionStateOnRunnerOnline(
 
   useEffect(() => {
     const prior = previous.current;
-    const changedConversation = prior.conversationId !== conversationId;
+    const sameConversation = prior.conversationId === conversationId;
     if (
       conversationId &&
-      runnerOnline === true &&
-      (changedConversation || prior.runnerOnline !== true)
+      sameConversation &&
+      prior.runnerOnline === false &&
+      runnerOnline === true
     ) {
       void useChatStore.getState().refreshSessionState(conversationId);
     }

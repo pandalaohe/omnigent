@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   preference: vi.fn(),
   savePreference: vi.fn(),
   status: vi.fn(),
+  worktreeMark: vi.fn(),
 }));
 
 vi.mock("@/hooks/useConversations", async () => {
@@ -39,7 +40,10 @@ vi.mock("@/hooks/useConversations", async () => {
 
 vi.mock("@/components/WorktreeStatusMark", async (original) => ({
   ...(await original<typeof WorktreeStatusMarkModule>()),
-  WorktreeStatusMark: () => null,
+  WorktreeStatusMark: (props: { sessionId?: string | null; enabled?: boolean }) => {
+    mocks.worktreeMark(props);
+    return null;
+  },
 }));
 vi.mock("@/lib/archiveWorktreePreferences", () => ({
   fetchArchiveWorktreePreference: mocks.preference,
@@ -54,6 +58,7 @@ vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }
 
 import { type Conversation, useConversations } from "@/hooks/useConversations";
 import { Toaster } from "@/components/ui/sonner";
+import { useChatStore } from "@/store/chatStore";
 import { Sidebar } from "./Sidebar";
 
 const useConvMock = vi.mocked(useConversations);
@@ -482,5 +487,53 @@ describe("session row quick actions setting", () => {
     expect(screen.getByTestId("archive-conversation")).toBeInTheDocument();
     // Desktop hides the menu's Pin only while the hover button stands in for it.
     expect(screen.getByTestId("pin-conversation")).not.toHaveClass("md:hidden");
+  });
+});
+
+describe("sidebar worktree status deferral", () => {
+  it("defers row worktree status polling until the active session finishes hydrating and paints", () => {
+    vi.useFakeTimers();
+    const prevState = useChatStore.getState();
+    try {
+      mocks.worktreeMark.mockClear();
+      // Phase 1: route is /c/conv_1 before switchTo binds conv_1.
+      useChatStore.setState({ conversationId: null, loadingConversation: false });
+      mockConversations([CONV]);
+      renderSidebar(CLEANUP_SERVER, "/c/conv_1");
+
+      expect(mocks.worktreeMark).toHaveBeenCalled();
+      expect(mocks.worktreeMark.mock.calls.at(-1)?.[0]).toEqual(
+        expect.objectContaining({ sessionId: "conv_1", enabled: false }),
+      );
+
+      // Phase 2: switchTo binds conv_1 and marks it loading -> stays deferred.
+      act(() => {
+        useChatStore.setState({ conversationId: "conv_1", loadingConversation: true });
+        vi.advanceTimersByTime(50);
+      });
+      expect(mocks.worktreeMark.mock.calls.at(-1)?.[0]).toEqual(
+        expect.objectContaining({ sessionId: "conv_1", enabled: false }),
+      );
+
+      // Phase 3: hydration completes -> waits for post-paint frame + task.
+      act(() => {
+        useChatStore.setState({ conversationId: "conv_1", loadingConversation: false });
+      });
+      expect(mocks.worktreeMark.mock.calls.at(-1)?.[0]).toEqual(
+        expect.objectContaining({ sessionId: "conv_1", enabled: false }),
+      );
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(mocks.worktreeMark.mock.calls.at(-1)?.[0]).toEqual(
+        expect.objectContaining({ sessionId: "conv_1", enabled: true }),
+      );
+    } finally {
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+      vi.useRealTimers();
+    }
   });
 });

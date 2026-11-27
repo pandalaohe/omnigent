@@ -161,4 +161,20 @@ describe("WorktreeStatusMark", () => {
       screen.getByRole("img", { name: "No worktree; 1 child worktrees need attention" }),
     ).toHaveTextContent(/^$/);
   });
+
+  it("forwards enabled=false to useWorktreeStatus and renders nothing while deferred", () => {
+    hook.mockReturnValue({
+      supported: true,
+      isError: false,
+      isFetching: false,
+      data: undefined,
+    } as unknown as ReturnType<typeof useWorktreeStatus>);
+    render(
+      <TooltipProvider>
+        <WorktreeStatusMark sessionId="one" enabled={false} />
+      </TooltipProvider>,
+    );
+    expect(hook).toHaveBeenCalledWith("one", { enabled: false });
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
 });

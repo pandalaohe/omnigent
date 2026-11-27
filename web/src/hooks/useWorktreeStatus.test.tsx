@@ -165,4 +165,23 @@ describe("useWorktreeStatus", () => {
     rerender();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
   });
+
+  it("defers fetching while disabled and reuses cached status within 30 s across remounts", async () => {
+    const { wrapper } = setup();
+    const { result, rerender, unmount } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useWorktreeStatus("one", { enabled }),
+      { wrapper, initialProps: { enabled: false } },
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.current.data).toBeUndefined();
+
+    rerender({ enabled: true });
+    await waitFor(() => expect(result.current.data?.aggregate.state).toBe("clean"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    unmount();
+    const second = renderHook(() => useWorktreeStatus("one"), { wrapper });
+    expect(second.result.current.data?.aggregate.state).toBe("clean");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

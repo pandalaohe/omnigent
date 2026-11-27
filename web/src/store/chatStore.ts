@@ -6439,8 +6439,6 @@ async function bindStream(
     const { session, page } = await fetchConversationSnapshot(queryClient, id, {
       withRetries: (read) => withSnapshotRetries(id, read),
       withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
-      readSessionIndependently: (signal) =>
-        getIndependentSessionMetadata(id, { refreshState: true, signal }),
     });
     if (isConversationDisposed(id)) return;
     cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);

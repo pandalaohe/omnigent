@@ -147,11 +147,14 @@ export async function fetchSessionWorktreeStatus(
   }
 }
 
-export function useWorktreeStatus(sessionId: string | null | undefined) {
+export function useWorktreeStatus(
+  sessionId: string | null | undefined,
+  options?: { enabled?: boolean },
+) {
   const info = useServerInfo();
   const supported =
     info !== "loading" && "worktree_status" in info && info.worktree_status === true;
-  const enabled = supported && Boolean(sessionId);
+  const enabled = supported && Boolean(sessionId) && (options?.enabled ?? true);
   const server = getOmnigentServerIdentity() ?? "unidentified";
   const generation = getOmnigentHostGeneration();
   const query = useQuery({
@@ -162,7 +165,7 @@ export function useWorktreeStatus(sessionId: string | null | undefined) {
         : skipToken,
     enabled,
     retry: false,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchInterval: enabled ? 25_000 : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,

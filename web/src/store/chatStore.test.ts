@@ -4877,7 +4877,7 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(client.isFetching({ queryKey: ["session", "conv_joined_load"], exact: true })).toBe(1);
     });
 
-    it("loads independently of a stuck shared read, even past a transient 503", async () => {
+    it("recovers from a stuck shared read after timeout, even past a transient 503", async () => {
       vi.useFakeTimers();
       seedSession("conv_stuck_join", []);
       // Another caller's read of the same session, which the server never answers.
@@ -4897,12 +4897,9 @@ describe("chatStore — send (first-send ordering)", () => {
       });
 
       void useChatStore.getState().switchTo("conv_stuck_join");
-      await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS - 1_000);
-      expect(conversationRegistry.peek("conv_stuck_join")!.getState()).toMatchObject({
-        loadingConversation: false,
-      });
-
+      await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS + 100);
       await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS);
+
       expect(directReads).toBeGreaterThanOrEqual(2);
       expect(conversationRegistry.peek("conv_stuck_join")!.getState()).toMatchObject({
         loadingConversation: false,
@@ -4910,7 +4907,7 @@ describe("chatStore — send (first-send ordering)", () => {
       });
     });
 
-    it("loads an independent snapshot while another caller reads the same session", async () => {
+    it("reuses an in-flight session query instead of firing a duplicate request", async () => {
       vi.useFakeTimers();
       seedSession("conv_shared_read", []);
       void client.fetchQuery({
@@ -4924,7 +4921,7 @@ describe("chatStore — send (first-send ordering)", () => {
       const sessionReads = fetchMock.mock.calls.filter(
         ([input]) => String(input).split("?")[0] === "/v1/sessions/conv_shared_read",
       );
-      expect(sessionReads).toHaveLength(2);
+      expect(sessionReads).toHaveLength(1);
     });
 
     it("fails a missing session at once", async () => {

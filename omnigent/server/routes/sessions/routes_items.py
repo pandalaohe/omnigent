@@ -46,6 +46,7 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._gzip_route import GZipFileContentRoute
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
@@ -265,7 +266,9 @@ def register_items_routes(
             may_settle=lambda _conv: True,
         )
 
-    @router.get(
+    items_gzip_router = APIRouter(route_class=GZipFileContentRoute)
+
+    @items_gzip_router.get(
         "/sessions/{session_id}/items",
         response_model=None,
         responses={200: {"model": SessionItemList}, **STALE_CURSOR_RESPONSE},
@@ -326,6 +329,8 @@ def register_items_routes(
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    router.include_router(items_gzip_router)
 
     @router.post(
         "/sessions/{session_id}/child_sessions/reconcile",
