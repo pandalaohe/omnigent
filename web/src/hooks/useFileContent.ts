@@ -22,7 +22,12 @@ import {
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { fileWritesSettled } from "@/hooks/useWriteFileContent";
-import { previewMimeTypeForPath } from "@/shell/codeViewerHelpers";
+import { isPdfFile, previewMimeTypeForPath } from "@/shell/codeViewerHelpers";
+import {
+  PDF_RANGE_CHUNK_SIZE,
+  parseContentRangeHeader,
+  type PdfRangeSource,
+} from "@/shell/pdfRangeHelpers";
 import { useChatStore } from "@/store/chatStore";
 
 // The primary workspace environment is always "default".  This hook targets
@@ -124,10 +129,12 @@ class RawDownloadUnavailableError extends Error {
 }
 
 export interface BinaryPreviewResponse {
-  blob: Blob;
+  blob?: Blob;
+  /** Range-backed PDF descriptor when the server answered the initial probe with `206`. */
+  pdfRange?: PdfRangeSource;
   contentType: string;
   bytes: number;
-  /** Content fingerprint so unchanged refetches keep the cached Blob identity. */
+  /** Content fingerprint so unchanged refetches keep the cached Blob/source identity. */
   fingerprint: string;
   /** True for small UTF-8 text-backed previews (SVG/OBJ/ASCII STL) that poll while visible. */
   pollable: boolean;
@@ -285,20 +292,142 @@ async function isRunnerUnavailableResponse(res: Response): Promise<boolean> {
   }
 }
 
+async function readBoundedBytes(
+  res: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (signal?.aborted) {
+    cancelResponseBody(res);
+    throw previewAbortError();
+  }
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (signal?.aborted) throw previewAbortError();
+    if (buf.byteLength > maxBytes) {
+      throw new FilePreviewTooLargeError(maxBytes);
+    }
+    return buf;
+  }
+  const onAbort = () => void reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let received = 0;
+  try {
+    // Each read advances the same stream reader sequentially.
+    /* oxlint-disable no-await-in-loop */
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw previewAbortError();
+      if (done) break;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new FilePreviewTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+    /* oxlint-enable no-await-in-loop */
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 /**
  * Fetch raw binary bytes for an inline image, PDF, or 3D preview via the
  * existing `?download=true&wake=false` route, avoiding JSON+base64 expansion
  * and main-thread `atob()` decoding without waking an asleep runner.
+ *
+ * For PDFs, starts with an initial 64 KiB `Range` probe so multi-page PDFs
+ * stream on demand via HTTP `206 Partial Content` instead of downloading the
+ * entire file up front, falling back cleanly when a server answers `200 OK`.
  */
 export async function fetchWorkspaceBinaryPreview(
   conversationId: string,
   path: string,
   { signal, maxBytes = BINARY_PREVIEW_MAX_BYTES }: { signal?: AbortSignal; maxBytes?: number } = {},
 ): Promise<BinaryPreviewResponse> {
-  const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true", wake: "false" }),
-    { signal },
-  );
+  const url = workspaceFileUrl(conversationId, path, { download: "true", wake: "false" });
+  if (isPdfFile(path)) {
+    const res = await authenticatedFetch(url, {
+      headers: { Range: `bytes=0-${PDF_RANGE_CHUNK_SIZE - 1}` },
+      signal,
+    });
+    if (res.status === 416) {
+      cancelResponseBody(res);
+      return {
+        blob: new Blob([], { type: "application/pdf" }),
+        contentType: "application/pdf",
+        bytes: 0,
+        fingerprint: "0:application/pdf:empty",
+        pollable: false,
+      };
+    }
+    if (!res.ok) {
+      if (await isRunnerUnavailableResponse(res)) {
+        throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
+      }
+      cancelResponseBody(res);
+      throw new Error(`${res.status} ${res.statusText}`);
+    }
+    if (res.status === 206) {
+      const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
+      if (parsed && parsed.start === 0) {
+        const expected = parsed.end - parsed.start + 1;
+        if (expected <= PDF_RANGE_CHUNK_SIZE) {
+          const initialBytes = await readBoundedBytes(res, expected, signal);
+          if (initialBytes.byteLength === expected) {
+            const contentType = previewMimeTypeForPath(path, res.headers?.get("content-type"));
+            const fingerprint = fingerprintChunks([initialBytes], parsed.total, contentType);
+            if (parsed.end + 1 >= parsed.total) {
+              return {
+                blob: new Blob([initialBytes], { type: contentType }),
+                contentType,
+                bytes: parsed.total,
+                fingerprint,
+                pollable: false,
+              };
+            }
+            return {
+              pdfRange: {
+                url,
+                totalBytes: parsed.total,
+                initialBytes,
+                chunkSize: PDF_RANGE_CHUNK_SIZE,
+              },
+              contentType,
+              bytes: parsed.total,
+              fingerprint,
+              pollable: false,
+            };
+          }
+        }
+      }
+      // Proxy stripped or altered Content-Range on 206; fall back to a full GET.
+      cancelResponseBody(res);
+      const fullRes = await authenticatedFetch(url, { signal });
+      if (!fullRes.ok) {
+        if (await isRunnerUnavailableResponse(fullRes)) {
+          throw new RawDownloadUnavailableError(`${fullRes.status} ${fullRes.statusText}`);
+        }
+        cancelResponseBody(fullRes);
+        throw new Error(`${fullRes.status} ${fullRes.statusText}`);
+      }
+      return readBoundedBinaryPreviewResponse(fullRes, path, { signal, maxBytes });
+    }
+    return readBoundedBinaryPreviewResponse(res, path, { signal, maxBytes });
+  }
+
+  const res = await authenticatedFetch(url, { signal });
   if (!res.ok) {
     if (await isRunnerUnavailableResponse(res)) {
       throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
@@ -788,7 +917,10 @@ export function useBinaryFilePreview(
         prev.bytes === next.bytes &&
         prev.contentType === next.contentType &&
         prev.fingerprint === next.fingerprint &&
-        prev.pollable === next.pollable
+        prev.pollable === next.pollable &&
+        Boolean(prev.pdfRange) === Boolean(next.pdfRange) &&
+        prev.pdfRange?.url === next.pdfRange?.url &&
+        prev.pdfRange?.totalBytes === next.pdfRange?.totalBytes
       ) {
         return prev;
       }

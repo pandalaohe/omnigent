@@ -14,6 +14,7 @@
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
@@ -34,6 +35,8 @@ import {
   getSelectionNormalizedRects,
   highlightRectsForPage,
 } from "./pdfCommentHelpers";
+import type { PdfRangeSource } from "./pdfRangeHelpers";
+import { AuthenticatedPdfRangeTransport } from "./pdfRangeTransport";
 import { TruncatedBanner } from "./TruncatedBanner";
 import "./pdfViewer.css";
 
@@ -60,6 +63,10 @@ pdfjs.GlobalWorkerOptions.workerPort = new Worker(
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
 const SCALE_STEP = 0.25;
+const DEFAULT_PAGE_ASPECT_RATIO = 792 / 612;
+const DEFAULT_PAGE_WIDTH_PX = 612;
+const PAGE_GAP_PX = 16;
+const VIRTUAL_OVERSCAN = 2;
 const EMPTY_COMMENTS: Comment[] = [];
 
 interface FloatingAnchor {
@@ -70,6 +77,7 @@ interface FloatingAnchor {
 
 export interface PdfViewerProps {
   blob?: Blob;
+  pdfRange?: PdfRangeSource;
   data?: FileContentResponse;
   conversationId: string;
   comments?: Comment[];
@@ -131,6 +139,7 @@ function PdfCommentHighlights({
 
 export function PdfViewer({
   blob,
+  pdfRange,
   data,
   conversationId,
   comments = EMPTY_COMMENTS,
@@ -139,12 +148,28 @@ export function PdfViewer({
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const truncated = data?.truncated ?? false;
-  const [numPages, setNumPages] = useState(0);
-  const [errored, setErrored] = useState(false);
+  const sourceIdentity: unknown = truncated ? null : (pdfRange ?? blob ?? data ?? null);
+  const [loadedDoc, setLoadedDoc] = useState<{
+    source: unknown;
+    numPages: number;
+    defaultAspectRatio: number;
+  }>({ source: null, numPages: 0, defaultAspectRatio: DEFAULT_PAGE_ASPECT_RATIO });
+  const [erroredSource, setErroredSource] = useState<unknown>(null);
   const [scale, setScale] = useState(1);
+  const [rangeTransport, setRangeTransport] = useState<AuthenticatedPdfRangeTransport | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const pageRatiosRef = useRef<Map<number, number>>(new Map());
+  const docLoadGenRef = useRef(0);
+  const prevSourceRef = useRef<unknown>(sourceIdentity);
+  const sourceIdentityRef = useRef<unknown>(sourceIdentity);
+  sourceIdentityRef.current = sourceIdentity;
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [floating, setFloating] = useState<FloatingAnchor | null>(null);
+
+  const numPages = loadedDoc.source === sourceIdentity ? loadedDoc.numPages : 0;
+  const defaultAspectRatio =
+    loadedDoc.source === sourceIdentity ? loadedDoc.defaultAspectRatio : DEFAULT_PAGE_ASPECT_RATIO;
+  const errored = truncated || !sourceIdentity || erroredSource === sourceIdentity;
 
   const commentsRef = useRef(comments);
   commentsRef.current = comments;
@@ -153,26 +178,60 @@ export function PdfViewer({
   const activeSelectionRef = useRef(activeSelection);
   activeSelectionRef.current = activeSelection;
 
-  // Hand pdf.js a Blob rather than an object URL. A URL string makes pdf.js run
-  // its own fetch on the main thread and build request Headers — under the
-  // managed (embedded) host that fetch path threw "Failed to construct
-  // 'Headers'" and the PDF never rendered. react-pdf reads a Blob via FileReader
-  // (no fetch), and — crucially — decodes fresh bytes on each load: pdf.js
-  // transfers/detaches the buffer it's handed, so a shared `{ data }` array
-  // would fail its second load (StrictMode's double-mount, a retry, a remount)
-  // with a detached-ArrayBuffer DataCloneError. The Blob is re-read each time,
-  // so every load gets its own buffer. Memoized so the Document only reloads
-  // when the file changes. A truncated PDF is a partial byte stream pdf.js can't
-  // parse, so show the error/banner UI instead.
-  const pdfFile = useMemo(
-    () => (blob ? blob : data && !data.truncated ? fileContentToBlob(data) : null),
-    [blob, data],
+  // Create the range transport inside an effect so React StrictMode remounts
+  // always get an un-aborted transport with a fresh copy of initialBytes.
+  useEffect(() => {
+    if (!pdfRange || truncated) {
+      setRangeTransport(null);
+      return;
+    }
+    const transport = new AuthenticatedPdfRangeTransport(pdfRange, {
+      onError: () => setErroredSource(pdfRange),
+    });
+    setRangeTransport(transport);
+    return () => {
+      transport.abort();
+    };
+  }, [pdfRange, truncated]);
+
+  // Hand pdf.js either our authenticated range transport (for multi-chunk PDFs
+  // served with HTTP 206) or a Blob (small PDFs / host-backed fallback). Never
+  // pass a raw URL string: pdf.js's own fetch bypasses `authenticatedFetch` and
+  // fails under managed embedded hosts. A Blob is re-read via FileReader on
+  // each load so pdf.js transferring the ArrayBuffer never detaches cached data.
+  const pdfFile = useMemo(() => {
+    if (truncated) return null;
+    if (pdfRange) {
+      return rangeTransport ? { range: rangeTransport, length: pdfRange.totalBytes } : null;
+    }
+    if (blob) return blob;
+    return data ? fileContentToBlob(data) : null;
+  }, [truncated, pdfRange, rangeTransport, blob, data]);
+
+  const documentOptions = useMemo(
+    () =>
+      pdfRange
+        ? {
+            rangeChunkSize: pdfRange.chunkSize,
+            disableAutoFetch: true,
+            disableStream: true,
+          }
+        : undefined,
+    [pdfRange],
   );
 
+  // Clear cached per-page aspect ratios and reset scroll only when switching
+  // to a different source; state is already scoped by `sourceIdentity` above so
+  // initial mount never races with `<Document>`'s `onLoadSuccess`.
   useEffect(() => {
-    setErrored(truncated || !pdfFile);
-    setNumPages(0);
-  }, [truncated, pdfFile]);
+    if (prevSourceRef.current === sourceIdentity) return;
+    prevSourceRef.current = sourceIdentity;
+    docLoadGenRef.current += 1;
+    pageRatiosRef.current.clear();
+    if (containerRef.current) {
+      containerRef.current.scrollTop = 0;
+    }
+  }, [sourceIdentity]);
 
   // Measure the container so pages fit its width (minus padding) at scale 1.
   useEffect(() => {
@@ -191,6 +250,89 @@ export function PdfViewer({
     [containerWidth, scale],
   );
 
+  const estimatedPageWidth = pageWidth ?? DEFAULT_PAGE_WIDTH_PX;
+  const estimatePageHeight = useCallback(
+    (index: number) => {
+      const ratio = pageRatiosRef.current.get(index + 1) ?? defaultAspectRatio;
+      return Math.max(1, Math.round(estimatedPageWidth * ratio));
+    },
+    [estimatedPageWidth, defaultAspectRatio],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: numPages,
+    getScrollElement: () => containerRef.current,
+    estimateSize: estimatePageHeight,
+    gap: PAGE_GAP_PX,
+    overscan: VIRTUAL_OVERSCAN,
+    getItemKey: (index) => index + 1,
+  });
+
+  const prevLayoutRef = useRef({ width: estimatedPageWidth, ratio: defaultAspectRatio });
+  useEffect(() => {
+    const prev = prevLayoutRef.current;
+    if (prev.width === estimatedPageWidth && prev.ratio === defaultAspectRatio) return;
+    prevLayoutRef.current = { width: estimatedPageWidth, ratio: defaultAspectRatio };
+    if (numPages > 0) {
+      virtualizer.measure();
+    }
+  }, [estimatedPageWidth, defaultAspectRatio, numPages, virtualizer]);
+
+  const handleDocumentLoadSuccess = useCallback(
+    (doc: {
+      numPages: number;
+      getPage?: (pageNumber: number) => Promise<{
+        getViewport: (params: { scale: number }) => { width: number; height: number };
+      }>;
+    }) => {
+      const currentSource = sourceIdentityRef.current;
+      setLoadedDoc({
+        source: currentSource,
+        numPages: doc.numPages,
+        defaultAspectRatio: DEFAULT_PAGE_ASPECT_RATIO,
+      });
+      if (doc.numPages <= 0 || typeof doc.getPage !== "function") return;
+      const gen = docLoadGenRef.current;
+      void doc
+        .getPage(1)
+        .then((page) => {
+          if (docLoadGenRef.current !== gen || sourceIdentityRef.current !== currentSource) return;
+          const viewport = page.getViewport({ scale: 1 });
+          if (viewport.width > 0 && viewport.height > 0) {
+            const ratio = viewport.height / viewport.width;
+            pageRatiosRef.current.set(1, ratio);
+            setLoadedDoc((prev) =>
+              prev.source === currentSource ? { ...prev, defaultAspectRatio: ratio } : prev,
+            );
+          }
+        })
+        .catch(() => {});
+    },
+    [],
+  );
+
+  const handleDocumentLoadError = useCallback(() => {
+    setErroredSource(sourceIdentityRef.current);
+  }, []);
+
+  const handlePageLoadSuccess = useCallback(
+    (
+      pageNumber: number,
+      page: { originalWidth?: number; originalHeight?: number; width?: number; height?: number },
+    ) => {
+      const w = page.originalWidth || page.width;
+      const h = page.originalHeight || page.height;
+      if (!w || !h || w <= 0 || h <= 0) return;
+      const ratio = h / w;
+      const prev = pageRatiosRef.current.get(pageNumber) ?? defaultAspectRatio;
+      pageRatiosRef.current.set(pageNumber, ratio);
+      if (Math.abs(ratio - prev) > 0.005) {
+        virtualizer.measure();
+      }
+    },
+    [defaultAspectRatio, virtualizer],
+  );
+
   const zoomOut = () => setScale((s) => Math.max(MIN_SCALE, s - SCALE_STEP));
   const zoomIn = () => setScale((s) => Math.min(MAX_SCALE, s + SCALE_STEP));
   const resetZoom = () => setScale(1);
@@ -205,16 +347,15 @@ export function PdfViewer({
     setFloating(null);
   }, []);
 
-  // Scroll the page containing the active comment into view.
+  // Scroll the virtualized page containing the active comment into view.
   useEffect(() => {
-    if (!activeSelection) return;
+    if (!activeSelection || numPages <= 0) return;
     const anchor = decodePdfAnchor(activeSelection.anchor_content);
-    if (!anchor) return;
-    const pageEl = containerRef.current?.querySelector(
-      `[data-page-number="${anchor.page}"]`,
-    ) as HTMLElement | null;
-    pageEl?.scrollIntoView({ block: "center" });
-  }, [activeSelection]);
+    if (!anchor || anchor.page < 1 || anchor.page > numPages) return;
+    // Ensure measurementsCache is populated if layout just triggered measure().
+    virtualizer.getTotalSize();
+    virtualizer.scrollToIndex(anchor.page - 1, { align: "center" });
+  }, [activeSelection, numPages, virtualizer]);
 
   // Drop the native selection once our overlay covers it — otherwise the app
   // theme's ::selection highlight stacks underneath and looks misaligned.
@@ -298,7 +439,16 @@ export function PdfViewer({
 
   useEffect(() => {
     setFloating(null);
-  }, [scale, blob, data]);
+  }, [scale, pdfRange, blob, data]);
+
+  const handleItemClick = useCallback(
+    ({ pageIndex }: { pageIndex: number }) => {
+      if (pageIndex >= 0 && pageIndex < numPages) {
+        virtualizer.scrollToIndex(pageIndex, { align: "start" });
+      }
+    },
+    [numPages, virtualizer],
+  );
 
   if (errored) {
     const body = centered(
@@ -362,31 +512,61 @@ export function PdfViewer({
         {pdfFile && (
           <Document
             file={pdfFile}
-            onLoadSuccess={(doc) => setNumPages(doc.numPages)}
-            onLoadError={() => setErrored(true)}
+            options={documentOptions}
+            onLoadSuccess={handleDocumentLoadSuccess}
+            onLoadError={handleDocumentLoadError}
+            onItemClick={handleItemClick}
             loading={centered("Loading PDF…")}
             error={centered("Unable to render PDF.", "error")}
-            className="flex flex-col items-center gap-4"
+            className="w-full"
           >
-            {Array.from({ length: numPages }, (_, i) => {
-              const pageNumber = i + 1;
-              return (
-                <Page
-                  key={pageNumber}
-                  pageNumber={pageNumber}
-                  width={pageWidth}
-                  className="shadow-md"
-                  loading=""
-                >
-                  <PdfCommentHighlights
-                    page={pageNumber}
-                    comments={comments}
-                    activeSelection={activeSelection}
-                    onCommentClick={handleCommentClick}
-                  />
-                </Page>
-              );
-            })}
+            {numPages > 0 && (
+              <div
+                className="relative mx-auto w-full"
+                style={{
+                  height: `${virtualizer.getTotalSize()}px`,
+                  minWidth: pageWidth ? `${pageWidth}px` : undefined,
+                }}
+              >
+                {virtualizer.getVirtualItems().map((virtualItem) => {
+                  const pageNumber = virtualItem.index + 1;
+                  const pageHeight = estimatePageHeight(virtualItem.index);
+                  return (
+                    <div
+                      key={virtualItem.key}
+                      data-index={virtualItem.index}
+                      className="absolute top-0 left-0 flex w-full justify-center"
+                      style={{
+                        height: `${pageHeight}px`,
+                        transform: `translateY(${virtualItem.start}px)`,
+                      }}
+                    >
+                      <div
+                        className="bg-background shadow-md"
+                        style={{
+                          width: pageWidth ? `${pageWidth}px` : undefined,
+                          height: `${pageHeight}px`,
+                        }}
+                      >
+                        <Page
+                          pageNumber={pageNumber}
+                          width={pageWidth}
+                          loading=""
+                          onLoadSuccess={(page) => handlePageLoadSuccess(pageNumber, page)}
+                        >
+                          <PdfCommentHighlights
+                            page={pageNumber}
+                            comments={comments}
+                            activeSelection={activeSelection}
+                            onCommentClick={handleCommentClick}
+                          />
+                        </Page>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </Document>
         )}
       </div>

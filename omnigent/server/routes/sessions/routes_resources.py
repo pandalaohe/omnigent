@@ -805,6 +805,16 @@ def register_resources_routes(
                 )
                 if name in resp.headers
             }
+            exposed_range_headers = [
+                header
+                for key, header in (
+                    ("accept-ranges", "Accept-Ranges"),
+                    ("content-range", "Content-Range"),
+                )
+                if key in forwarded
+            ]
+            if exposed_range_headers:
+                forwarded["access-control-expose-headers"] = ", ".join(exposed_range_headers)
             return _RunnerStreamResponse(resp, headers=forwarded)
         try:
             await resp.aread()
@@ -4069,7 +4079,17 @@ def register_resources_routes(
                 wake=wake,
             )
             if scope == "workspace" and download_response.status_code in (200, 206):
+                existing_expose = download_response.headers.get("access-control-expose-headers")
                 download_response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
+                if existing_expose:
+                    merged = [
+                        part.strip()
+                        for part in f"{existing_expose}, X-Omnigent-File-Scope".split(",")
+                        if part.strip()
+                    ]
+                    download_response.headers["Access-Control-Expose-Headers"] = ", ".join(
+                        dict.fromkeys(merged)
+                    )
             return download_response
         path = (
             f"/v1/sessions/{session_id}/resources/environments"
