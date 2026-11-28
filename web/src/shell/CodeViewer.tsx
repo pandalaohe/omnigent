@@ -1071,10 +1071,12 @@ export function CodeViewer({
           >
             <PdfViewer
               blob={binaryQuery.data.blob}
+              pdfRange={binaryQuery.data.pdfRange}
               conversationId={conversationId}
               comments={previewComments}
               activeSelection={activeSelection}
               onSetActiveSelection={onSetActiveSelection}
+              onRangeStale={() => binaryQuery.refetch()}
             />
           </Suspense>
         );

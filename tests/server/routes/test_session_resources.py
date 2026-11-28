@@ -5412,11 +5412,58 @@ async def test_filesystem_download_streams_runner_attachment(
     assert resp.headers["content-disposition"] == 'attachment; filename="big.bin"'
     assert resp.headers["content-length"] == str(len(expected))
     assert resp.headers["accept-ranges"] == "bytes"
+    expose_headers = {
+        h.strip().lower() for h in resp.headers.get("access-control-expose-headers", "").split(",")
+    }
+    assert "accept-ranges" in expose_headers
     if range_header:
         assert resp.headers["content-range"] == f"bytes 4096-8191/{len(payload)}"
+        assert "content-range" in expose_headers
+    if scope == "workspace":
+        assert "x-omnigent-file-scope" in expose_headers
     assert "content-encoding" not in resp.headers
     assert resp.headers["cache-control"] == "no-store"
     assert resp.headers.get("X-Omnigent-File-Scope") == scope
+
+
+@pytest.mark.asyncio
+async def test_filesystem_download_wake_false_serves_byte_range(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """``?download=true&wake=false`` answers Range requests with 206 and uncompressed bytes."""
+    payload = bytes(range(256)) * 64
+    (tmp_path / "report.pdf").write_bytes(payload)
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> FileResponse:
+        del session_id, environment_id, relative_path
+        return FileResponse(
+            tmp_path / "report.pdf",
+            filename="report.pdf",
+            media_type="application/pdf",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+            "/filesystem/report.pdf?download=true&wake=false",
+            headers={"Range": "bytes=0-4095", "Accept-Encoding": "gzip, deflate, br"},
+        )
+
+    assert resp.status_code == 206
+    assert resp.content == payload[:4096]
+    assert resp.headers["content-range"] == f"bytes 0-4095/{len(payload)}"
+    assert resp.headers["accept-ranges"] == "bytes"
+    assert resp.headers["etag"]
+    assert resp.headers["content-length"] == "4096"
+    assert "content-encoding" not in resp.headers
+    expose_headers = {
+        h.strip().lower() for h in resp.headers.get("access-control-expose-headers", "").split(",")
+    }
+    assert {"accept-ranges", "content-range", "etag"} <= expose_headers
 
 
 @pytest.mark.asyncio
@@ -5447,9 +5494,11 @@ async def test_filesystem_download_with_gzip_header_stays_uncompressed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("range_header", [None, "bytes=0-65535"])
 async def test_filesystem_download_wake_false_does_not_reconnect_asleep_runner(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    range_header: str | None,
 ) -> None:
     """Passive preview downloads (``wake=false``) return 503 without waking an asleep runner."""
     from omnigent.server.routes.sessions import routes_resources
@@ -5465,7 +5514,10 @@ async def test_filesystem_download_wake_false_does_not_reconnect_asleep_runner(
     monkeypatch.setattr(routes_resources, "ensure_runner_connected", wake)
     set_runner_router(_AsleepRouter(None))  # type: ignore[arg-type]
 
-    resp = await client.get(f"{_DOWNLOAD_URL}&wake=false")
+    resp = await client.get(
+        f"{_DOWNLOAD_URL}&wake=false",
+        headers={"Range": range_header} if range_header else {},
+    )
 
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "runner_unavailable"

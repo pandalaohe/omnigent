@@ -1273,6 +1273,121 @@ async def test_download_falls_back_to_complete_file(
 
 
 @pytest.mark.asyncio
+async def test_download_honors_matching_if_range_and_falls_back_after_same_size_replacement(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    target = workspace / "doc.pdf"
+    target.write_bytes(b"AAAA1111BBBB2222")
+
+    probe = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=0-3"},
+    )
+    assert probe.status_code == 206
+    assert probe.content == b"AAAA"
+    etag = probe.headers["etag"]
+    assert etag.startswith('"') and etag.endswith('"')
+
+    matched = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert matched.status_code == 206
+    assert matched.content == b"1111"
+    assert matched.headers["etag"] == etag
+
+    # Replace via atomic rename with the exact same byte length (new inode).
+    replacement = workspace / "doc.pdf.tmp"
+    replacement.write_bytes(b"CCCC3333DDDD4444")
+    replacement.replace(target)
+
+    stale = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert stale.status_code == 200
+    assert stale.content == b"CCCC3333DDDD4444"
+    etag2 = stale.headers["etag"]
+    assert etag2 != etag
+
+    # Same-size in-place rewrite that restores the previous mtime still rotates
+    # ETag via st_ctime_ns so stale If-Range cannot splice mixed revisions.
+    st_before = target.stat()
+    with target.open("r+b") as handle:
+        handle.write(b"EEEE5555FFFF6666")
+    os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+    stale_in_place = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag2},
+    )
+    assert stale_in_place.status_code == 200
+    assert stale_in_place.content == b"EEEE5555FFFF6666"
+    assert stale_in_place.headers["etag"] != etag2
+
+
+@pytest.mark.asyncio
+async def test_download_range_aborts_when_file_mutates_after_if_range_check(
+    client: httpx.AsyncClient,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent in-place rewrite between If-Range check and read aborts the 206 stream."""
+    from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+    target = workspace / "mutating.pdf"
+    target.write_bytes(b"AAAA1111BBBB2222")
+    probe = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/mutating.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=0-3"},
+    )
+    assert probe.status_code == 206
+    etag = probe.headers["etag"]
+
+    original_open = CallerProcessFilesystem.open_download
+
+    class _MutateBeforeRead:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._mutated = False
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def seek(self, offset: int) -> int:
+            return self._inner.seek(offset)
+
+        def read(self, size: int = -1) -> bytes:
+            if not self._mutated:
+                self._mutated = True
+                with target.open("r+b") as writer:
+                    writer.write(b"ZZZZ9999YYYY8888")
+            return self._inner.read(size)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    async def _wrapped_open(
+        self: CallerProcessFilesystem, path: str, *, within: str | None = None
+    ) -> tuple[Any, Path, int]:
+        fobj, resolved, size = await original_open(self, path, within=within)
+        return _MutateBeforeRead(fobj), resolved, size
+
+    monkeypatch.setattr(CallerProcessFilesystem, "open_download", _wrapped_open)
+    with pytest.raises(RuntimeError, match="changed during range download"):
+        await client.get(
+            "/v1/sessions/conv_test/resources/environments/default/filesystem/mutating.pdf",
+            params={"download": "true"},
+            headers={"Range": "bytes=4-7", "If-Range": etag},
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "status", "code"),
     [("src", 400, "invalid_path"), ("nope.bin", 404, "path_not_found")],

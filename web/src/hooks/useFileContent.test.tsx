@@ -1064,6 +1064,7 @@ describe("useFileContent and this tab's writes", () => {
 function streamResponse(
   chunks: Uint8Array[],
   headers: Record<string, string> = {},
+  status = 200,
 ): { response: Response; cancelSpy: ReturnType<typeof vi.fn> } {
   const cancelSpy = vi.fn(() => Promise.resolve());
   let idx = 0;
@@ -1079,7 +1080,7 @@ function streamResponse(
       return cancelSpy();
     },
   });
-  const response = new Response(body, { status: 200, headers });
+  const response = new Response(body, { status, headers });
   return { response, cancelSpy };
 }
 
@@ -1102,7 +1103,7 @@ describe("fetchWorkspaceBinaryPreview", () => {
     );
     expect(result.contentType).toBe("image/png");
     expect(result.bytes).toBe(8);
-    expect(new Uint8Array(await result.blob.arrayBuffer())).toEqual(
+    expect(new Uint8Array(await result.blob!.arrayBuffer())).toEqual(
       new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
     expect(atobSpy).not.toHaveBeenCalled();
@@ -1122,7 +1123,7 @@ describe("fetchWorkspaceBinaryPreview", () => {
       expect.objectContaining({ cache: "no-store" }),
     );
     expect(result.contentType).toBe("image/svg+xml");
-    expect(result.blob.type).toBe("image/svg+xml");
+    expect(result.blob!.type).toBe("image/svg+xml");
   });
 
   it("rejects immediately and cancels the stream when Content-Length exceeds maxBytes", async () => {
@@ -1286,7 +1287,7 @@ describe("useBinaryFilePreview", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(4);
     await waitFor(() => expect(result.current.data?.blob).not.toBe(firstBlob));
-    expect(new Uint8Array(await result.current.data!.blob.arrayBuffer())).toEqual(
+    expect(new Uint8Array(await result.current.data!.blob!.arrayBuffer())).toEqual(
       new Uint8Array([1, 2, 3, 4, 5, 6, 7, 9]),
     );
   });
@@ -1335,7 +1336,7 @@ describe("useBinaryFilePreview", () => {
       });
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(result.current.data?.blob).not.toBe(firstSvgBlob);
-      expect(await result.current.data!.blob.text()).toBe("<svg><circle r='2'/></svg>");
+      expect(await result.current.data!.blob!.text()).toBe("<svg><circle r='2'/></svg>");
       unmount();
 
       // Binary PNG stays non-pollable while visible.
@@ -1411,6 +1412,227 @@ describe("useBinaryFilePreview", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toBeInstanceOf(FilePreviewTooLargeError);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("probes PDFs with Range bytes=0-65535 and returns pdfRange with ETag on multi-chunk 206", async () => {
+    const firstChunk = new Uint8Array(65536).fill(0x25);
+    const { response } = streamResponse(
+      [firstChunk],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/5242880",
+        "content-length": "65536",
+        "accept-ranges": "bytes",
+        etag: '"rev-1"',
+      },
+      206,
+    );
+    fetchMock.mockResolvedValueOnce(response);
+
+    const result = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/book.pdf");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).get("range")).toBe("bytes=0-65535");
+    expect(result.blob).toBeUndefined();
+    expect(result.pdfRange).toEqual({
+      url: "/v1/sessions/sess_pdf/resources/environments/default/filesystem/docs/book.pdf?download=true&wake=false",
+      totalBytes: 5_242_880,
+      initialBytes: firstChunk,
+      chunkSize: 65536,
+      etag: '"rev-1"',
+    });
+    expect(result.bytes).toBe(5_242_880);
+
+    // Same-size, same-prefix file with a new ETag must get a distinct fingerprint.
+    const { response: rev2 } = streamResponse(
+      [firstChunk],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/5242880",
+        "content-length": "65536",
+        etag: '"rev-2"',
+      },
+      206,
+    );
+    fetchMock.mockResolvedValueOnce(rev2);
+    const result2 = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/book.pdf");
+    expect(result2.fingerprint).not.toBe(result.fingerprint);
+  });
+
+  it("enforces maxBytes against 206 Content-Range total before constructing pdfRange", async () => {
+    const oversized = streamResponse(
+      [new Uint8Array(65536)],
+      {
+        "content-type": "application/pdf",
+        "content-range": `bytes 0-65535/${BINARY_PREVIEW_MAX_BYTES + 1024}`,
+      },
+      206,
+    );
+    fetchMock.mockResolvedValueOnce(oversized.response);
+
+    await expect(fetchWorkspaceBinaryPreview("sess_pdf", "docs/giant.pdf")).rejects.toBeInstanceOf(
+      FilePreviewTooLargeError,
+    );
+    expect(oversized.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to full GET when a .pdf path resolves to a non-PDF preview MIME", async () => {
+    const partialPng = streamResponse(
+      [new Uint8Array(65536).fill(0x89)],
+      {
+        "content-type": "image/png",
+        "content-range": "bytes 0-65535/100000",
+      },
+      206,
+    );
+    const fullPng = streamResponse([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+      "content-type": "image/png",
+    });
+    fetchMock.mockResolvedValueOnce(partialPng.response).mockResolvedValueOnce(fullPng.response);
+
+    const result = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/actually-png.pdf");
+    expect(partialPng.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(result.pdfRange).toBeUndefined();
+    expect(result.contentType).toBe("image/png");
+    expect(result.blob?.size).toBe(4);
+  });
+
+  it("returns a complete Blob in one request when a small PDF fits in the initial 206 probe", async () => {
+    const smallPdf = new TextEncoder().encode("%PDF-1.4\n%%EOF");
+    const { response } = streamResponse(
+      [smallPdf],
+      {
+        "content-type": "application/pdf",
+        "content-range": `bytes 0-${smallPdf.byteLength - 1}/${smallPdf.byteLength}`,
+        "content-length": String(smallPdf.byteLength),
+      },
+      206,
+    );
+    fetchMock.mockResolvedValueOnce(response);
+
+    const result = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/small.pdf");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.pdfRange).toBeUndefined();
+    expect(result.blob).toBeInstanceOf(Blob);
+    expect(result.bytes).toBe(smallPdf.byteLength);
+  });
+
+  it("handles 416 empty vs non-empty, oversized 206 body fallback, and rejects non-200 fallback", async () => {
+    const empty416 = streamResponse([], { "content-range": "bytes */0" }, 416).response;
+    fetchMock.mockResolvedValueOnce(empty416);
+
+    const emptyResult = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/empty.pdf");
+    expect(emptyResult.bytes).toBe(0);
+    expect(emptyResult.blob?.size).toBe(0);
+
+    // Non-empty 416 falls back to full 200 GET rather than faking an empty PDF.
+    const nonEmpty416 = streamResponse([], { "content-range": "bytes */128" }, 416);
+    const recovered200 = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock
+      .mockResolvedValueOnce(nonEmpty416.response)
+      .mockResolvedValueOnce(recovered200.response);
+    const recovered = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/nonempty416.pdf");
+    expect(recovered.blob?.size).toBe(4);
+
+    // Malformed 206 whose body exceeds its declared range cancels and falls back to full 200 GET.
+    const overlong206 = streamResponse(
+      [new Uint8Array(8), new Uint8Array(8)],
+      { "content-type": "application/pdf", "content-range": "bytes 0-3/100" },
+      206,
+    );
+    const full200 = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(overlong206.response).mockResolvedValueOnce(full200.response);
+    const fallback = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/overlong.pdf");
+    expect(overlong206.cancelSpy).toHaveBeenCalled();
+    expect(fallback.blob?.size).toBe(4);
+    expect(fallback.pdfRange).toBeUndefined();
+
+    // Full GET retry must answer 200, not another 206.
+    const missingRange206 = streamResponse(
+      [new Uint8Array([1, 2])],
+      { "content-type": "application/pdf" },
+      206,
+    );
+    const retry206 = streamResponse(
+      [new Uint8Array([1, 2])],
+      { "content-type": "application/pdf", "content-range": "bytes 0-1/100" },
+      206,
+    );
+    fetchMock
+      .mockResolvedValueOnce(missingRange206.response)
+      .mockResolvedValueOnce(retry206.response);
+    await expect(fetchWorkspaceBinaryPreview("sess_pdf", "docs/broken-proxy.pdf")).rejects.toThrow(
+      /206/,
+    );
+    expect(retry206.cancelSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to full GET when multi-chunk 206 lacks a strong ETag or its stream errors mid-read", async () => {
+    // Missing ETag on a multi-chunk 206 cannot validate later ranges; fall back to full 200 GET.
+    const noEtag206 = streamResponse(
+      [new Uint8Array(65536).fill(0x25)],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+      },
+      206,
+    );
+    const full200A = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(noEtag206.response).mockResolvedValueOnce(full200A.response);
+    const resA = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/no-etag.pdf");
+    expect(noEtag206.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(resA.pdfRange).toBeUndefined();
+    expect(resA.blob?.size).toBe(4);
+
+    // Weak ETag also fails RFC 9110 strong If-Range validator requirement.
+    const weakEtag206 = streamResponse(
+      [new Uint8Array(65536).fill(0x25)],
+      {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+        etag: 'W/"weak-1"',
+      },
+      206,
+    );
+    const full200B = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(weakEtag206.response).mockResolvedValueOnce(full200B.response);
+    const resB = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/weak-etag.pdf");
+    expect(weakEtag206.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(resB.pdfRange).toBeUndefined();
+    expect(resB.blob?.size).toBe(4);
+
+    // Interrupted 206 stream (non-abort error) falls back once to full 200 GET.
+    const erroredStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new TypeError("network interrupted"));
+      },
+    });
+    const broken206 = new Response(erroredStream, {
+      status: 206,
+      headers: {
+        "content-type": "application/pdf",
+        "content-range": "bytes 0-65535/200000",
+        etag: '"strong-1"',
+      },
+    });
+    const full200C = streamResponse([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      "content-type": "application/pdf",
+    });
+    fetchMock.mockResolvedValueOnce(broken206).mockResolvedValueOnce(full200C.response);
+    const resC = await fetchWorkspaceBinaryPreview("sess_pdf", "docs/interrupted.pdf");
+    expect(resC.pdfRange).toBeUndefined();
+    expect(resC.blob?.size).toBe(4);
   });
 });
 
