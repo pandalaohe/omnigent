@@ -133,6 +133,29 @@ describe("MobileAssistantSettings", () => {
     });
   });
 
+  it("lets the user add a Paste dialog clipboard function key anywhere in their key bar", () => {
+    render(<MobileAssistantSettings />);
+    addKey();
+    chooseFunction("clipboard");
+    const clipSelect = screen.getByLabelText("Clipboard action") as HTMLSelectElement;
+    expect(Array.from(clipSelect.options).map((option) => option.value)).toEqual([
+      "copy",
+      "paste",
+      "pasteBox",
+      "pasteHost",
+    ]);
+    fireEvent.change(clipSelect, { target: { value: "pasteBox" } });
+    expect(screen.getByLabelText("Label")).toHaveValue("Paste");
+    expect(screen.getByText(/without reading the browser clipboard/i)).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Press Enter after one line" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Repeat on hold" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(storedKeys().shell.bottom.keys.at(-1)).toMatchObject({
+      label: "Paste",
+      action: { type: "clipboard", op: "pasteBox" },
+    });
+  });
+
   it("offers only the horizontal moves available at the key's current row position", () => {
     render(<MobileAssistantSettings />);
     fireEvent.click(screen.getByRole("button", { name: /^Edit Esc,/ }));

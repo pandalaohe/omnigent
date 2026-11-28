@@ -16,13 +16,16 @@ import {
 } from "@/lib/terminalKeyBar";
 import {
   applyCmd,
+  availableAction,
   buildTerminalKeyPreferences,
   encodeSend,
   fromBar322,
+  keySupportsRepeat,
   reconcileShell,
   resolveTerminalKeys,
   splitTerminalWrites,
   toBar322,
+  validateTerminalKeySurface,
   writeTerminalKeyPreferences,
   type BarChord,
   type KeyAction,
@@ -233,6 +236,34 @@ describe("bytes sent by the key bar", () => {
       { clipboard: "paste" },
     );
     expect(encodeSend("v", true, { ...EMPTY_STICKY_MODIFIERS, cmd: "once" }, false)).toEqual([]);
+  });
+
+  it("validates pasteBox as a selectable clipboard function key without autoEnter", () => {
+    const pasteBoxKey = {
+      id: "paste-box",
+      label: "Paste",
+      width: 2 as const,
+      display: "icon" as const,
+      icon: "clipboard-paste",
+      action: { type: "clipboard" as const, op: "pasteBox" as const },
+    };
+    const surface: SurfaceKeys = {
+      enabled: true,
+      top: { enabled: true, pinned: 0, keys: [pasteBoxKey] },
+      bottom: { enabled: false, pinned: 0, keys: [] },
+    };
+    expect(availableAction(pasteBoxKey)).toEqual({ type: "clipboard", op: "pasteBox" });
+    expect(keySupportsRepeat(pasteBoxKey)).toBe(false);
+    expect(validateTerminalKeySurface(surface)).toEqual({ structural: [], limits: [] });
+
+    const invalidAutoEnter: SurfaceKeys = {
+      ...surface,
+      top: {
+        ...surface.top,
+        keys: [{ ...pasteBoxKey, action: { type: "clipboard", op: "pasteBox", autoEnter: true } }],
+      },
+    };
+    expect(validateTerminalKeySurface(invalidAutoEnter).structural).not.toEqual([]);
   });
 });
 
