@@ -34,6 +34,7 @@ from omnigent.server.session_choice import (
 )
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
+    UserPreferencesValidationError,
     read_collab_settings,
 )
 from omnigent.usage.contract import UsageAccountView, UsageWindowView
@@ -313,6 +314,185 @@ def test_bad_stored_choice_remains_visible_and_cannot_downgrade(db_uri, version,
     with pytest.raises(ChoiceRevisionConflict):
         save(store, document(), result["revision"])
     assert store.session_choice(OWNER) == result
+
+
+def _large_choice_document(target_bytes: int, *, with_stop_line: bool = False) -> dict[str, Any]:
+    filler = "a" * 4096
+    count = (target_bytes // len(filler)) + 2
+    limit_rules = (
+        [
+            {
+                "id": "stop-a",
+                "agent": "agent-a",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            }
+        ]
+        if with_stop_line
+        else []
+    )
+    return {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": f"p{index}",
+                "name": f"Preset {index} {filler}",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+            for index in range(count)
+        ],
+        "limitRules": limit_rules,
+    }
+
+
+def _exact_bytes_choice_document(target_bytes: int) -> dict[str, Any]:
+    import json
+
+    base = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+        ],
+        "limitRules": [],
+    }
+    encoded_base = len(
+        json.dumps(
+            choice_document(parse_session_choice(base)),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    base["presets"][0]["name"] = "P" + ("a" * (target_bytes - encoded_base))
+    return base
+
+
+def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_uri):
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(OWNER, "usage_context", {"blob": "u" * (200 * 1024)})
+
+    # 80 KiB doc pushes combined size past 256 KiB; exact 256 KiB doc also fits its own budget.
+    for large in (
+        _large_choice_document(80 * 1024, with_stop_line=True),
+        _exact_bytes_choice_document(256 * 1024),
+    ):
+        saved = save(store, large)
+        assert saved["settings"]["enabled"] is True
+        assert store.session_choice(OWNER)["revision"] == saved["revision"]
+        assert store.get(OWNER)["settings"]["session_collab"]["sessionChoice"] == saved["settings"]
+        assert read_collab_settings(store, OWNER).session_choice.enabled is True
+        assert any(user_id == OWNER for user_id, _ in store.namespace_values("session_collab"))
+        if large["limitRules"]:
+            assert any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+
+    # Sibling namespaces and sibling session_collab keys still save and still enforce 256 KiB.
+    store.patch_namespace(OWNER, "session_collab", {"childCap": 4})
+    assert read_collab_settings(store, OWNER).child_cap == 4
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        store.patch_namespace(OWNER, "calling_last", {"blob": "c" * (70 * 1024)})
+
+    # Session choice enforces its own exact 256 KiB budget without disturbing the saved document.
+    before = store.session_choice(OWNER)
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        save(store, _exact_bytes_choice_document(256 * 1024 + 1))
+    assert store.session_choice(OWNER) == before
+
+    # A stored over-budget row stays visible for recovery without breaking sibling preferences.
+    import json
+
+    over_stored = _large_choice_document(260 * 1024, with_stop_line=True)
+    with store._write_session("inject_oversized_choice_with_sibling") as session:
+        store._upsert_row(
+            session,
+            user_id=OWNER,
+            key="settings.session_collab",
+            value=json.dumps({"childCap": 4, "sessionChoice": over_stored}),
+        )
+    snapshot = store.session_choice(OWNER)
+    assert snapshot["configurationError"]["state"] == "invalid"
+    collab = read_collab_settings(store, OWNER)
+    assert collab.child_cap == 4
+    assert not collab.session_choice.enabled
+    assert store.get(OWNER)["settings"]["session_collab"]["childCap"] == 4
+    store.patch_namespace(OWNER, "agent_badges", {"ok": True})
+    assert store.get(OWNER)["settings"]["agent_badges"] == {"ok": True}
+    assert not any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+    recovered = save(
+        store,
+        {**document(), "schemaVersion": 2, "limitRules": []},
+        snapshot["revision"],
+    )
+    assert recovered["settings"]["enabled"] is True
+
+    # Intersection validation bounds rule count and selector matrix cells.
+    too_many_cells = {
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "limitRules": [
+            *[
+                {"id": f"h{i}", "agent": "agent-a", "host": f"host-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+            *[
+                {"id": f"m{i}", "agent": "agent-a", "model": f"model-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+        ],
+    }
+    with pytest.raises(ValidationError, match="intersection cell limit"):
+        parse_session_choice(too_many_cells)
+
+
+@pytest.mark.asyncio
+async def test_session_choice_api_accepts_large_document_and_rejects_over_budget(db_uri, tmp_path):
+    app = _preferences_app(db_uri, tmp_path)
+    headers = {"X-Test-User": OWNER}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    ) as client:
+        assert (
+            await client.patch(
+                "/v1/me/preferences/usage_context", json={"value": {"blob": "u" * (200 * 1024)}}
+            )
+        ).status_code == 200
+        initial = (await client.get("/v1/me/session-choice")).json()
+        large = _exact_bytes_choice_document(256 * 1024)
+        saved = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": large, "expected_revision": initial["revision"]},
+        )
+        assert saved.status_code == 200, saved.text
+        me = await client.get("/v1/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["preferences"]["settings"]["session_collab"]["sessionChoice"]["enabled"]
+        assert (
+            await client.patch("/v1/me/preferences/calling_last", json={"value": {"last": "ok"}})
+        ).status_code == 200
+        oversized = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _exact_bytes_choice_document(256 * 1024 + 1),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert oversized.status_code == 422
+        assert "256 KiB" in oversized.text
+        huge_body = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _large_choice_document(540 * 1024),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert huge_body.status_code == 413
 
 
 def test_stop_owner_discovery_includes_scoped_zero_stop_across_workspaces(db_uri):
@@ -699,7 +879,7 @@ def test_normalizes_only_link_edits_and_keeps_unapplied_copies(db_uri):
         {"unknown": True},
         {"defaultWorkType": "missing"},
         {"workTypes": [{"id": "Bad id", "label": "Bad id"}]},
-        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 161}]},
+        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 501}]},
         {"presets": [{"id": "empty", "name": "Empty", "links": []}]},
     ],
 )

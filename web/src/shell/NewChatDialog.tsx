@@ -265,7 +265,7 @@ import {
 import { callingLastContext, resolveCallingSeed } from "@/lib/callingDefaultsSeed";
 import { recordCallingLast, callingDefaultHasModels } from "@/lib/callingDefaults";
 import { HelpTip } from "@/components/HelpTip";
-import { SessionPromptField } from "@/components/SessionPromptField";
+import { SESSION_PROMPT_MAX_BYTES, SessionPromptField } from "@/components/SessionPromptField";
 import { listCallingDefaultCatalogs, type CallingDefaultsProblem } from "@/lib/callingDefaultsApi";
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
@@ -7646,8 +7646,10 @@ function NewChatLandingContent({
 
   async function handleCreate() {
     if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
-    if (new TextEncoder().encode(sessionPrompt).length > 16384) {
-      setCreateError("Shorten the prompt for this chat to 16 KiB or less.");
+    if (new TextEncoder().encode(sessionPrompt).length > SESSION_PROMPT_MAX_BYTES) {
+      setCreateError(
+        `Shorten the prompt for this chat to ${SESSION_PROMPT_MAX_BYTES / 1024} KiB or less.`,
+      );
       return;
     }
     // Captured before any await: a newer prompt link can replace the kept record

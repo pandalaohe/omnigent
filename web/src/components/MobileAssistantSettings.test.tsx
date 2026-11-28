@@ -335,9 +335,9 @@ describe("MobileAssistantSettings", () => {
   });
 
   it.each([
-    ["preset", 65_536],
-    ["preset", 65_537],
-    ["native switch", 65_537],
+    ["preset", 262_144],
+    ["preset", 262_145],
+    ["native switch", 262_145],
   ])("enforces the account limit when the editor saves a %s at %i bytes", (edit, bytes) => {
     const bar = defaultTerminalBar();
     const terminalButtons = projectLegacy(bar);
@@ -367,7 +367,7 @@ describe("MobileAssistantSettings", () => {
     localStorage.setItem("omnigent:usage-context-preferences", JSON.stringify(padding));
     const before = preferencesSync.collectLocalUserPreferences();
     const rawBefore = localStorage.getItem(MOBILE_ASSISTANT_STORAGE_KEY);
-    expect(preferencesEnvelopeBytes(before)).toBeLessThanOrEqual(65_536);
+    expect(preferencesEnvelopeBytes(before)).toBeLessThanOrEqual(262_144);
     expect(
       preferencesEnvelopeBytes({
         ...before,
@@ -382,12 +382,12 @@ describe("MobileAssistantSettings", () => {
         ? screen.getByRole("button", { name: "Save as my preset" })
         : screen.getByRole("switch", { name: "Show key bar on this page" });
     fireEvent.click(control);
-    if (bytes === 65_536) {
+    if (bytes === 262_144) {
       expect(readMobileAssistantPreferences().terminalBarPreset).toEqual(bar);
       expect(queuePatch).toHaveBeenCalledWith("mobile_assistant", mobile);
     } else {
       const message = screen.getByText(
-        "Too large to save: preferences are limited to 64 KiB. Shorten or remove some keys.",
+        "Too large to save: preferences are limited to 256 KiB. Shorten or remove some keys.",
       );
       expect(message).toBeVisible();
       expect(message).toHaveAttribute("role", "status");

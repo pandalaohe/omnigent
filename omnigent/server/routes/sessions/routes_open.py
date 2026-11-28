@@ -56,12 +56,14 @@ from omnigent.server.routes.sessions.routes_peer import (
     PeerRoutes,
     _runner_authorized_for_sender,
     effective_owner_id,
+    validate_peer_message_storage,
 )
 from omnigent.server.schemas import ProjectSessionCreateRequest, SessionGitOptions
 from omnigent.server.session_collab import COLLAB_DISABLED_MESSAGE, require_collab_enabled
 from omnigent.server.session_open_rate import admit_open
 from omnigent.server.user_preferences_store import read_collab_settings
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import is_session_closed, title_without_closed_marker
 
 _logger = logging.getLogger(__name__)
@@ -99,7 +101,7 @@ class SessionOpenRequest(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
     speed: Literal["standard", "fast"] | None = None
-    message: str | None = Field(default=None, max_length=16000)
+    message: str | None = Field(default=None, max_length=SESSION_MESSAGE_MAX_CHARS)
     from_ref: str | None = None
     workspace: str | None = None
     branch: str | None = Field(default=None, max_length=200)
@@ -121,6 +123,13 @@ class SessionOpenRequest(BaseModel):
         if value is None:
             return None
         return _normalized_path(value)
+
+    @field_validator("message")
+    @classmethod
+    def _message_fits_storage(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_peer_message_storage(value)
 
 
 def _problem(

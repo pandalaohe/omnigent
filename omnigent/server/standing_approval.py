@@ -61,14 +61,25 @@ class StandingApprovalConflict(RuntimeError):
     """The pass changed in every compare-and-set attempt."""
 
 
-def approval_strings(value: Any, *, limit: int = 32) -> list[str]:
+STANDING_APPROVAL_MAX_KINDS = 32
+STANDING_APPROVAL_MAX_EXCEPTIONS = 32
+STANDING_APPROVAL_ITEM_MAX_CHARS = 240
+
+
+def approval_strings(value: Any, *, limit: int = STANDING_APPROVAL_MAX_KINDS) -> list[str]:
     """Accept bounded, single-line strings without interpreting their vocabulary."""
     if not isinstance(value, list) or len(value) > limit:
         raise ValueError(f"expected a list with at most {limit} strings")
     result: list[str] = []
     for item in value:
-        if not isinstance(item, str) or not item.strip() or len(item) > 120:
-            raise ValueError("each string must contain 1–120 characters")
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or len(item) > STANDING_APPROVAL_ITEM_MAX_CHARS
+        ):
+            raise ValueError(
+                f"each string must contain 1–{STANDING_APPROVAL_ITEM_MAX_CHARS} characters"
+            )
         item = " ".join(item.split())
         if item not in result:
             result.append(item)
@@ -85,7 +96,7 @@ def _parse(raw: str) -> StandingApproval:
         if not isinstance(value, dict):
             raise ValueError("record must be an object")
         kinds = approval_strings(value["kinds"])
-        exceptions = approval_strings(value["exceptions"], limit=5)
+        exceptions = approval_strings(value["exceptions"], limit=STANDING_APPROVAL_MAX_EXCEPTIONS)
         since = value["since"]
         events = value["events"]
         if (
@@ -305,7 +316,10 @@ class StandingApprovalService:
                 if not isinstance(project_approval, dict):
                     raise ValueError("project standing approval must be an object")
                 remove = approval_strings(project_approval.get("remove", []))
-                exceptions = approval_strings(project_approval.get("exceptions", []), limit=5)
+                exceptions = approval_strings(
+                    project_approval.get("exceptions", []),
+                    limit=STANDING_APPROVAL_MAX_EXCEPTIONS,
+                )
             except (ValueError, AttributeError):
                 remove, exceptions = list(defaults), []
             initial = _empty()

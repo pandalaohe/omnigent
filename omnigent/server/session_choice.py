@@ -20,6 +20,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StrictStr,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -142,10 +143,13 @@ class Row(_DocumentModel):
     adjusted: StrictBool = False
 
 
+WORK_TYPE_DEFINITION_MAX_CHARS = 500
+
+
 class WorkType(_DocumentModel):
     id: Identifier
     label: Annotated[StrictStr, Field(min_length=1)]
-    definition: Annotated[StrictStr, Field(max_length=160)] = ""
+    definition: Annotated[StrictStr, Field(max_length=WORK_TYPE_DEFINITION_MAX_CHARS)] = ""
     aliases: tuple[Identifier, ...] = ()
     if_full: Literal["queue", "ask"] = "queue"
 
@@ -492,9 +496,14 @@ def evaluate_binding_caps(
     return tuple(sorted(evaluated, key=_cap_tightness_key))
 
 
+SESSION_CHOICE_MAX_LIMIT_RULES = 256
+SESSION_CHOICE_MAX_INTERSECTION_CELLS = 4096
+
+
 def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
     """Check every selector equivalence cell, including unlisted host/model identities."""
     single_rules = [rule for rule in rules if not rule.is_multi_member]
+    total_cells = 0
     for agent in dict.fromkeys(rule.scopes[0].agent for rule in single_rules):
         agent_rules = [rule for rule in single_rules if rule.scopes[0].agent == agent]
         hosts = list(
@@ -507,6 +516,12 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
                 rule.scopes[0].model for rule in agent_rules if rule.scopes[0].model is not None
             )
         )
+        total_cells += (len(hosts) + 1) * (len(models) + 1)
+        if total_cells > SESSION_CHOICE_MAX_INTERSECTION_CELLS:
+            raise ValueError(
+                "limitRules exceed the "
+                f"{SESSION_CHOICE_MAX_INTERSECTION_CELLS} intersection cell limit"
+            )
         for host in [*hosts, None]:
             for model in [*models, None]:
                 fields = resolve_limit_rules(agent_rules, agent=agent, host=host, model=model)
@@ -545,7 +560,9 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
 
 class SessionChoice(_DocumentModel):
     schema_version: Annotated[int, Field(strict=True, ge=1, le=2)] = 1
-    limit_rules: tuple[LimitRule, ...] = ()
+    limit_rules: Annotated[
+        tuple[LimitRule, ...], Field(max_length=SESSION_CHOICE_MAX_LIMIT_RULES)
+    ] = ()
     enabled: StrictBool = False
     strategy: Literal["drain", "balance"] = "drain"
     default_work_type: Identifier | None = None
@@ -611,9 +628,75 @@ class SessionChoice(_DocumentModel):
         return self
 
 
+SESSION_CHOICE_MAX_BYTES = 256 * 1024
+# Raw pre-parse ceiling so an oversized document is rejected before Pydantic / intersection work.
+_SESSION_CHOICE_RAW_MAX_BYTES = SESSION_CHOICE_MAX_BYTES * 2
+_SESSION_CHOICE_UPDATE_KEYS = frozenset({"settings", "expected_revision", "conversion_proof"})
+
+
 def parse_session_choice(value: object) -> SessionChoice:
     """Validate the same document at the write and runtime boundaries."""
     return SessionChoice.model_validate(value)
+
+
+def validate_session_choice_size(
+    value: object, *, max_bytes: int = SESSION_CHOICE_MAX_BYTES
+) -> None:
+    """Validate compact UTF-8 JSON size of a session choice document against its own budget."""
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError("sessionChoice must be valid UTF-8 JSON") from exc
+    if len(serialized) > max_bytes:
+        raise ValueError(f"sessionChoice exceeds the {SESSION_CHOICE_MAX_BYTES // 1024} KiB limit")
+
+
+def session_choice_update_error(args: Any) -> str | None:
+    """Return a validation error for sys_session_choice_update arguments, or None when valid."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return "malformed JSON arguments"
+    if not isinstance(args, Mapping):
+        return "arguments must be an object"
+    extra = sorted(set(args) - _SESSION_CHOICE_UPDATE_KEYS)
+    if extra:
+        return f"Extra inputs are not permitted: {', '.join(extra)}"
+    if "settings" not in args:
+        return "settings is required (pass a session choice document or null to clear)"
+    if "expected_revision" not in args:
+        return "expected_revision is required"
+    if not isinstance(args["expected_revision"], str):
+        return "expected_revision must be a string"
+    conversion_proof = args.get("conversion_proof")
+    if conversion_proof is not None:
+        from omnigent.server.user_preferences_store import ChoiceConversionProof
+
+        try:
+            ChoiceConversionProof.model_validate(conversion_proof)
+        except ValidationError as exc:
+            return str(exc)
+    settings = args["settings"]
+    if settings is None:
+        if conversion_proof is not None:
+            return "A conversion cannot clear the choice document."
+        return None
+    if not isinstance(settings, dict):
+        return "settings must be an object or null"
+    try:
+        validate_session_choice_size(settings, max_bytes=_SESSION_CHOICE_RAW_MAX_BYTES)
+        parsed = parse_session_choice(settings)
+        validate_session_choice_size(choice_document(parsed))
+    except (ValidationError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def choice_document(settings: SessionChoice) -> dict[str, object]:

@@ -51,6 +51,11 @@ from omnigent.server.routes.project_collaboration import (
     run_post_bind_request,
 )
 from omnigent.server.routes.sessions import announce_projects_changed
+from omnigent.server.standing_approval import (
+    STANDING_APPROVAL_ITEM_MAX_CHARS,
+    STANDING_APPROVAL_MAX_EXCEPTIONS,
+    STANDING_APPROVAL_MAX_KINDS,
+)
 from omnigent.session_default_modes import mode_values, valid_mode
 from omnigent.util.reasoning_effort import efforts_for_harness
 
@@ -81,13 +86,19 @@ class _HostPatch(BaseModel):
     harnesses: dict[str, _HarnessPatch] | None = None
 
 
-_PassString = Annotated[StrictStr, Field(min_length=1, max_length=120, pattern=r"\S")]
+_PassString = Annotated[
+    StrictStr, Field(min_length=1, max_length=STANDING_APPROVAL_ITEM_MAX_CHARS, pattern=r"\S")
+]
 
 
 class _ProjectStandingApprovalPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    remove: Annotated[list[_PassString], Field(max_length=32)] | None = None
-    exceptions: Annotated[list[_PassString], Field(max_length=5)] | None = None
+    remove: Annotated[list[_PassString], Field(max_length=STANDING_APPROVAL_MAX_KINDS)] | None = (
+        None
+    )
+    exceptions: (
+        Annotated[list[_PassString], Field(max_length=STANDING_APPROVAL_MAX_EXCEPTIONS)] | None
+    ) = None
 
 
 class _ProjectChoicePin(BaseModel):

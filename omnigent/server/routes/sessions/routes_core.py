@@ -383,6 +383,10 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.standing_approval import (
+    STANDING_APPROVAL_ITEM_MAX_CHARS,
+    STANDING_APPROVAL_MAX_KINDS,
+)
 from omnigent.session_default_modes import (
     SPEED_TIER_LABEL_KEY,
     SPEED_TIER_REQUESTED_LABEL_KEY,
@@ -761,7 +765,9 @@ class ChildCapPatch(BaseModel):
 class StandingApprovalChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["revoke", "grant"]
-    kinds: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(max_length=32)
+    kinds: list[
+        Annotated[str, Field(min_length=1, max_length=STANDING_APPROVAL_ITEM_MAX_CHARS)]
+    ] = Field(max_length=STANDING_APPROVAL_MAX_KINDS)
     source: str | None = Field(default=None, max_length=256)
 
 

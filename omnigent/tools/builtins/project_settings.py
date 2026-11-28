@@ -2,6 +2,11 @@
 
 from typing import Any
 
+from omnigent.server.standing_approval import (
+    STANDING_APPROVAL_ITEM_MAX_CHARS,
+    STANDING_APPROVAL_MAX_EXCEPTIONS,
+    STANDING_APPROVAL_MAX_KINDS,
+)
 from omnigent.tools.base import Tool
 
 
@@ -114,21 +119,21 @@ class SysProjectSettingsUpdateTool(Tool):
                                     "properties": {
                                         "remove": {
                                             "type": ["array", "null"],
-                                            "maxItems": 32,
+                                            "maxItems": STANDING_APPROVAL_MAX_KINDS,
                                             "items": {
                                                 "type": "string",
                                                 "minLength": 1,
-                                                "maxLength": 120,
+                                                "maxLength": STANDING_APPROVAL_ITEM_MAX_CHARS,
                                                 "pattern": r"\S",
                                             },
                                         },
                                         "exceptions": {
                                             "type": ["array", "null"],
-                                            "maxItems": 5,
+                                            "maxItems": STANDING_APPROVAL_MAX_EXCEPTIONS,
                                             "items": {
                                                 "type": "string",
                                                 "minLength": 1,
-                                                "maxLength": 120,
+                                                "maxLength": STANDING_APPROVAL_ITEM_MAX_CHARS,
                                                 "pattern": r"\S",
                                             },
                                         },
