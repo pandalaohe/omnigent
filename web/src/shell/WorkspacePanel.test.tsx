@@ -614,6 +614,49 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onHide).not.toHaveBeenCalled();
   });
 
+  it("keeps the rail open on mixed Close all tabs with a deferred or collapsed-origin browser tab", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    let resolveBrowserClose: () => void = () => {};
+    const browserClose = vi.fn(
+      () =>
+        new Promise<{ ok: true }>((resolve) => {
+          resolveBrowserClose = () => resolve({ ok: true });
+        }),
+    );
+    Object.assign(window, { omnigentDesktop: { browserClose } });
+    try {
+      const { rerender, onCloseFile, onHide } = renderWorkspace({
+        open: false,
+        showBrowserTab: true,
+        openFiles: ["README.md"],
+        selectedFilePath: null,
+      });
+
+      // Opening a browser tab while collapsed sets a returnPoint with railOpen=false.
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new", hidden: true }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Browser" }));
+      rerender({ open: true, rightRailTab: "browser", openFiles: ["README.md"] });
+      expect(screen.getByRole("tab", { name: "Browser 1" })).toBeInTheDocument();
+
+      // Start closing Browser 1 (arming its hide intent), then run Close all tabs while the
+      // close is still pending alongside the open file tab.
+      fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+      expect(onCloseFile).toHaveBeenCalledWith("README.md");
+      rerender({ open: true, rightRailTab: "browser", openFiles: [] });
+
+      await act(async () => resolveBrowserClose());
+      await waitFor(() => expect(screen.queryByRole("tab", { name: "Browser 1" })).toBeNull());
+      expect(onHide).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    }
+  });
+
   it("keeps the rail when Close other tabs keeps a pinned page", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     const { rerender, onCloseFile, onHide } = renderWorkspace({

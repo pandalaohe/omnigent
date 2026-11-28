@@ -1762,7 +1762,7 @@ function AppShellImpl() {
         persisted.open === true &&
         !persisted.selectedFilePath
           ? {
-              tab: persisted.rightRailTab ?? nextTab,
+              tab: nextTab,
               terminalKey: persisted.selectedTerminalKey ?? null,
             }
           : null;

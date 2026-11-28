@@ -1049,8 +1049,11 @@ function WorkspacePanelImpl({
   const clearBrowserFocus = useCallback(() => setBrowserFocus(null), []);
   const closeBrowserTab = async (tabId: string, hideWhenLast = true) => {
     const viewId = browserViewId(conversationId, tabId);
-    if (closingBrowserViews.has(viewId)) return;
     const intentKey = `browser:${tabId}`;
+    if (closingBrowserViews.has(viewId)) {
+      if (!hideWhenLast) closeIntentsRef.current.set(intentKey, false);
+      return;
+    }
     closeIntentsRef.current.set(intentKey, hideWhenLast);
     closingBrowserViews.add(viewId);
     const order = nextCloseOrder();
@@ -1843,6 +1846,17 @@ function WorkspacePanelImpl({
     if (closing.length === 0) return;
     const hideWhenLast = keepKey === null && !closing.some((tab) => tab.key.startsWith("file:"));
     const commit = () => {
+      if (!hideWhenLast) {
+        if (
+          returnPointRef.current !== null &&
+          closing.some((tab) => tab.key === `browser:${returnPointRef.current?.tabId}`)
+        ) {
+          returnPointRef.current = null;
+        }
+        for (const [key, allowed] of closeIntentsRef.current) {
+          if (allowed) closeIntentsRef.current.set(key, false);
+        }
+      }
       const shellKeys: string[] = [];
       for (const tab of closing) {
         if (tab.shell) shellKeys.push(tab.key);
