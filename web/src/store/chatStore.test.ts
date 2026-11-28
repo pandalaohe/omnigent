@@ -44,6 +44,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { toast } from "sonner";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
 import { useSetConversationMuted } from "@/hooks/useConversations";
+import { sessionQueryOptions, trackRefreshedSessionRead } from "@/hooks/useSession";
 import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import type {
   AnyBlock,
@@ -4888,10 +4889,16 @@ describe("chatStore — send (first-send ordering)", () => {
     it("leaves another caller's read in flight when a load that joined it times out", async () => {
       vi.useFakeTimers();
       seedSession("conv_joined_load", []);
-      // Another caller's read of the same session, which the server never answers.
+      // Another caller's refreshed read of the same session, which the server never answers.
       void client.fetchQuery({
         queryKey: ["session", "conv_joined_load"],
-        queryFn: () => new Promise(() => {}),
+        queryFn: ({ signal }) =>
+          trackRefreshedSessionRead(
+            client,
+            "conv_joined_load",
+            () => new Promise(() => {}),
+            signal,
+          ),
       });
 
       void useChatStore.getState().switchTo("conv_joined_load");
@@ -4903,12 +4910,12 @@ describe("chatStore — send (first-send ordering)", () => {
     it("loads independently of a stuck shared read, even past a transient 503", async () => {
       vi.useFakeTimers();
       seedSession("conv_stuck_join", []);
-      // Another caller's read of the same session, which the server never answers.
+      // Another caller's untracked/metadata-only read of the same session, which never answers.
       void client.fetchQuery({
         queryKey: ["session", "conv_stuck_join"],
         queryFn: () => new Promise(() => {}),
       });
-      // The first direct read after the timeout gets a temporary 503; later reads succeed.
+      // The first direct read gets a temporary 503; later reads succeed.
       let directReads = 0;
       fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const path = String(input).split("?")[0];
@@ -4933,13 +4940,10 @@ describe("chatStore — send (first-send ordering)", () => {
       });
     });
 
-    it("loads an independent snapshot while another caller reads the same session", async () => {
+    it("reuses an in-flight refreshed session query instead of firing a duplicate request", async () => {
       vi.useFakeTimers();
       seedSession("conv_shared_read", []);
-      void client.fetchQuery({
-        queryKey: ["session", "conv_shared_read"],
-        queryFn: () => getSessionSlim("conv_shared_read", { refreshState: true }),
-      });
+      void client.fetchQuery(sessionQueryOptions("conv_shared_read"));
 
       void useChatStore.getState().switchTo("conv_shared_read");
       await vi.advanceTimersByTimeAsync(100);
@@ -4947,7 +4951,45 @@ describe("chatStore — send (first-send ordering)", () => {
       const sessionReads = fetchMock.mock.calls.filter(
         ([input]) => String(input).split("?")[0] === "/v1/sessions/conv_shared_read",
       );
-      expect(sessionReads).toHaveLength(2);
+      expect(sessionReads).toHaveLength(1);
+      expect(String(sessionReads[0]?.[0])).toContain("refresh_state=true");
+    });
+
+    it("does not join an in-flight metadata-only session query during cold bind", async () => {
+      vi.useFakeTimers();
+      seedSession("conv_meta_only", []);
+      let resolveMeta!: () => void;
+      const metaPending = new Promise<void>((resolve) => {
+        resolveMeta = resolve;
+      });
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split("?")[0];
+        if (path === "/v1/sessions/conv_meta_only" && !url.includes("refresh_state=true")) {
+          return metaPending.then(() => defaultFetchHandler(input, init));
+        }
+        return defaultFetchHandler(input, init);
+      });
+      // Metadata-only read (like prefetchSessionHostChain) in flight on ["session", id].
+      const metaQuery = client.fetchQuery({
+        queryKey: ["session", "conv_meta_only"],
+        queryFn: () => getSessionSlim("conv_meta_only"),
+      });
+
+      void useChatStore.getState().switchTo("conv_meta_only");
+      await vi.advanceTimersByTimeAsync(100);
+
+      const refreshedReads = fetchMock.mock.calls.filter(([input]) => {
+        const url = String(input);
+        return url.startsWith("/v1/sessions/conv_meta_only") && url.includes("refresh_state=true");
+      });
+      expect(refreshedReads).toHaveLength(1);
+      expect(conversationRegistry.peek("conv_meta_only")!.getState()).toMatchObject({
+        loadingConversation: false,
+        conversationLoadError: null,
+      });
+      resolveMeta();
+      await metaQuery;
     });
 
     it("fails a missing session at once", async () => {
