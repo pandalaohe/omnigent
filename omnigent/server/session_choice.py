@@ -1502,6 +1502,7 @@ class Skipped:
     until: float | None = None
     running: tuple[str, ...] = ()
     rule_id: str | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -1532,6 +1533,8 @@ class Choice:
     notes: tuple[dict[str, str], ...] = ()
     permission_tier: str | None = None
     permission_tier_source: PermissionTierSource | None = None
+    effort_source: Literal["explicit", "link", "project_host"] | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
         link_payload = (
@@ -1545,6 +1548,7 @@ class Choice:
             "outcome": self.outcome,
             "work_type": self.work_type,
             **link_payload,
+            **({"effortSource": self.effort_source} if self.effort_source is not None else {}),
             **(
                 {"permissionTier": self.permission_tier}
                 if self.permission_tier is not None
@@ -1808,7 +1812,9 @@ def plan_choice(
                     settings, work, link, request, readings, running, floor_off, cooldowns, now
                 )
                 if failure is not None:
-                    skipped.append(failure)
+                    skipped.append(
+                        replace(failure, model_was_omitted=row.links[slot].model is None)
+                    )
                 else:
                     survivors.append((index, position, row, link, len(tier) - position))
                     winner_slots[key] = slot
@@ -1930,6 +1936,7 @@ def plan_choice(
                 warnings,
                 notes=model_notes(link, request),
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=saved_link.model is None,
             ),
             credits,
             tuple(drops),
@@ -1968,6 +1975,7 @@ def plan_choice(
                 notes=model_notes(first.link, request),
                 clears_at=first.until,
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=first.model_was_omitted,
             ),
             drops=tuple(drops),
         )

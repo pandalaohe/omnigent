@@ -18058,6 +18058,21 @@ async def _create_session_from_existing_agent_impl(
                         else block_host_id
                     ),
                 )
+                if (
+                    choice_admission is not None
+                    and block_host_id is not None
+                    and reasoning_effort is None
+                ):
+                    launch_model = model_override or (
+                        selection_spec.executor.model if selection_spec is not None else None
+                    )
+                    reasoning_effort = await choice_admission.project_effort(
+                        request.app,
+                        block_project.config,
+                        block_host_id,
+                        selected_harness,
+                        launch_model,
+                    )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
