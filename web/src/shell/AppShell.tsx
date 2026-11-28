@@ -497,17 +497,6 @@ function AppShellImpl() {
       setOpenPanels((previous) => (previous.includes(next) ? previous : [...previous, next]));
     }
   }, []);
-  // The comments panel only contributes to the min width when the rail is
-  // actually showing the file viewer — on any other tab the FileViewer
-  // is unmounted, so the 720 floor would just waste horizontal space. Both
-  // the Files and Changes tabs surface the inline viewer, so either qualifies.
-  // 240px (CommentsPanel default/min width) + 480px comfortable code viewer
-  // width. The panel can be dragged wider, but this floor keeps it usable at
-  // its default; widening past it is the user's choice via the inline handle.
-  const inlinePanelMinWidth =
-    (rightRailTab === "files" || rightRailTab === "changes") && fileViewerCommentsOpen
-      ? 720
-      : undefined;
   const [searchParams, setSearchParams] = useSearchParams();
   const agentsPanelRequested = searchParams.get("panel") === "agents";
   const [sidebarOpen, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
@@ -640,6 +629,8 @@ function AppShellImpl() {
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(() =>
     conversationId ? (readSessionWorkspaceState(conversationId).selectedFilePath ?? null) : null,
   );
+  // Comments panel min width applies only while the inline FileViewer is shown.
+  const inlinePanelMinWidth = selectedFilePath !== null && fileViewerCommentsOpen ? 720 : undefined;
   // Explicit opens override the URL, including opens without a cited position.
   const [fileNavigation, setFileNavigation] = useState<{
     conversationId: string | undefined;
@@ -1203,14 +1194,96 @@ function AppShellImpl() {
     filePath: selectedFilePath,
     executionLogsKey,
     filesPanelOpen,
+    filesDrawerFlatView,
     subagentsPanelOpen,
     shellsPanelOpen,
+    githubPanelOpen,
+    tasksPanelOpen,
+    contentSearchPanelOpen,
+    archivePanelOpen,
+    sideChatsPanelOpen,
     rightPanelOpen,
     rightPanelMaximized,
     sidebarOpen,
   };
   const railSelectionRef = useRef(railSelection);
   railSelectionRef.current = railSelection;
+  const openFilesRef = useRef(openFiles);
+  openFilesRef.current = openFiles;
+  const selectedFilePathRef = useRef(selectedFilePath);
+  selectedFilePathRef.current = selectedFilePath;
+  const openTerminalsRef = useRef(openTerminals);
+  openTerminalsRef.current = openTerminals;
+  type MobileDrawerBeforeFile =
+    | "files"
+    | "changes"
+    | "content-search"
+    | "github"
+    | "subagents"
+    | "shells"
+    | "tasks"
+    | "archive"
+    | "sidechat";
+  interface DesktopViewBeforeFile {
+    tab: RightRailTab | null;
+    terminalKey: string | null;
+  }
+  const viewBeforeFileRef = useRef<{
+    conversationId: string | undefined;
+    desktop: DesktopViewBeforeFile | null;
+    mobile: MobileDrawerBeforeFile | null;
+  }>({ conversationId: undefined, desktop: null, mobile: null });
+  const captureViewBeforeFile = useCallback(() => {
+    // Use the synchronous ref so two opens in one React batch cannot overwrite
+    // the return target captured by the first open.
+    if (selectedFilePathRef.current !== null) return;
+    const current = railSelectionRef.current;
+    const mobile: MobileDrawerBeforeFile | null = current.filesPanelOpen
+      ? current.filesDrawerFlatView
+        ? "changes"
+        : "files"
+      : current.contentSearchPanelOpen
+        ? "content-search"
+        : current.githubPanelOpen
+          ? "github"
+          : current.subagentsPanelOpen
+            ? "subagents"
+            : current.shellsPanelOpen
+              ? "shells"
+              : current.tasksPanelOpen
+                ? "tasks"
+                : current.archivePanelOpen
+                  ? "archive"
+                  : current.sideChatsPanelOpen
+                    ? "sidechat"
+                    : null;
+    if (rightPanelOpenRef.current) {
+      viewBeforeFileRef.current = {
+        conversationId,
+        desktop: { tab: current.rightRailTab, terminalKey: current.terminalKey },
+        mobile,
+      };
+    } else {
+      // Opened into a collapsed panel: no earlier view, so fall back to Files.
+      viewBeforeFileRef.current = { conversationId, desktop: null, mobile };
+      setRightRailTab("files");
+    }
+  }, [conversationId]);
+  const restoreDesktopViewAfterLastFile = useCallback(() => {
+    const saved = viewBeforeFileRef.current;
+    const before = saved.conversationId === conversationId ? saved.desktop : null;
+    if (before?.terminalKey && openTerminalsRef.current.includes(before.terminalKey)) {
+      setSelectedTerminalKey(before.terminalKey);
+      if (before.tab !== null) setRightRailTab(before.tab);
+      return;
+    }
+    setRightRailTab(before?.tab ?? "files");
+  }, [conversationId]);
+  useEffect(() => {
+    if (selectedFilePath === null) {
+      viewBeforeFileRef.current = { conversationId, desktop: null, mobile: null };
+    }
+  }, [conversationId, selectedFilePath]);
   const railBeforeShellCreateRef = useRef<typeof railSelection | null>(null);
   const markShellCreateStarted = useCallback(() => {
     pendingShellCreateRef.current = new Set(openTerminals);
@@ -1577,6 +1650,7 @@ function AppShellImpl() {
     conversationId: string | undefined;
     canvasMode: boolean;
     exitedMaximized: boolean;
+    desktopBeforeFile?: DesktopViewBeforeFile | null;
   } | null>(null);
   // The root as of the previous render, so restoration can tell whether the
   // switch stays inside the visible Agents tree.
@@ -1681,7 +1755,23 @@ function AppShellImpl() {
       // A maximized rail is transient too — the incoming session starts docked.
       // The effect below restores the sidebar collapsed on entry.
       setRightPanelMaximized(false);
-      setRestoredWorkspace({ conversationId, canvasMode, exitedMaximized: rightPanelMaximized });
+      const restoredDesktopBeforeFile: DesktopViewBeforeFile | null =
+        urlFile &&
+        !showAgents &&
+        !showSideChat &&
+        persisted.open === true &&
+        !persisted.selectedFilePath
+          ? {
+              tab: persisted.rightRailTab ?? nextTab,
+              terminalKey: persisted.selectedTerminalKey ?? null,
+            }
+          : null;
+      setRestoredWorkspace({
+        conversationId,
+        canvasMode,
+        exitedMaximized: rightPanelMaximized,
+        desktopBeforeFile: restoredDesktopBeforeFile,
+      });
       // A selected file must be visible in the rail. The Files and Changes tabs
       // both surface the inline viewer; the Agents/Browser tabs don't, so
       // pull the rail to Files unless it's already on a files scope.
@@ -1723,6 +1813,11 @@ function AppShellImpl() {
     pendingShellCreateRef.current = null;
     autoFocusTerminalRef.current = null;
     stateConvRef.current = conversationId ?? null;
+    viewBeforeFileRef.current = {
+      conversationId,
+      desktop: restoredWorkspace?.desktopBeforeFile ?? null,
+      mobile: null,
+    };
     cancelRightPanelVisibilityMotion();
     if (restoredWorkspace?.exitedMaximized) restoreSidebarAfterMaximize();
   }, [restoredWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1790,14 +1885,22 @@ function AppShellImpl() {
     guardedFileLinkRef.current = null;
     const applyIncomingLink = () => {
       if (conversationId && urlFilePath) {
+        captureViewBeforeFile();
+        const nextFiles = openFilesRef.current.includes(urlFilePath)
+          ? openFilesRef.current
+          : [...openFilesRef.current, urlFilePath];
+        openFilesRef.current = nextFiles;
+        selectedFilePathRef.current = urlFilePath;
         setSelectedFilePath(urlFilePath);
         setSelectedTerminalKey(null);
-        setOpenFiles((prev) => (prev.includes(urlFilePath) ? prev : [...prev, urlFilePath]));
-        setRightRailTab((prev) => (prev === "files" || prev === "changes" ? prev : "files"));
+        setOpenFiles(nextFiles);
         setRightPanelOpenImmediately(true);
         setFilesPanelOpen(false);
         setSubagentsPanelOpen(false);
         setShellsPanelOpen(false);
+        setGithubPanelOpen(false);
+        setTasksPanelOpen(false);
+        setArchivePanelOpen(false);
         setSideChatsPanelOpen(false);
         setContentSearchPanelOpen(false);
         setExecutionLogsKey(null);
@@ -1964,6 +2067,12 @@ function AppShellImpl() {
         return;
       }
       const position = citedFilePosition(options);
+      captureViewBeforeFile();
+      const nextFiles = openFilesRef.current.includes(path)
+        ? openFilesRef.current
+        : [...openFilesRef.current, path];
+      openFilesRef.current = nextFiles;
+      selectedFilePathRef.current = path;
       setSelectedFilePath(path);
       setFileNavigation({ conversationId, path, position });
       // A file and a shell tab can't both own the rail's content slot —
@@ -1972,7 +2081,7 @@ function AppShellImpl() {
       setSelectedTerminalKey(null);
       // Add the path to the open tabs if it isn't already open; activating an
       // already-open tab just re-selects it (no duplicate).
-      setOpenFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      setOpenFiles(nextFiles);
       // Close the terminal drawer so the file viewer is unobscured —
       // but only in non-terminal-first sessions, where opening a file
       // and viewing the terminal compete for the same rail slot. In
@@ -1987,15 +2096,14 @@ function AppShellImpl() {
       setExecutionLogsKey(null); // close execution-logs panel
       setFilesPanelOpen(false); // close files drawer so the viewer is unobscured
       setSubagentsPanelOpen(false); // close mobile agents drawer
+      setShellsPanelOpen(false); // close mobile shells drawer
+      setGithubPanelOpen(false); // close mobile github drawer
+      setArchivePanelOpen(false); // close mobile archive drawer
       // A side chat's reply can link into the workspace: close its full-screen
       // drawer so the file viewer the tap just opened is what the user sees.
       setSideChatsPanelOpen(false); // close mobile side-chats drawer
       setContentSearchPanelOpen(false); // close mobile content-search drawer
       setTasksPanelOpen(false); // close mobile tasks drawer
-      // Pull the rail to the Files tab when parked on a tab where the viewer
-      // won't render (Subagents). The Files tab surfaces the
-      // FileViewer inline, so leave it undisturbed.
-      setRightRailTab((prev) => (prev === "subagents" ? "files" : prev));
       // Reveal the rail so the viewer is actually visible — a session the user
       // collapsed (or one that started collapsed via the Appearance default)
       // would otherwise route the file into an invisible panel. Persist
@@ -2033,6 +2141,7 @@ function AppShellImpl() {
     },
     [
       revealTabsSidebar,
+      captureViewBeforeFile,
       setPanelInitialKey,
       terminalFirst,
       setSearchParams,
@@ -2431,24 +2540,76 @@ function AppShellImpl() {
   useSettingsHotkey();
   useHistoryNavigation();
 
-  // Mobile back button: close the open file and return to the files/changes
-  // list. On mobile the tab strip is hidden, so a "back" should fully drop the
-  // file (remove it from openFiles) rather than leaving an orphan tab the user
-  // can't see — making the tabs feature effectively invisible on small screens.
-  // The mobile viewer is a full-screen overlay above the chat, so we also open
-  // the files drawer; otherwise closing would reveal the chat, not the list.
+  const selectNeighborFileUrl = useCallback(
+    (neighbor: string) => {
+      setSearchParams(
+        (sp) => {
+          const params = new URLSearchParams(sp);
+          params.set("file", neighbor);
+          params.delete("comment");
+          params.delete("line"); // stale citation belongs to the closed file
+          params.delete("column");
+          params.delete("endLine");
+          localFileUrlRef.current = params;
+          return params;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  // Mobile back button: close the open file. When other files are open, switch
+  // to the neighbour file; when closing the last file, return to the prior
+  // mobile drawer or fall back to the Files tree.
   function closeFileViewer() {
-    setOpenFiles((prev) => prev.filter((p) => p !== selectedFilePath));
-    setSelectedFilePath(null);
+    const activePath = selectedFilePathRef.current;
+    const saved = viewBeforeFileRef.current;
+    const mobileBefore = saved.conversationId === conversationId ? saved.mobile : null;
+    if (activePath !== null) {
+      const transition = closeFileTabTransition(openFilesRef.current, activePath, activePath);
+      if (transition.changed) {
+        openFilesRef.current = transition.openFiles;
+        selectedFilePathRef.current = transition.selectedFilePath;
+        setOpenFiles(transition.openFiles);
+        setSelectedFilePath(transition.selectedFilePath);
+        if (transition.switchedNeighbor !== null) {
+          selectNeighborFileUrl(transition.switchedNeighbor);
+          return;
+        }
+      } else {
+        selectedFilePathRef.current = null;
+        setSelectedFilePath(null);
+      }
+    }
     setFileViewerCommentsOpen(false);
     clearFileViewerUrl();
     if (rightPanelMaximized) {
       setRightPanelMaximized(false);
       restoreSidebarAfterMaximize();
     }
-    if (contentSearchFileRef.current === `${conversationId}\n${selectedFilePath}`) {
+    if (
+      mobileBefore === "content-search" ||
+      contentSearchFileRef.current === `${conversationId}\n${activePath}`
+    ) {
       setContentSearchPanelOpen(true);
+    } else if (mobileBefore === "changes") {
+      setFilesDrawerFlatView(true);
+      setFilesPanelOpen(true);
+    } else if (mobileBefore === "github") {
+      setGithubPanelOpen(true);
+    } else if (mobileBefore === "subagents") {
+      setSubagentsPanelOpen(true);
+    } else if (mobileBefore === "shells") {
+      setShellsPanelOpen(true);
+    } else if (mobileBefore === "tasks") {
+      setTasksPanelOpen(true);
+    } else if (mobileBefore === "archive") {
+      setArchivePanelOpen(true);
+    } else if (mobileBefore === "sidechat") {
+      setSideChatsPanelOpen(true);
     } else {
+      setFilesDrawerFlatView(false);
       setFilesPanelOpen(true);
     }
     contentSearchFileRef.current = null;
@@ -2467,12 +2628,11 @@ function AppShellImpl() {
   // Tracking ``clearFileViewerUrl`` (→ ``setSearchParams`` → ``navigate`` →
   // ``locationPathname``) keeps it bound to the conversation in view now.
   const showScopeView = useCallback(() => {
-    setSelectedFilePath((active) => {
-      if (active === null) return active;
-      setFileViewerCommentsOpen(false);
-      clearFileViewerUrl();
-      return null;
-    });
+    if (selectedFilePathRef.current === null) return;
+    selectedFilePathRef.current = null;
+    setSelectedFilePath(null);
+    setFileViewerCommentsOpen(false);
+    clearFileViewerUrl();
   }, [clearFileViewerUrl]);
   const closeFileViewerToScope = useCallback(() => {
     showScopeView();
@@ -2482,47 +2642,40 @@ function AppShellImpl() {
     }
   }, [showScopeView, rightPanelMaximized, restoreSidebarAfterMaximize]);
 
-  // Close a single file tab. If the closed tab was the active one, activate
-  // its neighbor (prefer the previous tab, else the next); when no tabs
-  // remain, fall back to a scope view (clearing ?file=). Closing a
-  // non-active tab leaves the active selection untouched.
+  // Close a single file tab. Computes the next open-file selection purely once
+  // before applying URL/layout/view side effects so React updater replays and
+  // synchronous bulk closes stay deterministic.
   const closeFile = useCallback(
     (path: string) => {
-      setOpenFiles((prev) => {
-        const idx = prev.indexOf(path);
-        if (idx === -1) return prev;
-        const next = prev.filter((p) => p !== path);
-        setSelectedFilePath((active) => {
-          if (active !== path) return active;
-          if (next.length === 0) {
-            setFileViewerCommentsOpen(false);
-            clearFileViewerUrl();
-            if (rightPanelMaximized) {
-              setRightPanelMaximized(false);
-              restoreSidebarAfterMaximize();
-            }
-            return null;
-          }
-          const neighbor = next[idx - 1] ?? next[idx] ?? next[0];
-          setSearchParams(
-            (sp) => {
-              const params = new URLSearchParams(sp);
-              params.set("file", neighbor);
-              params.delete("comment");
-              params.delete("line"); // stale citation belongs to the closed file
-              params.delete("column");
-              params.delete("endLine");
-              localFileUrlRef.current = params;
-              return params;
-            },
-            { replace: true },
-          );
-          return neighbor;
-        });
-        return next;
-      });
+      const transition = closeFileTabTransition(
+        openFilesRef.current,
+        selectedFilePathRef.current,
+        path,
+      );
+      if (!transition.changed) return;
+      openFilesRef.current = transition.openFiles;
+      selectedFilePathRef.current = transition.selectedFilePath;
+      setOpenFiles(transition.openFiles);
+      setSelectedFilePath(transition.selectedFilePath);
+      if (transition.closedLastActive) {
+        setFileViewerCommentsOpen(false);
+        clearFileViewerUrl();
+        if (rightPanelMaximized) {
+          setRightPanelMaximized(false);
+          restoreSidebarAfterMaximize();
+        }
+        restoreDesktopViewAfterLastFile();
+      } else if (transition.switchedNeighbor !== null) {
+        selectNeighborFileUrl(transition.switchedNeighbor);
+      }
     },
-    [clearFileViewerUrl, setSearchParams, rightPanelMaximized, restoreSidebarAfterMaximize],
+    [
+      clearFileViewerUrl,
+      selectNeighborFileUrl,
+      rightPanelMaximized,
+      restoreSidebarAfterMaximize,
+      restoreDesktopViewAfterLastFile,
+    ],
   );
 
   // Switch the workspace rail's tab. The side effect (closing any open
@@ -2541,6 +2694,7 @@ function AppShellImpl() {
         writeLastExplicitRightRailTab(next);
       }
       if (selectedFilePath !== null) {
+        selectedFilePathRef.current = null;
         setSelectedFilePath(null);
         setFileViewerCommentsOpen(false);
         clearFileViewerUrl();
@@ -4146,4 +4300,55 @@ function AppShellImpl() {
 function initialSidebarOpen(): boolean {
   if (typeof window === "undefined") return false;
   return isDesktopLayout() && !isSessionWindow();
+}
+
+/** Pure next-state calculation for closing one open file tab. */
+function closeFileTabTransition(
+  openFiles: readonly string[],
+  activeFile: string | null,
+  closingPath: string,
+): {
+  changed: boolean;
+  openFiles: string[];
+  selectedFilePath: string | null;
+  closedLastActive: boolean;
+  switchedNeighbor: string | null;
+} {
+  const idx = openFiles.indexOf(closingPath);
+  if (idx === -1) {
+    return {
+      changed: false,
+      openFiles: [...openFiles],
+      selectedFilePath: activeFile,
+      closedLastActive: false,
+      switchedNeighbor: null,
+    };
+  }
+  const next = openFiles.filter((path) => path !== closingPath);
+  if (activeFile !== closingPath) {
+    return {
+      changed: true,
+      openFiles: next,
+      selectedFilePath: activeFile,
+      closedLastActive: false,
+      switchedNeighbor: null,
+    };
+  }
+  if (next.length === 0) {
+    return {
+      changed: true,
+      openFiles: next,
+      selectedFilePath: null,
+      closedLastActive: true,
+      switchedNeighbor: null,
+    };
+  }
+  const neighbor = next[idx - 1] ?? next[idx] ?? next[0];
+  return {
+    changed: true,
+    openFiles: next,
+    selectedFilePath: neighbor,
+    closedLastActive: false,
+    switchedNeighbor: neighbor,
+  };
 }

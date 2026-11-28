@@ -567,9 +567,9 @@ describe("WorkspacePanel surface presentation", () => {
     ]);
   });
 
-  it("hides the rail when the user closes the last open tab", () => {
+  it("keeps the rail open when the user closes the last file tab", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onHide } = renderWorkspace({
+    const { rerender, onCloseFile, onCloseTerminals, onHide } = renderWorkspace({
       selectedFilePath: "README.md",
       openFiles: ["README.md"],
     });
@@ -584,7 +584,34 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onHide).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Close notes.md" }));
     rerender({ openFiles: [], selectedFilePath: null });
-    expect(onHide).toHaveBeenCalledOnce();
+    expect(onHide).not.toHaveBeenCalled();
+
+    // Closing all tabs when only file tabs are open requests both closes and keeps the rail open.
+    onCloseFile.mockClear();
+    rerender({ openFiles: ["README.md", "notes.md"], selectedFilePath: "README.md" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile.mock.calls).toEqual([["README.md"], ["notes.md"]]);
+    rerender({ openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+
+    // Mixed Close all tabs (file + async shell) keeps the rail open after the shell finishes closing.
+    onCloseFile.mockClear();
+    onCloseTerminals.mockClear();
+    rerender({
+      openFiles: ["README.md"],
+      openTerminals: ["terminal:zsh"],
+      selectedFilePath: "README.md",
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile).toHaveBeenCalledWith("README.md");
+    expect(onCloseTerminals).toHaveBeenCalledOnce();
+    const callbacks = onCloseTerminals.mock.calls[0][1] as ShellCloseCallbacks;
+    callbacks.onConfirmed?.();
+    rerender({ openFiles: [], openTerminals: ["terminal:zsh"], selectedFilePath: null });
+    rerender({ openFiles: [], openTerminals: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
   });
 
   it("keeps the rail when Close other tabs keeps a pinned page", async () => {

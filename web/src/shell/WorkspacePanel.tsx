@@ -1402,9 +1402,9 @@ function WorkspacePanelImpl({
   // window keydown listener on every render — an inline arrow would change
   // identity each render and thrash the effect's add/remove cycle.
   // Closes a file tab without asking its viewer about unsaved edits.
+  // Closing a file tab never collapses the rail; it returns to the prior view or Files.
   const closeFileNow = useCallback(
-    (path: string, hideWhenLast = true) => {
-      closeIntentsRef.current.set(`file:${path}`, hideWhenLast);
+    (path: string) => {
       rememberClosedTab(conversationId, { kind: "file", path });
       onCloseFile(path);
     },
@@ -1808,7 +1808,7 @@ function WorkspacePanelImpl({
     })),
     ...openFiles.map((path) => ({
       key: `file:${path}`,
-      closeNow: (hide: boolean) => closeFileNow(path, hide),
+      closeNow: () => closeFileNow(path),
     })),
     // A confirmed shell close stays recorded until its tab leaves, so a slow kill isn't
     // requested again.
@@ -1836,11 +1836,12 @@ function WorkspacePanelImpl({
     if (option && !option.active) option.select();
   }, [pendingSelectKey]);
   // Closes every bulk-closable tab except `keepKey`, which is then shown. Only Close all
-  // (no keeper) may hide the rail: a kept pinned page leaves no open tab but stays shown.
+  // without file tabs may hide the rail: closing a file tab never collapses the rail, and
+  // a kept pinned page stays shown.
   const closeTabsExcept = (keepKey: string | null) => {
     const closing = bulkClosableTabs.filter((tab) => tab.key !== keepKey);
     if (closing.length === 0) return;
-    const hideWhenLast = keepKey === null;
+    const hideWhenLast = keepKey === null && !closing.some((tab) => tab.key.startsWith("file:"));
     const commit = () => {
       const shellKeys: string[] = [];
       for (const tab of closing) {
