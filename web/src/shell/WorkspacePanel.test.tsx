@@ -1758,8 +1758,52 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     renderWorkspace({ showBrowserTab: false });
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
     expect(await screen.findByRole("menuitem", { name: "Shell (zsh)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Shell options" })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "Options" })).toBeEnabled();
     expect(screen.queryByRole("menuitem", { name: "Admin" })).toBeNull();
+  });
+
+  it("keeps Shell Options open when the pointer returns to the parent menu", async () => {
+    const user = userEvent.setup();
+    declaresShell();
+    renderWorkspace({ showBrowserTab: true });
+
+    await user.click(screen.getByRole("button", { name: "Open new" }));
+    const menu = await screen.findByRole("menu");
+    const browser = within(menu).getByRole("menuitem", { name: "Browser" });
+    const options = within(menu).getByRole("menuitem", { name: "Options" });
+    await user.click(options);
+    const host = await screen.findByRole("combobox", { name: "Host" });
+    expect(host).toHaveFocus();
+
+    await user.hover(browser);
+    expect(browser).toHaveFocus();
+    expect(host).toBeInTheDocument();
+
+    await user.hover(menu);
+    await user.click(menu);
+    expect(host).toBeInTheDocument();
+
+    await user.click(options);
+    expect(host).toBeInTheDocument();
+
+    const shell = within(menu).getByRole("menuitem", { name: /Shell \(zsh\)/ });
+    await user.hover(shell);
+    expect(shell).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(options).toHaveFocus());
+    await user.keyboard("{Enter}");
+    expect(host).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    expect(host).not.toBeInTheDocument();
+    expect(menu).toBeInTheDocument();
+    expect(options).toHaveFocus();
+
+    await user.click(options);
+    const reopenedHost = await screen.findByRole("combobox", { name: "Host" });
+    await user.click(document.documentElement);
+    expect(reopenedHost).not.toBeInTheDocument();
+    expect(menu).not.toBeInTheDocument();
   });
 
   it("keeps Shell enabled on a wakeable session — the server reconnects on create", async () => {

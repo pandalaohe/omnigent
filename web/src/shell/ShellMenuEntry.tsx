@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { ReactNode } from "react";
+import { useRef, useState } from "react";
+import type { ReactNode, Ref } from "react";
 import { TerminalIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
@@ -27,10 +27,12 @@ const tierLabels = { off: "Off", read: "Read", read_write: "Read & write" } as c
 
 function ShellOptions({
   conversationId,
+  hostSelectRef,
   onCreated,
   onDone,
 }: {
   conversationId: string;
+  hostSelectRef?: Ref<HTMLSelectElement>;
   onCreated?: (key: string) => void;
   onDone: () => void;
 }) {
@@ -77,6 +79,7 @@ function ShellOptions({
       <label className="flex items-center justify-between gap-4">
         Host
         <select
+          ref={hostSelectRef}
           aria-label="Host"
           value={hostId}
           className="min-w-0 max-w-56 rounded-md border bg-background px-2 py-1.5"
@@ -197,6 +200,8 @@ export function ShellMenuEntry({
   onDefaultOpen?: (shell: string) => void;
 }) {
   const [options, setOptions] = useState(false);
+  const optionsTriggerRef = useRef<HTMLButtonElement>(null);
+  const hostSelectRef = useRef<HTMLSelectElement>(null);
   const isPhone = useIsPhone();
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
@@ -247,25 +252,45 @@ export function ShellMenuEntry({
         </Dialog>
       ) : (
         <Popover open={options} onOpenChange={setOptions}>
-          <PopoverTrigger asChild>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Shell options"
-              className="shrink-0 text-muted-foreground"
-            >
-              Options ›
-            </Button>
-          </PopoverTrigger>
+          <DropdownMenuItem asChild onSelect={(event) => event.preventDefault()}>
+            <PopoverTrigger asChild>
+              <Button
+                ref={optionsTriggerRef}
+                size="sm"
+                variant="ghost"
+                aria-label="Options"
+                aria-description="Choose where and how to open a shell"
+                className="shrink-0 text-muted-foreground"
+                onClick={(event) => {
+                  if (options) {
+                    event.preventDefault();
+                    hostSelectRef.current?.focus();
+                  }
+                }}
+              >
+                Options ›
+              </Button>
+            </PopoverTrigger>
+          </DropdownMenuItem>
           <PopoverContent
             align="end"
             side="right"
             className="w-80 max-w-[calc(100vw-1rem)]"
             onCloseAutoFocus={(e) => e.preventDefault()}
+            onEscapeKeyDown={() => optionsTriggerRef.current?.focus()}
+            // Radix moves focus to parent menu items when the pointer passes over them.
+            onFocusOutside={(event) => event.preventDefault()}
+            onPointerDownOutside={(event) => {
+              const parentMenu = optionsTriggerRef.current?.closest('[role="menu"]');
+              if (event.target instanceof Node && parentMenu?.contains(event.target)) {
+                event.preventDefault();
+              }
+            }}
           >
             {options && (
               <ShellOptions
                 conversationId={conversationId}
+                hostSelectRef={hostSelectRef}
                 onCreated={onCreated}
                 onDone={() => setOptions(false)}
               />
