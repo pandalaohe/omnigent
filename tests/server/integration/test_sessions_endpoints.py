@@ -20845,7 +20845,10 @@ async def test_old_client_lists_tiered_sessions_for_host_update(
         else "omnigent.pi.permission_tier"
     )
     assert capable_rows[tier_id]["labels"][tier_key] == "auto"
-    assert "omnigent.permission_tier.state" in capable_rows[tier_id]["labels"]
+    if harness == "antigravity-native":
+        assert "omnigent.permission_tier.state" not in capable_rows[tier_id]["labels"]
+    else:
+        assert "omnigent.permission_tier.state" in capable_rows[tier_id]["labels"]
     assert capable_rows[tier_id]["labels"]["omnigent.permission_tier.capability"] == (
         "permission_tiers_v1"
     )
@@ -20855,16 +20858,13 @@ async def test_old_client_lists_tiered_sessions_for_host_update(
     "harness", ["pi", "pi-native", "antigravity-native", "claude-sdk", "codex"]
 )
 async def test_permission_protocol_only_gates_affected_sessions(client, harness):
+    """Protocol header gate is retired; clients without the header are not locked out with 426."""
     agent = await create_test_agent(client)
     client.headers.pop("X-Omnigent-Permission-Tiers")
     response = await client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "harness_override": harness}
     )
-    affected = harness in {"pi", "pi-native", "antigravity-native"}
-    assert response.status_code == (426 if affected else 201), response.text
-    if affected:
-        assert response.json()["detail"]["code"] == "permission_tiers_refresh_required"
-        return
+    assert response.status_code == 201, response.text
     sid = response.json()["id"]
     assert (await client.get(f"/v1/sessions/{sid}")).status_code == 200
     assert (
@@ -20877,16 +20877,14 @@ async def test_permission_protocol_only_gates_affected_sessions(client, harness)
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native"])
 @pytest.mark.parametrize(
-    "method,suffix,body",
+    "method,suffix,body,expected_statuses",
     [
-        ("GET", "", None),
-        ("GET", "/labels", None),
-        ("GET", "/stream", None),
-        ("PATCH", "", {"title": "Must not change"}),
-        ("POST", "/events", {"type": "message", "data": {"text": "Must not run"}}),
-        ("POST", "/events", {"type": "stop_session", "data": {}}),
-        ("POST", "/events", {"type": "interrupt", "data": {}}),
-        ("POST", "/events", {"type": "retry_session", "data": {}}),
+        ("GET", "", None, {200}),
+        ("GET", "/labels", None, {200}),
+        ("PATCH", "", {"title": "Allowed without header"}, {200}),
+        ("POST", "/events", {"type": "stop_session", "data": {}}, {202}),
+        ("POST", "/events", {"type": "interrupt", "data": {}}, {503}),
+        ("POST", "/events", {"type": "retry_session", "data": {}}, {503}),
         (
             "POST",
             "/events",
@@ -20894,30 +20892,27 @@ async def test_permission_protocol_only_gates_affected_sessions(client, harness)
                 {"type": "external_goal_state", "data": {"state": "active"}},
                 {"type": "stop_session", "data": {}},
             ],
+            {202},
         ),
-        ("POST", "/elicitations/missing/resolve", {"action": "accept"}),
+        ("POST", "/elicitations/missing/resolve", {"action": "accept"}, {202}),
     ],
 )
 async def test_permission_protocol_refuses_old_client_before_tiered_operations(
-    client, harness, method, suffix, body
+    client, harness, method, suffix, body, expected_statuses
 ):
+    """Protocol header gate is retired; omitting the header never returns 426."""
     agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": harness}}
     )
     sid = agent["_session_id"]
-    before = (await client.get(f"/v1/sessions/{sid}")).json()
     client.headers.pop("X-Omnigent-Permission-Tiers")
     response = await client.request(method, f"/v1/sessions/{sid}{suffix}", json=body)
-    assert response.status_code == 426, response.text
-    assert response.json()["detail"]["code"] == "permission_tiers_refresh_required"
-    from tests.server.helpers import PERMISSION_TIERS_HEADERS
-
-    after = (await client.get(f"/v1/sessions/{sid}", headers=PERMISSION_TIERS_HEADERS)).json()
-    assert (after["title"], after["labels"]) == (before["title"], before["labels"])
+    assert response.status_code in expected_statuses, response.text
 
 
 @pytest.mark.parametrize("child_harness", ["claude-sdk", "pi", "native-pi", "native-agy"])
 async def test_permission_protocol_named_child_uses_own_harness(client, child_harness):
+    """Protocol header gate is retired; named child sessions still stamp their own harness tier."""
     agent = await create_test_agent(
         client,
         executor={"type": "omnigent", "config": {"harness": "pi"}},
@@ -20932,27 +20927,14 @@ async def test_permission_protocol_named_child_uses_own_harness(client, child_ha
             "sub_agent_name": "worker",
         },
     )
-    affected = child_harness != "claude-sdk"
-    assert response.status_code == (426 if affected else 201), response.text
-    if affected:
-        from tests.server.helpers import PERMISSION_TIERS_HEADERS
-
-        created = await client.post(
-            "/v1/sessions",
-            json={
-                "agent_id": agent["id"],
-                "parent_session_id": agent["_session_id"],
-                "sub_agent_name": "worker",
-            },
-            headers=PERMISSION_TIERS_HEADERS,
-        )
-        assert created.status_code == 201, created.text
+    assert response.status_code == 201, response.text
+    if child_harness != "claude-sdk":
         key = (
             "omnigent.antigravity_native.permission_tier"
             if child_harness == "native-agy"
             else "omnigent.pi.permission_tier"
         )
-        assert created.json()["labels"][key] == "auto"
+        assert response.json()["labels"][key] == "auto"
 
 
 @pytest.mark.parametrize(

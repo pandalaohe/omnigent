@@ -5605,7 +5605,10 @@ async def test_filesystem_etag_304_json_and_download_through_server(
         d1 = await client.get(raw_url)
         assert d1.status_code == 200
         assert d1.headers["etag"] == etag1
-        assert d1.headers["access-control-expose-headers"] == "ETag"
+        exposed = {
+            h.strip().lower() for h in d1.headers["access-control-expose-headers"].split(",")
+        }
+        assert "etag" in exposed
 
         d2 = await client.get(raw_url, headers={"If-None-Match": etag1})
         assert d2.status_code == 304

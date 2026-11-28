@@ -3582,7 +3582,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     assert refused_harness.status_code == 400, refused_harness.text
     assert "permission_tier" in refused_harness.text
 
-    # 5. Link permissionTier cannot exceed creator's permission tier ceiling.
+    # 5. Creator tier ceiling is retired: link permissionTier applies without 403.
     plan_parent = env.store.create_conversation(
         agent_id=pi_agent["id"],
         host_id=HOST,
@@ -3592,13 +3592,13 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
         },
     )
-    refused_ceiling = await env.client.post(
+    allowed_escalated = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": plan_parent.id, "work_type": "escalated"},
     )
-    assert refused_ceiling.status_code == 403, refused_ceiling.text
-    assert "exceed" in refused_ceiling.text
+    assert allowed_escalated.status_code == 201, allowed_escalated.text
+    assert allowed_escalated.json()["permission_tier"] == "auto"
 
     # 6. Runner sys_session_create handle forwards permission_tier and permission_tier_source.
     from omnigent.runner.tool_dispatch import _CreatePlacement, _finalize_created_session
@@ -3620,8 +3620,8 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     assert handle["permission_tier_source"] == "link"
     assert handle["session_choice"]["permissionTierSource"] == "link"
 
-    # 7. ACP host capability check refuses link and explicit permission_tier when host lacks
-    #    delegated ACP tier support, and accepts + requires protocol header once supported.
+    # 7. ACP harnesses use their own permission settings; Omnigent refuses link and explicit
+    #    permission_tier on ACP regardless of legacy host capabilities.
     acp_agent = await create_test_agent(
         env.client,
         name="choice-acp",
@@ -3648,7 +3648,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
     assert refused_acp_link.status_code == 400, refused_acp_link.text
-    assert "ACP" in refused_acp_link.text
+    assert "permission_tier" in refused_acp_link.text
 
     refused_acp_explicit = await env.client.post(
         "/v1/sessions",
@@ -3660,7 +3660,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
         },
     )
     assert refused_acp_explicit.status_code == 400, refused_acp_explicit.text
-    assert "ACP" in refused_acp_explicit.text
+    assert "permission_tier" in refused_acp_explicit.text
 
     from omnigent.host.frames import HostHelloFrame
 
@@ -3681,24 +3681,12 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             return self._conn if host_id == HOST else None
 
     env.app.state.host_registry = _AcpHostRegistry(["agy_acp_permissions:acp:ag"])
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=env.app), base_url="http://test"
-    ) as legacy_client:
-        acp_no_header = await legacy_client.post(
-            "/v1/sessions",
-            headers=HEADERS,
-            json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
-        )
-    assert acp_no_header.status_code == 426, acp_no_header.text
-
-    acp_ok = await env.client.post(
+    acp_still_unmanaged = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
-    assert acp_ok.status_code == 201, acp_ok.text
-    assert acp_ok.json()["permission_tier"] == "accept-edits"
-    assert acp_ok.json()["permission_tier_source"] == "link"
+    assert acp_still_unmanaged.status_code == 400, acp_still_unmanaged.text
 
     # 8. Independent (same_host / sys_session_open / non-child) admission selects the link
     #    without applying link permissionTier, matching explicit permission_tier placement rules.

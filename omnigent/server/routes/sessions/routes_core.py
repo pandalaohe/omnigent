@@ -3747,7 +3747,7 @@ def register_core_routes(
         if (
             parsed_metadata.permission_tier is not None
             and spec.executor.harness_kind not in TIER_HARNESSES
-            and not is_acp_permission_harness(spec.executor.harness_kind)
+            and spec.executor.harness_kind != "antigravity-native"
         ):
             raise OmnigentError(
                 "permission_tier is only supported by Pi and Antigravity sessions",

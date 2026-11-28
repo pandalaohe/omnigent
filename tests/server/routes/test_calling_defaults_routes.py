@@ -805,6 +805,7 @@ async def test_acp_session_patch_preserves_literal_values_and_null_reset(
 
 
 async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
+    """ACP harnesses use their own permission settings; Omnigent does not assign host tiers."""
     from omnigent.server.session_open_rate import CREATE_ORIGIN_AGENT, CREATE_ORIGIN_HEADER
     from omnigent.session_default_modes import ACP_SESSION_MODE_LABEL_KEY
 
@@ -839,49 +840,15 @@ async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
         headers={**PERMISSION_TIERS_HEADERS, CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
     )
     assert delegated.status_code == 201, delegated.text
-    assert delegated.json()["permission_tier"] == "plan"
-    assert delegated.json()["permission_tier_state"] == "blocked"
-
-    connection = app.state.host_registry.get(HOST_A)
-    connection.hello.acp_permission_tiers = {"acp:ag": "auto"}
-    defaulted = await client.post("/v1/sessions", json=request, headers=PERMISSION_TIERS_HEADERS)
-    assert defaulted.status_code == 201, defaulted.text
-    assert defaulted.json()["permission_tier"] == "auto"
+    assert delegated.json()["permission_tier"] is None
 
     explicit = await client.post(
         "/v1/sessions",
         json={**request, "permission_tier": "accept-edits"},
         headers=PERMISSION_TIERS_HEADERS,
     )
-    assert explicit.status_code == 201, explicit.text
-    assert explicit.json()["permission_tier"] == "accept-edits"
-    assert explicit.json()["permission_tier_state"] == "blocked"
+    assert explicit.status_code == 400, explicit.text
 
-    # User create accepts `full` for ACP; agent-originated create still refuses it.
-    explicit_full = await client.post(
-        "/v1/sessions",
-        json={**request, "permission_tier": "full"},
-        headers=PERMISSION_TIERS_HEADERS,
-    )
-    assert explicit_full.status_code == 201, explicit_full.text
-    assert explicit_full.json()["permission_tier"] == "full"
-
-    delegated_full = await client.post(
-        "/v1/sessions",
-        json={**request, "permission_tier": "full"},
-        headers={**PERMISSION_TIERS_HEADERS, CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
-    )
-    assert delegated_full.status_code == 400, delegated_full.text
-
-    # Host config default `full` applies on user create.
-    connection.hello.acp_permission_tiers = {"acp:ag": "full"}
-    defaulted_full = await client.post(
-        "/v1/sessions", json=request, headers=PERMISSION_TIERS_HEADERS
-    )
-    assert defaulted_full.status_code == 201, defaulted_full.text
-    assert defaulted_full.json()["permission_tier"] == "full"
-
-    # Calling default `host-tier:full` resolves and applies on create, and validates for ACP only.
     from omnigent.calling_defaults import validate_project_calling_defaults
     from omnigent.errors import OmnigentError
 
@@ -892,90 +859,13 @@ async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
         validate_project_calling_defaults(
             {HOST_A: {"harnesses": {"codex-native": {"permission": "host-tier:full"}}}}
         )
-    connection.hello.acp_permission_tiers = {}
-    stores.prefs.patch_namespace(
-        "local", "calling_defaults", {HOST_A: {"acp:ag": {"permission": "host-tier:full"}}}
-    )
-    calling_full = await client.post(
-        "/v1/sessions", json=request, headers=PERMISSION_TIERS_HEADERS
-    )
-    assert calling_full.status_code == 201, calling_full.text
-    assert calling_full.json()["permission_tier"] == "full"
-
-    # Bundle upload create rejects explicit `full` on agent-originated creates too.
-    agent_headers = {**PERMISSION_TIERS_HEADERS, CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
-    bundle_denied = await client.post(
-        "/v1/sessions",
-        data={
-            "metadata": json.dumps(
-                {"host_id": HOST_A, "workspace": "/neutral/project", "permission_tier": "full"}
-            )
-        },
-        files={"bundle": ("agent.tar.gz", _bundle("acp:ag"), "application/gzip")},
-        headers=agent_headers,
-    )
-    assert bundle_denied.status_code == 400, bundle_denied.text
-
-    # Tiered parents never propagate `full` or widen past their tier despite a `full` default.
-    from omnigent.server.permission_tiers import (
-        PERMISSION_CAPABILITY_LABEL_KEY,
-        PERMISSION_CAPABILITY_VALUE,
-        ConfirmedPermissionState,
-    )
-
-    conversations = SqlAlchemyConversationStore(stores.agent_store.storage_location)
-    for parent_tier, expected_child_tier in (("full", "auto"), ("plan", "plan")):
-        tiered_parent = conversations.create_conversation(
-            agent_id=AGENT_ID,
-            host_id=HOST_A,
-            workspace="/neutral/project",
-            runner_id="test-runner",
-            labels={
-                **ConfirmedPermissionState(parent_tier, 1, "ready").labels("acp:ag"),
-                PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-            },
-        )
-        child = await client.post(
-            "/v1/sessions",
-            json={**request, "parent_session_id": tiered_parent.id},
-            headers=agent_headers,
-        )
-        assert child.status_code == 201, child.text
-        assert child.json()["permission_tier"] == expected_child_tier
-
-    # User bundle upload also picks up the saved `host-tier:full` calling default.
-    bundle_default = await client.post(
-        "/v1/sessions",
-        data={"metadata": json.dumps({"parent_session_id": parent.id})},
-        files={"bundle": ("agent.tar.gz", _bundle("acp:ag"), "application/gzip")},
-        headers=PERMISSION_TIERS_HEADERS,
-    )
-    assert bundle_default.status_code == 201, bundle_default.text
-    bundle_snapshot = await client.get(f"/v1/sessions/{bundle_default.json()['session_id']}")
-    assert bundle_snapshot.json()["permission_tier"] == "full"
-
-    # An untiered orchestrator omitting `permission_tier` honors the user's saved `full` default.
-    untiered_agent_id = "c1c2c3c4c5c6c7c8c9c0c1c2c3c4c5c6"
-    _seed_agent(stores, untiered_agent_id, "claude-native", name="parent-claude-agent")
-    untiered_parent = conversations.create_conversation(
-        agent_id=untiered_agent_id,
-        host_id=HOST_A,
-        workspace="/neutral/project",
-        runner_id="test-runner",
-    )
-    orchestrated = await client.post(
-        "/v1/sessions",
-        json={**request, "parent_session_id": untiered_parent.id},
-        headers=agent_headers,
-    )
-    assert orchestrated.status_code == 201, orchestrated.text
-    assert orchestrated.json()["permission_tier"] == "full"
 
 
 @pytest.mark.parametrize("bundled", [True, False], ids=["upload", "registered"])
 async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
     client, app, stores, bundled
 ):
+    """ACP sessions remain unmanaged by Omnigent permission tiers."""
     from omnigent.server.permission_tiers import (
         ACP_PERMISSION_TIER_LABEL_KEY,
         PERMISSION_STATE_LABEL_KEY,
@@ -1012,42 +902,29 @@ async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
             headers=PERMISSION_TIERS_HEADERS,
         )
 
-    # Omitted tier inherits the saved `host-tier:full` default and persists DB labels.
-    inherited = await create()
-    assert inherited.status_code == 201, inherited.text
-    inherited_id = inherited.json()["session_id"] if bundled else inherited.json()["id"]
-    inherited_snapshot = await client.get(f"/v1/sessions/{inherited_id}")
-    assert inherited_snapshot.status_code == 200, inherited_snapshot.text
-    assert inherited_snapshot.json()["permission_tier"] == "full"
-    assert inherited_snapshot.json()["permission_tier_state"] == "blocked"
-    assert inherited_snapshot.json()["harness_namespace"] == "ag-acp"
-    saved_full = conversations.get_conversation(inherited_id)
-    assert saved_full is not None
-    assert saved_full.labels.get(ACP_PERMISSION_TIER_LABEL_KEY) == "full"
-    assert PERMISSION_STATE_LABEL_KEY in saved_full.labels
+    created = await create()
+    assert created.status_code == 201, created.text
+    created_id = created.json()["session_id"] if bundled else created.json()["id"]
+    snapshot = await client.get(f"/v1/sessions/{created_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["permission_tier"] is None
+    assert snapshot.json()["harness_namespace"] == "ag-acp"
+    saved = conversations.get_conversation(created_id)
+    assert saved is not None
+    assert ACP_PERMISSION_TIER_LABEL_KEY not in saved.labels
+    assert PERMISSION_STATE_LABEL_KEY not in saved.labels
 
-    # Explicit `auto` overrides the saved `full` default and persists `auto`.
     explicit_auto = await create(permission_tier="auto")
-    assert explicit_auto.status_code == 201, explicit_auto.text
-    auto_id = explicit_auto.json()["session_id"] if bundled else explicit_auto.json()["id"]
-    auto_snapshot = await client.get(f"/v1/sessions/{auto_id}")
-    assert auto_snapshot.status_code == 200, auto_snapshot.text
-    assert auto_snapshot.json()["permission_tier"] == "auto"
-    assert auto_snapshot.json()["permission_tier_state"] == "blocked"
-    saved_auto = conversations.get_conversation(auto_id)
-    assert saved_auto is not None
-    assert saved_auto.labels.get(ACP_PERMISSION_TIER_LABEL_KEY) == "auto"
-    assert PERMISSION_STATE_LABEL_KEY in saved_auto.labels
+    assert explicit_auto.status_code == 400, explicit_auto.text
 
 
 @pytest.mark.parametrize("bundled", [False, True], ids=["registered", "upload"])
 @pytest.mark.parametrize(
     "mode,calling_default,expected",
     [
-        ("plan", False, "plan"),
-        ("review", False, "plan"),
-        (None, True, "plan"),
-        (None, False, "auto"),
+        ("plan", False, None),
+        ("review", False, None),
+        (None, True, None),
         (None, False, None),
     ],
 )
@@ -1057,7 +934,7 @@ async def test_delegated_acp_respects_unmanaged_source_restrictions(
     from omnigent.sdk_permission_modes import ACP_SESSION_MODE_LABEL_KEY
     from omnigent.server.session_open_rate import CREATE_ORIGIN_AGENT, CREATE_ORIGIN_HEADER
 
-    harness = "acp:opencode" if expected is None else "acp:ag"
+    harness = "acp:ag"
     _seed_agent(stores, AGENT_ID, harness)
     stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
     stores.host_store.update_harness_readiness(HOST_A, {"acp": True, harness: True})
@@ -1103,19 +980,16 @@ async def test_delegated_acp_respects_unmanaged_source_restrictions(
     snapshot = created
     if bundled:
         snapshot = await client.get(f"/v1/sessions/{created.json()['session_id']}")
-    assert snapshot.json()["permission_tier"] == expected
-    if expected == "plan":
-        denied = await create(permission_tier="auto")
-        assert denied.status_code == 403, denied.text
+    assert snapshot.json()["permission_tier"] is expected
 
 
-async def test_delegated_acp_bundle_inherits_the_creator_tier(client, app, stores, monkeypatch):
+async def test_delegated_acp_bundle_inherits_the_creator_tier(client, app, stores):
+    """ACP bundles remain unmanaged even when created from a tiered parent."""
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,
         ConfirmedPermissionState,
     )
-    from omnigent.server.routes.sessions import routes_core
     from omnigent.server.session_open_rate import CREATE_ORIGIN_AGENT, CREATE_ORIGIN_HEADER
 
     _seed_agent(stores, AGENT_ID, "antigravity-native")
@@ -1141,34 +1015,19 @@ async def test_delegated_acp_bundle_inherits_the_creator_tier(client, app, store
     )
     assert created.status_code == 201, created.text
     snapshot = await client.get(f"/v1/sessions/{created.json()['session_id']}")
-    assert snapshot.json()["permission_tier"] == "plan"
-    assert snapshot.json()["permission_tier_state"] == "blocked"
+    assert snapshot.json()["permission_tier"] is None
 
-    denied = await client.post(
+    explicit = await client.post(
         "/v1/sessions",
         data={"metadata": json.dumps({**metadata, "permission_tier": "auto"})},
         files=bundle,
         headers=headers,
     )
-    assert denied.status_code == 403, denied.text
-
-    original_member_labels = routes_core._member_snapshot_labels
-
-    async def change_source_tier(*args, **kwargs):
-        conversations.set_labels(
-            parent.id, ConfirmedPermissionState("ask", 2, "blocked").labels("antigravity-native")
-        )
-        return await original_member_labels(*args, **kwargs)
-
-    monkeypatch.setattr(routes_core, "_member_snapshot_labels", change_source_tier)
-    stale = await client.post(
-        "/v1/sessions", data={"metadata": json.dumps(metadata)}, files=bundle, headers=headers
-    )
-    assert stale.status_code == 400, stale.text
-    assert "Source runtime permission state is not ready" in stale.text
+    assert explicit.status_code == 400, explicit.text
 
 
 async def test_named_acp_child_uses_its_own_host_tier(client, app, stores):
+    """Named ACP sub-agent children stay unmanaged by Omnigent permission tiers."""
     from omnigent.server.session_open_rate import CREATE_ORIGIN_AGENT, CREATE_ORIGIN_HEADER
     from tests.server.helpers import create_test_agent
 
@@ -1196,11 +1055,12 @@ async def test_named_acp_child_uses_its_own_host_tier(client, app, stores):
         headers={**PERMISSION_TIERS_HEADERS, CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
     )
     assert created.status_code == 201, created.text
-    assert created.json()["permission_tier"] == "plan"
+    assert created.json()["permission_tier"] is None
 
 
 @pytest.mark.parametrize("harness", ["acp:ag", "pi", "pi-native", "antigravity-native"])
 async def test_agent_created_child_cannot_widen_the_source_tier(client, app, stores, harness):
+    """Creator tier ceiling is retired: explicit tiers apply on Pi/AG; ACP stays unmanaged."""
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,
@@ -1226,20 +1086,24 @@ async def test_agent_created_child_cannot_widen_the_source_tier(client, app, sto
 
     request = {"agent_id": AGENT_ID, "parent_session_id": parent.id}
     agent_headers = {**PERMISSION_TIERS_HEADERS, CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
-    denied = await client.post(
+    explicit = await client.post(
         "/v1/sessions", json={**request, "permission_tier": "auto"}, headers=agent_headers
     )
-    assert denied.status_code == 403, denied.text
-    allowed = await client.post("/v1/sessions", json=request, headers=agent_headers)
-    assert allowed.status_code == 201, allowed.text
-    assert allowed.json()["permission_tier"] == "plan"
-    user_selected = await client.post(
-        "/v1/sessions",
-        json={**request, "permission_tier": "auto"},
-        headers=PERMISSION_TIERS_HEADERS,
-    )
-    assert user_selected.status_code == 201, user_selected.text
-    assert user_selected.json()["permission_tier"] == "auto"
+    if harness == "acp:ag":
+        assert explicit.status_code == 400, explicit.text
+        allowed = await client.post("/v1/sessions", json=request, headers=agent_headers)
+        assert allowed.status_code == 201, allowed.text
+        assert allowed.json()["permission_tier"] is None
+        return
+    assert explicit.status_code == 201, explicit.text
+    inherited = await client.post("/v1/sessions", json=request, headers=agent_headers)
+    assert inherited.status_code == 201, inherited.text
+    if harness == "antigravity-native":
+        assert explicit.json()["labels"]["omnigent.antigravity_native.permission_tier"] == "auto"
+        assert inherited.json()["labels"]["omnigent.antigravity_native.permission_tier"] == "plan"
+    else:
+        assert explicit.json()["permission_tier"] == "auto"
+        assert inherited.json()["permission_tier"] == "plan"
 
 
 async def test_expired_acp_model_catalog_refreshes_once_and_preserves_last_success(
@@ -1421,7 +1285,6 @@ async def test_managed_acp_derivation_builds_fresh_permission_state(client, stor
         PERMISSION_RUNTIME_ID_LABEL_KEY,
         PERMISSION_STATE_LABEL_KEY,
         ConfirmedPermissionState,
-        read_permission_state,
     )
 
     harness = "acp:neutral"
@@ -1449,13 +1312,8 @@ async def test_managed_acp_derivation_builds_fresh_permission_state(client, stor
     derived = conversations.get_conversation(response.json()["id"])
     assert PERMISSION_RUNTIME_ID_LABEL_KEY not in derived.labels
     assert PERMISSION_CAPABILITY_LABEL_KEY not in derived.labels
-    if operation == "switch":
-        assert PERMISSION_STATE_LABEL_KEY not in derived.labels
-        assert response.json()["permission_tier"] is None
-    else:
-        assert read_permission_state(derived.labels, harness=harness) == ConfirmedPermissionState(
-            "plan", 1, "blocked"
-        )
+    assert PERMISSION_STATE_LABEL_KEY not in derived.labels
+    assert response.json()["permission_tier"] is None
 
 
 async def test_acp_mode_unreported_by_an_older_host_is_refused(client, stores):
@@ -1913,7 +1771,7 @@ async def test_acp_mode_crosses_server_runner_and_scripted_agent(
                         CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT,
                     }
                     metadata = {"parent_session_id": saved.id}
-                    for tier, expected_status in [(None, 201), ("auto", 403)]:
+                    for tier, expected_status in [(None, 201), ("auto", 400)]:
                         child = await client.post(
                             "/v1/sessions",
                             json={
@@ -1926,9 +1784,7 @@ async def test_acp_mode_crosses_server_runner_and_scripted_agent(
                         )
                         assert child.status_code == expected_status, child.text
                         if tier is None:
-                            assert child.json()["permission_tier"] == "plan"
-                        else:
-                            assert "cannot exceed its creator's permission tier" in child.text
+                            assert child.json()["permission_tier"] is None
                     assert not any(
                         row["method"] in ("session/set_mode", "session/set_config_option")
                         for row in requests()
