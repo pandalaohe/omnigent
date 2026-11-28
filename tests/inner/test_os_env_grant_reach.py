@@ -1079,11 +1079,11 @@ async def test_full_tier_real_helper_allows_outside_file_ops(tmp_path: Path) -> 
         env.close()
 
 
-@pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto", "full", None])
+@pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto", "full"])
 def test_all_tiers_allow_outside_paths_when_no_sandbox_is_active(
-    tmp_path: Path, tier: str | None
+    tmp_path: Path, tier: str
 ) -> None:
-    """When no OS sandbox is active, os_env does not impose a separate reach block at any tier."""
+    """When no OS sandbox is active, tiered agent calls bypass cwd reach confinement."""
     import subprocess
 
     workspace = tmp_path / "ws"

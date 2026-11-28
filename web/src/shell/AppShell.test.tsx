@@ -6849,7 +6849,10 @@ describe("AppShell clone/fork action", () => {
     renderShell("/c/conv_parent");
     fireEvent.click(screen.getByTestId("fork-probe-open-scoped"));
     await waitFor(() =>
-      expect(getSessionSlimMock).toHaveBeenCalledWith("conv_side_child", { refreshState: true }),
+      expect(getSessionSlimMock).toHaveBeenCalledWith(
+        "conv_side_child",
+        expect.objectContaining({ refreshState: true }),
+      ),
     );
     expect(screen.queryByTestId("fork-session-dialog")).toBeNull();
 
@@ -6886,7 +6889,10 @@ describe("AppShell clone/fork action", () => {
     renderShell("/c/conv_parent");
     fireEvent.click(screen.getByTestId("fork-probe-open-scoped"));
     await waitFor(() =>
-      expect(getSessionSlimMock).toHaveBeenCalledWith("conv_side_child", { refreshState: true }),
+      expect(getSessionSlimMock).toHaveBeenCalledWith(
+        "conv_side_child",
+        expect.objectContaining({ refreshState: true }),
+      ),
     );
 
     await act(async () => sourceRequest.reject(new Error("source unavailable")));

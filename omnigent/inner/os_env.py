@@ -1676,8 +1676,7 @@ def _assert_within_reach(
     :raises PermissionError: If *resolved* is outside *cwd* and no grant of
         the required kind covers it.
     """
-    del permission_tier
-    if not policy.active:
+    if permission_tier is not None and not policy.active:
         return
     for root in reachable_roots(cwd, policy):
         # Read grants admit reads only; write grants admit both.
@@ -1831,10 +1830,9 @@ def _delete_anchor(
             return root.path, parent.relative_to(root.path).parts
         if root.kind == "file" and root.path == entry:
             return parent, ()
-    del permission_tier
     if any(root.kind == "tree" and root.path.is_relative_to(entry) for root in roots):
         return None
-    if not sandbox.active and parent.anchor:
+    if permission_tier is not None and not sandbox.active and parent.anchor:
         return Path(parent.anchor), parent.parts[1:]
     return None
 
