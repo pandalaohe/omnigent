@@ -266,6 +266,15 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     sendSoftKey = vi.fn();
     sendBarSequence = vi.fn();
     sendBarChord = vi.fn();
+    runClipboardAction = vi.fn(
+      (
+        op: "copy" | "paste" | "pasteBox" | "pasteHost",
+        options: { enter: boolean; keyId?: string },
+      ) => {
+        this.onClipboardActionCallback?.(op, options);
+      },
+    );
+    private onClipboardActionCallback?: TerminalClipboardAction;
     cancelBarWrites = vi.fn();
     runBarKey = vi.fn((send: () => void) => send());
     stickyModifiers: TerminalStickyModifiers = { ctrl: "off", alt: "off", shift: "off" };
@@ -300,6 +309,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       onFileLink?: (uri: string) => boolean,
       onClipboardAction?: TerminalClipboardAction,
     ) {
+      this.onClipboardActionCallback = onClipboardAction;
       terminalSessionMock.instances.push({
         url,
         container,
@@ -2978,6 +2988,102 @@ describe("TerminalView phone key rows", () => {
     );
     expect(screen.getByTestId("terminal-key-row")).toBeInTheDocument();
     expect(screen.queryByTestId("terminal-key-row-pager")).toBeNull();
+  });
+
+  it("opens the paste dialog directly from a user-placed pasteBox key without reading the clipboard", async () => {
+    stubPhoneViewport(390, 844);
+    stubRootRect(390, 788);
+    const readText = vi.fn().mockRejectedValue(new Error("clipboard unavailable"));
+    vi.stubGlobal("navigator", { clipboard: { readText } });
+    const info = vi.spyOn(toast, "info");
+    const error = vi.spyOn(toast, "error");
+    const { keys } = resolveTerminalKeys({ ...readMobileAssistantPreferences() });
+    writeTerminalKeyPreferences({
+      terminalKeys: {
+        ...keys,
+        native: {
+          enabled: true,
+          top: {
+            enabled: true,
+            pinned: 0,
+            keys: [
+              {
+                id: "my-paste-dialog",
+                label: "Paste dialog",
+                width: 2,
+                display: "icon",
+                icon: "clipboard-paste",
+                action: { type: "clipboard", op: "pasteBox" },
+              },
+              {
+                id: "my-cmd-v",
+                label: "⌘V",
+                width: 2,
+                display: "text",
+                action: { type: "combo", chord: { code: "KeyV", modifiers: ["meta"] } },
+              },
+            ],
+          },
+          bottom: { enabled: false, pinned: 0, keys: [] },
+        },
+      },
+    });
+    render(<TerminalView keySurface="native" sessionId="conv_abc" terminalId="terminal_a" />);
+    await act(async () => {});
+    const terminal = terminalSessionMock.instances[0];
+    terminal.pastesBracketed.mockReturnValue(true);
+    act(() => terminal.onState({ kind: "connected" }));
+
+    // User's own recorded ⌘V stays in their layout untouched.
+    expect(screen.getByRole("button", { name: /^⌘V/ })).toBeInTheDocument();
+
+    const tapPasteDialog = () => {
+      const button = screen.getByRole("button", { name: "Paste dialog" });
+      fireEvent.pointerDown(button, { button: 0, pointerId: 1, clientX: 20, clientY: 20 });
+      fireEvent.pointerUp(button, { pointerId: 1, clientX: 20, clientY: 20 });
+    };
+
+    // Bracketed mode: multiline text sends once directly on confirm without reading clipboard.
+    tapPasteDialog();
+    expect(readText).not.toHaveBeenCalled();
+
+    const input = screen.getByRole("textbox", { name: "Text to paste" });
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "line one\r\nline two\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", false);
+    expect(screen.queryByRole("dialog", { name: "Paste into terminal" })).not.toBeInTheDocument();
+
+    // Unbracketed mode: multiline text requires explicit review before sending so lines don't auto-run.
+    terminal.paste.mockClear();
+    terminal.pastesBracketed.mockReturnValue(false);
+    tapPasteDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Text to paste" }), {
+      target: { value: "cmd 1\ncmd 2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("2 lines · Review before pasting");
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("cmd 1\ncmd 2", false);
+
+    // Connected IME refusal retains the draft in the dialog instead of clearing with "Not connected".
+    terminal.paste.mockClear();
+    terminal.paste.mockReturnValueOnce(false);
+    tapPasteDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Text to paste" }), {
+      target: { value: "keep draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(info).toHaveBeenCalledWith("Finish composing before pasting");
+    expect(error).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Text to paste" })).toHaveValue("keep draft");
+
+    // Cancel sends nothing.
+    terminal.paste.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Paste into terminal" })).not.toBeInTheDocument();
   });
 });
 

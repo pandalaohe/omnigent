@@ -2181,6 +2181,11 @@ html[data-electron-mac] .breadcrumb-folder {
     padding-top: calc(3.25rem + var(--omnigent-inset-top));
   }
 
+  [data-ios-native] .main-terminal-view[data-phone-shell-header],
+  [data-android-native] .main-terminal-view[data-phone-shell-header] {
+    padding-top: calc(var(--omnigent-header-height) + var(--omnigent-inset-top));
+  }
+
   [data-ios-native] .chat-scroll-fade {
     mask-image: linear-gradient(
       to bottom,

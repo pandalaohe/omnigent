@@ -222,6 +222,14 @@ describe("TerminalKeyRow", () => {
         action: { type: "clipboard", op: "paste", autoEnter: true },
       },
       {
+        id: "paste-box",
+        label: "Paste dialog tool",
+        width: 2,
+        display: "icon",
+        icon: "clipboard-paste",
+        action: { type: "clipboard", op: "pasteBox" },
+      },
+      {
         id: "paste-host",
         label: "Host tool",
         width: 2,
@@ -232,6 +240,8 @@ describe("TerminalKeyRow", () => {
     render(<TerminalKeyRow sessionRef={sessionRef} keyboardUp={false} surface={surface} />);
     const copy = screen.getByRole("button", { name: "Copy tool" });
     expect(copy.querySelector("svg")).not.toBeNull();
+    const pasteBox = screen.getByRole("button", { name: "Paste dialog tool" });
+    expect(pasteBox.querySelector("svg")).not.toBeNull();
     fireEvent.pointerDown(copy, { button: 0, pointerId: 7, clientX: 20, clientY: 20 });
     act(() => vi.advanceTimersByTime(2000));
     expect(session.runClipboardAction).not.toHaveBeenCalled();
@@ -239,10 +249,12 @@ describe("TerminalKeyRow", () => {
     expect(session.runClipboardAction).not.toHaveBeenCalled();
     tapButton(copy);
     tapButton(screen.getByRole("button", { name: "Paste tool" }));
+    tapButton(pasteBox);
     tapButton(screen.getByRole("button", { name: "Host tool" }));
     expect(session.runClipboardAction.mock.calls).toEqual([
       ["copy", { keyId: "copy", enter: false }],
       ["paste", { keyId: "paste", enter: true }],
+      ["pasteBox", { keyId: "paste-box", enter: false }],
       ["pasteHost", { keyId: "paste-host", enter: false }],
     ]);
   });
