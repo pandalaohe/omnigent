@@ -283,8 +283,12 @@ def test_corpus_os_env_outside_workspace_reads_follow_sandbox_policy(tmp_path: P
     for row in rows:
         target = tmp_path / "outside" / Path(row["args"]["path"].replace("\\", "/")).name
         target.write_text("# fixture\n", encoding="utf-8")
-        # Without an active OS sandbox, reach check does not block.
-        _assert_within_reach(workspace, inactive_sandbox, target, need_write=False)
+        # Without an active OS sandbox, tiered agent calls are not blocked by reach checks.
+        _assert_within_reach(
+            workspace, inactive_sandbox, target, need_write=False, permission_tier="auto"
+        )
         # With an active OS sandbox, outside paths remain refused.
         with pytest.raises(PermissionError, match="outside the environment root"):
-            _assert_within_reach(workspace, active_sandbox, target, need_write=False)
+            _assert_within_reach(
+                workspace, active_sandbox, target, need_write=False, permission_tier="auto"
+            )
