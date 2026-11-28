@@ -399,44 +399,11 @@ async def bridge_interaction(
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
+    del get_permission_state
     current: PendingInteraction = pending
     for attempt in range(max_retries):
-        permission_state = None
-        if get_permission_state is not None:
-            try:
-                permission_state = await get_permission_state()
-                if permission_state.status != "ready":
-                    return
-            except (OSError, ValueError, RuntimeError):
-                _logger.warning("Permission confirmation unavailable; not delivering interaction")
-                return
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
-        managed_permission = (
-            permission_state is not None
-            and permission_state.tier != "full"
-            and current["kind"] == "permission"
-        )
-        pending_params = dict(current)
-        if managed_permission:
-            assert permission_state is not None
-            eid = (
-                "elicit_agy_"
-                + hashlib.sha256(
-                    json.dumps(
-                        [
-                            eid,
-                            permission_state.session_id,
-                            permission_state.host_id,
-                            permission_state.revision,
-                            current["spec"],
-                        ],
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode()
-                ).hexdigest()[:32]
-            )
-            pending_params["permission_tier_revision"] = permission_state.revision
-        params = to_elicitation_params(pending_params)
+        params = to_elicitation_params(dict(current))
 
         result = await request_elicitation(eid, params)
         if result is None:
@@ -456,16 +423,6 @@ async def bridge_interaction(
             )
             return
 
-        if permission_state is not None:
-            assert get_permission_state is not None
-            try:
-                if await get_permission_state() != permission_state:
-                    return
-            except (OSError, ValueError, RuntimeError):
-                return
-        if managed_permission:
-            result = result.model_copy(update={"meta": None})
-
         # Prefer the surfaced step. A timed-out step may have a newer retry,
         # but being the same kind alone does not make it the same prompt.
         steps = await get_steps()
@@ -483,17 +440,7 @@ async def bridge_interaction(
             )
             return
 
-        if (
-            fresh["kind"] != current["kind"]
-            or fresh["spec"] != current["spec"]
-            or (
-                managed_permission
-                and (
-                    fresh["trajectory_id"] != current["trajectory_id"]
-                    or fresh["step_index"] != current["step_index"]
-                )
-            )
-        ):
+        if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
             if (fresh["trajectory_id"], fresh["step_index"]) == (
                 current["trajectory_id"],
                 current["step_index"],

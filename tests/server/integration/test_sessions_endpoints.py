@@ -21099,13 +21099,6 @@ async def test_antigravity_subagent_create_stamps_tier_from_spec(
 
 
 async def _create_agy_controls_session(client, tier="auto"):
-    from omnigent.runtime import get_conversation_store
-    from omnigent.server.permission_tiers import (
-        PERMISSION_CAPABILITY_LABEL_KEY,
-        PERMISSION_CAPABILITY_VALUE,
-        ConfirmedPermissionState,
-    )
-
     agent = await create_test_agent(client)
     response = await client.post(
         "/v1/sessions",
@@ -21121,16 +21114,7 @@ async def _create_agy_controls_session(client, tier="auto"):
         },
     )
     assert response.status_code == 201, response.text
-    created = response.json()
-    # Model the runner's completed startup handshake before driving live controls.
-    get_conversation_store().set_labels(
-        created["id"],
-        {
-            **ConfirmedPermissionState(tier, 1, "ready").labels("antigravity-native"),
-            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-        },
-    )
-    return created
+    return response.json()
 
 
 @pytest.mark.parametrize(
@@ -21211,25 +21195,18 @@ async def test_antigravity_permission_patch_requires_confirmation(client, status
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        if body.get("type", "").startswith("permission_tier_"):
+        if body.get("type") == "permission_mode_change":
             events.append(body)
             return httpx.Response(
                 status,
-                json={
-                    "prepared": True,
-                    "committed": True,
-                    "transaction_id": body.get("transaction_id"),
-                    "permission_tier": "ask",
-                    "tier_revision": body.get("revision", 1),
-                    "permission_tiers_capability": "permission_tiers_v1",
-                },
+                json={"permission_mode": body.get("permission_mode")},
             )
         return httpx.Response(204)
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
+            json={"permission_mode": "ask"},
         )
     assert response.status_code == (200 if status == 200 else 503), response.text
     snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
@@ -21237,14 +21214,8 @@ async def test_antigravity_permission_patch_requires_confirmation(client, status
         "ask" if status == 200 else "auto"
     )
     assert snapshot["terminal_launch_args"] == []
-    state = json.loads(snapshot["labels"]["omnigent.permission_tier.state"])
-    assert (state["status"], state["revision"]) == (
-        ("ready", 2) if status == 200 else ("blocked", 1)
-    )
-    assert [event["type"] for event in events] == [
-        "permission_tier_prepare",
-        "permission_tier_commit" if status == 200 else "permission_tier_block",
-    ]
+    assert "omnigent.permission_tier.state" not in snapshot["labels"]
+    assert events == [{"type": "permission_mode_change", "permission_mode": "ask"}]
 
 
 async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, monkeypatch):
@@ -21256,7 +21227,7 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
     real_forward = sessions_facade._forward_session_change_to_runner
 
     async def spy(session_id, runner_router, event, **kwargs):
-        if event.get("type", "").startswith("permission_tier_"):
+        if event.get("type") == "permission_mode_change":
             timeouts.append(kwargs.get("timeout_s"))
         return await real_forward(session_id, runner_router, event, **kwargs)
 
@@ -21266,37 +21237,80 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        return httpx.Response(
-            200,
-            json={
-                "prepared": True,
-                "committed": True,
-                "transaction_id": body.get("transaction_id"),
-                "permission_tier": "ask",
-                "tier_revision": body.get("revision", 1),
-                "permission_tiers_capability": "permission_tiers_v1",
-            },
-        )
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
+            json={"permission_mode": "ask"},
         )
     assert response.status_code == 200, response.text
-    assert timeouts == [routes_core._AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S] * 2
+    assert timeouts == [routes_core._AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S]
     assert timeouts[0] > 20
 
 
-@pytest.mark.parametrize("previous,requested", [("ask", "full"), ("full", "ask")])
-async def test_antigravity_live_full_is_create_only(client, previous, requested):
+@pytest.mark.parametrize(
+    "previous,requested,expected_args",
+    [
+        ("ask", "full", ["--dangerously-skip-permissions"]),
+        ("full", "auto", []),
+        ("auto", "plan", []),
+        ("plan", "accept-edits", []),
+        ("accept-edits", "ask", []),
+    ],
+)
+async def test_antigravity_live_full_is_create_only(client, previous, requested, expected_args):
+    """AG permission selector configures AG's own setting across all five tiers."""
     created = await _create_agy_controls_session(client, previous)
-    response = await client.patch(
-        f"/v1/sessions/{created['id']}",
-        json={"permission_mode": requested, "expected_permission_tier_revision": 1},
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(204)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+
+    async with _runtime_runner(handler):
+        response = await client.patch(
+            f"/v1/sessions/{created['id']}",
+            json={"permission_mode": requested},
+        )
+    assert response.status_code == 200, response.text
+    snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
+    assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == requested
+    assert snapshot["terminal_launch_args"] == expected_args
+    assert "omnigent.permission_tier.state" not in snapshot["labels"]
+
+
+async def test_antigravity_permission_patch_without_wrapper_label(client):
+    """Unlabeled antigravity-native sessions accept permission_mode PATCH via resolved harness."""
+    agent = await create_test_agent(client)
+    created_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-native",
+            "permission_tier": "full",
+        },
     )
-    assert response.status_code == 400, response.text
-    assert "Full permission is create-only" in response.text
+    assert created_resp.status_code == 201, created_resp.text
+    created = created_resp.json()
+    assert "omnigent.wrapper" not in (created.get("labels") or {})
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(204)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+
+    async with _runtime_runner(handler):
+        response = await client.patch(
+            f"/v1/sessions/{created['id']}",
+            json={"permission_mode": "auto"},
+        )
+    assert response.status_code == 200, response.text
+    snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
+    assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == "auto"
+    assert snapshot["terminal_launch_args"] == []
 
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native"])
@@ -21354,7 +21368,7 @@ async def test_pi_permission_patch_commits_live_tier(client, harness, previous, 
     state = json.loads(snapshot["labels"]["omnigent.permission_tier.state"])
     assert snapshot["labels"]["omnigent.pi.permission_tier"] == requested
     assert (state["revision"], state["status"]) == (2, "ready")
-    assert events == ["permission_tier_prepare", "permission_tier_commit"]
+    assert events == ["permission_tier_update"]
 
 
 @pytest.mark.parametrize(

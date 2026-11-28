@@ -60,17 +60,20 @@ def _codex_sdk_permission(_harness: str, value: str) -> ModeApplication:
 
 
 def _agy_tier(harness: str, value: str) -> ModeApplication:
-    from omnigent.permission_tiers import normalize_permission_tier
+    from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
     from omnigent.server.permission_tiers import ConfirmedPermissionState
 
     tier = normalize_permission_tier(value, harness=harness, legacy=False)
-    labels = ConfirmedPermissionState(tier, 1, "blocked").labels(harness)
-    args = (
-        ("--dangerously-skip-permissions",)
-        if harness == "antigravity-native" and value == "full"
-        else ()
-    )
-    return ModeApplication(args=args, labels=labels, tier=value)
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native.bridge import agy_tier_launch_args
+
+        return ModeApplication(
+            args=tuple(agy_tier_launch_args(tier)),
+            labels={AGY_PERMISSION_TIER_LABEL_KEY: tier},
+            tier=tier,
+        )
+    labels = ConfirmedPermissionState(tier, 1, "ready").labels(harness)
+    return ModeApplication(args=(), labels=labels, tier=tier)
 
 
 def _speed(_harness: str, value: str) -> ModeApplication:

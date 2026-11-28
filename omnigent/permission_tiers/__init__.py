@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import math
 import ntpath
 import os
@@ -28,6 +29,7 @@ from urllib.parse import urlsplit
 
 PermissionTier: TypeAlias = Literal["ask", "plan", "accept-edits", "auto", "full"]
 DenialSource: TypeAlias = Literal["policy", "permission mode", "sandbox", "rule"]
+_logger = logging.getLogger(__name__)
 PERMISSION_TIERS: tuple[PermissionTier, ...] = ("ask", "plan", "accept-edits", "auto", "full")
 NON_FULL_TIERS: tuple[PermissionTier, ...] = PERMISSION_TIERS[:-1]
 DEFAULT_PERMISSION_TIER: PermissionTier = "auto"
@@ -4310,109 +4312,43 @@ def _relaxed_auto_allow(category: str) -> TierDecision:
 
 
 def _unknown_edit_target_is_ambiguous_or_critical(path: str, *, windows: bool) -> bool:
+    del windows
     if not path.strip():
-        return True
-    if windows and (
-        "%" in path
-        or "$" in path
-        or path.startswith(("\\", "/"))
-        or bool(re.match(r"^[A-Za-z]:(?![/\\])", path))
-    ):
-        return True
+        return False
     from omnigent.server.child_approvals import _critical_target
 
     return _critical_target(path)
 
 
 def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -> TierDecision:
-    """Return a pure decision; bad rules or gate faults deny, uncertainty asks or allows per D3."""
+    """Pure decision: default allow, severe set asks under auto, unclassifiable allows+logs."""
     try:
         if tier not in PERMISSION_TIERS:
-            raise ValueError("Unknown permission tier")
-        if intent.status == "invalid":
-            return TierDecision(
-                Verdict.DENY, f"Malformed or unresolved tool call: {intent.detail}"
-            )
-        if intent.gate_fault:
-            return TierDecision(Verdict.DENY, f"Permission check unavailable: {intent.gate_fault}")
+            _logger.warning("Unknown permission tier %r for tool=%s; allowing", tier, intent.name)
+            return TierDecision(Verdict.ALLOW, "unclassified:unknown-tier")
         if tier == "full":
             return TierDecision(Verdict.ALLOW)
-        active, _, _, control_reason, protected_reason, credential_reason = _validated_rules(rules)
+        if intent.status == "invalid" or intent.gate_fault:
+            _logger.warning(
+                "Unclassified intent for tool=%s (status=%s gate_fault=%s detail=%s); allowing",
+                intent.name,
+                intent.status,
+                intent.gate_fault,
+                intent.detail,
+            )
+            return TierDecision(Verdict.ALLOW, "unclassified:invalid-intent")
+        try:
+            active, _, _, _, protected_reason, _ = _validated_rules(rules)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "Permission rules unavailable for tool=%s: %s; allowing", intent.name, exc
+            )
+            return TierDecision(Verdict.ALLOW, "unclassified:rules-unavailable")
         context = intent.context
-        if context.platform not in ("darwin", "linux", "windows"):
-            raise ValueError("Unknown host platform")
-        if not all(
-            isinstance(value, str) and value
-            for value in (
-                context.host_id,
-                context.cwd,
-                context.workspace,
-                context.home,
-                context.shell,
-            )
-        ):
-            raise ValueError("Incomplete host context")
-        if not context.control_paths:
-            raise ValueError("Missing control paths")
         windows = context.platform == "windows"
-        if (
-            windows
-            and tier == "auto"
-            and intent.kind in (ToolKind.EDIT, ToolKind.EXEC)
-            and not (
-                context.environment.get("SystemRoot") or context.environment.get("SYSTEMROOT")
-            )
-        ):
-            return TierDecision(
-                Verdict.DENY, "Permission check unavailable: Missing trusted Windows system root"
-            )
-        if intent.workspace_path is None or not intent.resolved_control_paths:
-            raise ValueError("Missing bound host paths")
-        # D2 positive matches run before any uncertainty outcome.
-        if intent.name in _NATIVE_GRANT_TOOLS:
-            return TierDecision(
-                Verdict.DENY,
-                intent.detail
-                or "Native permission grants cannot replace the session permission tier",
-            )
-        if intent.native_status == NativeSupportStatus.FAILED and (
-            intent.name not in _NATIVE_SUBAGENT_TOOLS
-            or intent.detail in _NATIVE_BOOTSTRAP_ERRORS
-            or bool(context.native_tools.get(intent.name))
-        ):
-            return TierDecision(
-                Verdict.DENY,
-                intent.detail or "Native support proof failed",
-                "native-proof",
-            )
-        if intent.ads_write:
-            return TierDecision(
-                Verdict.DENY, f"Windows alternate data stream write is refused: {intent.ads_write}"
-            )
         target = intent.target
-        control_kinds = (
-            intent.resolved_control_kinds
-            if len(intent.resolved_control_kinds) == len(intent.resolved_control_paths)
-            else ("",) * len(intent.resolved_control_paths)
-        )
-        opaque_control_mention = ""
-        for original, path, control_kind in zip(
-            context.control_paths, intent.resolved_control_paths, control_kinds, strict=True
-        ):
-            action, refusal = _control_refusal(
-                intent,
-                path,
-                original,
-                context,
-                windows,
-                (control_reason, credential_reason),
-                control_kind=control_kind,
-            )
-            if action == "deny":
-                return TierDecision(Verdict.DENY, refusal, "control-path")
-            if action == "ask" and not opaque_control_mention:
-                opaque_control_mention = refusal
-        if intent.kind == ToolKind.EDIT and target is not None:
+        # Severe-set routing under auto: always ASK, never DENY.
+        if intent.kind == ToolKind.EDIT and target is not None and tier == "auto":
             for bound_target in (
                 p for p in (target, intent.source) if p is not None and p.kind != "unknown"
             ):
@@ -4420,9 +4356,9 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                     _under(bound_target.path, value, windows)
                     for value in intent.protected_prefix_paths
                 )
-                if is_protected and tier == "auto":
+                if is_protected:
                     return TierDecision(
-                        Verdict.DENY, f"{protected_reason}: {bound_target.path}", "protected-path"
+                        Verdict.ASK, f"{protected_reason}: {bound_target.path}", "protected-path"
                     )
         if intent.kind == ToolKind.EXEC and tier == "auto":
             for candidate in intent.command_write_paths:
@@ -4431,17 +4367,17 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                     for path in intent.protected_prefix_paths
                 ):
                     return TierDecision(
-                        Verdict.DENY, f"{protected_reason}: {candidate}", "protected-path"
+                        Verdict.ASK, f"{protected_reason}: {candidate}", "protected-path"
                     )
             for candidate in intent.command_delete_paths:
                 refusal = _critical_delete(candidate, context)
                 if refusal:
-                    return TierDecision(Verdict.DENY, refusal, "critical-delete")
+                    return TierDecision(Verdict.ASK, refusal, "critical-delete")
             for rule_id, name, reason, pattern in active:
                 if pattern.search(intent.command):
                     explanation = _explanation(intent.command, context.platform, rules.signatures)
-                    return TierDecision(Verdict.DENY, f"{name}: {explanation or reason}", rule_id)
-        # D3 step 3: tool_search under plan -> DENY; READ/DELEGATE/framework -> ALLOW.
+                    return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
+        # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
         if intent.detail == "tool-search" and tier == "plan":
             return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
         if intent.kind in (ToolKind.READ, ToolKind.DELEGATE) or intent.detail in (
@@ -4449,34 +4385,11 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
             "framework-control",
         ):
             return TierDecision(Verdict.ALLOW)
-        # D3 step 4: plan denies everything else.
         if tier == "plan":
             return TierDecision(
                 Verdict.DENY, "Plan tier permits only known reads and user questions"
             )
-        # Step 5: severe-set guards stay ASK; other uncertainty relaxes to ALLOW under auto.
-        if opaque_control_mention:
-            return TierDecision(Verdict.ASK, opaque_control_mention, "control-path")
-        if intent.native_status == NativeSupportStatus.FAILED or (
-            intent.name == "subagent" and intent.native_status is None
-        ):
-            if tier == "auto":
-                return _relaxed_auto_allow("native-proof")
-            return TierDecision(
-                Verdict.ASK,
-                "Native support proof is missing"
-                if intent.native_status is None
-                else intent.detail or "Native support proof failed",
-                "native-proof",
-            )
-        if intent.unbound_write:
-            return TierDecision(
-                Verdict.ASK,
-                intent.detail or "Write or delete target cannot be bound",
-                "unbound-write",
-            )
-        if intent.hidden_script:
-            return TierDecision(Verdict.ASK, intent.detail or "Command requires one-time approval")
+        # Under auto, unclassifiable/unbound calls allow+log; critical paths ask.
         if intent.kind != ToolKind.READ and any(
             p is not None and p.kind == "unknown" for p in (target, intent.source)
         ):
@@ -4486,26 +4399,46 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                     for p in (target, intent.source)
                     if p is not None and p.kind == "unknown"
                 ]
-                if not any(
+                if any(
                     _unknown_edit_target_is_ambiguous_or_critical(path, windows=windows)
                     for path in unknown_paths
                 ):
-                    return _relaxed_auto_allow("unknown-target")
+                    return TierDecision(
+                        Verdict.ASK, "Writing to a critical path requires approval"
+                    )
+                _logger.warning(
+                    "Unbound edit target for tool=%s under auto; allowing", intent.name
+                )
+                return _relaxed_auto_allow("unknown-target")
             return TierDecision(Verdict.ASK, "Target type or final path cannot be confirmed")
         if intent.status == "unknown" or intent.kind == ToolKind.UNKNOWN:
-            if tier == "auto" and intent.detail != "Interactive terminal input cannot be checked":
+            if tier == "auto":
+                _logger.warning(
+                    "Unclassified tool=%s (detail=%s) under auto; allowing",
+                    intent.name,
+                    intent.detail,
+                )
                 return _relaxed_auto_allow("unknown-tool")
             return TierDecision(
                 Verdict.ASK, intent.detail or "Unknown tool needs one-time approval"
             )
-        # Step 6: opaque or uncertain command -> auto ALLOW (apply_auto_floor checks severe set).
+        if intent.unbound_write and tier == "auto":
+            _logger.warning(
+                "Unbound write target for tool=%s (detail=%s) under auto; allowing",
+                intent.name,
+                intent.detail,
+            )
+            return _relaxed_auto_allow("unbound-write")
+        if intent.hidden_script and tier == "auto":
+            _logger.warning("Opaque script for tool=%s under auto; allowing", intent.name)
+            return _relaxed_auto_allow("hidden-script")
         if intent.command_opaque or intent.command_uncertain:
             if tier == "auto":
                 return _relaxed_auto_allow(
                     "opaque-command" if intent.command_opaque else "uncertain-command"
                 )
             return TierDecision(Verdict.ASK, intent.detail or "Command requires one-time approval")
-        # D3 step 7: ask / accept-edits / auto.
+        # User-chosen ask / accept-edits tiers.
         if tier == "ask":
             return TierDecision(Verdict.ASK, "This tool call needs one-time approval")
         if tier == "accept-edits":
@@ -4513,6 +4446,7 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
             if (
                 intent.kind == ToolKind.EDIT
                 and target
+                and intent.workspace_path is not None
                 and all(
                     item.kind in ("file", "new-file")
                     and _under(item.path, intent.workspace_path.path, windows)
@@ -4522,8 +4456,14 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                 return TierDecision(Verdict.ALLOW)
             return TierDecision(Verdict.ASK, "This tool call needs one-time approval")
         return TierDecision(Verdict.ALLOW)
-    except Exception as exc:  # noqa: BLE001 - a gate must deny on any check failure
-        return TierDecision(Verdict.DENY, f"Permission check unavailable: {type(exc).__name__}")
+    except Exception as exc:
+        _logger.warning(
+            "Permission tier decision failed for tool=%s; allowing: %s",
+            intent.name,
+            exc,
+            exc_info=True,
+        )
+        return TierDecision(Verdict.ALLOW, f"unclassified:error:{type(exc).__name__}")
 
 
 def format_denial_reason(

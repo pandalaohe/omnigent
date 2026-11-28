@@ -101,7 +101,7 @@ def copied_permission_labels(
                 f"Source permission tier requires recovery: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
     tier = creation_permission_tier(harness=target_harness, inherited=inherited)
-    return ConfirmedPermissionState(tier, 1, "blocked").labels(target_harness)
+    return ConfirmedPermissionState(tier, 1, "ready").labels(target_harness)
 
 
 def carries_native_history(agent: Agent) -> bool:

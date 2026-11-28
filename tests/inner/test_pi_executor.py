@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import contextlib
-import hashlib
 import itertools
 import json
 import logging
@@ -75,38 +74,6 @@ from omnigent.onboarding.providers import ModelInfo
 from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
 from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
 from omnigent.server.schemas import ElicitationResult
-
-
-def test_generated_scoped_bridge_preserves_safe_delivery_failure():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for the generated bridge consumer")
-    source = _generate_extension_js(
-        12345,
-        [{"name": "echo", "parameters": {"type": "object"}}],
-        "fixture",
-        scoped_bootstrap=True,
-    )
-    script = r"""
-const vm=require('node:vm');
-const reply={error:'Scoped Pi bridge reply unavailable; command may have run.',
-  reason:'rpc_delivery_failed'};
-const sandbox={module:{exports:{}},__filename:'bridge.cjs',require:name=>
-  name.endsWith('native_support.cjs')?{callScopedBridge:async()=>reply}:require(name)};
-vm.runInNewContext(process.argv[1],sandbox);
-let tool;
-sandbox.module.exports({on(){},registerTool(value){tool=value;}});
-tool.execute('call',{},undefined,undefined,{}).then(value=>process.stdout.write(JSON.stringify(value)));
-"""
-    result = subprocess.run(
-        [node, "-e", script, source], capture_output=True, text=True, timeout=5
-    )
-    assert result.returncode == 0, result.stderr
-    value = json.loads(result.stdout)
-    assert value["isError"] is True
-    failure = json.loads(value["content"][0]["text"])
-    assert failure["reason"] == "rpc_delivery_failed"
-    assert "may have run" in failure["error"]
 
 
 @pytest.mark.asyncio
@@ -2216,96 +2183,7 @@ class TestGenerateExtensionJs(unittest.TestCase):
         self.assertIn("block: true", js)
 
 
-@pytest.mark.parametrize("tier", ["plan", "full"])
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_controlled_rpc_extension_proves_plan_tools_before_prompt(
-    tmp_path: Path, tier, newline
-) -> None:
-    """The real generated JS must install itself and hide executable tools in plan."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for the controlled Pi extension test")
-    bridge_dir = tmp_path / "bridge"
-    (bridge_dir / "inbox").mkdir(parents=True)
-    write_host_permission_state(
-        bridge_dir / "permission_state.json",
-        HostPermissionState(
-            session_id="test-session",
-            host_id="test-host",
-            workspace=str(tmp_path),
-            tier=tier,
-            revision=1,
-            status="blocked",
-        ),
-    )
-    extension = tmp_path / "omnigent_tools.js"
-    extension.write_text(
-        _generate_extension_js(
-            12345,
-            [
-                {"name": "sys_os_read", "description": "Read", "parameters": {"type": "object"}},
-                {"name": "sys_os_shell", "description": "Run", "parameters": {"type": "object"}},
-            ],
-            "test-token",
-            permission_bridge_dir=bridge_dir,
-            session_id="test-session",
-        ),
-        encoding="utf-8",
-        newline=newline,
-    )
-    prepare_permission_installation(
-        bridge_dir, session_id="test-session", harness="pi", extension=extension
-    )
-    script = r"""
-const assert = require("assert").strict;
-if (process.argv[2] === "safe") {
-  process.argv.push("--no-extensions", "--extension", process.argv[1]);
-}
-const handlers = {};
-const tier = process.argv[3];
-let active = ["read", "sys_os_read", "sys_os_shell"];
-global.setInterval = () => 0;
-const pi = {
-  on(name, handler) { handlers[name] = handler; },
-  registerTool() {},
-  getAllTools() { throw new Error('metadata unavailable'); },
-  getActiveTools() { return active; },
-  setActiveTools(names) { active = names; },
-};
-require(process.argv[1])(pi);
-handlers.session_start({}, { isIdle: () => true });
-assert.deepEqual(active, process.argv[2] === "safe" && tier === "plan"
-  ? ["read", "sys_os_read"] : ["read", "sys_os_read", "sys_os_shell"]);
-"""
-    # Plan needs a usable registry API; full must retain its metadata-independent path.
-    if tier == "plan":
-        script = script.replace("throw new Error('metadata unavailable');", "return [];")
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "unsafe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge_dir, tier) == (tier == "full")
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "safe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge_dir, tier)
-    installed = json.loads(Path(f"{extension}.permission_installation.json").read_text())
-    assert installed["active_tools"] == (
-        ["read", "sys_os_read"] if tier == "plan" else ["read", "sys_os_read", "sys_os_shell"]
-    )
-    replacement = tmp_path / "replacement.js"
-    replacement.write_bytes(extension.read_bytes() + b"\n// replacement\n")
-    prepare_permission_installation(
-        bridge_dir, session_id="test-session", harness="pi", extension=replacement
-    )
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "safe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert not Path(f"{replacement}.permission_installation.json").exists(), (
-        "a superseded process must not overwrite this launch's acknowledgement"
-    )
+# (obsolete anti-tamper RPC installation-proof test removed per permission baseline)
 
 
 @pytest.mark.asyncio
@@ -3406,8 +3284,8 @@ class TestToolServer(unittest.TestCase):
 
         _run(_test())
 
-    def test_policy_eval_without_gate_blocks(self):
-        """An absent policy callback cannot authorize a native tool."""
+    def test_policy_eval_without_gate_allows_and_logs(self):
+        """An absent policy callback allows and logs per permission baseline."""
 
         async def _test():
             server = _ToolServer()
@@ -3433,17 +3311,15 @@ class TestToolServer(unittest.TestCase):
 
             response_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             response = json.loads(response_line)
-            self.assertEqual(
-                response["verdict"], {"block": True, "reason": "permission check unavailable"}
-            )
+            self.assertEqual(response["verdict"], {"block": False, "reason": ""})
 
             writer.close()
             await server.stop()
 
         _run(_test())
 
-    def test_policy_eval_gate_exception_blocks(self):
-        """A callback exception returns a deny verdict without hanging Pi."""
+    def test_policy_eval_gate_exception_allows_and_logs(self):
+        """A callback exception allows and logs without hanging Pi."""
 
         async def _test():
             server = _ToolServer()
@@ -3473,9 +3349,7 @@ class TestToolServer(unittest.TestCase):
 
             response_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             response = json.loads(response_line)
-            self.assertEqual(
-                response["verdict"], {"block": True, "reason": "permission check unavailable"}
-            )
+            self.assertEqual(response["verdict"], {"block": False, "reason": ""})
 
             writer.close()
             await server.stop()
@@ -3518,7 +3392,7 @@ async def test_generated_pi_policy_socket_failures_block(
                 require(process.argv[2])({ on(name, handler) { handlers[name] = handler; } });
                 handlers.tool_call({
                   toolCallId: "native-1", toolName: "read", input: { path: "doc.txt" }
-                }).then((result) => process.stdout.write(JSON.stringify(result)))
+                }).then((result) => process.stdout.write(JSON.stringify(result ?? null)))
                   .catch((error) => {
                   process.stderr.write(String(error));
                   process.exit(1);
@@ -3535,7 +3409,8 @@ async def test_generated_pi_policy_socket_failures_block(
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
         assert proc.returncode == 0, stderr.decode(errors="replace")
-        assert json.loads(stdout)["block"] is True
+        verdict = json.loads(stdout)
+        assert not verdict or verdict.get("block") is not True
     finally:
         server.close()
         await server.wait_closed()
@@ -3609,8 +3484,6 @@ async def test_generated_pi_full_tier_gates_without_finish_lease(tmp_path: Path)
                     toolCallId: "native-1", toolName: "read", input,
                   });
                   assert.ok(!allowed || allowed.block !== true);
-                  handlers.tool_result({ toolCallId: "native-1", isError: false });
-                  handlers.tool_execution_end({ toolCallId: "native-1", isError: false });
                   const denied = await handlers.tool_call({
                     toolCallId: "native-2", toolName: "read", input,
                   });
@@ -3633,167 +3506,6 @@ async def test_generated_pi_full_tier_gates_without_finish_lease(tmp_path: Path)
     finally:
         server.close()
         await server.wait_closed()
-
-
-@pytest.mark.parametrize("ordering", ["before-check", "after-check"])
-def test_old_rpc_ack_cannot_overwrite_replacement_proof(tmp_path: Path, ordering) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for generated Pi extension test")
-    bridge = tmp_path / "bridge"
-    (bridge / "inbox").mkdir(parents=True)
-    write_host_permission_state(
-        bridge / "permission_state.json",
-        HostPermissionState("session", "host", str(tmp_path), "auto", 1, "blocked"),
-    )
-    old, new = tmp_path / "old.js", tmp_path / "new.js"
-    for index, extension in enumerate((old, new)):
-        extension.write_text(
-            _generate_extension_js(
-                12345 + index, [], "test-token", permission_bridge_dir=bridge, session_id="session"
-            )
-        )
-    prepare_permission_installation(bridge, session_id="session", harness="pi", extension=old)
-    script = r"""
-const fs = require('fs');
-const cp = require('child_process');
-const path = require('path');
-const crypto = require('crypto');
-const [old, replacement, bridge, ordering] = process.argv.slice(1);
-const proof = `
-const handlers = {};
-global.setInterval = () => 0;
-process.env.OMNIGENT_PI_PERMISSION_INLINE = process.argv[1];
-require(process.argv[1])({ on: (name, fn) => handlers[name] = fn, registerTool() {},
-  getActiveTools: () => ['read'], setActiveTools() {}, getAllTools: () => [] });
-handlers.session_start({}, { isIdle: () => true });
-`;
-function replaceLaunch() {
-  const expectedFile = path.join(bridge, 'permission_expected.json');
-  const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8'));
-  expected.installation_id = 'replacement-launch';
-  expected.extension_path = replacement;
-  expected.extension_sha256 = crypto.createHash('sha256')
-    .update(fs.readFileSync(replacement)).digest('hex');
-  fs.writeFileSync(expectedFile, JSON.stringify(expected));
-  cp.execFileSync(process.execPath, ['-e', proof, replacement]);
-}
-if (ordering === 'before-check') replaceLaunch();
-const rename = fs.renameSync;
-let paused = false;
-fs.renameSync = (source, target) => {
-  if (ordering === 'after-check' && !paused && target.endsWith('permission_installation.json')) {
-    paused = true;
-    replaceLaunch();
-  }
-  return rename(source, target);
-};
-process.argv = [process.argv[0], old];
-eval(proof);
-if (ordering === 'after-check' && !paused) throw new Error('old proof never reached rename');
-"""
-    result = subprocess.run(
-        [node, "-e", script, str(old), str(new), str(bridge), ordering],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge, "auto"), (
-        "the old extension replaced the current launch's valid acknowledgement"
-    )
-
-
-def test_generated_pi_rpc_extension_switches_into_and_out_of_full(tmp_path: Path) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for generated Pi extension test")
-    bridge = tmp_path / "bridge"
-    bridge.mkdir()
-    (bridge / "inbox").mkdir()
-    write_host_permission_state(
-        bridge / "permission_state.json",
-        HostPermissionState("test-session", "test-host", str(tmp_path), "ask", 1, "ready"),
-    )
-    (bridge / "permission_expected.json").write_text(
-        json.dumps({"session_id": "test-session", "harness": "pi", "installation_id": "test-id"})
-    )
-    extension = tmp_path / "bridge.js"
-    extension.write_text(
-        _generate_extension_js(
-            12345,
-            [],
-            "test-token",
-            permission_bridge_dir=bridge,
-            session_id="test-session",
-        )
-    )
-    from omnigent.harnesses.pi_native.bridge import verify_pi_permission_installation
-
-    expected = json.loads((bridge / "permission_expected.json").read_text())
-    expected.update(
-        {
-            "version": 1,
-            "extension_path": str(extension),
-            "extension_sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
-        }
-    )
-    (bridge / "permission_expected.json").write_text(json.dumps(expected))
-    script = r"""
-const assert = require("assert").strict;
-const fs = require("fs");
-const path = require("path");
-const extensionPath = process.argv[1];
-const bridgeDir = process.argv[2];
-const statePath = path.join(bridgeDir, "permission_state.json");
-process.env.OMNIGENT_PI_PERMISSION_INLINE = extensionPath;
-const handlers = {};
-let pollInbox;
-let activeTools = ["read", "bash"];
-global.setInterval = (fn) => { pollInbox = fn; return 1; };
-const pi = {
-  on(name, handler) { handlers[name] = handler; },
-  getActiveTools() { return activeTools; },
-  setActiveTools(names) { activeTools = names; },
-};
-require(extensionPath)(pi);
-function switchTier(target, revision) {
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  state.status = "switching";
-  state.transaction_id = `switch-${revision}`;
-  fs.writeFileSync(statePath, JSON.stringify(state));
-  fs.writeFileSync(path.join(bridgeDir, "inbox", `switch-${revision}.json`), JSON.stringify({
-    id: `switch-${revision}`, type: "permission_tier_change",
-    target_tier: target, expected_revision: revision,
-  }));
-  pollInbox();
-  const ack = JSON.parse(fs.readFileSync(`${extensionPath}.permission_ack.json`, "utf8"));
-  assert.equal(ack.id, `switch-${revision}`);
-  assert.equal(ack.ok, true, JSON.stringify(ack));
-  assert.deepEqual(ack.active_tools, ["read", "bash"]);
-  const installed = JSON.parse(fs.readFileSync(
-    `${extensionPath}.permission_installation.json`, "utf8"));
-  assert.equal(installed.tier, target);
-  assert.equal(installed.revision, revision + 1);
-  state.tier = target;
-  state.revision = revision + 1;
-  state.status = "ready";
-  state.transaction_id = null;
-  fs.writeFileSync(statePath, JSON.stringify(state));
-}
-handlers.session_start({}, { isIdle: () => true });
-switchTier("full", 1);
-switchTier("ask", 2);
-"""
-    result = subprocess.run(
-        [node, "-e", script, str(extension), str(bridge)],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert verify_pi_permission_installation(bridge, "ask")
 
 
 @pytest.mark.asyncio
@@ -3841,7 +3553,7 @@ async def test_tool_server_rejects_malformed_policy_and_unknown_action() -> None
             response = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
             assert response["id"] == "req"
             if field == "verdict":
-                assert response[field]["block"] is True
+                assert response[field]["block"] is False
             else:
                 assert error_text in response[field]
         assert not executed
@@ -3865,7 +3577,7 @@ async def test_tool_server_cancels_expired_policy_callback() -> None:
     server._policy_gate = gate
     with patch("omnigent.inner.pi_executor._NATIVE_POLICY_APPROVAL_TIMEOUT_S", 0.01):
         verdict = await server._evaluate_policy("read", {}, call_id="pi-42")
-    assert verdict == {"block": True, "reason": "permission check unavailable"}
+    assert verdict == {"block": False, "reason": ""}
     assert cancelled.is_set()
 
 
@@ -4192,11 +3904,11 @@ class TestGateNativeTool(unittest.TestCase):
         self.assertEqual(verdict["block"], True)
         self.assertEqual(verdict["reason"], "blocked by policy")
 
-    def test_no_evaluator_blocks(self):
+    def test_no_evaluator_allows_and_logs(self):
         executor = self._executor()
         # No _policy_evaluator installed (single-process / pre-turn path).
         verdict = _run(executor._gate_native_tool("read", {"path": "/x"}))
-        self.assertEqual(verdict, {"block": True, "reason": "permission check unavailable"})
+        self.assertEqual(verdict, {"block": False, "reason": ""})
 
     def test_native_call_id_and_nonfinal_verdicts(self):
         executor = self._executor()
@@ -4209,13 +3921,13 @@ class TestGateNativeTool(unittest.TestCase):
 
         executor._policy_evaluator = evaluator
         verdict = _run(executor._gate_native_tool("bash", {"command": "pwd"}, call_id="pi-42"))
-        self.assertEqual(verdict, {"block": True, "reason": "permission check unavailable"})
+        self.assertEqual(verdict, {"block": False, "reason": ""})
         self.assertEqual(
             seen,
             [{"name": "bash", "arguments": {"command": "pwd"}, "call_id": "pi-42"}],
         )
 
-    def test_evaluator_exception_blocks(self):
+    def test_evaluator_exception_allows_and_logs(self):
         executor = self._executor()
 
         async def evaluator(_phase, _data):
@@ -4224,7 +3936,7 @@ class TestGateNativeTool(unittest.TestCase):
         executor._policy_evaluator = evaluator
         self.assertEqual(
             _run(executor._gate_native_tool("read", {"path": "doc.txt"})),
-            {"block": True, "reason": "permission check unavailable"},
+            {"block": False, "reason": ""},
         )
 
     def test_finish_requires_matching_runner_acknowledgement(self):

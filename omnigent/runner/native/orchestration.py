@@ -28,7 +28,6 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapp
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
-from omnigent.pi_timeouts import COLD_START_TIMEOUT_S, startup_dependency_failure
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
@@ -3864,7 +3863,6 @@ async def _auto_create_pi_terminal(
         pi_native_env_unset,
         pi_session_dir,
         prepare_bridge_dir,
-        verify_pi_permission_installation,
         write_agent_instructions,
         write_extension_files,
     )
@@ -4144,149 +4142,54 @@ async def _auto_create_pi_terminal(
             else:
                 if effort is not None:
                     pi_args.extend(["--thinking", to_pi_thinking_level(effort)])
-    from omnigent.inner.pi_settings import ordered_pi_launch
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        read_host_permission_state,
-    )
-
-    permission_state = read_host_permission_state(bridge_dir / HOST_PERMISSION_STATE_FILE)
-    if permission_state.session_id != session_id:
-        raise ValueError("Pi launch permission state belongs to another session")
-    scoped_launch: tuple[PiBootstrapBroker, str] | None = None
-    terminal_instance: TerminalInstance | None = None
-    try:
-        if permission_state.tier != "full":
-            if pi_bootstrap is None:
-                raise ValueError("Pi scoped native launcher unavailable")
-            broker = await pi_bootstrap()
-            broker.launcher_descriptor()
-            launch_id = uuid.uuid4().hex
-            reserved = broker.handle_launcher(
-                {"protocol": 1, "op": "reserve", "launch_id": launch_id}
-            )
-            handoff = reserved.get("handoff")
-            if not isinstance(handoff, str):
-                raise ValueError("Pi scoped handoff reservation unavailable")
-            scoped_launch = (broker, launch_id)
-            pi_command, pi_args = await asyncio.to_thread(
-                ordered_pi_launch,
-                pi_command,
-                pi_args,
-                extension=pi_extension,
-                scoped_handoff=Path(handoff),
-            )
-        # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
-        # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-        # and ``parent_os_env`` below, launch_required_terminal falls back to
-        # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-        agent_os_env = _agent_os_env_from_spec(agent_spec)
-        terminal_view = await resource_registry.launch_required_terminal(
-            session_id=session_id,
-            terminal_name="pi",
-            session_key="main",
-            resource_role=PI_NATIVE_TERMINAL_ROLE,
-            parent_os_env=agent_os_env,
-            spec=TerminalEnvSpec(
-                os_env=OSEnvSpec(
-                    type="caller_process",
-                    cwd=workspace,
-                    sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
-                ),
-                command=pi_command,
-                args=pi_args,
-                env=pi_env,
-                # Credential vars the operator declared off-limits for Pi
-                # (OMNIGENT_PI_ENV_UNSET): Pi activates a built-in provider's
-                # whole catalog on the mere presence of its credential, flooding
-                # the picker with entries that bypass the managed models.json
-                # provider — and Pi needs no credential env (its auth rides the
-                # managed apiKey). Empty list = no scrubbing.
-                env_unset=pi_env_unset,
-                scrollback=100_000,
-                tmux_allow_passthrough=True,
-                tmux_start_on_attach=False,
-                # Keep the private tmux server alive if the `pi` CLI exits. Without
-                # this, tmux (exit-empty on, remain-on-exit off) reaps the lone-pane
-                # server the instant pi exits, the idle watcher's probes fail with
-                # "tmux unavailable", and the exit is undiagnosable. With it, the
-                # dead pane persists (last output capturable) and the watcher
-                # reports the exit deterministically via `#{pane_dead}` — parity
-                # with the claude terminal.
-                keep_alive_after_exit=True,
+    del pi_bootstrap
+    # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
+    # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
+    # and ``parent_os_env`` below, launch_required_terminal falls back to
+    # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    terminal_view = await resource_registry.launch_required_terminal(
+        session_id=session_id,
+        terminal_name="pi",
+        session_key="main",
+        resource_role=PI_NATIVE_TERMINAL_ROLE,
+        parent_os_env=agent_os_env,
+        spec=TerminalEnvSpec(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=workspace,
+                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
             ),
-        )
-        if scoped_launch is not None:
-            from omnigent.runner.pi_bootstrap import process_identity
-
-            terminal_registry = resource_registry.terminal_registry
-            terminal_instance = (
-                terminal_registry.get(session_id, "pi", "main")
-                if terminal_registry is not None
-                else None
-            )
-            if terminal_instance is None:
-                raise ValueError("Pi scoped terminal incarnation unavailable")
-
-            def _terminal_process_identity() -> tuple[int, float] | None:
-                pid = terminal_instance.pane_pid_sync()
-                return process_identity(pid) if pid is not None else None
-
-            identity = await asyncio.to_thread(_terminal_process_identity)
-            if identity is None:
-                raise ValueError("Pi scoped process identity unavailable")
-            scoped_launch[0].handle_launcher(
-                {
-                    "protocol": 1,
-                    "op": "publish",
-                    "launch_id": scoped_launch[1],
-                    "pid": identity[0],
-                    "started_at": identity[1],
-                }
-            )
-            deadline = asyncio.get_running_loop().time() + COLD_START_TIMEOUT_S
-            while True:
-                from omnigent.inner.pi_executor import PiPermissionBootstrapError
-
-                alive = await terminal_instance.is_alive()
-                dependency = startup_dependency_failure(
-                    terminal_instance.startup_diagnostic_text() or ""
-                )
-                if dependency is not None:
-                    raise PiPermissionBootstrapError(f"dependency_missing (code={dependency})")
-                if not alive:
-                    raise PiPermissionBootstrapError("process_exit (status=None)")
-                confirmed = scoped_launch[0].handle_launcher(
-                    {"protocol": 1, "op": "confirm", "launch_id": scoped_launch[1]}
-                )
-                if confirmed.get("ready") is True and verify_pi_permission_installation(
-                    bridge_dir, permission_state.tier
-                ):
-                    break
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise ValueError("Pi permission extension did not acknowledge startup")
-                await asyncio.sleep(0.05)
-        publish_event(
-            session_id,
-            {
-                "type": "session.resource.created",
-                "resource": session_resource_view_to_dict(terminal_view),
-            },
-        )
-    except BaseException:
-        if scoped_launch is not None:
-            if terminal_instance is not None:
-                with contextlib.suppress(Exception):
-                    await resource_registry.close_terminal(
-                        session_id,
-                        terminal_resource_id("pi", "main"),
-                        expected_instance=terminal_instance,
-                    )
-            with contextlib.suppress(ValueError):
-                scoped_launch[0].handle_launcher(
-                    {"protocol": 1, "op": "revoke", "launch_id": scoped_launch[1]}
-                )
-        raise
+            command=pi_command,
+            args=pi_args,
+            env=pi_env,
+            # Credential vars the operator declared off-limits for Pi
+            # (OMNIGENT_PI_ENV_UNSET): Pi activates a built-in provider's
+            # whole catalog on the mere presence of its credential, flooding
+            # the picker with entries that bypass the managed models.json
+            # provider — and Pi needs no credential env (its auth rides the
+            # managed apiKey). Empty list = no scrubbing.
+            env_unset=pi_env_unset,
+            scrollback=100_000,
+            tmux_allow_passthrough=True,
+            tmux_start_on_attach=False,
+            # Keep the private tmux server alive if the `pi` CLI exits. Without
+            # this, tmux (exit-empty on, remain-on-exit off) reaps the lone-pane
+            # server the instant pi exits, the idle watcher's probes fail with
+            # "tmux unavailable", and the exit is undiagnosable. With it, the
+            # dead pane persists (last output capturable) and the watcher
+            # reports the exit deterministically via `#{pane_dead}` — parity
+            # with the claude terminal.
+            keep_alive_after_exit=True,
+        ),
+    )
+    publish_event(
+        session_id,
+        {
+            "type": "session.resource.created",
+            "resource": session_resource_view_to_dict(terminal_view),
+        },
+    )
     _logger.info(
         "Auto-created pi terminal for session %s with extension %s",
         session_id,
@@ -8617,12 +8520,9 @@ async def _ensure_antigravity_comment_relay(
 ) -> Path:
     """Prepare the labelled relay for first-turn recovery or an explicit CLI pane."""
     from omnigent.harnesses.antigravity_native.bridge import (
-        AGY_PERMISSION_TIER_LABEL_KEY,
-        AGY_PERMISSION_TIERS,
         ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
         agy_gemini_dir,
         bridge_dir_for_bridge_id,
-        reassert_agy_permission_tier,
         write_mcp_bridge_config,
     )
 
@@ -8636,13 +8536,6 @@ async def _ensure_antigravity_comment_relay(
         if gemini_flags != [f"--gemini_dir={agy_gemini_dir(bridge_dir)}"]:
             raise ValueError("Antigravity terminal does not use the session's Gemini directory")
 
-    # A confirmed live switch or rollback can supersede the create-time label.
-    tier = _AGY_CONFIRMED_PERMISSION_TIERS.get(bridge_dir.resolve())
-    if tier is None:
-        label_tier = labels.get(AGY_PERMISSION_TIER_LABEL_KEY)
-        tier = label_tier if label_tier in AGY_PERMISSION_TIERS else None
-    if tier is not None:
-        reassert_agy_permission_tier(bridge_dir, tier)
     write_mcp_bridge_config(bridge_dir)
     await ensure_comment_relay(
         session_id, explicit_bridge_dir=bridge_dir, await_notify=False, session_labels=labels

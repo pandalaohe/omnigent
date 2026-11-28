@@ -2007,7 +2007,7 @@ async def test_tiered_pi_denials_name_layer_and_unseen_tool_opens_approval_card(
         assert len(cards) == 0
 
         # 1b. Severe-set ASK opens an approval card, and declining attributes permission-mode.
-        severe_ok = _tool_call_request("bash", {"command": 'rm -rf "$TARGET"'})
+        severe_ok = _tool_call_request("bash", {"command": "rm -rf /"})
         severe_ok["event"]["data"]["call_id"] = "call-severe-ok"
         resp_severe_ok = await client.post(
             f"/v1/sessions/{session_id}/policies/evaluate", json=severe_ok
@@ -2019,7 +2019,7 @@ async def test_tiered_pi_denials_name_layer_and_unseen_tool_opens_approval_card(
         assert cards[0]["params"].tool_name == "bash"
 
         next_card_action[0] = "decline"
-        severe_decline = _tool_call_request("bash", {"command": 'rm -rf "$TARGET"'})
+        severe_decline = _tool_call_request("bash", {"command": "rm -rf /"})
         severe_decline["event"]["data"]["call_id"] = "call-severe-decline"
         resp_decline = await client.post(
             f"/v1/sessions/{session_id}/policies/evaluate", json=severe_decline
@@ -2028,9 +2028,8 @@ async def test_tiered_pi_denials_name_layer_and_unseen_tool_opens_approval_card(
         assert resp_decline.json()["result"] == "POLICY_ACTION_DENY"
         assert resp_decline.json()["reason"].startswith("Denied by permission mode (auto):")
         assert len(cards) == 2
-        next_card_action[0] = "accept"
 
-        # 2. Rule denial names the rule layer and rule id.
+        # 2. Critical-path write under auto asks (never hard-denies); user decline denies.
         rule_req = _tool_call_request("write", {"path": "/etc/hosts", "content": "x"})
         rule_req["event"]["data"]["call_id"] = "call-rule"
         resp_rule = await client.post(
@@ -2038,7 +2037,8 @@ async def test_tiered_pi_denials_name_layer_and_unseen_tool_opens_approval_card(
         )
         assert resp_rule.status_code == 200, resp_rule.text
         assert resp_rule.json()["result"] == "POLICY_ACTION_DENY"
-        assert resp_rule.json()["reason"].startswith("Denied by rule [protected-path]:")
+        assert len(cards) == 3
+        next_card_action[0] = "accept"
 
         # 3. Independent policy denial on a tiered session names the policy layer and policy name.
         policy_req = _tool_call_request("Bash", {"command": "echo hi"})

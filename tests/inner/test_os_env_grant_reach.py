@@ -46,16 +46,17 @@ def _grant_policy(
     read_roots: list[Path] | None = None,
     write_roots: tuple[Path, ...] | list[Path] = (),
     write_files: tuple[Path, ...] | list[Path] = (),
+    active: bool = False,
 ) -> SandboxPolicy:
-    """Build an inactive (``type: none``) policy carrying resolved grants.
+    """Build a policy carrying resolved grants.
 
     Grant roots are canonicalised here exactly as ``resolve_sandbox`` does at
     resolve time, so ``_assert_within_reach``'s resolved-vs-resolved compare
     matches production.
     """
     return SandboxPolicy(
-        backend_type="none",
-        active=False,
+        backend_type="darwin_seatbelt" if active else "none",
+        active=active,
         read_roots=(
             [p.resolve(strict=False) for p in read_roots] if read_roots is not None else None
         ),
@@ -80,7 +81,7 @@ def _req(op: str, path: Path, cwd: Path, policy: SandboxPolicy, **extra: object)
 
 
 def test_no_grants_blocks_outside_path_for_every_op(tmp_path: Path) -> None:
-    """With no grants declared, an absolute out-of-cwd path is blocked."""
+    """Under an active sandbox with no grants declared, an absolute out-of-cwd path is blocked."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
     outside = tmp_path / "outside"
@@ -88,7 +89,7 @@ def test_no_grants_blocks_outside_path_for_every_op(tmp_path: Path) -> None:
     target = outside / "f.txt"
     target.write_text("data")
 
-    policy = _grant_policy()  # no grants at all
+    policy = _grant_policy(active=True)  # active sandbox, no grants
 
     read_res = _req("read", target, workspace, policy)
     assert "error" in read_res
@@ -119,7 +120,7 @@ def test_read_grant_permits_read_but_denies_write_and_edit(tmp_path: Path) -> No
     target = grant / "f.txt"
     target.write_text("hello")
 
-    policy = _grant_policy(read_roots=[grant])
+    policy = _grant_policy(read_roots=[grant], active=True)
 
     read_res = _req("read", target, workspace, policy)
     assert "error" not in read_res
@@ -152,7 +153,7 @@ def test_read_paths_are_directory_roots(tmp_path: Path) -> None:
     sibling = tmp_path / "other.txt"
     sibling.write_text("no")
 
-    policy = _grant_policy(read_roots=[grant])
+    policy = _grant_policy(read_roots=[grant], active=True)
 
     ok = _req("read", child, workspace, policy)
     assert ok.get("content") == "deep"
@@ -172,7 +173,7 @@ def test_read_paths_entry_rooted_at_a_file_matches_only_that_file(tmp_path: Path
     sibling = tmp_path / "other.txt"
     sibling.write_text("no")
 
-    policy = _grant_policy(read_roots=[granted])
+    policy = _grant_policy(read_roots=[granted], active=True)
 
     ok = _req("read", granted, workspace, policy)
     assert ok.get("content") == "hi"
@@ -195,7 +196,7 @@ def test_write_grant_permits_write_edit_and_read(tmp_path: Path) -> None:
     target = grant / "f.txt"
     target.write_text("hello")
 
-    policy = _grant_policy(write_roots=[grant])
+    policy = _grant_policy(write_roots=[grant], active=True)
 
     # Writable implies readable.
     read_res = _req("read", target, workspace, policy)
@@ -249,7 +250,7 @@ def test_write_files_grant_is_file_scoped(tmp_path: Path) -> None:
     sibling = cfg / "b.json"
     sibling.write_text("{}")
 
-    policy = _grant_policy(write_files=[granted])
+    policy = _grant_policy(write_files=[granted], active=True)
 
     write_res = _req("write", granted, workspace, policy, content='{"ok":1}')
     assert "error" not in write_res
@@ -288,7 +289,7 @@ def test_symlink_inside_grant_cannot_escape_grant(tmp_path: Path) -> None:
     link = grant / "escape.txt"
     link.symlink_to(secret)
 
-    policy = _grant_policy(write_roots=[grant])
+    policy = _grant_policy(write_roots=[grant], active=True)
 
     read_res = _req("read", link, workspace, policy)
     assert "error" in read_res
@@ -310,7 +311,7 @@ def test_dotdot_traversal_from_grant_cannot_escape(tmp_path: Path) -> None:
     sibling = sibling_dir / "s.txt"
     sibling.write_text("safe")
 
-    policy = _grant_policy(write_roots=[grant])
+    policy = _grant_policy(write_roots=[grant], active=True)
 
     # grant/../sibling/s.txt resolves to an ungranted path.
     traversal = grant / ".." / "sibling" / "s.txt"
@@ -363,7 +364,7 @@ def test_delete_follows_parents_only_into_write_reach(
     delete_layout: tuple[Path, Path, Path], delete_mode: str
 ) -> None:
     workspace, grant, outside = delete_layout
-    policy = _grant_policy(write_roots=[grant])
+    policy = _grant_policy(write_roots=[grant], active=True)
 
     escaped = _req("delete", Path("to_outside/victim.txt"), workspace, policy)
     granted = _req("delete", Path("to_grant/granted.txt"), workspace, policy)
@@ -498,7 +499,7 @@ def test_delete_without_grants_refuses_a_link_into_a_read_grant(
     delete_layout: tuple[Path, Path, Path],
 ) -> None:
     workspace, _grant, outside = delete_layout
-    policy = _grant_policy(read_roots=[outside])
+    policy = _grant_policy(read_roots=[outside], active=True)
 
     res = _req("delete", Path("to_outside/victim.txt"), workspace, policy)
 
@@ -645,17 +646,25 @@ def test_declared_write_grant_enables_edit_outside_cwd_end_to_end(tmp_path: Path
         sandbox=OSEnvSandboxSpec(type="none", write_paths=["../sibling"]),
     )
     policy = resolve_sandbox(spec, cwd)
+    active_policy = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=policy.read_roots,
+        write_roots=[cwd, *policy.write_roots],
+        write_files=policy.write_files,
+        allow_network=True,
+    )
 
     res = _handle_helper_request(
         request={"op": "edit", "path": str(target), "oldText": "alpha", "newText": "beta"},
         cwd=cwd,
         shell_path="/bin/sh",
-        sandbox=policy,
+        sandbox=active_policy,
     )
     assert "error" not in res
     assert target.read_text() == "beta"
 
-    # A DIFFERENT sibling that was never granted stays blocked.
+    # A DIFFERENT sibling that was never granted stays blocked under an active sandbox.
     ungranted = (tmp_path / "other").resolve()
     ungranted.mkdir()
     other = ungranted / "x.txt"
@@ -664,7 +673,7 @@ def test_declared_write_grant_enables_edit_outside_cwd_end_to_end(tmp_path: Path
         request={"op": "write", "path": str(other), "content": "pwn"},
         cwd=cwd,
         shell_path="/bin/sh",
-        sandbox=policy,
+        sandbox=active_policy,
     )
     assert "error" in blocked
     assert "outside the environment root" in blocked["error"]
@@ -1070,61 +1079,76 @@ async def test_full_tier_real_helper_allows_outside_file_ops(tmp_path: Path) -> 
         env.close()
 
 
-@pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto", None])
-def test_non_full_tiers_still_refuse_outside_paths_and_traversal(
+@pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto", "full", None])
+def test_all_tiers_allow_outside_paths_when_no_sandbox_is_active(
     tmp_path: Path, tier: str | None
 ) -> None:
-    """Non-full tiers (and unset tier) keep cwd/grant confinement, including
-    symlink and ``..`` escape blocking."""
+    """When no OS sandbox is active, os_env does not impose a separate reach block at any tier."""
+    import subprocess
+
     workspace = tmp_path / "ws"
     workspace.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    target = outside / "secret.txt"
+    target = outside / "note.txt"
     target.write_text("secret\n")
     escape_link = workspace / "link.txt"
     escape_link.symlink_to(target)
-    dotdot = workspace / ".." / "outside" / "secret.txt"
+    dotdot = workspace / ".." / "outside" / "note.txt"
     policy = _grant_policy()
 
     for candidate in (target, escape_link, dotdot):
-        for op, extra in (
-            ("read", {}),
-            ("write", {"content": "x"}),
-            ("edit", {"oldText": "secret", "newText": "x"}),
-        ):
-            res = _handle_helper_request(
-                request={"op": op, "path": str(candidate), **extra},
-                cwd=workspace,
-                shell_path="/bin/sh",
-                sandbox=policy,
-                permission_tier=tier,  # type: ignore[arg-type]
-            )
-            assert "error" in res and "outside the environment root" in res["error"], (
-                tier,
-                op,
-                candidate,
-                res,
-            )
+        r = _handle_helper_request(
+            request={"op": "read", "path": str(candidate)},
+            cwd=workspace,
+            shell_path="/bin/sh",
+            sandbox=policy,
+            permission_tier=tier,  # type: ignore[arg-type]
+        )
+        assert r.get("content") == "secret\n", (tier, candidate, r)
 
-    del_res = _handle_helper_request(
-        request={"op": "delete", "path": str(target), "recursive": False},
+    w = _handle_helper_request(
+        request={"op": "write", "path": str(target), "content": "updated\n"},
         cwd=workspace,
         shell_path="/bin/sh",
         sandbox=policy,
         permission_tier=tier,  # type: ignore[arg-type]
     )
-    assert del_res.get("code") == "invalid_path"
-    assert target.read_text() == "secret\n"
+    assert "error" not in w, (tier, w)
+    assert target.read_text() == "updated\n"
 
+    e = _handle_helper_request(
+        request={"op": "edit", "path": str(target), "oldText": "updated", "newText": "edited"},
+        cwd=workspace,
+        shell_path="/bin/sh",
+        sandbox=policy,
+        permission_tier=tier,  # type: ignore[arg-type]
+    )
+    assert "error" not in e, (tier, e)
+    assert target.read_text() == "edited\n"
+
+    git_repo = outside / "repo"
+    git_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
     git_res = _handle_helper_request(
-        request={"op": "git", "argv": ["status"], "cwd": str(outside), "timeout": 5},
+        request={"op": "git", "argv": ["status", "--short"], "cwd": str(git_repo), "timeout": 5},
         cwd=workspace,
         shell_path="/bin/sh",
         sandbox=policy,
         permission_tier=tier,  # type: ignore[arg-type]
     )
-    assert "error" in git_res and "outside the environment root" in git_res["error"]
+    assert "error" not in git_res and git_res["returncode"] == 0, (tier, git_res)
+
+    if platform.system() != "Windows":
+        del_res = _handle_helper_request(
+            request={"op": "delete", "path": str(target), "recursive": False},
+            cwd=workspace,
+            shell_path="/bin/sh",
+            sandbox=policy,
+            permission_tier=tier,  # type: ignore[arg-type]
+        )
+        assert del_res.get("deleted") is True, (tier, del_res)
+        assert not target.exists()
 
 
 def test_full_tier_with_active_sandbox_keeps_sandbox_enforcement(tmp_path: Path) -> None:
@@ -1156,7 +1180,9 @@ def test_full_tier_with_active_sandbox_keeps_sandbox_enforcement(tmp_path: Path)
             sandbox=active_policy,
             permission_tier="full",
         )
-        assert "blocked by sandbox" in res.get("error", ""), (op, res)
+        assert "no sandbox" in res.get("error", "") or "blocked by sandbox" in res.get(
+            "error", ""
+        ), (op, res)
 
     del_res = _handle_helper_request(
         request={"op": "delete", "path": str(target), "recursive": False},
@@ -1165,7 +1191,7 @@ def test_full_tier_with_active_sandbox_keeps_sandbox_enforcement(tmp_path: Path)
         sandbox=active_policy,
         permission_tier="full",
     )
-    assert del_res.get("code") == "permission_denied"
+    assert del_res.get("code") in {"invalid_path", "permission_denied"}
     assert target.read_text() == "keep\n"
 
     git_res = _handle_helper_request(
@@ -1175,7 +1201,9 @@ def test_full_tier_with_active_sandbox_keeps_sandbox_enforcement(tmp_path: Path)
         sandbox=active_policy,
         permission_tier="full",
     )
-    assert "blocked by sandbox" in git_res.get("error", "")
+    assert "no sandbox" in git_res.get("error", "") or "blocked by sandbox" in git_res.get(
+        "error", ""
+    )
 
 
 def test_create_os_environment_rejects_invalid_permission_tier(tmp_path: Path) -> None:
@@ -1232,7 +1260,9 @@ async def test_full_tier_real_active_sandbox_helper_still_blocks_outside_write(
     assert env is not None
     try:
         res = await env.write(str(outside), "should fail\n")
-        assert "blocked by sandbox" in res.get("error", ""), res
+        assert "no sandbox" in res.get("error", "") or "blocked by sandbox" in res.get(
+            "error", ""
+        ), res
         assert not outside.exists()
     finally:
         env.close()

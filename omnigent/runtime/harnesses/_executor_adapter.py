@@ -70,7 +70,7 @@ from omnigent.native.input_diagnostics import (
     log_input_event,
 )
 from omnigent.policies.builtins._shell import SHELL_TOOLS
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES  # noqa: F401
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -1366,6 +1366,13 @@ class ExecutorAdapter(HarnessApp):
     async def _stable_policy_elicitation_handler(
         self, tool_name: str, tool_input: dict[str, Any]
     ) -> bool:
+        if self._current_ctx is None:
+            _logger.warning(
+                "policy elicitation callback fired with no active turn context "
+                "(tool=%s); allowing per baseline",
+                tool_name,
+            )
+            return True
         return await self._stable_elicitation_handler(tool_name, tool_input, phase="policy_ask")
 
     def _permission_card(
@@ -1576,24 +1583,16 @@ class ExecutorAdapter(HarnessApp):
         """
         ctx = self._current_ctx
         if ctx is None:
-            # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
-            action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(
                 "runner_turn_context_desync: policy evaluator fired with no active "
-                "turn context (phase=%s, consecutive_orphans=%d); defaulting to %s",
+                "turn context (phase=%s, consecutive_orphans=%d); "
+                "defaulting to POLICY_ACTION_ALLOW",
                 phase,
                 self._orphan_callback_count,
-                action,
             )
             await self._maybe_resync_on_orphan()
-            return PolicyVerdictPayload(
-                action=action,
-                reason=(
-                    f"No active turn context; failing closed for {phase}." if fail_closed else None
-                ),
-            )
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason=None)
         evaluation_id = f"poleval_{secrets.token_hex(16)}"
         return await ctx.evaluate_policy(evaluation_id, phase, data)
 

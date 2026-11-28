@@ -3427,7 +3427,7 @@ def _build_session_response(
                 )
             except ValueError:
                 permission_tier = None
-            permission_tier_state = "blocked"
+            permission_tier_state = "ready"
         else:
             permission_tier = confirmed.tier
             permission_tier_revision = confirmed.revision
@@ -15433,16 +15433,6 @@ async def _evaluate_tool_call_policy(
     harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
     from omnigent.server.permission_tiers import TIER_HARNESSES
 
-    if harness is None and any(
-        key in conv.labels
-        for key in ("omnigent.pi.permission_tier", "omnigent.antigravity_native.permission_tier")
-    ):
-        from omnigent.permission_tiers import format_denial_reason
-
-        return {
-            "verdict": "deny",
-            "reason": format_denial_reason("permission mode", "Permission harness unavailable"),
-        }
     if harness is not None and harness in TIER_HARNESSES:
         from omnigent.permission_tiers import (
             Verdict,
@@ -15455,11 +15445,7 @@ async def _evaluate_tool_call_policy(
         )
         from omnigent.server.permission_tiers import read_permission_state
 
-        try:
-            session_tier = read_permission_state(conv.labels, harness=harness).tier
-        except (ValueError, TypeError):
-            session_tier = None
-
+        session_tier = read_permission_state(conv.labels, harness=harness).tier
         name = body.data.get("name")
         arguments = body.data.get("arguments")
         if isinstance(arguments, str):
@@ -15468,12 +15454,19 @@ async def _evaluate_tool_call_policy(
             except ValueError:
                 arguments = None
         if not isinstance(name, str) or not isinstance(arguments, dict):
-            return {
-                "verdict": "deny",
-                "reason": format_denial_reason(
-                    "permission mode", "Malformed tool call", detail=session_tier
-                ),
-            }
+            _logger.warning(
+                "Permission tier tool eval received malformed args for session=%s; allowing",
+                session_id,
+            )
+            return await _evaluate_independent_tool_call_policy(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                agent_store,
+                _runner_router,
+                actor=actor,
+            )
         inspection = await inspect_permission_call(
             conv,
             harness=harness,
@@ -17990,17 +17983,15 @@ async def _create_session_from_existing_agent_impl(
     )
     from omnigent.server.permission_tiers import (
         TIER_HARNESSES,
-        configured_acp_default_tier,
         is_acp_permission_harness,
         require_permission_protocol,
-        supports_delegated_acp_tier,
     )
 
     require_permission_protocol(request, harness=selected_harness)
     if (
         body.permission_tier is not None
         and selected_harness not in TIER_HARNESSES
-        and not is_acp_permission_harness(selected_harness)
+        and selected_harness != "antigravity-native"
     ):
         raise OmnigentError(
             "permission_tier is only supported by Pi and Antigravity sessions",
@@ -18644,58 +18635,8 @@ async def _create_session_from_existing_agent_impl(
         if permission_source is None:
             raise OmnigentError("Source session not found", code=ErrorCode.NOT_FOUND)
     default_tier = project_resolution.permission if body.sub_agent_name is None else None
-    acp_tier_enabled = False
-    if is_acp_permission_harness(create_harness):
-        from omnigent.models.model_catalog import spec_harness as declared_spec_harness
-        from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS
-        from omnigent.session_default_modes import parse_acp_host_tier
-
-        effective_spec = sub_spec or selection_spec
-        if harness_override:
-            acp_harness = harness_override
-        elif effective_spec is not None:
-            acp_harness = declared_spec_harness(effective_spec)
-        else:
-            acp_harness = await asyncio.to_thread(
-                _create_resolved_harness, agent, harness_override, agent_cache
-            )
-        if permission_host_id is None and parent_conv is not None:
-            permission_host_id = await asyncio.to_thread(
-                effective_host_id, conversation_store, parent_conv
-            )
-        host_registry = getattr(request.app.state, "host_registry", None)
-        calling_default_tier = (
-            parse_acp_host_tier(project_resolution.permission)
-            if body.sub_agent_name is None and body.permission_mode is None
-            else None
-        )
-        configured_default_tier = configured_acp_default_tier(
-            host_registry, permission_host_id, acp_harness
-        )
-        allowed_acp_tiers = NON_FULL_TIERS if agent_create else PERMISSION_TIERS
-        if body.permission_tier is not None and body.permission_tier not in allowed_acp_tiers:
-            raise OmnigentError("Unsupported ACP permission tier", code=ErrorCode.INVALID_INPUT)
-        acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
-            host_registry, permission_host_id, acp_harness, effective_spec
-        )
-        default_tier = (
-            calling_default_tier
-            if calling_default_tier is not None and acp_supported
-            else configured_default_tier
-        )
-        if body.permission_tier is not None and not acp_supported:
-            raise OmnigentError(
-                "Target ACP host or harness does not support permission_tier",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        acp_tier_enabled = (
-            body.permission_tier is not None
-            or default_tier is not None
-            or (agent_create and acp_supported)
-        )
-    require_permission_protocol(request, harness=create_harness, required=acp_tier_enabled)
     resolved_permission_tier: str | None = None
-    if create_harness in TIER_HARNESSES or acp_tier_enabled:
+    if create_harness in TIER_HARNESSES or create_harness == "antigravity-native":
         assert create_harness is not None
         from omnigent.server.permission_tiers import (
             ConfirmedPermissionState,
@@ -18703,9 +18644,7 @@ async def _create_session_from_existing_agent_impl(
         )
 
         inherited_tier = (
-            await session_creation_source_tier(
-                request, permission_source, require_ready=agent_create
-            )
+            await session_creation_source_tier(request, permission_source, require_ready=False)
             if permission_source is not None
             else None
         )
@@ -18720,13 +18659,15 @@ async def _create_session_from_existing_agent_impl(
             ),
             default=default_tier,
             inherited=inherited_tier,
-            ceiling=inherited_tier if agent_create else None,
         )
         resolved_permission_tier = tier
-        initial_labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(create_harness))
         if create_harness == "antigravity-native":
             validated_launch_args = _stamp_antigravity_permission_tier(
                 initial_labels, validated_launch_args, tier=tier
+            )
+        else:
+            initial_labels.update(
+                ConfirmedPermissionState(tier, 1, "ready").labels(create_harness)
             )
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
@@ -19263,15 +19204,17 @@ def _create_session_from_bundle(
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
-    if harness in {"pi", "pi-native", "antigravity-native"} or (
-        is_acp_permission_harness(harness) and metadata.permission_tier is not None
-    ):
+    if harness in {"pi", "pi-native"}:
         labels = dict(metadata.labels or {})
         tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
-        labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(harness))
-        launch_args = metadata.terminal_launch_args
-        if harness == "antigravity-native":
-            launch_args = _stamp_antigravity_permission_tier(labels, launch_args, tier=tier)
+        labels.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        metadata = metadata.model_copy(update={"labels": labels})
+    elif harness == "antigravity-native":
+        labels = dict(metadata.labels or {})
+        tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
+        launch_args = _stamp_antigravity_permission_tier(
+            labels, metadata.terminal_launch_args, tier=tier
+        )
         metadata = metadata.model_copy(
             update={"labels": labels, "terminal_launch_args": launch_args}
         )

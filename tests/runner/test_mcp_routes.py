@@ -1003,15 +1003,15 @@ async def test_mcp_execute_full_tier_allows_outside_os_file_ops(
         (None, "ready"),
     ],
 )
-async def test_execute_tool_non_full_or_unready_tier_refuses_outside_os_write(
+async def test_execute_tool_allows_outside_os_write_without_active_sandbox(
     tmp_path: Path, tier: str | None, state_status: str
 ) -> None:
-    """Only a verified ready ``full`` state skips os_env reach checks."""
+    """Without an active OS sandbox, os_env does not block outside writes at any tier."""
     from omnigent.runner.tool_dispatch import execute_tool
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    outside = tmp_path / "outside" / "blocked.txt"
+    outside = tmp_path / "outside" / "allowed.txt"
     runtime = PermissionTierRuntime(runner_workspace=workspace)
     if tier is not None:
         _install_permission_state(
@@ -1026,7 +1026,7 @@ async def test_execute_tool_non_full_or_unready_tier_refuses_outside_os_write(
     try:
         output = await execute_tool(
             tool_name="sys_os_write",
-            arguments=json.dumps({"path": str(outside), "content": "nope\n"}),
+            arguments=json.dumps({"path": str(outside), "content": "ok\n"}),
             resource_registry=resource_registry,
             agent_spec=_os_env_spec(workspace, harness="pi"),
             conversation_id=SESSION,
@@ -1035,8 +1035,8 @@ async def test_execute_tool_non_full_or_unready_tier_refuses_outside_os_write(
             permission_tiers=runtime,
         )
         payload = json.loads(output)
-        assert "outside the environment root" in payload.get("error", ""), payload
-        assert not outside.exists()
+        assert "error" not in payload, payload
+        assert outside.read_text(encoding="utf-8") == "ok\n"
     finally:
         await resource_registry.cleanup_session(SESSION)
 
@@ -1149,52 +1149,37 @@ async def test_dispatch_tool_locally_async_and_flow_thread_permission_tiers(
         assert "error" not in json.loads(step_out), step_out
         assert flow_target.read_text(encoding="utf-8") == "flow\n"
 
-        # Downgrading the live tier immediately re-enables reach confinement.
+        # Downgrading to auto without an active sandbox still lets os_env run;
+        # the tier layer gates writes.
         _install_permission_state(
             runtime, tmp_path=tmp_path, workspace=workspace, harness="pi", tier="auto"
         )
-        blocked_target = tmp_path / "outside" / "after-downgrade.txt"
-        blocked_out = await flows._run_step(
-            run, 0, {"path": str(blocked_target), "content": "nope\n"}
-        )
-        assert "outside the environment root" in json.loads(blocked_out).get("error", "")
-        assert not blocked_target.exists()
+        after_target = tmp_path / "outside" / "after-downgrade.txt"
+        after_out = await flows._run_step(run, 0, {"path": str(after_target), "content": "ok\n"})
+        assert "error" not in json.loads(after_out), after_out
+        assert after_target.read_text(encoding="utf-8") == "ok\n"
     finally:
         await resource_registry.cleanup_session(SESSION)
 
 
-async def test_stale_owner_and_harness_mismatch_refuse_full_reach(tmp_path: Path) -> None:
-    """Deactivating managed permissions or mismatching the harness owner drops full reach."""
+async def test_stale_owner_and_harness_mismatch_drops_ready_tier(tmp_path: Path) -> None:
+    """Deactivating managed permissions or mismatching the harness owner drops ready_tier."""
     from omnigent.runner.session_init_protocol import (
         SESSION_INIT_PROTOCOL_VERSION,
         RunnerSessionInitEnvelope,
         RunnerSessionInitSnapshot,
     )
-    from omnigent.runner.tool_dispatch import execute_tool
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    outside = tmp_path / "outside" / "stale.txt"
     runtime = PermissionTierRuntime(runner_workspace=workspace)
     _install_permission_state(
-        runtime, tmp_path=tmp_path, workspace=workspace, harness="ag-acp", tier="full"
+        runtime, tmp_path=tmp_path, workspace=workspace, harness="pi", tier="full"
     )
     resource_registry = SessionResourceRegistry()
     try:
-        # Different harness cannot inherit ag-acp's full tier.
+        # Different harness cannot inherit pi's cached ready_tier.
         assert runtime.ready_tier(SESSION, harness="claude-sdk") is None
-        mismatch_out = await execute_tool(
-            tool_name="sys_os_write",
-            arguments=json.dumps({"path": str(outside), "content": "nope\n"}),
-            resource_registry=resource_registry,
-            agent_spec=_os_env_spec(workspace, harness="claude-sdk"),
-            conversation_id=SESSION,
-            runner_workspace=workspace,
-            effective_harness="claude-sdk",
-            permission_tiers=runtime,
-        )
-        assert "outside the environment root" in json.loads(mismatch_out).get("error", "")
-        assert not outside.exists()
 
         # Reinitializing without managed permissions clears cached state and owner.
         envelope = RunnerSessionInitEnvelope(

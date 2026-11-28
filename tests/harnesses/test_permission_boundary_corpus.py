@@ -256,13 +256,13 @@ def test_corpus_replay_matches_boundary_rules(tier: PermissionTier) -> None:
     )
 
 
-def test_corpus_os_env_outside_workspace_reads_stay_refused(tmp_path: Path) -> None:
+def test_corpus_os_env_outside_workspace_reads_follow_sandbox_policy(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside" / "Manage-HostService.ps1"
     outside.parent.mkdir(parents=True)
     outside.write_text("# fixture\n", encoding="utf-8")
-    sandbox = SandboxPolicy(
+    inactive_sandbox = SandboxPolicy(
         backend_type="none",
         active=False,
         read_roots=None,
@@ -270,10 +270,21 @@ def test_corpus_os_env_outside_workspace_reads_stay_refused(tmp_path: Path) -> N
         write_files=[],
         allow_network=True,
     )
+    active_sandbox = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[workspace],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+    )
     rows = [row for row in _load_fixture_rows() if row["layer"] == "os_env"]
     assert len(rows) == 2
     for row in rows:
         target = tmp_path / "outside" / Path(row["args"]["path"].replace("\\", "/")).name
         target.write_text("# fixture\n", encoding="utf-8")
+        # Without an active OS sandbox, reach check does not block.
+        _assert_within_reach(workspace, inactive_sandbox, target, need_write=False)
+        # With an active OS sandbox, outside paths remain refused.
         with pytest.raises(PermissionError, match="outside the environment root"):
-            _assert_within_reach(workspace, sandbox, target, need_write=False)
+            _assert_within_reach(workspace, active_sandbox, target, need_write=False)

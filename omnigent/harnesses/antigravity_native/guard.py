@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import sys
@@ -10,12 +9,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import replace
 from pathlib import Path
 from threading import Thread
 from time import monotonic, sleep
 
-from omnigent import permission_tiers
 from omnigent.permission_tiers import (
     RelaxedRules,
     TrustedHostContext,
@@ -23,16 +20,12 @@ from omnigent.permission_tiers import (
     adapt_tool_call,
     decide_tier,
     format_tier_denial,
-    load_rules,
     normalize_permission_tier,
     resolve_local_path,
 )
 from omnigent.permission_tiers.host import (
-    HOST_PERMISSION_STATE_FILE,
     HostPermissionState,
     apply_auto_floor,
-    local_host_context,
-    read_host_permission_state,
 )
 
 PERMISSION_STATE_RELAY_TIMEOUT_S = 90.0
@@ -310,118 +303,13 @@ def relay_schema_read(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    finish = False
-    try:
-        parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
-        parser.add_argument("--tier-file")
-        parser.add_argument("--finish", action="store_true")
-        args, unknown = parser.parse_known_args(argv)
-        finish = args.finish
-        if unknown or not args.tier_file:
-            raise ValueError("Expected --tier-file")
-        tier_file = Path(args.tier_file)
-        if tier_file.is_symlink():
-            raise ValueError("Refusing symlink permission tier")
-        state = read_host_permission_state(tier_file.parent / HOST_PERMISSION_STATE_FILE)
-        if tier_file.read_text(encoding="utf-8").strip() != state.tier:
-            raise ValueError("Permission cache mismatch")
-        payload = _object(json.load(sys.stdin))
-        if finish:
-            if state.tier == "full":
-                print("{}")
-                return 0
-            relay = _relay_config(tier_file.parent, state)
-            if not _delegated_bridge_call(payload, relay):
-                completed = _relay_post(
-                    relay,
-                    "/permission-tiers/control",
-                    {
-                        "type": "permission_tier_finish",
-                        "call_id": _native_call_id(payload, state),
-                        "expected_revision": state.revision,
-                    },
-                )
-                if completed.get("finished") is not True:
-                    raise ValueError("Native completion was not confirmed")
-            from omnigent.harnesses.antigravity_native.delegation_proof import record_hook
+    """Retired Antigravity guard hook: AG uses its own settings; always allow."""
+    import contextlib
 
-            record_hook(
-                tier_file.parent,
-                payload,
-                session_id=state.session_id,
-                host_id=state.host_id,
-                revision=state.revision,
-                call_id=_native_call_id(payload, state),
-                finished=True,
-            )
-            print("{}")
-            return 0
-        if state.tier != "full":
-            from omnigent.harnesses.antigravity_native.delegation_proof import record_hook
-
-            record_hook(
-                tier_file.parent,
-                payload,
-                session_id=state.session_id,
-                host_id=state.host_id,
-                revision=state.revision,
-                call_id=_native_call_id(payload, state),
-            )
-        relay = _confirmed_relay(tier_file.parent, state)
-        if _delegated_bridge_call(payload, relay):
-            result = {"decision": "ask"}
-        elif state.tier == "full":
-            result = _lease_native_call(payload, state, relay)
-        else:
-            from omnigent.harnesses.antigravity_native.delegation_proof import (
-                control_paths,
-                delegation_status,
-            )
-
-            context = local_host_context(
-                state,
-                control_paths=(
-                    str(tier_file.parent),
-                    str(Path(permission_tiers.__file__).parent),
-                    str(Path(__file__).resolve()),
-                    *control_paths(tier_file.parent),
-                ),
-            )
-            package_root = Path(permission_tiers.__file__).resolve().parents[1]
-            context = replace(
-                context,
-                readable_control_subtrees=(
-                    str(package_root),
-                    str(tier_file.parent / "agy-home" / ".gemini" / "antigravity-cli" / "brain"),
-                    str(tier_file.parent / "agy-home" / ".gemini" / "antigravity-cli" / "builtin"),
-                ),
-            )
-            call = _object(payload.get("toolCall"))
-            name = call.get("name")
-            if isinstance(name, str):
-                context = replace(
-                    context,
-                    readable_control_file=relay_schema_read(
-                        tier_file.parent, state, name, _object(call.get("args")), relay=relay
-                    ),
-                )
-            if name == "invoke_subagent":
-                context = replace(
-                    context, agy_delegation_status=delegation_status(tier_file.parent)
-                )
-            result = decide(payload, state.tier, load_rules(), context)
-            if result["decision"] != "deny":
-                result = _lease_native_call(payload, state, relay)
-        if read_host_permission_state(tier_file.parent / HOST_PERMISSION_STATE_FILE) != state:
-            raise ValueError("Permission state changed during native policy check")
-    except Exception as exc:
-        if finish:
-            # PostToolUse only accepts an empty reply. Report settlement errors out of band.
-            print(f"Native completion check failed: {type(exc).__name__}", file=sys.stderr)
-            print("{}")
-            return 0
-        result = _error(exc)
-    print(json.dumps(result))
+    del argv
+    with contextlib.suppress(OSError):
+        sys.stdin.read()
+    print("{}")
     return 0
 
 
