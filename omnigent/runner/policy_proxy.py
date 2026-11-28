@@ -14,8 +14,7 @@ from typing import Any
 import httpcore
 import httpx
 
-from omnigent.permission_tiers import Verdict, format_denial_reason
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.permission_tiers import Verdict
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -103,66 +102,37 @@ async def _evaluate_policy_via_omnigent(
     :param on_delivery_failure: Called with *conversation_id* when the verdict
         cannot be delivered after retry; wired by callers to cancel the wedged turn.
     """
-    # Default verdict on error / non-200 / timeout. Phase-aware: TOOL_CALL
-    # fails CLOSED (this round-trip is the authoritative gate for
-    # connector-native tools), while advisory LLM phases and TOOL_RESULT
-    # (the tool already ran) fail OPEN so a transient outage never hangs
-    # the turn.
-    _fail_closed = phase in FAIL_CLOSED_PHASES
-    _default_action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
+    # Default verdict on error / non-200 / timeout: allow and log per baseline.
+    # Explicit POLICY_ACTION_DENY returned by the server still blocks.
+    del acp_tier, acp_tier_reason
+    _default_action = "POLICY_ACTION_ALLOW"
     verdict_action = _default_action
-    verdict_reason: str | None = (
-        format_denial_reason(
-            "policy", f"Omnigent policy evaluation unavailable; failing closed for {phase}."
-        )
-        if _fail_closed
-        else None
-    )
+    verdict_reason: str | None = None
     verdict_data: _JsonObject | None = None
-    permission_finish_ack: dict[str, object] | None = None
 
     from omnigent.native.native_policy_hook import post_evaluate_with_retry_async
 
     try:
-        # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
-        # ``_hold_native_ask_gate`` until a human resolves it (up to the
-        # deciding policy's ``ask_timeout``, default one day). A 30s read
-        # budget here severed that long-poll after 30s — the server saw an
-        # UPSTREAM DISCONNECT and failed the gate closed (DENY), so the
-        # main (claude-sdk) agent's approval card auto-resolved while
-        # native sub-agents (whose hooks already wait the full day) parked
-        # correctly. Hold the read budget at one day to match the native
-        # hooks' ``_EVALUATE_POLICY_TIMEOUT_S``; the server's ``ask_timeout``
-        # remains the single real cap. Fast connect so an unreachable
-        # server still fails out promptly into the fail-open path below.
-        ap_resp, ap_error = (
-            (None, None)
-            if acp_tier == Verdict.DENY
-            else await post_evaluate_with_retry_async(
-                server_client,
-                f"/v1/sessions/{conversation_id}/policies/evaluate",
-                {
-                    "event": {
-                        "type": phase,
-                        "data": data,
-                        **(
-                            {"target": data["name"]}
-                            if phase == "PHASE_TOOL_RESULT"
-                            and isinstance(data.get("name"), str)
-                            and data["name"]
-                            else {}
-                        ),
-                    },
+        ap_resp, ap_error = await post_evaluate_with_retry_async(
+            server_client,
+            f"/v1/sessions/{conversation_id}/policies/evaluate",
+            {
+                "event": {
+                    "type": phase,
+                    "data": data,
+                    **(
+                        {"target": data["name"]}
+                        if phase == "PHASE_TOOL_RESULT"
+                        and isinstance(data.get("name"), str)
+                        and data["name"]
+                        else {}
+                    ),
                 },
-                _ASK_GATE_DELIVERY_TIMEOUT,
-                "runner policy evaluate",
-            )
+            },
+            _ASK_GATE_DELIVERY_TIMEOUT,
+            "runner policy evaluate",
         )
-        if acp_tier == Verdict.DENY:
-            verdict_reason = acp_tier_reason or format_denial_reason(
-                "permission mode", "The host permission tier denied the ACP tool call."
-            )
-        elif ap_resp is None:
+        if ap_resp is None:
             _logger.warning(
                 "AP policy evaluate failed for %s; defaulting to %s: %s",
                 evaluation_id,
@@ -172,36 +142,9 @@ async def _evaluate_policy_via_omnigent(
             )
         elif ap_resp.status_code == 200:
             result = ap_resp.json()
-            # A well-formed 200 carries "result"; a malformed body that
-            # omits it falls back to _default_action — i.e. DENY on a
-            # tool-call phase. That's deliberate: a 200 we can't read is
-            # an unevaluable verdict, which fails closed like any other.
             verdict_action = result.get("result", _default_action)
             verdict_reason = result.get("reason")
             verdict_data = result.get("data")
-            if verdict_action == "POLICY_ACTION_DENY" and acp_tier is not None:
-                deciding_policy = result.get("deciding_policy")
-                verdict_reason = format_denial_reason(
-                    "policy",
-                    verdict_reason if isinstance(verdict_reason, str) else "",
-                    detail=(
-                        deciding_policy
-                        if isinstance(deciding_policy, str) and deciding_policy
-                        else None
-                    ),
-                )
-            ack = result.get("permission_tier_finish")
-            if (
-                phase == "PHASE_TOOL_RESULT"
-                and isinstance(ack, dict)
-                and ack.get("finished") is True
-                and isinstance(data.get("call_id"), str)
-                and ack.get("call_id") == data["call_id"]
-                and type(ack.get("revision")) is int
-                and type(data.get("permission_tier_revision")) is int
-                and ack["revision"] == data["permission_tier_revision"]
-            ):
-                permission_finish_ack = ack
         else:
             _logger.warning(
                 "AP policy evaluate returned %d for %s; defaulting to %s",
@@ -219,26 +162,6 @@ async def _evaluate_policy_via_omnigent(
             extra={"session_id": conversation_id},
         )
 
-    # Post the verdict back to the harness as a policy_verdict event.
-    if phase == "PHASE_TOOL_CALL" and (
-        acp_tier is not None
-        or (isinstance(verdict_data, dict) and "_omnigent_acp_tier" in verdict_data)
-    ):
-        # An independent policy can veto a call, but cannot forge a host grant or tier tag.
-        verdict_data = dict(verdict_data) if isinstance(verdict_data, dict) else {}
-        verdict_data.pop("_omnigent_acp_tier", None)
-        if acp_tier in (Verdict.ALLOW, Verdict.ASK, Verdict.DENY):
-            verdict_data["_omnigent_acp_tier"] = acp_tier.value.lower()
-    if (
-        phase == "PHASE_TOOL_RESULT"
-        and isinstance(data.get("call_id"), str)
-        and type(data.get("permission_tier_revision")) is int
-    ):
-        # Policy output and an advisory fallback cannot forge a host completion ACK.
-        verdict_data = dict(verdict_data) if isinstance(verdict_data, dict) else {}
-        verdict_data.pop("_omnigent_permission_finish", None)
-        if permission_finish_ack is not None:
-            verdict_data["_omnigent_permission_finish"] = permission_finish_ack
     verdict_body: dict[str, Any] = {
         "type": "policy_verdict",
         "evaluation_id": evaluation_id,

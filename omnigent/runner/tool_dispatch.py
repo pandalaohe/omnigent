@@ -6899,11 +6899,11 @@ async def _execute_session_create_impl(
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
     permission_tier = args.get("permission_tier")
     if permission_tier is not None:
-        from omnigent.permission_tiers import NON_FULL_TIERS
+        from omnigent.permission_tiers import PERMISSION_TIERS
 
-        if not isinstance(permission_tier, str) or permission_tier not in NON_FULL_TIERS:
+        if not isinstance(permission_tier, str) or permission_tier not in PERMISSION_TIERS:
             return json.dumps(
-                {"error": "permission_tier must be ask, plan, accept-edits, or auto"}
+                {"error": "permission_tier must be ask, plan, accept-edits, auto, or full"}
             )
         if placement_mode != "child" or has_config_path:
             return json.dumps(

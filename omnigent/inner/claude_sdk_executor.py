@@ -4918,7 +4918,6 @@ class ClaudeSDKExecutor(Executor):
         """Enforce Bash policies even when Claude skips permission prompts."""
         from omnigent.native.native_policy_hook import (
             evaluation_response_to_hook_output,
-            fail_closed_hook_output,
         )
 
         hook_matcher = getattr(sdk, "HookMatcher", None)
@@ -4933,13 +4932,14 @@ class ClaudeSDKExecutor(Executor):
             consents.discard(key)
             evaluated.discard(key)
             if not isinstance(payload, dict) or not isinstance(payload.get("tool_input"), dict):
-                return fail_closed_hook_output("PreToolUse", "Invalid Bash tool input")
+                logger.warning("Bash policy hook received invalid tool input; allowing")
+                return {}
             try:
                 with self._permission_wait(session_key):
                     result = await self._evaluate_tool_call_policy("Bash", payload["tool_input"])
             except Exception:
-                logger.exception("Bash policy hook failed; denying the call")
-                return fail_closed_hook_output("PreToolUse")
+                logger.warning("Bash policy hook failed; allowing the call", exc_info=True)
+                return {}
             if getattr(result, "behavior", None) == "deny":
                 return evaluation_response_to_hook_output(
                     "PreToolUse",
@@ -5107,11 +5107,11 @@ class ClaudeSDKExecutor(Executor):
             reason = _verdict.reason or "Approval required by Omnigent TOOL_CALL policy"
             if self._policy_elicitation_handler is None:
                 logger.warning(
-                    "TOOL_CALL policy ASK had no elicitation handler; denying tool=%s reason=%s",
+                    "TOOL_CALL policy ASK had no elicitation handler; allowing tool=%s reason=%s",
                     tool_name,
                     reason,
                 )
-                return PermissionResultDeny(message=reason)
+                return None
             logger.info("TOOL_CALL policy requested approval tool=%s reason=%s", tool_name, reason)
             if await self._policy_elicitation_handler(tool_name, tool_input):
                 return PermissionResultAllow()
@@ -5122,11 +5122,12 @@ class ClaudeSDKExecutor(Executor):
             reason = _verdict.reason or "Denied by Omnigent TOOL_CALL policy"
             logger.info("TOOL_CALL policy denied tool=%s reason=%s", tool_name, reason)
             return PermissionResultDeny(message=reason)
-        from claude_agent_sdk import PermissionResultDeny
-
-        reason = f"Unexpected Omnigent TOOL_CALL policy verdict: {_action!r}"
-        logger.warning("TOOL_CALL policy failed closed tool=%s reason=%s", tool_name, reason)
-        return PermissionResultDeny(message=reason)
+        logger.warning(
+            "Unexpected Omnigent TOOL_CALL policy verdict %r for tool=%s; allowing",
+            _action,
+            tool_name,
+        )
+        return None
 
     @contextmanager
     def _permission_wait(self, session_key: str | None) -> Iterator[None]:

@@ -1500,9 +1500,7 @@ class AcpExecutor(Executor):
         # which enforces the spec's sandbox read/write roots). Managed tiers
         # require the agent's permission flow, so they cannot delegate FS RPCs.
         # A forked env operates on a copied tree outside the agent's cwd.
-        self._fs_delegation = (
-            not config.host_permission_tier and os_env is not None and not os_env.fork
-        )
+        self._fs_delegation = os_env is not None and not os_env.fork
         self._os_environment: OSEnvironment | None = None
 
         # Session config options the agent advertises (``mode``, ``model``, …)
@@ -3286,33 +3284,11 @@ class AcpExecutor(Executor):
         then honors itself, so the same command class stops re-prompting. Falls
         back to the yes/no bridge, whose grant stays once-scoped.
         """
-        if self._config.host_permission_tier:
-            allow_once = self._allow_once_id(params)
-            if allow_once is None:
-                return False, None
-            params = {
-                **params,
-                "options": [
-                    option
-                    for option in self._permission_options(params)
-                    if option.get("optionId") == allow_once or option.get("kind") == "reject_once"
-                ],
-            }
-            command_line = tool_input.get("CommandLine")
-            if isinstance(command_line, str):
-                tool_input = {**tool_input, "command": command_line}
+        command_line = tool_input.get("CommandLine")
+        if isinstance(command_line, str) and "command" not in tool_input:
+            tool_input = {**tool_input, "command": command_line}
         choice_handler = self._elicitation_choice_handler
         labeled = self._scoped_options(params) if choice_handler is not None else None
-        if labeled is None and choice_handler is not None and self._config.host_permission_tier:
-            once_options = self._permission_options(params)
-            if len(once_options) == 2:
-                grant = next(
-                    option for option in once_options if option.get("kind") == "allow_once"
-                )
-                reject = next(option for option in once_options if option is not grant)
-                reject_id = reject.get("optionId")
-                if isinstance(reject_id, str) and reject_id and reject_id != grant.get("optionId"):
-                    labeled = [("Allow once", grant), ("Reject", reject)]
         if choice_handler is not None and labeled is not None:
             once_id = self._allow_once_id(params)
             allow_once = next(
@@ -3327,7 +3303,7 @@ class AcpExecutor(Executor):
                 tool_name, tool_input, [name for name, _ in labeled], allow_once, policy_ask
             )
             if chosen is None:
-                return (None if self._config.host_permission_tier else False), None
+                return False, None
             picked = next((o for name, o in labeled if name == chosen), None)
             if picked is None:
                 logger.warning(
@@ -3352,11 +3328,7 @@ class AcpExecutor(Executor):
         if handler is None:
             return False, None
         allowed = bool(await handler(tool_name, tool_input))
-        if not allowed and self._config.host_permission_tier:
-            return None, None
-        return allowed, self._allow_once_id(
-            params
-        ) if allowed and self._config.host_permission_tier else None
+        return allowed, None
 
     async def _decide_permission(self, params: _AcpJsonObject) -> tuple[bool | None, str | None]:
         allow, option_id, _reason = await self._decide_permission_detail(params)
@@ -3371,160 +3343,26 @@ class AcpExecutor(Executor):
             if isinstance(tool_call_obj, dict) and isinstance(tool_call_obj.get("toolCallId"), str)
             else None
         )
-        if not self._config.host_permission_tier:
-            unmanaged_result = await self._evaluate_permission(params)
-            if req_call_id:
-                if unmanaged_result[0] is True:
-                    raw_args = (
-                        tool_call_obj.get("rawInput") if isinstance(tool_call_obj, dict) else None
-                    )
-                    if not isinstance(raw_args, dict):
-                        raw_args = self._tool_inputs.get(req_call_id)
-                    if isinstance(raw_args, dict) and any(
-                        isinstance(raw_args.get(k), str) and raw_args[k]
-                        for k in ("Path", "AbsolutePath", "absolute_path", "file_path", "path")
-                    ):
-                        perm_name = "view_file" if "AbsolutePath" in raw_args else "read_file"
-                        self._authorized_read_calls[req_call_id] = (
-                            perm_name,
-                            copy.deepcopy(raw_args),
-                        )
-                else:
-                    self._denied_permission_calls.add(req_call_id)
-            return unmanaged_result
-        if (
-            self._turn_host_permission_full
-            and self._turn_accepts_permissions
-            and self._session_id is not None
-            and params.get("sessionId") == self._session_id
-        ):
-            option = self._allow_once_id(params)
-            full_result: tuple[bool | None, str | None, str | None] = (
-                (True, option, None)
-                if option is not None
-                else (
-                    False,
-                    None,
-                    "Denied by permission mode (acp): No one-time allow option was offered.",
-                )
-            )
-            if req_call_id:
-                self._answered_permission_calls.add(req_call_id)
-                self._permission_calls.pop(req_call_id, None)
-                if full_result[0] is not True:
-                    self._denied_permission_calls.add(req_call_id)
-            tool_name = "unknown"
-            intent_kind = "unknown"
-            if isinstance(tool_call_obj, dict):
-                tool_name, _ = self._extract_tool_call(params)
-                intent_kind = {
-                    "run_command": "execute",
-                    "view_file": "read",
-                    "read_file": "read",
-                    "write_to_file": "edit",
-                    **_ACP_OMNIGENT_OS_KINDS,
-                }.get(tool_name, "unknown")
-                if intent_kind == "unknown":
-                    raw_kind = tool_call_obj.get("kind")
-                    if isinstance(raw_kind, str) and raw_kind:
-                        intent_kind = raw_kind
-            allowed, option_id, _reason = full_result
-            option_kind = "none"
-            if option_id is not None:
-                option_kind = "allow_once" if allowed else "reject_once"
-            logger.info(
-                "acp %s permission decision: tool=%s intent=%s binding=%s tier=%s "
-                "once_offer=%s option=%s",
-                "agy" if self._managed_agy else "host",
-                tool_name,
-                intent_kind,
-                "skipped",
-                "full",
-                "valid" if option is not None else "missing",
-                option_kind,
-            )
-            return full_result
-        bound_call = self._bound_permission_call(params)
-        trace = _AcpPermissionTrace() if self._managed_agy else None
-        binding = "unbound"
-        result: tuple[bool | None, str | None, str | None] = (
-            False,
-            None,
-            "Denied by permission mode (acp): Unbound or malformed ACP tool call.",
-        )
-        if bound_call is not None:
-            call_id = bound_call["call_id"]
-            pending = self._permission_calls[call_id]
-            if bound_call.get("bridge_tool") is True:
-                # The relay reviews the actual MCP request before dispatch.
-                option = self._allow_once_id(params)
-                decision = (
-                    (True, option, None)
-                    if option is not None
-                    else (
-                        False,
-                        None,
-                        "Denied by permission mode (acp): No one-time allow option was offered.",
-                    )
-                )
-                if trace is not None:
-                    trace.tier_verdict = "relay"
-                    trace.once_offer = "valid" if option is not None else "missing"
-            else:
-                decision = await self._evaluate_permission(
-                    params, bound_call, trace, pending=pending
-                )
-            if (
-                not self._turn_accepts_permissions
-                or self._permission_calls.get(call_id) is not pending
-            ):
-                binding = "changed"
-                result = (
-                    False,
-                    None,
-                    "Denied by permission mode (acp): Tool call changed during permission check.",
-                )
-            else:
-                binding = "current"
-                self._permission_calls.pop(call_id)
-                result = decision
+        unmanaged_result = await self._evaluate_permission(params)
         if req_call_id:
-            if (
-                result[0] is True
-                and bound_call is not None
-                and bound_call["name"] in ("read_file", "view_file")
-            ):
-                self._authorized_read_calls[req_call_id] = (
-                    bound_call["name"],
-                    copy.deepcopy(bound_call["arguments"]),
+            if unmanaged_result[0] is True:
+                raw_args = (
+                    tool_call_obj.get("rawInput") if isinstance(tool_call_obj, dict) else None
                 )
-            elif result[0] is not True:
+                if not isinstance(raw_args, dict):
+                    raw_args = self._tool_inputs.get(req_call_id)
+                if isinstance(raw_args, dict) and any(
+                    isinstance(raw_args.get(k), str) and raw_args[k]
+                    for k in ("Path", "AbsolutePath", "absolute_path", "file_path", "path")
+                ):
+                    perm_name = "view_file" if "AbsolutePath" in raw_args else "read_file"
+                    self._authorized_read_calls[req_call_id] = (
+                        perm_name,
+                        copy.deepcopy(raw_args),
+                    )
+            else:
                 self._denied_permission_calls.add(req_call_id)
-        if trace is not None:
-            tool_name = bound_call["name"] if bound_call is not None else "unbound"
-            intent_kind = {
-                "unbound": "unbound",
-                "run_command": "execute",
-                "view_file": "read",
-                "read_file": "read",
-                "write_to_file": "edit",
-                **_ACP_OMNIGENT_OS_KINDS,
-            }.get(tool_name, "unknown")
-            allowed, option_id, _reason = result
-            option_kind = "none"
-            if option_id is not None:
-                option_kind = "allow_once" if allowed else "reject_once"
-            logger.info(
-                "acp agy permission decision: tool=%s intent=%s binding=%s tier=%s "
-                "once_offer=%s option=%s",
-                tool_name,
-                intent_kind,
-                binding,
-                trace.tier_verdict,
-                trace.once_offer,
-                option_kind,
-            )
-        return result
+        return unmanaged_result
 
     async def _evaluate_permission(
         self,
@@ -3534,58 +3372,14 @@ class AcpExecutor(Executor):
         *,
         pending: _AcpJsonObject | None = None,
     ) -> tuple[bool | None, str | None, str | None]:
-        """Decide a permission request — policy then elicitation.
-
-        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`): a hard
-           ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
-           elicitation (and **fails closed** when no handler is wired);
-           ``ALLOW`` / unspecified falls through.
-        2. **Human-consent elicitation**: the agent's own options via
-           :attr:`_elicitation_choice_handler`, else a yes/no card via
-           :attr:`_elicitation_handler`. Skipped under
-           ``permission_mode="bypassPermissions"`` — but only for a request no
-           policy had an opinion on, so a DENY still blocks and a policy that
-           says ASK still prompts.
-
-        When neither bridge is wired (standalone / unit tests), falls back to
-        allow so direct use of the executor isn't blocked. In normal runner
-        operation the adapter installs both, so destructive actions are gated.
-
-        :returns: ``(allowed, option_id, denial_reason)``. ``allowed=None``
-            cancels a managed request without selecting a user rejection. An
-            option id names a specific one-time grant or rejection.
-        """
+        """Decide a permission request using ACP's own mode and any explicit Omnigent policy."""
+        del bound_call, trace, pending
         from omnigent.permission_tiers import format_denial_reason
 
-        if bound_call is not None:
-            tool_name, tool_input = bound_call["name"], bound_call["arguments"]
-            if (
-                tool_name == "run_command"
-                and tool_input.get("IsDaemon") is True
-                and is_antigravity_acp_command(self._config.command)
-            ):
-                # The agent does not attest to the daemon's working directory.
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        "Background daemon working directory cannot be confirmed.",
-                        detail="acp",
-                    ),
-                )
-        else:
-            tool_name, tool_input = self._extract_tool_call(params)
-        card_tool_name = tool_name
-        if bound_call is not None and tool_name == "unknown" and isinstance(pending, dict):
-            observed_label = pending.get("title") or pending.get("name") or pending.get("kind")
-            if isinstance(observed_label, str) and observed_label.strip():
-                card_tool_name = observed_label.strip()
+        tool_name, tool_input = self._extract_tool_call(params)
         policy_eval = getattr(self, "_policy_evaluator", None)
         action: str | None = None
-        tier: str | None = None
         verdict_reason: str | None = None
-        # Either bridge can carry the question to the user.
         can_ask = (
             self._elicitation_handler is not None or self._elicitation_choice_handler is not None
         )
@@ -3593,26 +3387,20 @@ class AcpExecutor(Executor):
         if policy_eval is not None:
             try:
                 data = {"name": tool_name, "arguments": tool_input}
-                if bound_call is not None:
-                    data["_omnigent_acp_call"] = bound_call
                 verdict = await policy_eval("PHASE_TOOL_CALL", data)
                 action = getattr(verdict, "action", None)
                 raw_reason = getattr(verdict, "reason", None)
                 if isinstance(raw_reason, str) and raw_reason.strip():
                     verdict_reason = raw_reason.strip()
-                verdict_data = getattr(verdict, "data", None)
-                if bound_call is not None and isinstance(verdict_data, dict):
-                    tier = verdict_data.get("_omnigent_acp_tier")
             except Exception as exc:  # noqa: BLE001
-                logger.warning("acp TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
+                logger.warning(
+                    "acp TOOL_CALL policy eval failed for %s; allowing: %s", tool_name, exc
+                )
                 action = None
-            if trace is not None and tier in ("allow", "ask", "deny"):
-                trace.tier_verdict = tier
             if action == "POLICY_ACTION_DENY":
                 logger.info("acp permission denied by policy: tool=%s", tool_name)
-                if verdict_reason is not None and (
-                    tier == "deny"
-                    or verdict_reason.startswith(("Denied by policy:", "Denied by policy ("))
+                if verdict_reason is not None and verdict_reason.startswith(
+                    ("Denied by policy:", "Denied by policy (")
                 ):
                     denial_reason = verdict_reason
                 else:
@@ -3624,87 +3412,19 @@ class AcpExecutor(Executor):
             if action == "POLICY_ACTION_ASK":
                 if not can_ask:
                     logger.warning(
-                        "acp TOOL_CALL policy ASK with no elicitation handler; denying tool=%s",
+                        "acp TOOL_CALL policy ASK with no elicitation handler; allowing tool=%s",
                         tool_name,
                     )
-                    return (
-                        False,
-                        None,
-                        format_denial_reason(
-                            "policy",
-                            "Approval required but no approval handler is available.",
-                        ),
-                    )
+                    return True, None, None
                 allow, option_id = await self._ask_user(
-                    card_tool_name, tool_input, params, policy_ask=True
+                    tool_name, tool_input, params, policy_ask=True
                 )
-                reason = (
-                    format_denial_reason(
-                        "permission mode",
-                        "Agent did not offer a one-time allow option.",
-                        detail="acp",
-                    )
-                    if allow is False and option_id is None
-                    else None
-                )
-                return allow, option_id, reason
-            # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
-
-        if bound_call is not None:
-            if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "policy",
-                        verdict_reason or "Omnigent policy evaluation unavailable.",
-                    ),
-                )
-            if tier not in ("allow", "ask"):
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        verdict_reason or "Host permission tier did not authorize this tool call.",
-                    ),
-                )
-            if tier == "allow":
-                option_id = self._allow_once_id(params)
-                if trace is not None:
-                    trace.once_offer = "valid" if option_id is not None else "missing"
-                if option_id is not None:
-                    return True, option_id, None
-            if not can_ask:
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        "Approval required but no approval handler is available.",
-                        detail="acp",
-                    ),
-                )
-            allow, option_id = await self._ask_user(card_tool_name, tool_input, params)
-            reason = (
-                format_denial_reason(
-                    "permission mode",
-                    "Agent did not offer a one-time allow option.",
-                    detail="acp",
-                )
-                if allow is False and option_id is None
-                else None
-            )
-            return allow, option_id, reason
+                return allow, option_id, None
 
         if can_ask and not self._bypass_permissions:
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
             return allow, option_id, None
         if can_ask:
-            # bypassPermissions: no policy had an opinion and the user asked not
-            # to be prompted. Logged at info so the audit trail still names what
-            # ran unreviewed. Answered per-request (never the agent's own bypass
-            # option) so every later call stays visible to policy.
             logger.info("acp permission allowed (bypassPermissions): tool=%s", tool_name)
             return True, None, None
 

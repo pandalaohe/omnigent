@@ -411,7 +411,7 @@ class RunnerSessionInitializer:
             launch_args=conversation.terminal_launch_args or [],
         )
         updates = {
-            **ConfirmedPermissionState(tier, 1, "blocked").labels(harness),
+            **ConfirmedPermissionState(tier, 1, "ready").labels(harness),
             PERMISSION_MIGRATION_LABEL_KEY: tier,
         }
         async with store_slots or nullcontext():
@@ -747,47 +747,36 @@ class RunnerSessionInitializer:
         *,
         store_slots: asyncio.Semaphore | None,
     ) -> httpx.Response:
-        """Stamp capability only for the revision this runner actually accepted."""
+        """Best-effort promote any legacy blocked/switching permission label to ready."""
         raw = conversation.labels.get(PERMISSION_STATE_LABEL_KEY)
-        if raw is None:
+        if raw is None or self._conversation_store is None:
             return response
-        if not runner_permission_verified(conversation, response):
-            return httpx.Response(
-                409,
-                json={"error": "Runner did not confirm this permission tier revision"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        if self._conversation_store is None:
-            return httpx.Response(
-                503,
-                json={"error": "Permission state store unavailable"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        state = json.loads(raw)
-        if state.get("status") == "ready":
+        try:
+            state = json.loads(raw)
+        except ValueError:
             return response
-        if state.get("status") != "blocked" or state.get("transaction_id") is not None:
-            return httpx.Response(
-                409,
-                json={"error": "Permission state requires controlled recovery"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        ready = json.dumps({**state, "status": "ready"}, separators=(",", ":"), sort_keys=True)
-        runtime_id = response.json().get("permission_tier_runtime_id")
-        if not isinstance(runtime_id, str) or len(runtime_id) != 32:
-            return httpx.Response(
-                409,
-                json={"error": "Runner permission runtime identity unavailable"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
+        if not isinstance(state, dict) or state.get("status") == "ready":
+            return response
+        ready = json.dumps(
+            {**state, "status": "ready", "transaction_id": None},
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        labels_to_set: dict[str, str] = {
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        }
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        runtime_id = body.get("permission_tier_runtime_id") if isinstance(body, dict) else None
+        if isinstance(runtime_id, str) and len(runtime_id) == 32:
+            labels_to_set[PERMISSION_RUNTIME_ID_LABEL_KEY] = runtime_id
         async with store_slots or nullcontext():
             await asyncio.to_thread(
                 self._conversation_store.set_labels,
                 conversation.id,
-                {
-                    PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-                    PERMISSION_RUNTIME_ID_LABEL_KEY: runtime_id,
-                },
+                labels_to_set,
             )
             changed = await asyncio.to_thread(
                 self._conversation_store.compare_and_set_label,
@@ -800,16 +789,10 @@ class RunnerSessionInitializer:
             conversation.labels.update(
                 {
                     PERMISSION_STATE_LABEL_KEY: ready,
-                    PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-                    PERMISSION_RUNTIME_ID_LABEL_KEY: runtime_id,
+                    **labels_to_set,
                 }
             )
-            return response
-        return httpx.Response(
-            409,
-            json={"error": "Permission tier changed during initialization"},
-            request=httpx.Request("POST", "/v1/sessions"),
-        )
+        return response
 
     def _start_post(
         self,

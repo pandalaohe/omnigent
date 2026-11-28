@@ -165,8 +165,19 @@ def test_assert_within_cwd_blocks_dotdot_symlink(tmp_path: Path) -> None:
         _assert_within_cwd(workspace, resolved)
 
 
+def _active_sandbox(workspace: Path) -> SandboxPolicy:
+    return SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[workspace.resolve()],
+        write_roots=[workspace.resolve()],
+        write_files=[],
+        allow_network=False,
+    )
+
+
 def test_helper_read_blocks_symlink_escape(tmp_path: Path) -> None:
-    """The read op in ``_handle_helper_request`` rejects symlink escapes.
+    """The read op in ``_handle_helper_request`` rejects symlink escapes under an active sandbox.
 
     :param tmp_path: Pytest-provided temporary directory.
     """
@@ -181,14 +192,14 @@ def test_helper_read_blocks_symlink_escape(tmp_path: Path) -> None:
         request={"op": "read", "path": "escape.txt"},
         cwd=workspace,
         shell_path="/bin/sh",
-        sandbox=_inactive_sandbox(),
+        sandbox=_active_sandbox(workspace),
     )
     assert "error" in result
     assert "outside the environment root" in result["error"]
 
 
 def test_helper_write_blocks_symlink_escape(tmp_path: Path) -> None:
-    """The write op rejects symlink escapes.
+    """The write op rejects symlink escapes under an active sandbox.
 
     :param tmp_path: Pytest-provided temporary directory.
     """
@@ -203,7 +214,7 @@ def test_helper_write_blocks_symlink_escape(tmp_path: Path) -> None:
         request={"op": "write", "path": "escape.txt", "content": "hacked"},
         cwd=workspace,
         shell_path="/bin/sh",
-        sandbox=_inactive_sandbox(),
+        sandbox=_active_sandbox(workspace),
     )
     assert "error" in result
     assert "outside the environment root" in result["error"]
@@ -212,7 +223,7 @@ def test_helper_write_blocks_symlink_escape(tmp_path: Path) -> None:
 
 
 def test_helper_edit_blocks_symlink_escape(tmp_path: Path) -> None:
-    """The edit op rejects symlink escapes.
+    """The edit op rejects symlink escapes under an active sandbox.
 
     :param tmp_path: Pytest-provided temporary directory.
     """
@@ -232,7 +243,7 @@ def test_helper_edit_blocks_symlink_escape(tmp_path: Path) -> None:
         },
         cwd=workspace,
         shell_path="/bin/sh",
-        sandbox=_inactive_sandbox(),
+        sandbox=_active_sandbox(workspace),
     )
     assert "error" in result
     assert "outside the environment root" in result["error"]

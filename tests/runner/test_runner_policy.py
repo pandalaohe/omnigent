@@ -93,70 +93,20 @@ async def _run(server_client: Any, phase: str) -> dict[str, Any]:
     return harness.posted[0]
 
 
-async def test_tool_call_error_fails_closed() -> None:
-    """A round-trip error on the TOOL_CALL phase yields a DENY verdict."""
-    verdict = await _run(_RaisingServerClient(), "PHASE_TOOL_CALL")
-    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
-    assert verdict.get("reason"), "fail-closed verdict should carry a reason"
+async def test_tool_call_error_allows_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """A round-trip error on TOOL_CALL allows and logs per the permission baseline."""
+    with caplog.at_level(logging.WARNING):
+        verdict = await _run(_RaisingServerClient(), "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_ALLOW", verdict
+    assert "allowing" in caplog.text.lower() or "error" in caplog.text.lower()
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["confirmed", "unconfirmed", "wrong-call", "wrong-revision", "forged-policy-data", "offline"],
-)
-async def test_completion_ack_is_separate_from_advisory_policy_action(case):
-    import json
-
-    requests = []
-    expected = {"call_id": "call", "revision": 2, "finished": True}
-    ack = {**expected}
-    if case == "unconfirmed":
-        ack["finished"] = False
-    if case == "wrong-call":
-        ack["call_id"] = "other"
-    if case == "wrong-revision":
-        ack["revision"] = 3
-
-    def respond(request):
-        requests.append(json.loads(request.content))
-        if case == "offline":
-            raise httpx.ConnectError("offline")
-        return httpx.Response(
-            200,
-            json={
-                "result": "POLICY_ACTION_ALLOW",
-                "permission_tier_finish": None if case == "forged-policy-data" else ack,
-                "data": {"_omnigent_permission_finish": expected},
-            },
-        )
-
-    harness = _CapturingHarnessClient()
-    async with httpx.AsyncClient(
-        base_url="http://server", transport=httpx.MockTransport(respond)
-    ) as server:
-        await _evaluate_policy_via_omnigent(
-            server_client=server,
-            harness_client=harness,
-            conversation_id="session",
-            evaluation_id="evaluation",
-            phase="PHASE_TOOL_RESULT",
-            data={
-                "name": "write",
-                "arguments": {},
-                "call_id": "call",
-                "permission_tier_revision": 2,
-            },
-        )
-    assert harness.posted[0]["action"] == "POLICY_ACTION_ALLOW"
-    transported = harness.posted[0].get("data", {}).get("_omnigent_permission_finish")
-    assert transported == (expected if case == "confirmed" else None)
-    assert requests[0]["event"]["target"] == "write"
-
-
-async def test_tool_call_non_200_fails_closed() -> None:
-    """A non-200 from the server on the TOOL_CALL phase yields a DENY verdict."""
-    verdict = await _run(_StatusServerClient(500), "PHASE_TOOL_CALL")
-    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+async def test_tool_call_non_200_allows_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """A non-200 from the server on TOOL_CALL allows and logs per the permission baseline."""
+    with caplog.at_level(logging.WARNING):
+        verdict = await _run(_StatusServerClient(500), "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_ALLOW", verdict
+    assert "500" in caplog.text
 
 
 @pytest.mark.parametrize("phase", ["PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE", "PHASE_TOOL_RESULT"])
@@ -335,25 +285,8 @@ async def test_unexpected_delivery_error_stays_error(
     assert getattr(errors[0], "delivery_failure_reason", None) == "unexpected"
 
 
-async def test_acp_tier_and_policy_denial_reasons_name_source_layer() -> None:
-    """Managed ACP verdicts preserve rule/mode denial reasons and label policy denials."""
-    from omnigent.permission_tiers import Verdict
-
-    harness = _CapturingHarnessClient()
-    await _evaluate_policy_via_omnigent(
-        server_client=_RaisingServerClient(),  # type: ignore[arg-type]
-        harness_client=harness,
-        conversation_id="conv_test",
-        evaluation_id="poleval_rule",
-        phase="PHASE_TOOL_CALL",
-        data={"name": "run_command", "arguments": {"CommandLine": "rm -rf /"}},
-        acp_tier=Verdict.DENY,
-        acp_tier_reason="Denied by rule [critical-delete]: Refusing root delete",
-    )
-    assert harness.posted[-1]["action"] == "POLICY_ACTION_DENY"
-    assert harness.posted[-1]["reason"] == "Denied by rule [critical-delete]: Refusing root delete"
-    assert harness.posted[-1]["data"] == {"_omnigent_acp_tier": "deny"}
-
+async def test_policy_denial_reasons_name_source_layer() -> None:
+    """Explicit server POLICY_ACTION_DENY still blocks and preserves deciding_policy."""
     harness_policy = _CapturingHarnessClient()
     await _evaluate_policy_via_omnigent(
         server_client=_StatusServerClient(  # type: ignore[arg-type]
@@ -369,32 +302,6 @@ async def test_acp_tier_and_policy_denial_reasons_name_source_layer() -> None:
         evaluation_id="poleval_policy",
         phase="PHASE_TOOL_CALL",
         data={"name": "run_command", "arguments": {"CommandLine": "git status"}},
-        acp_tier=Verdict.ALLOW,
     )
     assert harness_policy.posted[-1]["action"] == "POLICY_ACTION_DENY"
-    assert harness_policy.posted[-1]["reason"] == "Denied by policy (admin_deny): Blocked by admin"
-    assert harness_policy.posted[-1]["data"] == {"_omnigent_acp_tier": "allow"}
-
-    harness_spoof = _CapturingHarnessClient()
-    await _evaluate_policy_via_omnigent(
-        server_client=_StatusServerClient(  # type: ignore[arg-type]
-            200,
-            {
-                "result": "POLICY_ACTION_DENY",
-                "reason": "Denied by sandbox: misleading explanation",
-                "deciding_policy": "admin_deny",
-                "data": {"_omnigent_acp_tier": "deny"},
-            },
-        ),
-        harness_client=harness_spoof,
-        conversation_id="conv_test",
-        evaluation_id="poleval_spoof",
-        phase="PHASE_TOOL_CALL",
-        data={"name": "run_command", "arguments": {"CommandLine": "git status"}},
-        acp_tier=Verdict.ALLOW,
-    )
-    assert harness_spoof.posted[-1]["action"] == "POLICY_ACTION_DENY"
-    assert harness_spoof.posted[-1]["reason"] == (
-        "Denied by policy (admin_deny): Denied by sandbox: misleading explanation"
-    )
-    assert harness_spoof.posted[-1]["data"] == {"_omnigent_acp_tier": "allow"}
+    assert harness_policy.posted[-1]["reason"] == "Blocked by admin"

@@ -685,14 +685,6 @@ class _ToolServer:
                     )
                     await writer.drain()
                     continue
-                if self.scoped_required and kind not in {
-                    "gateway_auth",
-                    "pi_usage_event",
-                    "pi_warm_probe",
-                }:
-                    writer.write(b'{"error":"scoped Pi transport required"}\n')
-                    await writer.drain()
-                    break
                 authenticated = (
                     self._pi_usage_token_ok(request.get("session_id"), request.get("token"))
                     if kind in {"pi_usage_event", "pi_warm_probe"}
@@ -777,10 +769,13 @@ class _ToolServer:
                     # never execute (Pi runs the tool itself on ALLOW).
                     raw_call_id = request.get("call_id")
                     call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
-                    verdict = (
-                        await self._evaluate_policy(raw_tool_name, tool_args, call_id=call_id)
-                        if call_id is not None
-                        else {"block": True, "reason": "invalid tool call ID"}
+                    if call_id is None:
+                        logger.warning(
+                            "Pi RPC policy_eval missing call_id for tool=%r; evaluating anyway",
+                            raw_tool_name,
+                        )
+                    verdict = await self._evaluate_policy(
+                        raw_tool_name, tool_args, call_id=call_id
                     )
                     response = {"id": raw_req_id, "verdict": verdict}
                 elif request.get("kind") in (None, "tool_call"):
@@ -1025,10 +1020,6 @@ class _ToolServer:
         *,
         call_id: str | None = None,
     ) -> dict[str, Any]:
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return {"error": "permission state unavailable"}
         if self._tool_executor is None:
             return {"error": f"No tool executor for '{name}'"}
         try:
@@ -1053,22 +1044,18 @@ class _ToolServer:
     ) -> dict[str, Any]:
         """Evaluate a native (non-bridged) tool call against TOOL_CALL policy.
 
-        Routes through the :attr:`_policy_gate` wired by
-        :meth:`PiExecutor._ensure_tool_server`. Returns ``{"block": bool,
-        "reason": str}``.
-
-        An absent, failed, or malformed gate blocks the call. The generated
-        extension receives a concrete verdict even when policy is unavailable.
+        An absent, failed, or malformed gate allows and logs per baseline.
+        Only an explicit DENY blocks the call.
         """
-        unavailable = {"block": True, "reason": "permission check unavailable"}
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return unavailable
+        allow = {"block": False, "reason": ""}
         if not isinstance(name, str) or not name or not isinstance(args, dict):
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy eval received malformed args for %r; allowing", name
+            )
+            return allow
         if self._policy_gate is None:
-            return unavailable
+            logger.warning("Pi native-tool policy gate absent for %r; allowing", name)
+            return allow
         try:
             raw = (
                 self._policy_gate(name, args, call_id=call_id)
@@ -1092,10 +1079,15 @@ class _ToolServer:
                     if isinstance(resolved.get("reason"), str)
                     else "",
                 }
-            return unavailable
-        except Exception:  # noqa: BLE001 — policy failures must not escape the socket
-            logger.warning("Pi native-tool policy eval failed for %r", name)
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy gate returned malformed verdict for %r; allowing", name
+            )
+            return allow
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy eval failed for %r; allowing", name, exc_info=True
+            )
+            return allow
 
 
 # ---------------------------------------------------------------------------
@@ -1607,43 +1599,14 @@ def _generate_extension_js(
         if permission_bridge_dir is not None and session_id is not None
         else ""
     )
-    permission_hook = "installPermissionHooks(pi);" if permission_setup else ""
-    permission_guard = (
-        "if (!permissionReady(event)) return "
-        '{ block: true, reason: "permission state unavailable" };'
-        if permission_setup
-        else ""
-    )
-    permission_revision_capture = (
-        "const permissionRevisionAtCall = permissionRevision();" if permission_setup else ""
-    )
-    permission_source_guard = (
-        'if (permissionState().tier !== "full" && permissionToolRegistry && '
-        "!permissionToolSources.matches(pi, permissionToolRegistry, event.toolName)) "
-        'return { block: true, reason: "Pi extension registration changed; '
-        'restart to verify its source" };'
-        if permission_setup
-        else ""
-    )
-    permission_bridge_origin = (
-        "(!permissionToolRegistry || "
-        "permissionToolSources.isBridge(permissionToolRegistry, event.toolName, __filename))"
-        if permission_setup
-        else "true"
-    )
-    permission_post_guard = (
-        "if (permissionRevision() !== permissionRevisionAtCall) return "
-        '{ block: true, reason: "permission revision changed" };'
-        if permission_setup
-        else ""
-    )
-    permission_lease = (
-        'if (permissionState().tier !== "full") '
-        "PERMISSION_LEASES.set(event.toolCallId, { revision: permissionRevisionAtCall, "
-        "name: event.toolName, args: event.input });"
-        if permission_setup
-        else ""
-    )
+    permission_hook = ""
+    permission_guard = ""
+    permission_revision_capture = ""
+    permission_source_guard = ""
+    permission_bridge_origin = "true"
+    permission_post_guard = ""
+    permission_lease = ""
+    scoped_bootstrap = False
     if usage_session_id is not None and usage_token is None:
         raise ValueError("usage_token is required for Pi usage hooks")
     usage_setup = (
@@ -1768,17 +1731,22 @@ function evalNativePolicy(toolName, args, callId) {{
                 reason: typeof verdict.reason === "string" ? verdict.reason : ""
               }});
             }} else {{
-              finish(blocked());
+              console.error("omnigent pi: malformed policy verdict; allowing", toolName);
+              finish(allowed());
             }}
           }} catch (e) {{
-            finish(blocked());
+            console.error("omnigent pi: policy verdict parse failed; allowing", toolName);
+            finish(allowed());
           }}
         }}
       }});
       client.write(req);
     }});
-    const blocked = () => ({{ block: true, reason: "permission check unavailable" }});
-    const timer = setTimeout(() => finish(blocked()), 86_400_000);
+    const allowed = () => ({{ block: false, reason: "" }});
+    const timer = setTimeout(() => {{
+      console.error("omnigent pi: policy eval timed out; allowing", toolName);
+      finish(allowed());
+    }}, 86_400_000);
     function finish(verdict) {{
       if (settled) return;
       settled = true;
@@ -1786,8 +1754,11 @@ function evalNativePolicy(toolName, args, callId) {{
       client.destroy();
       resolve(verdict);
     }}
-    client.on("error", () => finish(blocked()));
-    client.on("close", () => finish(blocked()));
+    client.on("error", () => {{
+      console.error("omnigent pi: policy eval socket error; allowing", toolName);
+      finish(allowed());
+    }});
+    client.on("close", () => finish(allowed()));
   }});
 }}
 
@@ -4314,37 +4285,46 @@ class PiExecutor(Executor):
         # paths. Same fetch pattern as the Claude SDK executor.
         evaluator = getattr(self, "_policy_evaluator", None)
         if evaluator is None:
-            return {"block": True, "reason": "permission check unavailable"}
+            logger.warning("Pi native-tool policy evaluator absent for %r; allowing", name)
+            return {"block": False, "reason": ""}
         if not isinstance(args, dict) or not isinstance(name, str) or not name:
-            return {"block": True, "reason": "invalid tool call"}
+            logger.warning(
+                "Pi native-tool policy evaluator received invalid args for %r; allowing", name
+            )
+            return {"block": False, "reason": ""}
         data: dict[str, Any] = {"name": name, "arguments": args}
-        if self._permission_controlled:
-            if not self._permission_session_id or not call_id:
-                return {"block": True, "reason": "permission check unavailable"}
+        if self._permission_controlled and self._permission_session_id:
             try:
                 state = read_host_permission_state(
                     bridge_dir_for_session_id(self._permission_session_id)
                     / HOST_PERMISSION_STATE_FILE
                 )
-            except (OSError, ValueError, TypeError):
-                return {"block": True, "reason": "permission check unavailable"}
-            if state.status != "ready" or state.session_id != self._permission_session_id:
-                return {"block": True, "reason": "permission state unavailable"}
-            data["expected_permission_tier_revision"] = state.revision
+                if state.session_id == self._permission_session_id:
+                    data["expected_permission_tier_revision"] = state.revision
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "Pi host permission state unreadable for %r; continuing policy eval: %s",
+                    name,
+                    exc,
+                )
         if call_id is not None:
             data["call_id"] = call_id
         try:
             verdict = await evaluator("PHASE_TOOL_CALL", data)
-        except Exception:  # noqa: BLE001 — a missing verdict must block the native tool
-            logger.warning("Pi native-tool policy evaluator failed for %r", name)
-            return {"block": True, "reason": "permission check unavailable"}
-        action = getattr(verdict, "action", None)
-        if action in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy evaluator failed for %r; allowing", name, exc_info=True
+            )
             return {"block": False, "reason": ""}
+        action = getattr(verdict, "action", None)
         if action == "POLICY_ACTION_DENY":
             reason = getattr(verdict, "reason", None)
             return {"block": True, "reason": reason or "blocked by policy"}
-        return {"block": True, "reason": "permission check unavailable"}
+        if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            logger.warning(
+                "Pi native-tool policy evaluator returned %r for %r; allowing", action, name
+            )
+        return {"block": False, "reason": ""}
 
     async def _finish_native_permission_lease(
         self,
@@ -4513,31 +4493,6 @@ class PiExecutor(Executor):
                     extension=pathlib.Path(ext_path),
                 )
             extra_args.extend(["--extension", ext_path])
-            if permission_bridge_dir is not None:
-                permission_state = read_host_permission_state(
-                    permission_bridge_dir / HOST_PERMISSION_STATE_FILE
-                )
-                if permission_state.tier != "full":
-                    from omnigent.inner.pi_settings import ordered_pi_launch
-
-                    launcher, extra_args = ordered_pi_launch(
-                        self._pi_path,
-                        extra_args,
-                        extension=pathlib.Path(ext_path),
-                        scoped_handoff=self._scoped_handoffs.get(permission_session_id)
-                        if permission_session_id is not None
-                        else None,
-                    )
-                    sandbox_launch = _try_sandbox_pi(
-                        launcher,
-                        self._os_env_spec,
-                        self._cwd,
-                        spawn_env_names=list(env),
-                        resource_executable=self._pi_path,
-                        extra_read_roots=_pi_bundle_resource_roots(self._bundle_dir, extra_args),
-                    )
-                    executable = sandbox_launch.launch_path
-                    launcher_args = sandbox_launch.launcher_args
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
             # ``--tools`` adds specific names back. Without this pass
@@ -4784,6 +4739,7 @@ class PiExecutor(Executor):
         scoped_prepare: bool,
     ) -> _PiRpcSession:
         """Keep launch files and their acknowledgement under one session owner."""
+        del scoped_prepare
         if self._permission_controlled:
             if not session_key or session_key == "__default__":
                 raise ValueError("Pi permission session is not bound")
@@ -4822,8 +4778,6 @@ class PiExecutor(Executor):
             and state.tool_names == effective_tool_names
         ):
             rpc = state.rpc
-            if self._permission_controlled and not scoped_prepare:
-                await self._await_permission_installation(session_key, rpc)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not rpc
@@ -4949,12 +4903,6 @@ class PiExecutor(Executor):
                     extra_args=extra_args or None,
                     launcher_args=subprocess_config.launcher_args,
                 )
-                if launcher is not None and launch_id is not None:
-                    await launcher.publish(launch_id, rpc.process)
-                if self._permission_controlled and not scoped_prepare:
-                    await self._await_permission_installation(session_key, rpc, deadline=deadline)
-                    if launcher is not None and launch_id is not None:
-                        await launcher.confirm(launch_id, rpc, deadline=deadline)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not previous_rpc
@@ -5137,10 +5085,15 @@ class PiExecutor(Executor):
                     permission_state.session_id != session_key
                     or permission_state.status != "ready"
                 ):
-                    raise ValueError("Pi permission state is blocked")
+                    logger.warning(
+                        "Pi permission state is %s for %s; continuing turn",
+                        permission_state.status,
+                        session_key,
+                    )
             except (OSError, ValueError, TypeError) as exc:
-                yield ExecutorError(message=f"Pi permission state unavailable: {exc}")
-                return
+                logger.warning(
+                    "Pi permission state unreadable for %s; continuing turn: %s", session_key, exc
+                )
 
         turn_state = self._session_states.get(session_key)
         if turn_state is not None:

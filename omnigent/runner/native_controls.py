@@ -2146,11 +2146,58 @@ def build_native_controls(
         conv_id: str,
         mode: str | None,
     ) -> Response:
-        del conv_id, mode
-        return JSONResponse(
-            status_code=409,
-            content={"error": "permission_tier_protocol_required"},
+        from omnigent.harnesses.antigravity_native.bridge import (
+            AGY_PERMISSION_TIERS,
+            AGY_SWITCH_STEP_TIMEOUT_S,
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            apply_agy_permission_tier,
+            bridge_dir_for_bridge_id,
+            read_tmux_info,
+            resolve_agy_permission_tier,
+            switch_agy_permission_tier,
         )
+        from omnigent.runner.native.orchestration import _session_payload_for_host_spawn_check
+
+        if mode not in AGY_PERMISSION_TIERS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_input", "detail": f"Unsupported AG mode: {mode!r}"},
+            )
+        snapshot = await _session_payload_for_host_spawn_check(server_client, conv_id)
+        if snapshot is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Could not fetch Antigravity session settings"},
+            )
+        raw_labels = snapshot.get("labels")
+        labels = raw_labels if isinstance(raw_labels, dict) else {}
+        raw_args = snapshot.get("terminal_launch_args")
+        launch_args = raw_args if isinstance(raw_args, list) else []
+        previous = resolve_agy_permission_tier(labels, launch_args)
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            if await asyncio.to_thread(read_tmux_info, bridge_dir) is not None:
+                await asyncio.to_thread(
+                    switch_agy_permission_tier,
+                    bridge_dir,
+                    tier=mode,
+                    previous=previous,
+                    timeout_s=AGY_SWITCH_STEP_TIMEOUT_S,
+                )
+            else:
+                await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
+        except (RuntimeError, ValueError, OSError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": _client_safe_error_detail(
+                        exc, context="antigravity-native permission change"
+                    )
+                },
+            )
+        return JSONResponse(content={"permission_mode": mode})
 
     async def _handle_antigravity_native_model_change(
         conv_id: str,
@@ -2180,9 +2227,9 @@ def build_native_controls(
             )
         raw_labels = snapshot.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
-        bridge_dir = bridge_dir_for_bridge_id(
-            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
-        )
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         raw_options = snapshot.get("model_options")
         catalog_models = raw_options if isinstance(raw_options, list) else None
         if not effort_set:
@@ -2259,9 +2306,9 @@ def build_native_controls(
             )
         raw_labels = snapshot.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
-        bridge_dir = bridge_dir_for_bridge_id(
-            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
-        )
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         effort = EFFORT_ALIASES.get(effort, effort)
         validate_baseline: Callable[[str], None] | None = None
         if effort == "xhigh":

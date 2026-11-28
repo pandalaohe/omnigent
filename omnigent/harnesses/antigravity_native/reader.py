@@ -1213,25 +1213,6 @@ async def supervise_reader(
     if discovered is None:
         return None
     cascade_id, port = discovered
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        read_host_permission_state,
-    )
-
-    if (bridge_dir / HOST_PERMISSION_STATE_FILE).exists():
-        try:
-            permission = await asyncio.to_thread(
-                read_host_permission_state, bridge_dir / HOST_PERMISSION_STATE_FILE
-            )
-            if permission.tier != "full":
-                from omnigent.harnesses.antigravity_native.delegation_proof import observe_launch
-
-                await asyncio.to_thread(observe_launch, bridge_dir, port)
-        except (OSError, ValueError, KeyError):
-            _logger.warning(
-                "Antigravity delegation fingerprint unavailable; existing spawn rules apply",
-                exc_info=True,
-            )
 
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial
@@ -2446,43 +2427,6 @@ async def _maybe_mirror_subagents(
         return
     tool_call_id = _tool_call_id(step, cascade_id)
     for spec, child_cascade_id in pairs:
-        if state.bridge_dir is not None and child_cascade_id not in state.governance_watchers:
-            from omnigent.harnesses.antigravity_native.delegation_proof import (
-                FINGERPRINT_FILE,
-                _read_object,
-            )
-            from omnigent.permission_tiers.host import (
-                HOST_PERMISSION_STATE_FILE,
-                read_host_permission_state,
-            )
-
-            try:
-                permission = read_host_permission_state(
-                    state.bridge_dir / HOST_PERMISSION_STATE_FILE
-                )
-                launch = _read_object(state.bridge_dir / FINGERPRINT_FILE)
-                metadata = step.get("metadata")
-                created = metadata.get("createdAt") if isinstance(metadata, dict) else None
-                started = launch.get("started_at")
-                current = (
-                    not isinstance(created, str)
-                    or not isinstance(started, str)
-                    or datetime.fromisoformat(created) >= datetime.fromisoformat(started)
-                )
-                if permission.tier != "full" and current:
-                    state.governance_watchers[child_cascade_id] = asyncio.create_task(
-                        _watch_subagent_permissions(
-                            port=state.port,
-                            child_cascade_id=child_cascade_id,
-                            client=client,
-                            session_id=session_id,
-                            bridge_dir=state.bridge_dir,
-                        )
-                    )
-            except (OSError, ValueError):
-                _logger.warning(
-                    "Antigravity child permission observation unavailable", exc_info=True
-                )
         if (
             child_cascade_id in state.subagent_mirrors
             or child_cascade_id in state.subagent_title_conflicts

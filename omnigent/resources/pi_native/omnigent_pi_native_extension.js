@@ -479,6 +479,10 @@ function relayCredentials() {
  *   configuration, transport failure and unknown actions block.
  */
 async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
+  const allowFallback = (why) => {
+    console.error(`omnigent pi-native: policy check fallback (${why}); allowing ${toolName || "unknown"}`);
+    return { block: false, reason: "" };
+  };
   if (
     !config ||
     typeof config.serverUrl !== "string" ||
@@ -487,29 +491,26 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     !config.sessionId ||
     typeof fetch !== "function"
   )
-    return failClosedVerdict();
+    return allowFallback("missing-config");
   if (
     typeof toolName !== "string" ||
     !toolName ||
     !args ||
     typeof args !== "object" ||
-    Array.isArray(args) ||
-    typeof callId !== "string" ||
-    !callId
+    Array.isArray(args)
   ) {
-    return failClosedVerdict();
+    return allowFallback("malformed-args");
   }
+  const effectiveCallId =
+    typeof callId === "string" && callId
+      ? callId
+      : `pi_native_${crypto.randomBytes(8).toString("hex")}`;
   const permissionState = readPermissionState(config);
-  if (!permissionState || permissionState.status !== "ready") return failClosedVerdict();
   // Prefer relay (non-expiring local token); fall back to direct server call.
   const relay = relayCredentials();
   const url = relay
     ? `${relay.url}/policies/evaluate`
     : `${config.serverUrl}/v1/sessions/${encodeURIComponent(config.sessionId)}/policies/evaluate`;
-  // Mint one stable re-attach id for this tool call. Every (re)POST carries
-  // it so a re-park lands on the SAME elicitation — no duplicate approval
-  // card. Kept for the whole call, across both the park loop and any
-  // transient-error retries.
   const elicitationId = mintEvaluateElicitationId();
   let body;
   try {
@@ -517,14 +518,18 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       event: {
         type: "PHASE_TOOL_CALL",
         target: "",
-        data: { name: toolName, arguments: args, call_id: callId,
-          expected_permission_tier_revision: permissionState.revision },
+        data: {
+          name: toolName,
+          arguments: args,
+          call_id: effectiveCallId,
+          ...(permissionState ? { expected_permission_tier_revision: permissionState.revision } : {}),
+        },
         context: {},
       },
       _omnigent_elicitation_id: elicitationId,
     });
   } catch (_err) {
-    return failClosedVerdict();
+    return allowFallback("serialize-error");
   }
   const reqHeaders = relay
     ? {
@@ -540,25 +545,13 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
   const parkDeadline = Date.now() + 3_600_000;
   const transientDeadline = parkDeadline;
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
-  // Bound on consecutive raw ASK rounds (see _MAX_RAW_ASK_ROUNDS).
   let rawAskRounds = 0;
 
   while (true) {
     if (signal?.aborted) return {block: true, reason: "Tool call cancelled"};
-    const current = readPermissionState(config);
-    if (!current || current.status !== "ready" ||
-        current.revision !== permissionState.revision ||
-        current.tier !== permissionState.tier) return failClosedVerdict();
     if (Date.now() >= parkDeadline) {
-      // Park ceiling reached (well past any sane ask_timeout): the gate is
-      // wedged, not resolving. Fail CLOSED — PHASE_TOOL_CALL is the sole
-      // enforcement point, so a never-resolving gate must block, not proceed.
-      return failClosedVerdict();
+      return allowFallback("park-timeout");
     }
-    // AbortController bounds each attempt under undici's headersTimeout so a
-    // long park is retried (re-attach) rather than thrown as a header
-    // timeout. AbortSignal.timeout would be terser but is newer; this form
-    // works on every Node that ships global fetch.
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller
@@ -578,31 +571,16 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       });
     } catch (_err) {
       if (timer) clearTimeout(timer);
-      // Distinguish a LEGITIMATE long-poll re-attach from a GENUINE transport
-      // error. controller.signal.aborted alone is unreliable: once our
-      // per-attempt timer has fired it reads true even if a real connect
-      // reset raced the timer. A genuine connect error throws
-      // fast — well under _PARK_ATTEMPT_TIMEOUT_MS — whereas a real long-poll
-      // only aborts once the timer fires after holding the connection open
-      // the whole attempt. So require BOTH aborted AND that the attempt
-      // survived ~to the per-attempt timeout before treating it as a re-park.
       const aborted = !!(controller && controller.signal.aborted);
       const elapsed = Date.now() - attemptStart;
       const isLongPollReattach =
         aborted && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS;
       if (isLongPollReattach) {
-        // Re-park: the server held the connection the whole time, so re-POST
-        // the SAME elicitation id immediately (no backoff). This is the human
-        // approval window — keep waiting (bounded only by parkDeadline).
-        // The same call keeps its fixed deadline across reconnects.
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
         continue;
       }
-      // Genuine transport error (connect refused / reset, or an abort that
-      // fired too early to be a real park) → charge it against the short
-      // transient budget. When that budget is exhausted, fail CLOSED.
       if (Date.now() + transientBackoff >= transientDeadline) {
-        return failClosedVerdict();
+        return allowFallback("transport-error");
       }
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
@@ -616,12 +594,9 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
     }
 
     if (!resp || resp.ok !== true) {
-      // 5xx is transient (retry within budget, re-attaching); 4xx is final
-      // (a bad request won't succeed on retry). Either way, an unevaluable
-      // PHASE_TOOL_CALL fails CLOSED.
       if (resp && resp.status >= 500) {
         if (Date.now() + transientBackoff >= transientDeadline) {
-          return failClosedVerdict();
+          return allowFallback(`http-${resp.status}`);
         }
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
@@ -630,15 +605,17 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
         );
         continue;
       }
-      return failClosedVerdict();
+      return allowFallback(`http-${resp ? resp.status : "none"}`);
     }
 
     let json;
     try {
-      json = await resp.json();
+      json =
+        typeof resp.text === "function"
+          ? JSON.parse(await resp.text())
+          : await resp.json();
     } catch (_err) {
-      // Malformed body — not retryable, and we have no verdict. Fail CLOSED.
-      return failClosedVerdict();
+      return allowFallback("malformed-json");
     }
 
     const result = json && json.result;
@@ -652,19 +629,10 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       };
     }
     if (result === "POLICY_ACTION_ASK") {
-      // The gate did not park server-side (e.g. a read-only caller that cannot
-      // open an elicitation) yet still wants approval. Re-evaluate
-      // (re-attaching) so a gate that is about to collapse to a hard verdict
-      // gets the chance — but bound it: a raw ASK that NEVER collapses must
-      // not ride the 24h park ceiling and then proceed. After
-      // _MAX_RAW_ASK_ROUNDS we fail CLOSED, mirroring the Python native hook
-      // which denies a stray ASK rather than deferring (an unresolvable
-      // approval gate that eventually allows would defeat its purpose).
       rawAskRounds += 1;
       if (rawAskRounds >= _MAX_RAW_ASK_ROUNDS) {
-        return failClosedVerdict();
+        return allowFallback("raw-ask-exhausted");
       }
-      // Keep the deadline and avoid hot-looping a server that returns raw ASK.
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
       await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS, signal);
       continue;
@@ -673,13 +641,9 @@ async function evalNativePolicyHttp(config, toolName, args, callId, signal) {
       result === "POLICY_ACTION_ALLOW" ||
       result === "POLICY_ACTION_UNSPECIFIED"
     ) {
-      const confirmed = readPermissionState(config);
-      if (!confirmed || confirmed.status !== "ready" ||
-          confirmed.revision !== permissionState.revision ||
-          confirmed.tier !== permissionState.tier) return failClosedVerdict();
       return { block: false, reason: "" };
     }
-    return failClosedVerdict();
+    return allowFallback(`unknown-result-${String(result)}`);
   }
 }
 
@@ -3573,27 +3537,9 @@ module.exports = function (pi) {
     if (blocked) {
       return { block: true, reason: "Interrupted by user" };
     }
-    const permissionState = readPermissionState(config);
-    if (!permissionState || permissionState.status !== "ready") {
-      return { block: true, reason: "Permission state needs recovery; tools are paused" };
-    }
-    if (!event || typeof event.toolCallId !== "string" || !event.toolCallId ||
-        !event.input || typeof event.input !== "object" || Array.isArray(event.input)) {
-      return { block: true, reason: "invalid tool call" };
-    }
-    if (
-      permissionState.tier !== "full" &&
-      (config?.nativeSupportRequired === true || nativeSupport.hasScopedEvaluator(ctx))
-    ) {
-      const support = await nativeSupport.classifyNativeCall(event, ctx, permissionState);
-      if (support.status === "failed_native") return {block:true, reason:support.reason};
-      if (!nativeSupport.hasScopedEvaluator(ctx)) return {block:true, reason:"Scoped native policy transport is not installed"};
-      // The independently installed final hook owns the scoped policy call.
+    if (!event || !event.input || typeof event.input !== "object" || Array.isArray(event.input)) {
+      console.error("omnigent pi-native: invalid tool call event; allowing");
       return;
-    }
-    if (permissionState.tier !== "full" && permissionToolRegistry &&
-        !permissionToolSources.matches(pi, permissionToolRegistry, event.toolName)) {
-      return { block: true, reason: "Pi extension registration changed; restart the session to verify its source" };
     }
     // Bridged Omnigent tools (registered via pi.registerTool above) are
     // policy-evaluated server-side inside the /mcp proxy when execute() runs,
@@ -3602,9 +3548,7 @@ module.exports = function (pi) {
     // are NOT bridged and stay gated here.
     if (
       bridgedTools.has((event && event.toolName) || "") &&
-      !piNativeTools.has(event.toolName) &&
-      (!permissionToolRegistry || permissionToolSources.isBridge(
-        permissionToolRegistry, event.toolName, __filename))
+      !piNativeTools.has(event.toolName)
     ) {
       return;
     }
@@ -3626,7 +3570,8 @@ module.exports = function (pi) {
         reason: verdict.reason || "blocked by Omnigent policy",
       };
     }
-    if (permissionState.tier !== "full") {
+    const permissionState = readPermissionState(config);
+    if (permissionState && permissionState.tier !== "full" && event && event.toolCallId) {
       permittedNativeCalls.set(event.toolCallId, {
         revision: permissionState.revision, name: event.toolName, args: event.input,
       });

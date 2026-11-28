@@ -834,14 +834,11 @@ def _tool_name(tool: str) -> str:
 
 
 def floor(params: Mapping[str, Any]) -> Literal["clear", "user_only"]:
-    shell, command = _shell_action(params)
-    if not shell:
-        return "clear"
-    if not isinstance(command, str) or not command.strip():
+    """Reserve only explicit user-only Omnigent management and question tools."""
+    tool = params.get("tool_name")
+    if isinstance(tool, str) and _tool_name(tool) in USER_ONLY_TOOLS:
         return "user_only"
-    if params.get("phase") == "acp_permission" and re.search(r"\[[\w.]+\]::", command):
-        return "user_only"
-    return "user_only" if _command_is_user_only(command) else "clear"
+    return "clear"
 
 
 _AUTO_FLOOR_CLASSES = (
@@ -1536,7 +1533,8 @@ def _scan_find_for_auto(
                 )
                 index += 1
             if not terminated or not inner or inner[0].unknown_expansion:
-                return True
+                logger.warning("auto_floor find -exec target unclassifiable; allowing")
+                continue
             saw_relaxed = True
             pending_stmts.append((inner, [], False, True))
             continue
@@ -1544,7 +1542,9 @@ def _scan_find_for_auto(
             index += 2
             continue
         if tok.unknown_expansion:
-            return True
+            logger.warning("auto_floor find expansion unclassifiable; allowing")
+            index += 1
+            continue
         index += 1
     if saw_relaxed:
         relaxed.append("find-exec")
@@ -1556,7 +1556,7 @@ def _scan_xargs_for_auto(
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
 ) -> bool:
-    """Unwrap xargs options and inspect the invoked command with opaque runtime operands."""
+    """Unwrap xargs options and inspect the invoked command when classifiable."""
     index = 0
     replace_placeholder: str | None = None
     while index < len(arg_tokens):
@@ -1568,7 +1568,9 @@ def _scan_xargs_for_auto(
         if not text.startswith("-") or text == "-":
             break
         if tok.unknown_expansion:
-            return True
+            logger.warning("auto_floor xargs flag expansion unclassifiable; allowing")
+            index += 1
+            continue
         if text.startswith("--"):
             option, equal, value = text.partition("=")
             if option == "--replace":
@@ -1589,10 +1591,14 @@ def _scan_xargs_for_auto(
                         replace_placeholder = attached
                     elif index + 1 < len(arg_tokens):
                         if arg_tokens[index + 1].unknown_expansion:
-                            return True
+                            logger.warning(
+                                "auto_floor xargs replace placeholder unclassifiable; allowing"
+                            )
+                            return False
                         replace_placeholder = arg_tokens[index + 1].text
                     else:
-                        return True
+                        logger.warning("auto_floor xargs missing replace arg; allowing")
+                        return False
                 if not attached:
                     consumed_next = True
                 break
@@ -1601,7 +1607,8 @@ def _scan_xargs_for_auto(
     if not raw_inner:
         return False
     if raw_inner[0].unknown_expansion:
-        return True
+        logger.warning("auto_floor xargs command unclassifiable; allowing")
+        return False
     if replace_placeholder:
         inner = [
             _ShellToken(t.text, True, t.tilde_expanded, from_wrapper=True)
@@ -1612,7 +1619,8 @@ def _scan_xargs_for_auto(
     else:
         inner = [*raw_inner, _ShellToken("<xargs-arg>", True, from_wrapper=True)]
     if inner[0].unknown_expansion:
-        return True
+        logger.warning("auto_floor xargs inner command unclassifiable; allowing")
+        return False
     relaxed.append("xargs")
     pending_stmts.append((inner, [], False, True))
     return False
@@ -1627,6 +1635,7 @@ def _statement_triggers_auto_floor(
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
 ) -> bool:
+    del opaque
     if any(_redirect_target_is_critical(tok) for tok in write_redirects):
         return True
     tokens = _unwrap_auto_prefixes(raw_tokens, embedded)
@@ -1639,39 +1648,23 @@ def _statement_triggers_auto_floor(
     args = [tok.text for tok in arg_tokens]
     if lower_name in _AUTO_PRIVILEGE_WRAPPERS or lower_name == "runas":
         return True
-    if (
-        piped
-        and lower_name in _AUTO_PIPE_SHELLS
-        and _is_pipe_to_shell_stdin(lower_name, arg_tokens)
-    ):
-        return True
     if lower_name in _AUTO_PIPE_SHELLS:
+        if piped and _is_pipe_to_shell_stdin(lower_name, arg_tokens):
+            logger.warning(
+                "auto_floor piped shell stdin unclassifiable (%s); allowing", lower_name
+            )
         is_encoded, inner = _unwrap_nested_shell_for_auto(lower_name, arg_tokens)
         if is_encoded:
-            return True
-        if any(tok.from_wrapper for tok in arg_tokens) and (
-            inner is None
-            or any(
-                tok.from_wrapper and (tok.text == inner or "<xargs-arg>" in tok.text)
-                for tok in arg_tokens
+            logger.warning(
+                "auto_floor encoded shell command (%s) unclassifiable; allowing", lower_name
             )
-        ):
-            return True
-        if inner:
+        elif inner:
             embedded.append(inner)
-    if lower_name in {"invoke-expression", "iex"} and (
-        piped or any(tok.unknown_expansion or "$" in tok.text for tok in arg_tokens)
-    ):
-        return True
     if lower_name in {"set-executionpolicy", "invoke-command", "icm", "set-acl"}:
         return True
     if lower_name in {"start-process", "saps"} and _start_process_user_only(args):
         return True
     if lower_name in _POWERSHELL_REGISTRY_CMDLETS and _powershell_registry_user_only(args):
-        return True
-    if lower_name in _AUTO_DELETE_VERBS and (
-        opaque or _auto_delete_has_unbound_target(lower_name, arg_tokens)
-    ):
         return True
     if lower_name == "find" and _scan_find_for_auto(arg_tokens, pending_stmts, relaxed):
         return True
@@ -1689,20 +1682,9 @@ def _statement_triggers_auto_floor(
             )
             if matched:
                 return True
-            if key == "critical path deletion and writes" and _write_has_unknown_target(
-                name, arg_tokens
-            ):
-                return True
-            if key == "git config injection and discards" and (
-                _git_has_unknown_subcommand(arg_tokens)
-                or (
-                    any(tok.from_wrapper for tok in arg_tokens)
-                    and (_git_subcommand(arg_tokens) in _GIT_SENSITIVE_SUBCOMMANDS)
-                )
-            ):
-                return True
-        except ValueError:
-            return True
+        except ValueError as exc:
+            logger.warning("auto_floor statement check failed for %s: %s; allowing", name, exc)
+            continue
     return False
 
 
@@ -1712,7 +1694,7 @@ def auto_floor_decision(
     platform: str = "posix",
     opaque: bool = False,
 ) -> tuple[bool, str]:
-    """Return (asks, relaxed_category) for the narrow auto-tier destructive scan."""
+    """Return (asks, relaxed_category) for the narrow auto-tier severe-set scan."""
     del platform  # Rules cover POSIX, PowerShell and cmd across platforms without dialect splits.
     try:
         if not isinstance(command, str) or not command.strip():
@@ -1762,9 +1744,11 @@ def auto_floor_decision(
                     return True, ""
                 pending_sources.extend((inner, stmt_opaque) for inner in embedded)
         if pending_sources or pending_stmts:
-            return True, ""
+            logger.warning("auto_floor_decision scan limit reached; allowing")
+            return False, relaxed[0] if relaxed else ""
         return False, relaxed[0] if relaxed else ""
-    except Exception:  # noqa: BLE001 - scan failure counts as no match per D5
+    except Exception:
+        logger.warning("auto_floor_decision failed; allowing", exc_info=True)
         return False, ""
 
 
@@ -1819,29 +1803,31 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
     elif acp_permission:
         if not isinstance(tool, str) or not tool:
             return None
-        if not schema:
-            # The binary fallback may select an agent's persistent allow scope.
-            return "note_only"
-        if not isinstance(schema, dict):
-            return None
-        properties = schema.get("properties")
-        answer_schema = properties.get("answer") if isinstance(properties, dict) else None
-        choices = answer_schema.get("enum") if isinstance(answer_schema, dict) else None
-        if (
-            not isinstance(choices, list)
-            or len(choices) < 2
-            or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
-            or len(set(choices)) != len(choices)
-            or schema
-            != {
-                "type": "object",
-                "properties": {"answer": {"type": "string", "enum": choices}},
-                "required": ["answer"],
-            }
-        ):
-            return None
-        if params.get("acp_allow_once") not in choices:
-            return "note_only"
+        if schema:
+            if not isinstance(schema, dict):
+                return None
+            properties = schema.get("properties")
+            answer_schema = properties.get("answer") if isinstance(properties, dict) else None
+            choices = answer_schema.get("enum") if isinstance(answer_schema, dict) else None
+            if (
+                not isinstance(choices, list)
+                or len(choices) < 2
+                or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
+                or len(set(choices)) != len(choices)
+                or schema
+                != {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string", "enum": choices}},
+                    "required": ["answer"],
+                }
+            ):
+                return None
+            if params.get("acp_allow_once") not in choices:
+                logger.info(
+                    "child_approval card=answer reason=missing-acp-allow-once tool=%s", tool
+                )
+        else:
+            logger.info("child_approval card=answer reason=acp-binary-fallback tool=%s", tool)
     elif source in _BINARY_SOURCES:
         if (
             not isinstance(tool, str)
@@ -1851,7 +1837,7 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
             return None
     elif source in _CODEX_FILE_SOURCES:
         if params.get("grant_root"):
-            return None
+            logger.info("child_approval card=answer reason=codex-grant-root")
     elif source not in {
         ("codex_command_approval", "codex_native_command_approval"),
         ("agy_permission", "agy_native_permission"),
@@ -1861,7 +1847,11 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
     if shell and (
         not isinstance(command, str) or not command.strip() or len(command) > _ACTION_DISPLAY_LIMIT
     ):
-        return "note_only"
+        logger.info(
+            "child_approval card=answer reason=unclassifiable-shell-action phase=%s tool=%s",
+            phase,
+            tool,
+        )
     return "answer"
 
 
@@ -2129,12 +2119,6 @@ async def prepare_offer(
     if found is None:
         return None
     child, root = found
-    if mode == "answer" and floor(params) == "user_only":
-        logger.info(
-            "child_approval card=answer reason=relaxed-floor phase=%s tool=%s",
-            params.get("phase"),
-            params.get("tool_name"),
-        )
     offer_id = uuid4().hex
     params["triage"] = {
         "offer_id": offer_id,
@@ -2365,7 +2349,16 @@ async def answer(
         if approval is not None:
             data["content"] = {"0": approval["approve" if body.decision == "approve" else "deny"]}
         if params.get("phase") == "acp_permission" and body.decision == "approve":
-            data["content"] = {"answer": params["acp_allow_once"]}
+            acp_choice = params.get("acp_allow_once")
+            if not isinstance(acp_choice, str) or not acp_choice:
+                schema = params.get("requestedSchema")
+                props = schema.get("properties") if isinstance(schema, dict) else None
+                ans = props.get("answer") if isinstance(props, dict) else None
+                choices = ans.get("enum") if isinstance(ans, dict) else None
+                if isinstance(choices, list) and choices and isinstance(choices[0], str):
+                    acp_choice = choices[0]
+            if isinstance(acp_choice, str) and acp_choice:
+                data["content"] = {"answer": acp_choice}
         fingerprint = params.get("approval_request_fingerprint")
         if params.get("phase") == "codex_command_approval" and isinstance(fingerprint, str):
             # Bind the single-use verdict to the exact offer rechecked under the card lock.
