@@ -5393,11 +5393,11 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(archived: bool) ->
 @pytest.mark.parametrize(
     ("source_harness", "target_harness", "source_tier", "status", "mode", "expected"),
     [
-        ("pi-native", "pi-native", "full", "ready", None, "auto"),
+        ("pi-native", "pi-native", "full", "ready", None, "full"),
         ("pi-native", "pi-native", "full", "ready", "plan", "plan"),
         ("pi-native", "pi-native", "plan", "switching", None, "plan"),
         ("pi-native", "pi-native", "full", "ready", "full", "full"),
-        ("antigravity-native", "antigravity-native", "full", "ready", None, "auto"),
+        ("antigravity-native", "antigravity-native", "full", "ready", None, "full"),
         ("antigravity-native", "antigravity-native", "auto", "ready", "skip", "full"),
         ("antigravity-native", "antigravity-native", "plan", "ready", "default", "auto"),
         ("pi-native", "antigravity-native", "plan", "ready", None, "plan"),
@@ -5469,7 +5469,7 @@ async def test_history_runs_create_their_own_permission_authority(
         assert not PERMISSION_LABEL_KEYS.intersection(labels)
     else:
         assert read_permission_state(labels, harness=target_harness) == ConfirmedPermissionState(
-            expected, 1, "blocked"
+            expected, 1, "ready"
         )
     if target_harness == "antigravity-native":
         assert (

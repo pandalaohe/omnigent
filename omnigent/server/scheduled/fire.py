@@ -2710,6 +2710,15 @@ async def _copy_source_session_for_run(
             ),
             **labels,
         }
+        if target_harness == "antigravity-native":
+            from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
+            from omnigent.server.routes._sessions.helpers import (
+                _stamp_antigravity_permission_tier,
+            )
+
+            launch_args = _stamp_antigravity_permission_tier(
+                labels, launch_args, tier=labels[AGY_PERMISSION_TIER_LABEL_KEY]
+            )
     if source is not None and (agent_changed or task.mcp_services):
         # A different agent or a task-level selection replaces the source's
         # MCP picks, including picks recorded by a managed provider.

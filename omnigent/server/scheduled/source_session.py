@@ -84,11 +84,12 @@ def copied_permission_labels(
         legacy_permission_tier,
     )
 
-    if target_harness not in TIER_HARNESSES:
+    copied_tier_harnesses = frozenset((*TIER_HARNESSES, "antigravity-native"))
+    if target_harness not in copied_tier_harnesses:
         return {}
     assert target_harness is not None
     inherited = None
-    if source_harness in TIER_HARNESSES:
+    if source_harness in copied_tier_harnesses:
         assert source_harness is not None
         try:
             inherited = legacy_permission_tier(
