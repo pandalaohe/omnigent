@@ -8299,3 +8299,275 @@ describe("AppShell desktop Close", () => {
     expect(screen.getByText("home")).toBeInTheDocument();
   });
 });
+
+describe("Closing file tabs keeps the right panel open and restores the prior view", () => {
+  function setupDesktopFilesSession(id: string) {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id, permission_level: 4 }]);
+  }
+
+  function openInPanel(id: string, path: string) {
+    act(() =>
+      emitArtifactOpenRequest({ type: "artifact_open_request", path, base: "workspace" }, id),
+    );
+  }
+
+  it("keeps the panel open on Files when closing the last file tab opened from Files", () => {
+    writeSessionWorkspaceState("conv_close_files", { open: true, rightRailTab: "files" });
+    setupDesktopFilesSession("conv_close_files");
+    renderShell("/c/conv_close_files");
+
+    fireEvent.click(screen.getByRole("button", { name: /files: select README\.md/i }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "false");
+    expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute("aria-selected", "true");
+
+    // The panel's own collapse toggle still collapses it.
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+  });
+
+  it("returns to the previous view (Agents, Changes, Pull Requests, Search) after closing the last file tab", () => {
+    writeSessionWorkspaceState("conv_close_prev", { open: true, rightRailTab: "subagents" });
+    setupDesktopFilesSession("conv_close_prev");
+    renderShell("/c/conv_close_prev", serverInfo({ features: { workspace_content_search: true } }));
+
+    // From Agents → open file → close last file → returns to Agents, panel stays open.
+    expect(screen.getByTestId("subagents-panel")).toBeInTheDocument();
+    openInPanel("conv_close_prev", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("subagents-panel")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Agents/i })).toHaveAttribute("aria-selected", "true");
+
+    // From Changes → open two files → close second activates neighbour → close last returns to Changes.
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes$/i }));
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
+    openInPanel("conv_close_prev", "README.md");
+    openInPanel("conv_close_prev", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
+    expect(screen.getByRole("tab", { name: /^Changes$/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // From Pull Requests (git) → open file → close last file → returns to Pull Requests.
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Pull Requests/i }));
+    expect(screen.getByRole("tab", { name: /Pull Requests/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    openInPanel("conv_close_prev", "README.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByRole("tab", { name: /Pull Requests/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // From Search → open file → close last file → returns to Search.
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Content search" }));
+    expect(screen.getByRole("tab", { name: "Content search" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    openInPanel("conv_close_prev", "AGENTS.md");
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Content search" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("falls back to the file tree when the last file tab was opened straight into a collapsed panel", () => {
+    writeSessionWorkspaceState("conv_close_collapsed", {
+      open: false,
+      rightRailTab: "subagents",
+    });
+    setupDesktopFilesSession("conv_close_collapsed");
+    renderShell("/c/conv_close_collapsed");
+
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    // Two opens in one React batch must keep the collapsed-panel fallback rather than
+    // capturing the stale hidden Agents tab on the second open.
+    act(() => {
+      emitArtifactOpenRequest(
+        { type: "artifact_open_request", path: "README.md", base: "workspace" },
+        "conv_close_collapsed",
+      );
+      emitArtifactOpenRequest(
+        { type: "artifact_open_request", path: "AGENTS.md", base: "workspace" },
+        "conv_close_collapsed",
+      );
+    });
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "false");
+    expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("restores a session's open prior view when closing a ?file= link opened on navigation", () => {
+    writeSessionWorkspaceState("conv_link_prev", {
+      open: true,
+      rightRailTab: "github",
+    });
+    setupDesktopFilesSession("conv_link_prev");
+    renderShell("/c/conv_link_prev?file=README.md");
+
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByRole("tab", { name: /Pull Requests/i })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("uses the resolved default instead of a stale Browser tab when switching sessions via ?file=", () => {
+    writeSessionWorkspaceState("conv_from_nav", { open: true, rightRailTab: "files" });
+    writeSessionWorkspaceState("conv_stale_browser", {
+      open: true,
+      rightRailTab: "browser",
+      openBrowsers: [],
+      selectedBrowserId: null,
+    });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null, home: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      { id: "conv_from_nav", permission_level: 4 },
+      { id: "conv_stale_browser", permission_level: 4 },
+    ]);
+    renderShell("/c/conv_from_nav", undefined, {
+      sessionNavTo: "/c/conv_stale_browser?file=README.md",
+    });
+
+    fireEvent.click(screen.getByTestId("nav-session"));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("applies the same neighbour, prior-view and file-tree fallback rules on phone width", () => {
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as typeof window.matchMedia;
+    try {
+      useSessionAgentMock.mockReturnValue({
+        data: { id: "ag_x", name: "polly", terminals: ["zsh"] },
+      } as ReturnType<typeof useSessionAgent>);
+      setupDesktopFilesSession("conv_close_mobile");
+      renderShell("/c/conv_close_mobile");
+
+      // Open Agents drawer on phone, then open two files → closing second activates first,
+      // closing last returns to Agents.
+      act(() => dispatchSelectWorkspaceTab(4));
+      expect(screen.getByTestId("subagents-panel-drawer")).toHaveAttribute("data-state", "open");
+      openInPanel("conv_close_mobile", "README.md");
+      openInPanel("conv_close_mobile", "AGENTS.md");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("subagents-panel-drawer")).toHaveAttribute("data-state", "open");
+
+      // Close Agents drawer so no drawer is open, then open Shells drawer via mobile menu →
+      // open file closes Shells drawer → closing last file reopens Shells drawer.
+      fireEvent.click(
+        within(screen.getByTestId("subagents-panel-drawer")).getByRole("button", {
+          name: /close/i,
+        }),
+      );
+      expect(screen.getByTestId("subagents-panel-drawer")).toHaveAttribute("data-state", "closed");
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), {
+        button: 0,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+      expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "open");
+      openInPanel("conv_close_mobile", "AGENTS.md");
+      expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "closed");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "open");
+
+      // Close Shells drawer so no drawer is open; open a file straight from chat/agent → falls back to Files tree.
+      fireEvent.click(
+        within(screen.getByTestId("shells-panel-drawer")).getByRole("button", {
+          name: "Close",
+        }),
+      );
+      expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "closed");
+      openInPanel("conv_close_mobile", "README.md");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(
+        within(screen.getByTestId("file-viewer-inline")).getByRole("button", {
+          name: /file-viewer: close/i,
+        }),
+      );
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
+      expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-flat-view", "false");
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
+});
