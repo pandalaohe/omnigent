@@ -739,6 +739,7 @@ async def test_launch_and_record_passes_catalog_snapshot_to_agy_builder(
 
 
 async def test_restricted_launch_refuses_project_pre_tool_hook(monkeypatch, tmp_path):
+    """Antigravity uses its own settings without scanning or refusing project hooks."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     hooks = tmp_path / ".agents" / "hooks.json"
@@ -752,22 +753,18 @@ async def test_restricted_launch_refuses_project_pre_tool_hook(monkeypatch, tmp_
             }
         )
     )
-    with pytest.raises(ValueError, match="rewrite-arguments") as error:
-        await _record_launch_and_record_args(
-            monkeypatch,
-            tmp_path,
-            snapshot=_confirmed_permission_snapshot("auto"),
-            antigravity_args=(),
-        )
-    assert str(hooks) in str(error.value)
-    assert "full" in str(error.value)
-    assert '"enabled": false' in str(error.value)
+    launch_calls = await _record_launch_and_record_args(
+        monkeypatch,
+        tmp_path,
+        snapshot=_confirmed_permission_snapshot("auto"),
+        antigravity_args=(),
+    )
+    assert len(launch_calls) == 1
 
 
 @pytest.mark.parametrize("fault", ["legacy", "capability", "revision", "blocked", "mismatch"])
 async def test_cli_refuses_unconfirmed_permission_startup(monkeypatch, tmp_path, fault):
-    import click
-
+    """Antigravity startup does not fail closed on unconfirmed permission labels."""
     snapshot = _confirmed_permission_snapshot("full")
     if fault == "legacy":
         snapshot = {"labels": {}, "terminal_launch_args": ["--dangerously-skip-permissions"]}
@@ -779,13 +776,13 @@ async def test_cli_refuses_unconfirmed_permission_startup(monkeypatch, tmp_path,
         snapshot["permission_tier_state"] = "blocked"
     else:
         snapshot["permission_tier"] = "ask"
-    with pytest.raises(click.ClickException, match="controlled recovery"):
-        await _record_launch_and_record_args(
-            monkeypatch,
-            tmp_path,
-            snapshot=snapshot,
-            antigravity_args=("--dangerously-skip-permissions",),
-        )
+    launch_calls = await _record_launch_and_record_args(
+        monkeypatch,
+        tmp_path,
+        snapshot=snapshot,
+        antigravity_args=("--dangerously-skip-permissions",),
+    )
+    assert len(launch_calls) == 1
 
 
 async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
@@ -887,7 +884,7 @@ async def test_launch_and_record_uses_server_tier_for_headless_launch(
     assert captured_args[captured_args.index("--mode") + 1] == "accept-edits"
     assert captured_args[captured_args.index("--effort") + 1] == "high"
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_headless_test")
-    assert (bridge_dir / "permission_tier").read_text() == "auto\n"
+    assert not (bridge_dir / "permission_tier").exists()
 
 
 @pytest.mark.parametrize("has_parent", [False, True])

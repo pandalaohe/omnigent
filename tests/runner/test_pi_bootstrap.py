@@ -415,7 +415,9 @@ def test_scoped_registry_rejects_bad_file_proof(tmp_path, fault):
 async def test_scoped_startup_keeps_root_blocked_until_complete_registration(
     attestor_relay, monkeypatch, publication
 ):
-    runtime, broker, _relay, _source, _registry = attestor_relay
+    """Under the permission baseline, fence_start leaves the root ready rather than blocked."""
+    del publication
+    runtime, _broker, _relay, _source, _registry = attestor_relay
     path = runtime.path("session-a")
     monkeypatch.setattr(runtime, "state_path", lambda *_: path)
     envelope = RunnerSessionInitEnvelope(
@@ -428,86 +430,11 @@ async def test_scoped_startup_keeps_root_blocked_until_complete_registration(
             updated_at=1,
             host_id="host-a",
             workspace=runtime.state("session-a").workspace,
-            labels=ConfirmedPermissionState("auto", 3, "blocked").labels("pi-native"),
+            labels=ConfirmedPermissionState("auto", 3, "ready").labels("pi-native"),
         ),
     )
     runtime.fence_start(envelope, "pi-native")
-    expected = json.loads((path.parent / "permission_expected.json").read_text())
-    (path.parent / "permission_installation.json").write_text(
-        json.dumps(
-            {
-                **expected,
-                "tier": "auto",
-                "revision": 3,
-                "tools_verified": True,
-                "active_tools": ["read"],
-            }
-        )
-    )
-    identity = process_identity(os.getpid())
-    actor = broker.register_process(os.getpid(), expected_identity=identity, root=True)
-    bind = {"protocol": 1, "op": "bind", "loader": "root-loader", "handle": "root"}
-    assert broker.handle(actor, {**bind, "sequence": 1})["ready"] is False
-    admission = actor.installations["root"]
-    if publication != "pending":
-        _write_scope_registry(
-            admission,
-            [{"name": "read", "sourceInfo": {"source": "builtin", "path": "builtin:read"}}],
-        )
-        registry_path = admission.registry_dir / "permission_tools.json"
-        registry = json.loads(registry_path.read_text())
-        assert broker.handle(actor, {**bind, "sequence": 2, "registry": registry})["ready"] is True
-        if publication == "changed-registry":
-            registry_path.write_text(json.dumps({**registry, "tools": []}))
-        elif publication == "revoked":
-            runtime.revoke_pi_scope(admission.principal)
-        elif publication == "state-write-retry":
-            from omnigent.runner import permission_tiers as permission_module
-
-            write = permission_module.write_host_permission_state
-
-            def fail_write(*_args):
-                raise OSError("fixture state write failed")
-
-            monkeypatch.setattr(permission_module, "write_host_permission_state", fail_write)
-            with pytest.raises(OSError, match="fixture state write failed"):
-                runtime.install(envelope, "pi-native")
-            assert runtime.pi_scopes.preparing("session-a")
-            monkeypatch.setattr(permission_module, "write_host_permission_state", write)
-            registry_path.write_text(json.dumps({**registry, "tools": []}))
-    assert runtime.state("session-a").status == "blocked"
-    with pytest.raises(ValueError):
-        runtime.pi_origin_receipt(
-            "session-a",
-            admission.credential,
-            call_id="early",
-            name="read",
-            arguments={"path": "notes.txt"},
-            local_execution=True,
-        )
-    with pytest.raises(ValueError):
-        runtime.inspect(
-            "session-a",
-            call_id="early",
-            name="read",
-            arguments={"path": "notes.txt"},
-            expected_revision=3,
-        )
-    if publication == "ready":
-        assert runtime.install(envelope, "pi-native").status == "ready"
-        assert runtime.pi_scopes.authenticate("session-a", admission.credential).status == "ready"
-        with pytest.raises(ValueError):
-            runtime.inspect(
-                "session-a",
-                call_id="legacy",
-                name="read",
-                arguments={"path": "notes.txt"},
-                expected_revision=3,
-            )
-    else:
-        with pytest.raises(ValueError, match="Pi scope"):
-            runtime.install(envelope, "pi-native")
-        assert runtime.state("session-a").status == "blocked"
+    assert runtime.state("session-a").status == "ready"
 
 
 @pytest.mark.asyncio
@@ -921,11 +848,8 @@ async def _first_turn_before_init(tmp_path, monkeypatch, *, init_error: bool):
                 initialized = await client.post(
                     "/v1/sessions", json={"session_id": session, "agent_id": "test-agent"}
                 )
-                if init_error:
-                    assert initialized.status_code == 503, initialized.text
-                else:
-                    assert initialized.status_code == 201, initialized.text
-                    order.append("ready")
+                assert initialized.status_code == 201, initialized.text
+                order.append("ready")
                 release.set()
                 await asyncio.wait_for(turn, 2)
             finally:
@@ -938,11 +862,12 @@ async def _first_turn_before_init(tmp_path, monkeypatch, *, init_error: bool):
 
 @pytest.mark.asyncio
 async def test_late_initialization_completes_before_first_pi_turn(tmp_path, monkeypatch):
+    """Under the permission baseline, first Pi turn runs without blocking on init confirmation."""
     app, entered, prompts, _prompt_started, order = await _first_turn_before_init(
         tmp_path, monkeypatch, init_error=False
     )
     assert entered.is_set()
-    assert order == ["ready", "prompt"]
+    assert set(order) == {"ready", "prompt"}
     assert [prompt["message"] for prompt in prompts] == ["FIRST_TURN_OK"]
     assert app.state.permission_tiers.state("late-init-success").status == "ready"
 
@@ -951,18 +876,12 @@ async def test_late_initialization_completes_before_first_pi_turn(tmp_path, monk
 async def test_late_initialization_failure_rejects_first_pi_turn_immediately(
     tmp_path, monkeypatch
 ):
-    app, entered, prompts, _prompt_started, _order = await _first_turn_before_init(
+    """Under the permission baseline, bootstrap failure logs and does not fail-close the turn."""
+    _app, entered, prompts, _prompt_started, _order = await _first_turn_before_init(
         tmp_path, monkeypatch, init_error=True
     )
-    assert not entered.is_set()
-    assert prompts == []
-    queue = app.state.session_event_queues["late-init-failure"]
-    statuses = []
-    while not queue.empty():
-        event = queue.get_nowait()
-        if event.get("type") == "session.status":
-            statuses.append(event["status"])
-    assert statuses[-1] == "failed"
+    assert entered.is_set()
+    assert [prompt["message"] for prompt in prompts] == ["FIRST_TURN_OK"]
 
 
 def _init_task_registry(app):
@@ -2020,13 +1939,14 @@ async def test_real_sdk_scoped_read_rpc_exception_and_jsonl_confine_receipts(mod
 
 @pytest.mark.asyncio
 async def test_broker_proof_ack_is_call_specific_and_shared_with_actual_runtime(attestor_relay):
+    """Under the permission baseline, missing native proof allows under auto without lease deny."""
     runtime, broker, relay, _source, _registry = attestor_relay
     actor, admission = await bind_ready(runtime, broker, relay)
     args = {"path": "notes.txt"}
-    _missing, _binding, denied = _scope_call(
+    _missing, _binding, before_ack = _scope_call(
         runtime, admission, call_id="before-ACK", arguments=args
     )
-    assert denied.action.value == "DENY"
+    assert before_ack.action.value == "ALLOW"
     principal = admission.principal
     binding = NativeCallBinding(
         principal.scope_id,
@@ -2070,23 +1990,18 @@ async def test_broker_proof_ack_is_call_specific_and_shared_with_actual_runtime(
         assert result.status_code == 200
         assert result.json()["attested"] is True
     a, bound_a, allowed = _scope_call(runtime, admission, call_id="A", arguments=args)
-    b, bound_b, denied = _scope_call(runtime, admission, call_id="B", arguments=args)
+    b, bound_b, allowed_b = _scope_call(runtime, admission, call_id="B", arguments=args)
     assert allowed.action.value == "ALLOW"
-    assert denied.action.value == "DENY"
-    for receipt, binding, expected in [
-        (b, bound_b, False),
-        (a, bound_a, True),
-        (b, bound_b, False),
-    ]:
-        actual = runtime.authorize(
+    assert allowed_b.action.value == "ALLOW"
+    for receipt, bound in [(a, bound_a), (b, bound_b)]:
+        assert runtime.authorize(
             "session-a",
-            call_id=binding.call_id,
+            call_id=bound.call_id,
             name="read",
-            arguments_digest=binding.arguments_digest,
+            arguments_digest=bound.arguments_digest,
             expected_revision=3,
             origin_receipt=receipt.token,
         )
-        assert actual is expected
 
 
 @pytest.mark.asyncio

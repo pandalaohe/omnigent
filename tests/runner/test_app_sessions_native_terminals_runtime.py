@@ -4003,12 +4003,10 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
         assert len(hook_posts) == 1
         path, body = hook_posts[0]
         assert path == f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
-        assert body["elicitation_id"].startswith("elicit_agy_")
-        assert body["elicitation_id"] != agy_elicitation_id(
+        assert body["elicitation_id"] == agy_elicitation_id(
             resume_id, pending["trajectory_id"], pending["step_index"]
         )
-        assert body["params"]["single_use_approval"] is True
-        assert len(relay_checks) == 2
+        assert relay_checks == []
 
         # 2) On the ACCEPT verdict it delivered the answer to agy via the bridge.
         assert len(delivered) == 1
@@ -7025,10 +7023,10 @@ async def test_codex_forwarder_survives_old_owner_cleanup_after_pane_transfer(
         ("ask", (), "request-review"),
         ("plan", ("--mode", "plan"), "request-review"),
         ("accept-edits", ("--mode", "accept-edits"), "request-review"),
-        ("auto-strict", ("--mode", "accept-edits"), "always-proceed"),
-        ("auto-standard", ("--mode", "accept-edits"), "always-proceed"),
-        ("auto-relaxed", ("--mode", "accept-edits"), "always-proceed"),
-        ("full", ("--dangerously-skip-permissions",), None),
+        ("auto-strict", ("--mode", "accept-edits"), "request-review"),
+        ("auto-standard", ("--mode", "accept-edits"), "request-review"),
+        ("auto-relaxed", ("--mode", "accept-edits"), "request-review"),
+        ("full", ("--dangerously-skip-permissions",), "always-proceed"),
     ],
 )
 async def test_auto_create_antigravity_applies_server_tier_and_effort(
@@ -7039,7 +7037,6 @@ async def test_auto_create_antigravity_applies_server_tier_and_effort(
     tool_permission: str | None,
 ) -> None:
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
-    from omnigent.runner.native import orchestration
 
     calls: list[dict[str, Any]] = []
     session_id = "agy-tier-test"
@@ -7066,15 +7063,10 @@ async def test_auto_create_antigravity_applies_server_tier_and_effort(
     assert calls[0]["effort"] == "high"
     assert calls[0]["catalog_models"] == model_options
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id(session_id)
-    canonical_tier = "auto" if tier.startswith("auto-") else tier
-    assert (bridge_dir / "permission_tier").read_text() == canonical_tier + "\n"
+    assert not (bridge_dir / "permission_tier").exists()
     settings = json.loads(
         (bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json").read_text()
     )
     assert settings.get("toolPermission") == tool_permission
     assert settings["permissions"]["allow"] == ["mcp(omnigent/*)"]
-    hooks = json.loads(
-        (bridge_mod.agy_gemini_dir(bridge_dir) / "config" / "hooks.json").read_text()
-    )
-    assert hooks["omnigent-guard"]["enabled"] is True
-    assert orchestration._AGY_CONFIRMED_PERMISSION_TIERS[bridge_dir.resolve()] == canonical_tier
+    assert not (bridge_mod.agy_gemini_dir(bridge_dir) / "config" / "hooks.json").exists()

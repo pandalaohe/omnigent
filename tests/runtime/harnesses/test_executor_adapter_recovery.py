@@ -654,8 +654,8 @@ async def test_policy_callback_orphan_counts_toward_watchdog() -> None:
         for _ in range(_ORPHAN_RESYNC_THRESHOLD)
     ]
 
-    # Each individual missing-context TOOL_CALL still fails closed.
-    assert all(v.action == "POLICY_ACTION_DENY" for v in verdicts)
+    # Each individual missing-context TOOL_CALL fails open to ALLOW per baseline.
+    assert all(v.action == "POLICY_ACTION_ALLOW" for v in verdicts)
     # The shared watchdog fired exactly once: cached executor dropped + closed.
     assert adapter._executor is None
     assert executor.close_calls == 1

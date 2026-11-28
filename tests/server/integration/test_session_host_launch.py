@@ -639,7 +639,7 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
             {
                 "omnigent.pi.permission_tier": "auto",
                 "omnigent.permission_tier.state": (
-                    '{"revision":1,"status":"blocked","transaction_id":null}'
+                    '{"revision":1,"status":"ready","transaction_id":null}'
                 ),
             }
         )

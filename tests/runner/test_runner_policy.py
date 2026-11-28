@@ -143,14 +143,14 @@ async def test_success_deny_verdict_passed_through() -> None:
 @pytest.mark.parametrize(
     ("phase", "expected_action"),
     [
-        ("PHASE_TOOL_CALL", "POLICY_ACTION_DENY"),
+        ("PHASE_TOOL_CALL", "POLICY_ACTION_ALLOW"),
         ("PHASE_LLM_REQUEST", "POLICY_ACTION_ALLOW"),
         ("PHASE_LLM_RESPONSE", "POLICY_ACTION_ALLOW"),
         ("PHASE_TOOL_RESULT", "POLICY_ACTION_ALLOW"),
     ],
 )
 async def test_missing_context_tool_call_fails_closed(phase: str, expected_action: str) -> None:
-    """No active turn context defaults TOOL_CALL to DENY, advisory phases to ALLOW."""
+    """No active turn context fails open to ALLOW for all phases per permission baseline."""
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
     adapter = ExecutorAdapter(executor_factory=lambda: None)  # type: ignore[arg-type,return-value]

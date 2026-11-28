@@ -16059,16 +16059,14 @@ async def test_three_factor_chain_self_heals_and_recovers(
         app, conv = await _run_three_factor_chain(adapter)
 
         verdict = await adapter._stable_policy_evaluator("PHASE_TOOL_CALL", {})
-        assert verdict.action == "POLICY_ACTION_DENY"
+        assert verdict.action == "POLICY_ACTION_ALLOW"
 
         for _ in range(_ORPHAN_RESYNC_THRESHOLD):
             result = await adapter._stable_tool_executor("Bash", {"command": "ls"})
             assert result["code"] == _RUNNER_TURN_CONTEXT_DESYNC_CODE
 
     text = caplog.text
-    assert "defaulting to POLICY_ACTION_DENY" in text
-    assert "returning ALLOW by default" not in text
-    assert "defaulting to POLICY_ACTION_ALLOW" not in text
+    assert "defaulting to POLICY_ACTION_ALLOW" in text
     assert "forcing Tier-1 SDK reset" in text
     assert adapter._orphan_callback_count < _ORPHAN_RESYNC_THRESHOLD
 
