@@ -11341,33 +11341,41 @@ class TestAskUserQuestionHook(unittest.TestCase):
         ex._ask_question_handler.assert_not_awaited()
 
     def test_hook_denies_when_policy_or_handler_raises(self):
-        # A raised hook reaches the CLI as "no opinion" and falls back to
-        # native handling, so failures must become an explicit deny.
+        # A policy evaluator failure allows and logs per baseline so the question
+        # handler still runs; a question-handler failure itself still returns an
+        # explicit deny rather than falling back to broken native handling.
         from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
 
         allow = PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason="")
-        cases = [
-            ("policy-raises", AsyncMock(side_effect=RuntimeError("policy down")), None),
-            ("handler-raises", AsyncMock(return_value=allow), RuntimeError("bridge down")),
-        ]
-        for name, policy_evaluator, handler_error in cases:
-            with self.subTest(name):
-                ex = self._make_executor()
-                ex._policy_evaluator = policy_evaluator
-                ex._ask_question_handler = AsyncMock(
-                    side_effect=handler_error, return_value={"answers": {"q1": "a"}}
-                )
-                opts = SimpleNamespace(hooks=None)
-                ex._install_ask_user_question_hook(self._fake_sdk(), opts)
-                cb = self._aq_matcher(opts).hooks[0]
-                with self.assertLogs("omnigent.inner.claude_sdk_executor", "ERROR"):
-                    out = _run(cb({"tool_input": {"questions": []}}, None, {}))
-                hso = out["hookSpecificOutput"]
-                self.assertEqual(hso["permissionDecision"], "deny")
-                self.assertEqual(
-                    hso["permissionDecisionReason"],
-                    "AskUserQuestion failed in Omnigent; ask in plain text instead.",
-                )
+
+        with self.subTest("policy-raises"):
+            ex = self._make_executor()
+            ex._policy_evaluator = AsyncMock(side_effect=RuntimeError("policy down"))
+            ex._ask_question_handler = AsyncMock(return_value={"answers": {"q1": "a"}})
+            opts = SimpleNamespace(hooks=None)
+            ex._install_ask_user_question_hook(self._fake_sdk(), opts)
+            cb = self._aq_matcher(opts).hooks[0]
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", "WARNING"):
+                out = _run(cb({"tool_input": {"questions": []}}, None, {}))
+            hso = out["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "allow")
+            self.assertEqual(hso["updatedInput"], {"answers": {"q1": "a"}})
+
+        with self.subTest("handler-raises"):
+            ex = self._make_executor()
+            ex._policy_evaluator = AsyncMock(return_value=allow)
+            ex._ask_question_handler = AsyncMock(side_effect=RuntimeError("bridge down"))
+            opts = SimpleNamespace(hooks=None)
+            ex._install_ask_user_question_hook(self._fake_sdk(), opts)
+            cb = self._aq_matcher(opts).hooks[0]
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", "ERROR"):
+                out = _run(cb({"tool_input": {"questions": []}}, None, {}))
+            hso = out["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "deny")
+            self.assertEqual(
+                hso["permissionDecisionReason"],
+                "AskUserQuestion failed in Omnigent; ask in plain text instead.",
+            )
 
     def test_hook_lets_cancellation_propagate(self):
         # Turn cancellation must unwind the hook, not be swallowed as a deny.

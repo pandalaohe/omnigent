@@ -6963,17 +6963,25 @@ def register_core_routes(
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
                 allowed_permission_modes = DEVIN_PERMISSION_MODES
-            elif wrapper_for_permission_mode is None and (
-                await asyncio.to_thread(
+            elif wrapper_for_permission_mode is None:
+                resolved_permission_harness = await asyncio.to_thread(
                     _resolve_harness,
                     conv_for_permission_mode,
                     agent_store=agent_store,
                     agent_cache=agent_cache,
                 )
-                == "claude-sdk"
-            ):
-                allowed_permission_modes = tuple(CLAUDE_NATIVE_LAUNCH_PERMISSION_MODES)
-                sdk_permission_mode = True
+                if resolved_permission_harness == "antigravity-native":
+                    agy_permission_mode = True
+                    allowed_permission_modes = tuple(AGY_PERMISSION_TIERS)
+                elif resolved_permission_harness == "claude-sdk":
+                    allowed_permission_modes = tuple(CLAUDE_NATIVE_LAUNCH_PERMISSION_MODES)
+                    sdk_permission_mode = True
+                else:
+                    raise OmnigentError(
+                        "permission_mode is only supported for claude-native and "
+                        "devin-native, antigravity-native or claude-sdk sessions",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
             else:
                 raise OmnigentError(
                     "permission_mode is only supported for claude-native and "
@@ -7543,11 +7551,18 @@ def register_core_routes(
                             runner_init_resp = await initializer.confirm_permission_ready(
                                 conv, runner_init_resp, store_slots=None
                             )
+                        if runner_init_resp.status_code < 400 and not runner_permission_verified(
+                            conv, runner_init_resp
+                        ):
+                            _logger.warning(
+                                "Runner did not confirm permission tier revision on rebind for "
+                                "session %s; allowing",
+                                session_id,
+                            )
 
                         parent_initialized = (
                             runner_init_resp.status_code < 400
                             and runner_inference_verified(conv, runner_init_resp)
-                            and runner_permission_verified(conv, runner_init_resp)
                         )
                 if (
                     conv is not None

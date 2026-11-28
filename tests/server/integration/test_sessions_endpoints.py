@@ -21281,6 +21281,38 @@ async def test_antigravity_live_full_is_create_only(client, previous, requested,
     assert "omnigent.permission_tier.state" not in snapshot["labels"]
 
 
+async def test_antigravity_permission_patch_without_wrapper_label(client):
+    """Unlabeled antigravity-native sessions accept permission_mode PATCH via resolved harness."""
+    agent = await create_test_agent(client)
+    created_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-native",
+            "permission_tier": "full",
+        },
+    )
+    assert created_resp.status_code == 201, created_resp.text
+    created = created_resp.json()
+    assert "omnigent.wrapper" not in (created.get("labels") or {})
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(204)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+
+    async with _runtime_runner(handler):
+        response = await client.patch(
+            f"/v1/sessions/{created['id']}",
+            json={"permission_mode": "auto"},
+        )
+    assert response.status_code == 200, response.text
+    snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
+    assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == "auto"
+    assert snapshot["terminal_launch_args"] == []
+
+
 @pytest.mark.parametrize("harness", ["pi", "pi-native"])
 @pytest.mark.parametrize("previous,requested", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
 async def test_pi_permission_patch_commits_live_tier(client, harness, previous, requested):

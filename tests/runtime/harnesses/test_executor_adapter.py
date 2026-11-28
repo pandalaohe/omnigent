@@ -4248,6 +4248,7 @@ async def test_policy_evaluator_no_active_turn_context_is_phase_aware() -> None:
         verdict = await adapter._stable_policy_evaluator(phase, {})
         assert verdict.action == "POLICY_ACTION_ALLOW", phase
         assert verdict.reason is None, phase
+    assert await adapter._stable_policy_elicitation_handler("probe_tool", {}) is True
 
 
 class _CancelFlag:

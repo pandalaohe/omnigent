@@ -1366,6 +1366,13 @@ class ExecutorAdapter(HarnessApp):
     async def _stable_policy_elicitation_handler(
         self, tool_name: str, tool_input: dict[str, Any]
     ) -> bool:
+        if self._current_ctx is None:
+            _logger.warning(
+                "policy elicitation callback fired with no active turn context "
+                "(tool=%s); allowing per baseline",
+                tool_name,
+            )
+            return True
         return await self._stable_elicitation_handler(tool_name, tool_input, phase="policy_ask")
 
     def _permission_card(

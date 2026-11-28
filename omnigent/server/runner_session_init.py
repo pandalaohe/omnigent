@@ -752,6 +752,8 @@ class RunnerSessionInitializer:
         raw = conversation.labels.get(PERMISSION_STATE_LABEL_KEY)
         if raw is None or self._conversation_store is None:
             return response
+        if not runner_permission_verified(conversation, response):
+            return response
         try:
             state = json.loads(raw)
         except ValueError:

@@ -192,6 +192,7 @@ async def test_fresh_ready_pi_session_and_missing_ack_initialize_without_409(db_
     conversation = store.get_conversation(conversation.id)
     assert conversation is not None
 
+    registry = _Registry()
     client = _Client()
     client.release.set()
     client.response_json = {
@@ -200,18 +201,32 @@ async def test_fresh_ready_pi_session_and_missing_ack_initialize_without_409(db_
         "permission_tier_runtime_id": "c" * 32,
     }
     initializer = RunnerSessionInitializer(
-        _Registry(), server_version="test", conversation_store=store
+        registry, server_version="test", conversation_store=store
     )
+    # Direct confirm_permission_ready without a valid permission ACK must not stamp labels.
+    unacked_conv = dataclasses.replace(conversation, labels=dict(conversation.labels))
+    await initializer.confirm_permission_ready(
+        unacked_conv,
+        httpx.Response(201, json={"inference_config_verified": True}),
+        store_slots=None,
+    )
+    assert "omnigent.permission_tier.capability" not in unacked_conv.labels
+    reloaded = store.get_conversation(conversation.id)
+    assert reloaded is not None
+    assert "omnigent.permission_tier.capability" not in reloaded.labels
+
     first = await initializer.initialize(conversation, client, timeout=1)
     assert first.status_code == 201
     assert conversation.labels[PERMISSION_RUNTIME_ID_LABEL_KEY] == "c" * 32
 
-    # Reconnect against a runner that omits permission ACK metadata still succeeds (allow+log).
+    # Advance tunnel generation so reconnect executes a fresh POST; missing ACK still succeeds.
+    registry.connection = SimpleNamespace(generation=2)
     reconnect_client = _Client()
     reconnect_client.release.set()
     reconnect_client.response_json = {"status": "idle"}
     second = await initializer.initialize(conversation, reconnect_client, timeout=1)
     assert second.status_code == 201
+    assert len(reconnect_client.calls) == 1
 
 
 @pytest.mark.asyncio
