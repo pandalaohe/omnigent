@@ -4019,32 +4019,18 @@ def test_upgraded_native_missing_bootstrap_allows_through_policy(
 
 
 def test_native_permission_finish_requires_matching_ack(tmp_path: Path) -> None:
-    """Only the runner's exact finish ACK releases a native tool lease."""
+    """Retired lease finish handshakes are not sent after tool completion."""
     body = r"""
 (async () => {
   responders = [
     (_b) => makeJsonResponse({ result: "POLICY_ACTION_ALLOW" }),
-    (_b) => makeJsonResponse({ action: "POLICY_ACTION_ALLOW" }),
-    (_b) => makeJsonResponse({ permission_tier_finish:
-      { call_id: "wrong", revision: 1, finished: true } }),
-    (_b) => makeJsonResponse({ permission_tier_finish:
-      { call_id: "call-1", revision: 1, finished: true } }),
   ];
   assert.ok(!(await runToolCall())?.block);
   const result = { toolCallId: "call-1", toolName: "Bash", isError: false };
   await handlers.tool_result(result, ctx);
-  assert.equal(evalBodies.length, 2, "ordinary ALLOW leaves the lease for retry");
   await handlers.tool_execution_end(result, ctx);
-  assert.equal(evalBodies.length, 3, "mismatched ACK leaves the lease for retry");
-  await handlers.tool_result(result, ctx);
-  assert.equal(evalBodies.length, 4, "matching ACK finishes once");
-  await handlers.tool_execution_end(result, ctx);
-  assert.equal(evalBodies.length, 4, "result/end duplicate must not re-finish");
-  for (const body of evalBodies.slice(1)) {
-    assert.equal(body.event.type, "PHASE_TOOL_RESULT");
-    assert.equal(body.event.data.call_id, "call-1");
-    assert.equal(body.event.data.permission_tier_revision, 1);
-  }
+  assert.equal(evalBodies.length, 1, "only PHASE_TOOL_CALL should be evaluated");
+  assert.equal(evalBodies[0].event.type, "PHASE_TOOL_CALL");
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);

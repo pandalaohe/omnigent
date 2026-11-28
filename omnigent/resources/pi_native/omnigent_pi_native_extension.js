@@ -316,43 +316,6 @@ function markPermissionInstallation(pi, config, state, activeTools) {
   }
 }
 
-async function finishPermissionLease(config, callId, lease, result) {
-  if (!config || typeof config.serverUrl !== "string" || !config.serverUrl ||
-      typeof config.sessionId !== "string" || !config.sessionId ||
-      typeof callId !== "string" || !callId ||
-      !lease || !Number.isInteger(lease.revision) || lease.revision < 1 ||
-      typeof fetch !== "function") return false;
-  try {
-    const relay = relayCredentials();
-    const url = relay
-      ? `${relay.url}/policies/evaluate`
-      : `${config.serverUrl}/v1/sessions/${encodeURIComponent(config.sessionId)}/policies/evaluate`;
-    const response = await fetch(
-      url,
-      {
-        method: "POST",
-        headers: relay
-          ? { "content-type": "application/json", authorization: `Bearer ${relay.token}` }
-          : { "content-type": "application/json", "X-Omnigent-Permission-Tiers": "1",
-              ...freshAuthHeaders(config.authHeaders) },
-        body: JSON.stringify({ event: { type: "PHASE_TOOL_RESULT", target: lease.name,
-          data: { name: lease.name, arguments: lease.args,
-            result: { isError: !!(result && result.isError) }, call_id: callId,
-            permission_tier_revision: lease.revision }, context: {} } }),
-      },
-    );
-    if (!response || !response.ok) return false;
-    const verdict = await response.json();
-    const acknowledgement = verdict && verdict.permission_tier_finish;
-    return !!acknowledgement && typeof acknowledgement === "object" &&
-      acknowledgement.call_id === callId &&
-      acknowledgement.revision === lease.revision &&
-      acknowledgement.finished === true;
-  } catch (_err) {
-    return false;
-  }
-}
-
 function nativeAuthFailure(message, ctx) {
   const authDir = process.env.OMNIGENT_PI_NATIVE_AUTH_DIR;
   const error = message && message.errorMessage;
@@ -2371,21 +2334,6 @@ module.exports = function (pi) {
   // in this set and stay gated by the hook below.
   const bridgedTools = new Set();
   const piNativeTools = new Set(["read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search"]);
-  const permittedNativeCalls = new Map();
-  async function finishNativePermissionCall(callId, event) {
-    if (typeof callId !== "string") return;
-    const lease = permittedNativeCalls.get(callId);
-    if (!lease || lease.finishing) return;
-    lease.finishing = true;
-    try {
-      if (await finishPermissionLease(config, callId, lease, event) &&
-          permittedNativeCalls.get(callId) === lease) {
-        permittedNativeCalls.delete(callId);
-      }
-    } finally {
-      lease.finishing = false;
-    }
-  }
   let baselineActiveTools = null;
   if (config && Array.isArray(config.tools)) {
     for (const tool of config.tools) {
@@ -3570,19 +3518,11 @@ module.exports = function (pi) {
         reason: verdict.reason || "blocked by Omnigent policy",
       };
     }
-    const permissionState = readPermissionState(config);
-    if (permissionState && permissionState.tier !== "full" && event && event.toolCallId) {
-      permittedNativeCalls.set(event.toolCallId, {
-        revision: permissionState.revision, name: event.toolName, args: event.input,
-      });
-    }
   });
 
   pi.on("tool_result", async (event, ctx) => {
     rememberContext(ctx);
     replayPendingInterrupt(ctx);
-    const callId = event && event.toolCallId;
-    await finishNativePermissionCall(callId, event);
     await syncTaskListFromResult(event);
     await postToolResult(event, currentResponseId());
   });
@@ -3590,8 +3530,6 @@ module.exports = function (pi) {
   pi.on("tool_execution_end", async (event, ctx) => {
     rememberContext(ctx);
     replayPendingInterrupt(ctx);
-    const callId = event && event.toolCallId;
-    await finishNativePermissionCall(callId, event);
     await postToolResult(event, currentResponseId());
   });
 

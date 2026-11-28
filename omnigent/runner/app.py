@@ -10254,6 +10254,7 @@ def create_runner_app(
             """
             from omnigent.runner.native_file_observer import (
                 native_file_changes,
+                observer_path_within_reach,
                 resolve_native_original,
             )
             from omnigent.runner.slow_io import run_slow_io
@@ -10263,6 +10264,11 @@ def create_runner_app(
                 environment = resource_registry.resolve_environment(
                     _captured_session_id, "default", relay_spec
                 )
+                env_cwd = getattr(environment, "cwd", None)
+                if isinstance(env_cwd, Path) and not observer_path_within_reach(
+                    env_cwd, getattr(environment, "sandbox", None), path
+                ):
+                    return None
                 result = await environment.read(path, max_bytes=1_048_576, regular_only=True)
                 content = result.get("content")
                 return content if not result.get("error") and isinstance(content, str) else None

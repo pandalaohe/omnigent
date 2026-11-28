@@ -170,6 +170,51 @@ def test_permission_init_ack_requires_exact_revision_and_runner_epoch() -> None:
 
 
 @pytest.mark.asyncio
+async def test_fresh_ready_pi_session_and_missing_ack_initialize_without_409(db_uri: str) -> None:
+    """Fresh Pi sessions (status=ready, no cached runtime id) and missing ACKs never 409."""
+    from omnigent.server.permission_tiers import (
+        PERMISSION_RUNTIME_ID_LABEL_KEY,
+        PERMISSION_STATE_LABEL_KEY,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation(
+        agent_id=generate_agent_id(), runner_id="runner-init", workspace="/opt/work/fixture"
+    )
+    store.set_labels(
+        conversation.id,
+        {
+            PERMISSION_STATE_LABEL_KEY: json.dumps(
+                {"tier": "auto", "revision": 1, "status": "ready"}
+            ),
+        },
+    )
+    conversation = store.get_conversation(conversation.id)
+    assert conversation is not None
+
+    client = _Client()
+    client.release.set()
+    client.response_json = {
+        "permission_tiers_capability": "permission_tiers_v1",
+        "permission_tier_revision": 1,
+        "permission_tier_runtime_id": "c" * 32,
+    }
+    initializer = RunnerSessionInitializer(
+        _Registry(), server_version="test", conversation_store=store
+    )
+    first = await initializer.initialize(conversation, client, timeout=1)
+    assert first.status_code == 201
+    assert conversation.labels[PERMISSION_RUNTIME_ID_LABEL_KEY] == "c" * 32
+
+    # Reconnect against a runner that omits permission ACK metadata still succeeds (allow+log).
+    reconnect_client = _Client()
+    reconnect_client.release.set()
+    reconnect_client.response_json = {"status": "idle"}
+    second = await initializer.initialize(conversation, reconnect_client, timeout=1)
+    assert second.status_code == 201
+
+
+@pytest.mark.asyncio
 async def test_permission_epoch_recovery_is_shared_by_distinct_joiners(db_uri: str) -> None:
     from omnigent.server.permission_tiers import (
         PERMISSION_RUNTIME_ID_LABEL_KEY,

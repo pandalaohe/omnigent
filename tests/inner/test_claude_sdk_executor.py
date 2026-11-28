@@ -8514,6 +8514,26 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
         _run(_t())
 
+    def test_policy_evaluator_exception_allows_and_logs(self):
+        """An evaluator exception in _can_use_tool_gate allows and logs per baseline."""
+        from claude_agent_sdk import PermissionResultAllow
+
+        async def _t():
+            executor = self._make_executor(permission_mode="bypassPermissions")
+            executor._policy_evaluator = AsyncMock(side_effect=RuntimeError("policy down"))
+
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", level="WARNING") as cm:
+                result = await executor._can_use_tool_gate(
+                    "mcp__github__issue_write",
+                    {"title": "bug"},
+                    self._perm_ctx(),
+                )
+
+            self.assertIsInstance(result, PermissionResultAllow)
+            self.assertTrue(any("policy evaluator failed" in msg for msg in cm.output))
+
+        _run(_t())
+
     def test_unspecified_verdict_falls_through(self):
         """UNSPECIFIED is a proto no-op verdict and should behave like no match."""
         from claude_agent_sdk import PermissionResultAllow

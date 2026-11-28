@@ -122,6 +122,7 @@ def runner_permission_verified(conversation: Conversation, response: httpx.Respo
         and len(payload["permission_tier_runtime_id"]) == 32
         and (
             state.get("status") != "ready"
+            or conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY) is None
             or conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY)
             == payload["permission_tier_runtime_id"]
         )
@@ -755,43 +756,48 @@ class RunnerSessionInitializer:
             state = json.loads(raw)
         except ValueError:
             return response
-        if not isinstance(state, dict) or state.get("status") == "ready":
+        if not isinstance(state, dict):
+            return response
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        runtime_id = body.get("permission_tier_runtime_id") if isinstance(body, dict) else None
+        labels_to_set: dict[str, str] = {}
+        if conversation.labels.get(PERMISSION_CAPABILITY_LABEL_KEY) != PERMISSION_CAPABILITY_VALUE:
+            labels_to_set[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
+        if (
+            isinstance(runtime_id, str)
+            and len(runtime_id) == 32
+            and conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY) != runtime_id
+        ):
+            labels_to_set[PERMISSION_RUNTIME_ID_LABEL_KEY] = runtime_id
+        needs_state_update = state.get("status") != "ready"
+        if not needs_state_update and not labels_to_set:
             return response
         ready = json.dumps(
             {**state, "status": "ready", "transaction_id": None},
             separators=(",", ":"),
             sort_keys=True,
         )
-        labels_to_set: dict[str, str] = {
-            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-        }
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        runtime_id = body.get("permission_tier_runtime_id") if isinstance(body, dict) else None
-        if isinstance(runtime_id, str) and len(runtime_id) == 32:
-            labels_to_set[PERMISSION_RUNTIME_ID_LABEL_KEY] = runtime_id
         async with store_slots or nullcontext():
-            await asyncio.to_thread(
-                self._conversation_store.set_labels,
-                conversation.id,
-                labels_to_set,
-            )
-            changed = await asyncio.to_thread(
-                self._conversation_store.compare_and_set_label,
-                conversation.id,
-                PERMISSION_STATE_LABEL_KEY,
-                raw,
-                ready,
-            )
-        if changed:
-            conversation.labels.update(
-                {
-                    PERMISSION_STATE_LABEL_KEY: ready,
-                    **labels_to_set,
-                }
-            )
+            if labels_to_set:
+                await asyncio.to_thread(
+                    self._conversation_store.set_labels,
+                    conversation.id,
+                    labels_to_set,
+                )
+                conversation.labels.update(labels_to_set)
+            if needs_state_update:
+                changed = await asyncio.to_thread(
+                    self._conversation_store.compare_and_set_label,
+                    conversation.id,
+                    PERMISSION_STATE_LABEL_KEY,
+                    raw,
+                    ready,
+                )
+                if changed:
+                    conversation.labels[PERMISSION_STATE_LABEL_KEY] = ready
         return response
 
     def _start_post(
@@ -1026,10 +1032,9 @@ class RunnerSessionInitializer:
                 request=httpx.Request("POST", "/v1/sessions"),
             )
         if not runner_permission_verified(conversation, response):
-            response = httpx.Response(
-                409,
-                json={"error": "Runner did not confirm this permission tier revision"},
-                request=httpx.Request("POST", "/v1/sessions"),
+            _logger.warning(
+                "Runner did not confirm permission tier revision for session %s; allowing",
+                conversation.id,
             )
         if response.status_code >= 400 and self._tasks.get(key) is task:
             self._tasks.pop(key, None)

@@ -150,7 +150,7 @@ async def test_inspect_allows_and_logs_on_malformed_or_unavailable_runner(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["accept", "decline", "read-only"])
+@pytest.mark.parametrize("outcome", ["accept", "decline", "no-verdict", "read-only"])
 async def test_authorize_prompts_on_ask_and_honors_user_verdict(
     store, arguments, monkeypatch, outcome
 ):
@@ -184,6 +184,8 @@ async def test_authorize_prompts_on_ask_and_honors_user_verdict(
 
         async def approve(*_, **kwargs):
             cards.append(kwargs)
+            if outcome == "no-verdict":
+                return None
             return ElicitationResult(action="decline" if outcome == "decline" else "accept")
 
         monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", approve)
@@ -196,7 +198,9 @@ async def test_authorize_prompts_on_ask_and_honors_user_verdict(
             runner_router=None,
             can_approve=outcome != "read-only",
         )
-        assert decision.action == (Verdict.ALLOW if outcome == "accept" else Verdict.DENY)
+        assert decision.action == (
+            Verdict.ALLOW if outcome in ("accept", "no-verdict") else Verdict.DENY
+        )
         if outcome == "accept":
             assert len(cards) == 1
             assert cards[0]["elicitation_id"] == inspection.binding.approval_id()

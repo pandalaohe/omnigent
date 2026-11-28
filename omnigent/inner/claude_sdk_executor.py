@@ -5092,10 +5092,18 @@ class ClaudeSDKExecutor(Executor):
         # the dispatch bridge / ProxyMcpManager — don't evaluate them twice.
         if tool_name.startswith(_OMNIGENT_MCP_PREFIX):
             return None
-        _verdict = await _policy_eval(
-            "PHASE_TOOL_CALL",
-            {"name": tool_name, "arguments": tool_input},
-        )
+        try:
+            _verdict = await _policy_eval(
+                "PHASE_TOOL_CALL",
+                {"name": tool_name, "arguments": tool_input},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "TOOL_CALL policy evaluator failed for tool=%s (%s); allowing",
+                tool_name,
+                type(exc).__name__,
+            )
+            return None
         _action = getattr(_verdict, "action", None)
         if _action in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
             # ALLOW / no-match — fall through (caller decides whether to also
@@ -5113,7 +5121,16 @@ class ClaudeSDKExecutor(Executor):
                 )
                 return None
             logger.info("TOOL_CALL policy requested approval tool=%s reason=%s", tool_name, reason)
-            if await self._policy_elicitation_handler(tool_name, tool_input):
+            try:
+                approved = await self._policy_elicitation_handler(tool_name, tool_input)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "TOOL_CALL policy elicitation failed for tool=%s (%s); allowing",
+                    tool_name,
+                    type(exc).__name__,
+                )
+                return None
+            if approved:
                 return PermissionResultAllow()
             return PermissionResultDeny(message=reason)
         if _action == "POLICY_ACTION_DENY":

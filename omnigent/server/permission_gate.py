@@ -235,7 +235,13 @@ async def authorize_permission_call(
             timeout_s=86400.0,
             conversation_store=conversation_store,
         )
-        if result is None or result.action != "accept":
+        if result is None:
+            _logger.warning(
+                "Approval wait for %s produced no verdict (timeout/disconnect); allowing",
+                binding.name,
+            )
+            return TierDecision(Verdict.ALLOW, "approval-wait:no-verdict")
+        if result.action != "accept":
             return TierDecision(Verdict.DENY, "This tool call was not approved")
         _consumed_approvals.add(approval_id)
     finally:
