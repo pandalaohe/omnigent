@@ -13109,6 +13109,8 @@ async def _session_close_via_rest(
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_close failed: {exc}"})
+    if patch.status_code == 409:
+        return _archive_error("sys_session_close", patch, target_id)
     if patch.status_code != 200:
         return json.dumps({"error": f"sys_session_close returned {patch.status_code}"})
     return json.dumps(

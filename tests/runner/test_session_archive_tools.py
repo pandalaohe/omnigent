@@ -27,7 +27,8 @@ def _client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.AsyncCl
 
 
 @pytest.mark.asyncio
-async def test_session_close_closes_created_child_with_plain_title() -> None:
+@pytest.mark.parametrize("busy", [False, True])
+async def test_session_close_closes_created_child_with_plain_title(busy: bool) -> None:
     """
     ``sys_session_close`` closes a ``sys_session_create`` child whose title
     is not ``"<agent>:<title>"``.
@@ -61,6 +62,10 @@ async def test_session_close_closes_created_child_with_plain_title() -> None:
             )
         if request.method == "PATCH" and request.url.path == "/v1/sessions/conv_child":
             patched.update(json.loads(request.content))
+            if busy:
+                return httpx.Response(
+                    409, json={"error": {"message": "Host admission lease is busy"}}
+                )
             return httpx.Response(200, json={"id": "conv_child"})
         raise AssertionError(f"unexpected {request.method} {request.url.path}")
 
@@ -73,9 +78,15 @@ async def test_session_close_closes_created_child_with_plain_title() -> None:
                 server_client=client,
             )
         )
-    assert out["closed"] is True
-    assert out["conversation_id"] == "conv_child"
-    assert out["title"] == "build fix"
+    if busy:
+        assert out == {
+            "error": "sys_session_close returned 409",
+            "detail": "Host admission lease is busy",
+        }
+    else:
+        assert out["closed"] is True
+        assert out["conversation_id"] == "conv_child"
+        assert out["title"] == "build fix"
     assert patched["title"] == "build fix:closed:conv_child"
     assert patched["labels"] == {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
     assert patched["archived"] is True
