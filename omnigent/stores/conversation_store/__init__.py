@@ -2024,11 +2024,13 @@ class ConversationStore(ABC):
         archive_project_id: str | None = None,
         archive_op_id: str | None = None,
         label_updates: dict[str, str] | None = None,
+        expected_binding: Conversation | None = None,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
         ``label_updates`` merges labels atomically with model and effort
         settings; omitted labels remain unchanged.
+        ``expected_binding`` requires the runner and host to still match.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that

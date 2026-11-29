@@ -3155,7 +3155,10 @@ function ComposerImpl(
       current = false;
     };
   }, [acpPermissionControl, acpHostId, acpHarnessId]);
-  const acpMode = composerSession?.labels?.["omnigent.acp.session_mode"] ?? "";
+  const acpMode =
+    composerSession?.acpSettings?.permissionMode ??
+    composerSession?.labels?.["omnigent.acp.session_mode"] ??
+    "";
   const acpOptions =
     acpCatalog !== null && acpCatalog.host_id === acpHostId && acpCatalog.harness === acpHarnessId
       ? (acpCatalog.permission_options ?? [])
@@ -3399,7 +3402,14 @@ function ComposerImpl(
           preserveStreamModelDisplay(updated, modelDisplayBeforeFetch),
         );
         void chatQueryClient()?.invalidateQueries({ queryKey: ["session", sourceSessionId] });
-        return updated.labels?.["omnigent.acp.session_mode"] === mode;
+        if (updated.acpSettings?.state === "deferred") {
+          toast.info("Permission mode saved for the next ACP turn.");
+          return false;
+        }
+        return (
+          (updated.acpSettings?.permissionMode ?? updated.labels?.["omnigent.acp.session_mode"]) ===
+          mode
+        );
       } else if (agyNativePermissionControl && sourceSessionId) {
         const modelDisplayBeforeFetch = streamModelDisplayRevisions(sourceSessionId);
         const updated = await updateSession(sourceSessionId, { claudePermissionMode: mode });

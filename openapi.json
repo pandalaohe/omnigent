@@ -69,6 +69,59 @@
         "title": "AccountPriceOverride",
         "type": "object"
       },
+      "AcpSessionSettingsReadback": {
+        "description": "ACP selections observed on the session, or deferred until it starts.",
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "permission_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permission Mode"
+          },
+          "state": {
+            "enum": [
+              "applied",
+              "unchanged",
+              "deferred",
+              "observed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "AcpSessionSettingsReadback",
+        "type": "object"
+      },
       "AddCommentRequest": {
         "description": "Request body for `POST /sessions/{id}/comments`.",
         "properties": {
@@ -18366,6 +18419,16 @@
       "SessionResponse": {
         "description": "API representation of a session.\n\nReturned by `POST /v1/sessions`, `GET /v1/sessions/{id}`,\nand `PATCH /v1/sessions/{id}`.\n\n**Parameters**\n\n- `skills` \u2014 Skills the bound agent has access to \u2014 the merged result of the agent spec's bundled `skills` and the host-scope skills discovered along the agent workdir / `~/.claude/skills/` (subject to the spec's `skills_filter`). Mirrors what the TUI passes to the runner at startup. Empty list when the agent spec cannot be loaded, or when bundled + host discovery yields nothing.",
         "properties": {
+          "acp_settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AcpSessionSettingsReadback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "active_response_id": {
             "anyOf": [
               {

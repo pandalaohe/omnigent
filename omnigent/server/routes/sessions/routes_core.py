@@ -90,6 +90,7 @@ from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
 )
 from omnigent.member_snapshot import MEMBER_LABEL_PREFIX, launched_from_library_agent
+from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
@@ -226,8 +227,10 @@ from omnigent.server.routes._sessions.common import (
     _FORK_HISTORY_NATIVE_HARNESSES,
     _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY,
+    _acp_effort_options_cache,
     _logger,
     _model_options_cache,
+    _model_options_inflight,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -344,6 +347,7 @@ from omnigent.server.runner_session_init import (
 )
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
+    AcpSessionSettingsReadback,
     ArchivedSessionFacetsResponse,
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
@@ -784,6 +788,7 @@ async def apply_session_archive_transition(
     set_labels: dict[str, str] | None = None,
     remove_labels: list[str] | None = None,
     project_archive_batch: str | None = None,
+    expected_binding: Conversation | None = None,
     **update_fields: Any,
 ) -> ConversationUpdateResult:
     """Apply an archive write and its runner lifecycle for session and project callers."""
@@ -797,6 +802,8 @@ async def apply_session_archive_transition(
         condition_kwargs["remove_labels"] = remove_labels
     if project_archive_batch is not None:
         condition_kwargs["project_archive_batch"] = project_archive_batch
+    if expected_binding is not None:
+        condition_kwargs["expected_binding"] = expected_binding
     close_on_archive = False
     archive_stop_when_idle = False
     if body.archived is True and not conv.archived:
@@ -1031,6 +1038,84 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
         return None
     detail = _runner_reply_field(result.body, "detail")
     return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
+
+
+async def _validate_deferred_acp_selection(
+    request: Request,
+    conversation: Conversation,
+    conversation_store: ConversationStore,
+    harness: str,
+    changes: Mapping[str, Any],
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> None:
+    """Check pending cold selections against the same host and ACP source."""
+    model = changes.get("model")
+    effort = changes.get("effort")
+    if model is None and effort is None:
+        return
+    host_id = await asyncio.to_thread(effective_host_id, conversation_store, conversation)
+    store = getattr(request.app.state, "host_model_catalog_cache_store", None)
+    records = await asyncio.to_thread(store.list, [host_id]) if store and host_id else []
+    catalog = next((row for row in records if row["harness"] == harness), None)
+    rows = [
+        row
+        for row in (catalog or {}).get("models", [])
+        if isinstance(row, dict)
+        and not (
+            isinstance(row.get("source"), dict) and row["source"].get("kind") == "agy-cli-preview"
+        )
+    ]
+    if not rows:
+        raise OmnigentError(
+            "ACP options are unavailable. Sync the host's model catalog before selecting.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    target = changes.get("model", conversation.model_override)
+    if target is None and effort is not None:
+        target = await asyncio.to_thread(
+            _acp_saved_default_model, conversation, harness, agent_store, agent_cache
+        )
+    if target is None:
+        raise OmnigentError(
+            "Choose an explicit ACP model before setting its effort.", code=ErrorCode.INVALID_INPUT
+        )
+    row = next((row for row in rows if row.get("id") == target), None)
+    if model is not None and (row is None or model == "__default__"):
+        raise OmnigentError(f"ACP model {model!r} is unavailable.", code=ErrorCode.INVALID_INPUT)
+    efforts = {
+        choice
+        for field in ("start_efforts", "efforts")
+        if row is not None and isinstance(row.get(field), list)
+        for choice in row[field]
+        if isinstance(choice, str)
+    }
+    if effort is not None and effort not in efforts:
+        raise OmnigentError(
+            f"ACP effort {effort!r} is unavailable for the selected model.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _acp_saved_default_model(
+    conversation: Conversation,
+    harness: str,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> str | None:
+    from omnigent.models.model_catalog import _acp_launch_model
+    from omnigent.runtime.workflow import _find_spec_by_name
+    from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
+    from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+    if configured_snapshot(conversation.inference_snapshot):
+        return (conversation.inference_snapshot or {}).get("catalog", {}).get("default_model")
+    spec = _load_agent_spec_for_session(conversation, agent_store, agent_cache=agent_cache)
+    if spec is not None and conversation.sub_agent_name:
+        spec = _find_spec_by_name(spec, conversation.sub_agent_name)
+    if spec is None:
+        return None
+    return _acp_launch_model(spec, harness=harness, include_host_agent=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1602,7 +1687,14 @@ def register_core_routes(
 
         task = model_refresh_inflight.get(session_id)
         if task is None or task.done():
-            task = asyncio.create_task(probe())
+
+            async def refresh_catalog() -> list[dict[str, Any]]:
+                if not acp_harness:
+                    return await probe()
+                async with _live_settings_change(session_id).lock:
+                    return await probe()
+
+            task = asyncio.create_task(refresh_catalog())
             model_refresh_inflight[session_id] = task
 
             def clear_finished(finished: asyncio.Task[list[dict[str, Any]]]) -> None:
@@ -6560,10 +6652,21 @@ def register_core_routes(
         settings_change_requested = bool(
             {"reasoning_effort", "model_override"} & body.model_fields_set
         )
+        if body.silent and settings_change_requested:
+            from omnigent.server.routes._session_create_validation import session_acp_harness
+            from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
+
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if current is not None and not _has_runner_tunnel_authority(
+                request, current, runner_tunnel_tokens
+            ):
+                if await asyncio.to_thread(session_acp_harness, current, agent_store, agent_cache):
+                    body = body.model_copy(update={"silent": False})
         if (
             "speed_tier" in body.model_fields_set
             or "permission_mode" in body.model_fields_set
             or "approval_mode" in body.model_fields_set
+            or body.runner_id is not None
             or (not body.silent and settings_change_requested)
         ):
             live_change = _live_settings_change(session_id)
@@ -7359,6 +7462,18 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        acp_harness = None
+        if model_override is not None or clear_effort or effort is not None or acp_permission_mode:
+            from omnigent.server.routes._session_create_validation import session_acp_harness
+
+            acp_harness = await asyncio.to_thread(
+                session_acp_harness, conv, agent_store, agent_cache
+            )
+        if acp_harness and (body.runner_id is not None or body.archive_locked is not None):
+            raise OmnigentError(
+                "Update ACP settings separately from runner binding or archive locking.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         if terminal_launch_args is not None:
             agy_native_session = (
                 conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -7835,7 +7950,10 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
-        settings_write = bool({"reasoning_effort", "model_override"} & body.model_fields_set)
+        settings_write = (
+            bool({"reasoning_effort", "model_override"} & body.model_fields_set)
+            or acp_permission_mode
+        )
         defer_archive = body.archived is not None and settings_write
         if body.archived is not None and set_project and not defer_archive:
             target_project_id = body.project_id or None
@@ -7867,10 +7985,79 @@ def register_core_routes(
             )
         write_guard = (
             live_change.write_lock
-            if live_change is not None and settings_write
+            if live_change is not None and (settings_write or acp_permission_mode)
             else contextlib.nullcontext()
         )
+        acp_settings = None
+        acp_runner_deferred = False
+        acp_options: list[dict[str, Any]] = []
+        acp_selection_id = secrets.token_hex(16) if acp_permission_mode else None
         async with write_guard:
+            if acp_harness and not body.silent:
+                changes: dict[str, Any] = {"type": "acp_settings_change"}
+                if live_model_change:
+                    changes["model"] = None if clear_model else model_override
+                if effort is not None or clear_effort:
+                    changes["effort"] = None if clear_effort else effort
+                elif live_model_change and conv.reasoning_effort is not None:
+                    changes["effort"] = conv.reasoning_effort
+                if acp_permission_mode:
+                    changes["permission_mode"] = requested_permission_mode
+                    changes["selection_id"] = acp_selection_id
+                result = await _forward_session_change_to_runner(
+                    session_id, runner_router, changes, timeout_s=40.0, conversation=conv
+                )
+                status = result.status_code if result is not None else None
+                data = result.body if result is not None else ""
+                detail = _runner_reply_field(data, "detail")
+                state = _runner_reply_field(data, "state")
+                acp_runner_deferred = status == 202 and state == "deferred"
+                if result is None and conv.runner_id is None:
+                    status, state, data = 202, "deferred", '{"state":"deferred"}'
+                if status in (400, 409):
+                    raise OmnigentError(
+                        detail if isinstance(detail, str) else "ACP settings were rejected.",
+                        code=ErrorCode.INVALID_INPUT if status == 400 else ErrorCode.CONFLICT,
+                    )
+                if (status, state) not in (
+                    (202, "deferred"),
+                    (200, "applied"),
+                    (200, "unchanged"),
+                ):
+                    raise OmnigentError(
+                        detail
+                        if isinstance(detail, str)
+                        else "ACP settings could not be confirmed.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+                try:
+                    acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
+                except ValidationError as exc:
+                    raise OmnigentError(
+                        "Invalid ACP settings readback.", code=ErrorCode.RUNNER_UNAVAILABLE
+                    ) from exc
+                if state == "deferred":
+                    await _validate_deferred_acp_selection(
+                        request,
+                        conv,
+                        conversation_store,
+                        acp_harness,
+                        changes,
+                        agent_store,
+                        agent_cache,
+                    )
+                else:
+                    for key in ("model", "effort", "permission_mode"):
+                        if (
+                            changes.get(key) is not None
+                            and getattr(acp_settings, key) != changes[key]
+                        ):
+                            raise OmnigentError(
+                                f"ACP did not confirm the requested {key}.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                    with contextlib.suppress(ValueError):
+                        acp_options = _model_options_from_wire(_runner_reply_field(data, "models"))
             update_result = await apply_session_archive_transition(
                 request,
                 conv,
@@ -7878,6 +8065,7 @@ def register_core_routes(
                 conversation_store,
                 permission_store,
                 runner_router,
+                expected_binding=conv if acp_settings is not None else None,
                 title=body.title,
                 reasoning_effort=None if clear_effort else effort,
                 _unset_reasoning_effort=clear_effort,
@@ -7904,6 +8092,20 @@ def register_core_routes(
                 ),
             )
             updated = update_result.conversation
+            if acp_settings is not None and concrete_reported_model(acp_settings.model):
+                from omnigent.server.routes._sessions.orchestration import (
+                    _persist_relay_reported_model,
+                )
+
+                await _persist_relay_reported_model(
+                    {"usage": {"model": acp_settings.model}}, session_id, conversation_store
+                )
+            if acp_options:
+                pending_catalog = _model_options_inflight.get(session_id)
+                if pending_catalog is not None:
+                    pending_catalog.cancel()
+                _acp_effort_options_cache[session_id] = acp_options
+                _publish_model_options(session_id)
             effort_changed = update_result.reasoning_effort_changed
             saved = live_change.position() if live_change is not None else 0
             if body.silent:
@@ -7953,6 +8155,7 @@ def register_core_routes(
         effort_forward = None
         if (
             live_forward
+            and not acp_harness
             and (effort is not None or clear_effort)
             and (effort_changed or (live_model_change and (codex_native or agy_native)))
         ):
@@ -8067,7 +8270,7 @@ def register_core_routes(
                 )
         native_model_applied = False
         if live_model_change:
-            if not combined_model_forward:
+            if not combined_model_forward and not acp_harness:
                 _model_forward = await _forward_session_change_to_runner(
                     session_id,
                     runner_router,
@@ -8221,7 +8424,7 @@ def register_core_routes(
                     forward_failed=forward_failed,
                 ):
                     native_model_applied = True
-            else:
+            elif not acp_harness or (acp_settings is not None and acp_settings.state == "applied"):
                 await _persist_model_change_note(
                     session_id,
                     updated.model_override,
@@ -8324,18 +8527,8 @@ def register_core_routes(
             labels_to_set[CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY] = requested_permission_mode
         if requested_permission_mode is not None and acp_permission_mode:
             labels_to_set[ACP_SESSION_MODE_LABEL_KEY] = requested_permission_mode
-            selection_id = secrets.token_hex(16)
-            labels_to_set[ACP_SESSION_MODE_SELECTION_LABEL_KEY] = selection_id
-            if live_forward:
-                await _forward_session_change_to_runner(
-                    session_id,
-                    runner_router,
-                    {
-                        "type": "permission_mode_change",
-                        "permission_mode": requested_permission_mode,
-                        "selection_id": selection_id,
-                    },
-                )
+            assert acp_selection_id is not None
+            labels_to_set[ACP_SESSION_MODE_SELECTION_LABEL_KEY] = acp_selection_id
         if (
             requested_codex_approval_mode is not None
             and live_forward
@@ -8512,6 +8705,24 @@ def register_core_routes(
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if acp_runner_deferred:
+            # Only seed a cold runner after validating and saving the selections.
+            if effort is not None or clear_effort:
+                await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {"type": "effort_change", "effort": updated.reasoning_effort},
+                )
+            if acp_permission_mode:
+                await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "permission_mode_change",
+                        "permission_mode": requested_permission_mode,
+                        "selection_id": acp_selection_id,
+                    },
+                )
         if not body.silent and (model_override is not None or clear_model):
             # Tie session-note cleanup to the winning override update and run
             # atomically against the live resolution label group.
@@ -8639,6 +8850,8 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
+        if acp_settings is not None:
+            snapshot.acp_settings = acp_settings
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────

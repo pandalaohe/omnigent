@@ -50,7 +50,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.debug_logging import (
     PRIMARY_SESSION_ID_ENV_VAR,
     debug_event,
@@ -14140,6 +14140,31 @@ def create_runner_app(
             await _settle_control_input(body, control_response)
             return control_response
 
+        if body_type == "acp_settings_change":
+            harness = _session_harness_name(conversation_id)
+            if not is_acp_harness(harness):
+                return JSONResponse({"detail": "Session is not bound to ACP."}, status_code=409)
+            if conversation_id in _active_turns:
+                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
+            changes = {
+                key: body[key] for key in ("model", "effort", "permission_mode") if key in body
+            }
+            result = await _apply_acp_settings(conversation_id, changes)
+            if result.status_code == 200:
+                if "effort" in changes:
+                    effort = changes["effort"]
+                    if isinstance(effort, str):
+                        _session_reasoning_effort[conversation_id] = effort
+                    else:
+                        _session_reasoning_effort.pop(conversation_id, None)
+                mode = changes.get("permission_mode")
+                if isinstance(mode, str):
+                    _session_acp_mode[conversation_id] = mode
+                    _session_acp_mode_selection[conversation_id] = str(
+                        body.get("selection_id") or mode
+                    )
+            return result
+
         if body_type == "effort_change":
             harness = _session_harness_name(conversation_id)
             effort = body.get("effort") if isinstance(body, dict) else None
@@ -15635,6 +15660,33 @@ def create_runner_app(
     _is_sdk_compact_body = _native_controls.is_sdk_compact_body
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
+
+    async def _apply_acp_settings(session_id: str, changes: _JsonObject) -> Response:
+        if process_manager is None:
+            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+        try:
+            client = await process_manager.get_client(session_id, "any")
+        except NoLiveHarnessError:
+            return JSONResponse({"state": "deferred"}, status_code=202)
+        except RuntimeError:
+            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+        try:
+            response = await client.post(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/acp-settings",
+                json=changes,
+                timeout=36.0,
+            )
+        except httpx.TimeoutException:
+            return JSONResponse({"detail": "ACP settings readback timed out."}, status_code=504)
+        except httpx.HTTPError:
+            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+        if response.status_code == 404:
+            return JSONResponse({"detail": "Update the ACP session runtime."}, status_code=503)
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+        )
 
     async def _acp_model_options(session_id: str) -> list[_JsonObject]:
         # "any" reads an existing harness and cannot launch a new one.
@@ -17240,18 +17292,15 @@ def _build_spawn_env_from_spec(
             executor=dataclasses.replace(
                 spec.executor,
                 config={**spec.executor.config, "harness": identity},
-                model=model_override if model_override is not None else spec.executor.model,
             ),
         )
+    acp_default_spec = effective_spec
     if model_override is not None:
         executor = getattr(spec, "executor", None)
-        if (
-            not has_inference_bindings
-            and dataclasses.is_dataclass(spec)
-            and dataclasses.is_dataclass(executor)
-        ):
+        if dataclasses.is_dataclass(effective_spec) and dataclasses.is_dataclass(executor):
             effective_spec = dataclasses.replace(
-                spec, executor=dataclasses.replace(spec.executor, model=model_override)
+                effective_spec,
+                executor=dataclasses.replace(effective_spec.executor, model=model_override),
             )
         elif hasattr(spec, "model_copy") and hasattr(executor, "model_copy"):
             copied_executor = cast(_ModelCopyValue, executor).model_copy(
@@ -17262,21 +17311,16 @@ def _build_spawn_env_from_spec(
                 cast(_ModelCopyValue, spec).model_copy(update={"executor": copied_executor}),
             )
     acp_default_model: str | None = None
-    if harness == "acp":
+    if is_acp_harness(harness):
         from omnigent.models.model_catalog import _acp_launch_model, validate_acp_model
 
-        policy_spec = effective_spec if has_inference_bindings else spec
-        acp_default_model = _acp_launch_model(policy_spec)
-        validate_acp_model(policy_spec, acp_default_model)
-        validate_acp_model(policy_spec, model_override)
-    elif harness in ACP_CLI_HARNESSES:
-        base_model = getattr(spec.executor, "model", None)
-        if (
-            isinstance(base_model, str)
-            and base_model.strip()
-            and not base_model.startswith(("databricks-", "databricks/"))
-        ):
-            acp_default_model = base_model.strip()
+        acp_identity = requested_harness if requested_harness.startswith("acp:") else None
+        acp_default_model = _acp_launch_model(
+            acp_default_spec, harness=harness if harness in ACP_CLI_HARNESSES else acp_identity
+        )
+        if harness == "acp":
+            validate_acp_model(acp_default_spec, acp_default_model)
+            validate_acp_model(acp_default_spec, model_override)
     try:
         from omnigent.runtime.workflow import (
             _build_acp_cli_spawn_env,

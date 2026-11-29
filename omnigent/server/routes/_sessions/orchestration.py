@@ -372,6 +372,7 @@ from omnigent.server.routes._sessions.helpers import (
     _latest_assistant_text_from_store,
     _latest_message_preview,
     _launch_runner_on_host,
+    _live_settings_change,
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
@@ -478,6 +479,7 @@ from omnigent.server.sandbox_profile_launch import (
     saved_profile,
 )
 from omnigent.server.schemas import (
+    AcpSessionSettingsReadback,
     AgentCost,
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -13212,26 +13214,41 @@ async def _dispatch_session_event_to_runner_impl(
         )
     if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
-    item_id = await _forward_event_to_runner(
-        session_id,
-        conv,
-        body,
-        conversation_store,
-        runner_client,
-        agent_name=agent_name,
-        file_store=file_store,
-        artifact_store=artifact_store,
-        has_mcp_servers=has_mcp_servers,
-        created_by=created_by,
-        host_store=host_store,
-        agent_revision=agent_revision,
-        startup_input_id=startup_input.input_id if startup_input is not None else None,
-        startup_attempt=startup_input.startup if startup_input is not None else None,
-        startup_required=host_registry is not None and host_registry.startup_admitter is not None,
-        usage_admission=usage_admission,
-        startup_context=startup_input,
-        before_forward=before_forward,
-    )
+    from omnigent.acp_cli_harnesses import is_acp_harness
+
+    acp_turn = body.type == "message" and is_acp_harness(await _resolve_harness_async(conv))
+    live_change = _live_settings_change(session_id) if acp_turn else None
+    guard = live_change.lock if live_change is not None else contextlib.nullcontext()
+    async with guard:
+        if acp_turn:
+            # A settings PATCH can finish while this input awaits admission.
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if current is None:
+                raise _session_not_found()
+            if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
+                raise HTTPException(409, "ACP session binding changed; retry the message")
+            conv = current
+        item_id = await _forward_event_to_runner(
+            session_id,
+            conv,
+            body,
+            conversation_store,
+            runner_client,
+            agent_name=agent_name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            has_mcp_servers=has_mcp_servers,
+            created_by=created_by,
+            host_store=host_store,
+            agent_revision=agent_revision,
+            startup_input_id=startup_input.input_id if startup_input is not None else None,
+            startup_attempt=startup_input.startup if startup_input is not None else None,
+            startup_required=host_registry is not None
+            and host_registry.startup_admitter is not None,
+            usage_admission=usage_admission,
+            startup_context=startup_input,
+            before_forward=before_forward,
+        )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
 
@@ -21185,6 +21202,20 @@ async def _get_session_snapshot(
             response.labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     response.inference_configured = inference_configured
     response.inference_error = inference_error
+    if is_acp_harness(harness) and runner_client is not None:
+        active = next(
+            (
+                row.get("acpSettings")
+                for row in _acp_effort_options_cache.get(session_id, [])
+                if row.get("isActive") is True
+            ),
+            None,
+        )
+        if isinstance(active, dict):
+            with contextlib.suppress(ValidationError):
+                response.acp_settings = AcpSessionSettingsReadback.model_validate(
+                    {**active, "state": "observed"}
+                )
     response.usage_included = include_usage
     response.running_since = running_since
     from omnigent.server.host_load_queue import presentation

@@ -72,7 +72,7 @@ from fastapi.responses import JSONResponse, Response
 from omnigent.acp_cli_harnesses import is_antigravity_acp_command
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner import _proc
-from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor, AcpLiveSettingsRejected
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
@@ -521,8 +521,53 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
     async def model_options(request: Request) -> Response:
         if (denied := adapter._check_auth(request)) is not None:
             return denied
-        if executor is None or not executor.model_options_ready:
-            return JSONResponse({"models": []}, status_code=503)
-        return JSONResponse({"models": executor.model_options()})
+        async with adapter._lock:
+            if executor is None or not executor.model_options_ready:
+                return JSONResponse({"models": []}, status_code=503)
+            return JSONResponse({"models": executor.model_options(include_observation=True)})
+
+    @app.post("/v1/sessions/{conversation_id}/acp-settings")
+    async def apply_settings(conversation_id: str, request: Request) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        adapter._check_conversation_id(request, conversation_id)
+        try:
+            changes = await request.json()
+        except ValueError:
+            changes = None
+        if (
+            not isinstance(changes, dict)
+            or not changes
+            or any(
+                key not in {"model", "effort", "permission_mode"}
+                or (value is not None and (not isinstance(value, str) or not value.strip()))
+                or (key == "permission_mode" and value is None)
+                for key, value in changes.items()
+            )
+        ):
+            return JSONResponse({"detail": "Invalid ACP settings."}, status_code=400)
+        async with adapter._lock:
+            if adapter._active_turn_ctx is not None:
+                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
+            if executor is None:
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            try:
+                applied = await executor.apply_live_settings(changes)
+            except AcpLiveSettingsRejected as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=400)
+            except TimeoutError:
+                return JSONResponse(
+                    {"detail": "ACP settings readback timed out."}, status_code=504
+                )
+            except Exception:
+                _logger.exception("Applying live ACP settings failed")
+                return JSONResponse(
+                    {"detail": "ACP settings could not be confirmed."}, status_code=502
+                )
+            if applied is None:
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            return JSONResponse(
+                {**applied, "models": executor.model_options(include_observation=True)}
+            )
 
     return app

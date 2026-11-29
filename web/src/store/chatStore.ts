@@ -223,7 +223,7 @@ import {
 } from "@/lib/userInputDelivery";
 import type { ActiveResponse } from "./types";
 import { supportsEffortControl, supportsSdkEffortReset } from "@/lib/sessionCapabilities";
-import { fetchHarnessCatalog, type HarnessCatalog } from "@/lib/agentLabels";
+import { fetchHarnessCatalog, isAcpHarness, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
 import {
   codexApprovalModeFromSession,
@@ -4610,15 +4610,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           setterFor(conversationId)({ sessionReasoningEffort: null });
           return;
         }
-        updated =
-          session.harness === "acp" || session.harness?.startsWith("acp:")
-            ? await updateSession(
-                conversationId,
-                { reasoningEffort: effort },
-                { literalEffort: true },
-              )
-            : await updateSession(conversationId, { reasoningEffort: effort });
-        pick.confirm(effort);
+        updated = isAcpHarness(session.harness)
+          ? await updateSession(
+              conversationId,
+              { reasoningEffort: effort },
+              { literalEffort: true },
+            )
+          : await updateSession(conversationId, { reasoningEffort: effort });
+        pick.confirm(updated.reasoningEffort ?? null);
+        if (updated.acpSettings) {
+          cacheSessionSnapshot(updated, permissionBeforeFetch, modelDisplayBeforeFetch);
+          if (updated.acpSettings.state === "deferred") {
+            showToast("Effort saved for the next ACP turn.");
+          }
+        }
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
@@ -4686,7 +4691,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const canonical = session.modelOverride ?? null;
       // The override belongs to the session that was PATCHed, so apply it there
       // even if the user has since switched away.
-      setterFor(conversationId)({ sessionModelOverride: canonical });
+      const deferred = session.acpSettings?.state === "deferred";
+      setterFor(conversationId)((s) => ({
+        sessionModelOverride: canonical,
+        ...(deferred && s.pendingModelChange === model ? { pendingModelChange: null } : {}),
+      }));
+      if (deferred) showToast("Model selection saved for the next ACP turn.");
       recordStreamRequestedModel(conversationId, session.requested ?? null);
       if (
         streamModelDisplayRevisions(conversationId).launched === modelDisplayBeforeFetch.launched &&

@@ -207,6 +207,12 @@ interface SessionResponseWire {
   permission_tier_revision?: number | null;
   permission_tier_state?: "ready" | "switching" | "blocked" | null;
   permission_tiers_capability?: boolean;
+  acp_settings?: {
+    state: NonNullable<Session["acpSettings"]>["state"];
+    model: string | null;
+    effort: string | null;
+    permission_mode: string | null;
+  } | null;
   agent_id: string;
   agent_template_id?: string | null;
   /** Human-readable name of the bound agent, e.g. ``"research-agent"``. */
@@ -529,6 +535,16 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     items: wire.items ?? [],
     queuedItems: wire.queued_items,
     reasoningEffort: wire.reasoning_effort,
+    ...(wire.acp_settings
+      ? {
+          acpSettings: {
+            state: wire.acp_settings.state,
+            model: wire.acp_settings.model,
+            effort: wire.acp_settings.effort,
+            permissionMode: wire.acp_settings.permission_mode,
+          },
+        }
+      : {}),
     llmModel: wire.llm_model,
     harness: wire.harness ?? null,
     harnessNamespace: wire.harness_namespace ?? null,

@@ -42,7 +42,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.cli_retention import cli_family_for_resident_harness
 from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
@@ -516,7 +516,7 @@ class _SubprocessEntry:
         model). Most harnesses fix the model at spawn, so
         :meth:`HarnessProcessManager.get_client` re-spawns on a
         later model change. Harnesses in
-        :data:`_LIVE_MODEL_CONFIG_HARNESSES` and explicitly curated ACP agents
+        :data:`_LIVE_MODEL_CONFIG_HARNESSES` and ACP agents
         apply it in-process.
     :param acp_config: ACP startup options, excluding the live model selection.
     :param os_env_config: Serialized OS policy installed when this worker started.
@@ -1527,7 +1527,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_policy_change"
             elif (
                 entry is not None
-                and harness == "acp"
+                and is_acp_harness(harness)
                 and env is not None
                 and entry.acp_config != _acp_startup_config(env)
             ):
@@ -1537,11 +1537,10 @@ class HarnessProcessManager:
                 )
                 respawn_reason = "harness_respawn_agent_switch"
             elif entry is not None and not (
-                harness in _LIVE_MODEL_CONFIG_HARNESSES
-                or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
+                harness in _LIVE_MODEL_CONFIG_HARNESSES or is_acp_harness(harness)
             ):
                 # Most harnesses bake the model into the subprocess env. A
-                # later model change respawns them; curated ACP and harnesses
+                # later model change respawns them; ACP and harnesses
                 # in the live-config set instead apply it in-session.
                 requested_model = (env or {}).get(_model_env_key(harness))
                 if requested_model is not None and requested_model != entry.model:
@@ -2130,7 +2129,7 @@ class HarnessProcessManager:
                 # triggers a respawn in ``get_client`` — the model is a fixed
                 # process env var, not re-read per turn.
                 model=(env or {}).get(_model_env_key(harness)),
-                acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                acp_config=_acp_startup_config(env) if is_acp_harness(harness) else None,
                 process_record_path=process_record_path,
                 os_env_config=effective_env.get(_os_env_key(harness)),
             )
