@@ -2752,3 +2752,94 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     line = service.context_line(service.context(conv_saved))
     assert "codex: ok" in line
     assert "codex: low" not in line
+
+    # 6. Empty-map admitted external session does not leak pool-b onto harnesses.
+    assert saved_after_clear["harnesses"]["codex-native"]["state"] == "low"
+
+    # 7. Empty-map plain model_override does not mask a route-qualified reported_model.
+    conv_masked = Conversation(
+        id="conv-masked-route",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-masked-route",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="model-x",
+        reported_model="route-b/model-x",
+    )
+    masked_payload = service.payload(conv_masked)
+    assert masked_payload["agents"]["codex"]["state"] == "unknown"
+    assert masked_payload["agents"]["codex"]["reason"] == "no_report"
+
+    # 8. Unlabeled plain-model Codex session matching a configured link uses that link's meter.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "pool-b"},
+            "presets": [
+                {
+                    "id": "p1",
+                    "name": "P1",
+                    "links": [{"agent": "codex-native", "model": "model-x", "meter": "pool-b"}],
+                }
+            ],
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_linked_plain = Conversation(
+        id="conv-linked-plain",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-linked-plain",
+        host_id=HOST,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    linked_payload = service.payload(conv_linked_plain)
+    assert linked_payload["agents"]["codex"]["pool"] == "pool-b"
+    assert linked_payload["agents"]["codex"]["state"] == "ok"
+
+    # 9. Literal "codex" external pool collision with both native (98%) and external (20%) reports.
+    service.delete_account(owner, "pool-b")
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service.report_account(
+        owner,
+        "codex",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 2,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now + 2,
+    )
+    collision_overview = service.overview(owner, now=now + 3)
+    collision_tiles = {acct.id: acct for acct in collision_overview.accounts}
+    assert collision_tiles["codex"].kind == "account"
+    assert collision_tiles["codex"].windows[0].percent_used == 20.0
+    assert collision_tiles["native:codex"].kind == "native"
+    assert collision_tiles["native:codex"].windows[0].percent_used == 98.0
+
+    collision_native = service.payload(conv_official)
+    assert collision_native["agents"]["codex"]["pool"] == "native:codex"
+    assert collision_native["agents"]["codex"]["state"] == "low"
+    collision_routed = service.payload(conv_ext)
+    assert collision_routed["agents"]["codex"]["pool"] == "codex"
+    assert collision_routed["agents"]["codex"]["state"] == "ok"

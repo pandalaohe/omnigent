@@ -145,11 +145,14 @@ export function guessMeter(
   if (!matching.length) return null;
   if (matching.length === 1) {
     const sole = matching[0];
+    if (product === "antigravity" && sole.hosts?.length) {
+      return hostId && sole.hosts.some((h) => h.host_id === hostId) ? sole.id : null;
+    }
     if (
       !hostId ||
       !sole.hosts?.length ||
       sole.hosts.some((h) => h.host_id === hostId) ||
-      (sole.kind === "native" && product !== "antigravity")
+      sole.kind === "native"
     ) {
       return sole.id;
     }

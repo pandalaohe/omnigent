@@ -253,7 +253,7 @@ describe("policy edits preserve working copies", () => {
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-a")).toBe("ag-host-a");
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-b")).toBe("ag-host-b");
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-c")).toBeNull();
-    // Even a sole native AG meter tied to host-a is not guessed for host-b.
+    // Even a sole native AG meter tied to host-a is not guessed for host-b or an unknown host.
     const soleNativeAg = [
       { id: "antigravity", kind: "native", product: "antigravity", hosts: [{ host_id: "host-a" }] },
     ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
@@ -261,5 +261,6 @@ describe("policy edits preserve working copies", () => {
       "antigravity",
     );
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg, "host-b")).toBeNull();
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg)).toBeNull();
   });
 });
