@@ -11,6 +11,10 @@ import { isSandboxHostChoice, readLastHostChoice } from "@/lib/hostPreferences";
 import { withHostRequestTimeout } from "@/lib/hostRequestTimeout";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
+import {
+  providerUsageLimitsFromWire,
+  type ProviderUsageLimitsSnapshot,
+} from "@/lib/providerUsageLimits";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -77,6 +81,15 @@ export interface CodexRateLimitBucket {
 export interface CodexRateLimitsSnapshot {
   captured_at: number;
   limits: CodexRateLimitBucket[];
+  /** Resolved route pool id (`null` when explicitly isolated with no pool). */
+  pool?: string | null;
+  /** Pool-scoped provider limits returned when the session draws from a reported pool. */
+  provider_usage_limits?: ProviderUsageLimitsSnapshot | null;
+}
+
+export interface CodexRateLimitsOptions {
+  sessionId?: string | null;
+  model?: string | null;
 }
 
 const MAX_CODEX_RATE_LIMIT_BUCKETS = 16;
@@ -460,8 +473,56 @@ export function useHostCliReleases(hostId: string | null, enabled = true) {
   });
 }
 
-async function fetchCodexRateLimits(hostId: string): Promise<CodexRateLimitsSnapshot | null> {
-  const res = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}/codex-rate-limits`);
+function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | null {
+  if (!isRecord(body)) return null;
+  const poolScoped = Object.hasOwn(body, "pool") || Object.hasOwn(body, "provider_usage_limits");
+  if (!poolScoped) {
+    return parseCodexRateLimitsSnapshot(body.rate_limits);
+  }
+  const pool =
+    typeof body.pool === "string" && body.pool.trim().length > 0 && body.pool.length <= 64
+      ? body.pool.trim()
+      : null;
+  const providerLimits =
+    body.provider_usage_limits != null
+      ? providerUsageLimitsFromWire(body.provider_usage_limits)
+      : null;
+  if (providerLimits) {
+    return {
+      captured_at: providerLimits.capturedAt,
+      limits: [],
+      pool,
+      provider_usage_limits:
+        pool && !providerLimits.pool ? { ...providerLimits, pool } : providerLimits,
+    };
+  }
+  const nativeLimits = parseCodexRateLimitsSnapshot(body.rate_limits);
+  if (nativeLimits) {
+    return {
+      ...nativeLimits,
+      pool,
+      provider_usage_limits: null,
+    };
+  }
+  return {
+    captured_at: 0,
+    limits: [],
+    pool,
+    provider_usage_limits: null,
+  };
+}
+
+async function fetchCodexRateLimits(
+  hostId: string,
+  options?: CodexRateLimitsOptions,
+): Promise<CodexRateLimitsSnapshot | null> {
+  const params = new URLSearchParams();
+  if (options?.sessionId) params.set("session_id", options.sessionId);
+  if (options?.model) params.set("model", options.model);
+  const query = params.toString();
+  const res = await authenticatedFetch(
+    `/v1/hosts/${encodeURIComponent(hostId)}/codex-rate-limits${query ? `?${query}` : ""}`,
+  );
   // Older servers and removed/offline Hosts have no usable snapshot. This is
   // an optional status indicator, so degrade by hiding it instead of surfacing
   // an unrelated chat-page error.
@@ -469,17 +530,23 @@ async function fetchCodexRateLimits(hostId: string): Promise<CodexRateLimitsSnap
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   try {
     const body: unknown = await res.json();
-    return isRecord(body) ? parseCodexRateLimitsSnapshot(body.rate_limits) : null;
+    return parseCodexRateLimitsResponse(body);
   } catch {
     return null;
   }
 }
 
-/** Sanitized Codex subscription quota windows reported by one connected Host. */
-export function useCodexRateLimits(hostId: string | null, enabled = true) {
+/** Sanitized Codex subscription or route-pool quota windows for one connected Host/session. */
+export function useCodexRateLimits(
+  hostId: string | null,
+  enabled = true,
+  options?: CodexRateLimitsOptions,
+) {
+  const sessionId = options?.sessionId ?? null;
+  const model = options?.model ?? null;
   return useQuery({
-    queryKey: ["host-codex-rate-limits", hostId],
-    queryFn: () => fetchCodexRateLimits(hostId as string),
+    queryKey: ["host-codex-rate-limits", hostId, sessionId, model],
+    queryFn: () => fetchCodexRateLimits(hostId as string, { sessionId, model }),
     enabled: enabled && hostId !== null,
     staleTime: 30_000,
     refetchInterval: enabled && hostId !== null ? 60_000 : false,

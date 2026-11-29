@@ -876,3 +876,99 @@ def test_turn_seams_persist_pricing_provenance(db_uri, hours, monkeypatch, nativ
         )
     [row] = hours.read(_OWNER, _this_hour(), _this_hour() + 3600)
     assert row.price_ref == "import:v1"
+
+
+def test_ag_acp_and_antigravity_native_attribute_usage_hours_to_same_ag_account(
+    db_uri: str,
+    hours: UsageHoursStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ag-acp, acp:ag, host-advertised AG ACP and antigravity-native book native:antigravity."""
+    from unittest.mock import Mock
+
+    from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX, HostHelloFrame
+    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes._sessions.common import (
+        get_server_host_registry,
+        set_server_host_registry,
+    )
+    from omnigent.server.routes._sessions.helpers import native_account_id
+    from omnigent.stores.host_store import HostStore
+    from omnigent.usage.contract import UsageReportV2
+
+    assert native_account_id("antigravity-native") == "native:antigravity"
+    assert native_account_id("ag-acp") == "native:antigravity"
+    assert native_account_id("acp:ag") == "native:antigravity"
+    assert (
+        native_account_id(
+            "acp:custom-agy",
+            host_capabilities=(f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-agy",),
+        )
+        == "native:antigravity"
+    )
+    assert native_account_id("acp:other") == "native:acp"
+
+    _patch_price(monkeypatch, _price(1.0))
+    registry = HostRegistry()
+    registry.register(
+        _HOST,
+        Mock(),
+        HostHelloFrame(
+            version="test",
+            frame_protocol_version=1,
+            name="workstation",
+            capabilities=[f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-agy"],
+        ),
+        _OWNER,
+    )
+    previous_registry = get_server_host_registry()
+    set_server_host_registry(registry)
+    try:
+        store = SqlAlchemyConversationStore(db_uri)
+        for harness, tokens in (
+            ("antigravity-native", 1_000_000),
+            ("ag-acp", 2_000_000),
+            ("acp:custom-agy", 500_000),
+        ):
+            conv_id = _session(db_uri, host_id=_HOST)
+            store.update_conversation(conv_id, harness_override=harness)
+            _persist_native_cumulative_usage(
+                conv_id,
+                {"cumulative_input_tokens": tokens, "model": "gemini-4-neon"},
+                store,
+            )
+    finally:
+        set_server_host_registry(previous_registry)
+
+    rows = hours.read(_OWNER, _this_hour(), _this_hour() + 3600)
+    assert len(rows) == 1
+    assert rows[0].account_id == "native:antigravity"
+    assert rows[0].input_tokens == 3_500_000
+    assert rows[0].cost_usd == pytest.approx(3.5)
+
+    now = float(_this_hour() + 60)
+    service = AgentQuotaService(
+        SqlAlchemyConversationStore(db_uri),
+        None,
+        None,
+        None,
+        HostStore(db_uri),
+        hours_store=hours,
+    )
+    service.report_account(
+        _OWNER,
+        "ag-host",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=now,
+            product="antigravity",
+            host_id=_HOST,
+            windows=[],
+        ),
+        now=now,
+    )
+    activity = service.activity(_OWNER, range_key="today", now=now)
+    ag_entry = next(item for item in activity["accounts"] if item["account"] == "ag-host")
+    assert ag_entry["totals"]["tokens"] == 3_500_000
+    assert ag_entry["totals"]["cost_usd"] == pytest.approx(3.5)

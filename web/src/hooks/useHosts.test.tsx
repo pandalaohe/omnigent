@@ -641,6 +641,89 @@ describe("useCodexRateLimits", () => {
 
     expect(result.current.data).toBeNull();
   });
+
+  it("passes session_id and model and parses pool-scoped provider usage limits", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        rate_limits: null,
+        pool: "pool-b",
+        provider_usage_limits: {
+          provider: "Codex",
+          scope: "Pool B",
+          pool: "pool-b",
+          captured_at: 1_900_000_000,
+          windows: [
+            {
+              label: "5h",
+              aria_label: "5 hour",
+              used_percent: 14,
+              duration_mins: 300,
+            },
+          ],
+        },
+      }),
+    );
+
+    const { result } = renderHook(
+      () =>
+        useCodexRateLimits("host/a", true, {
+          sessionId: "conv_1",
+          model: "route-b/model-x",
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/v1/hosts/host%2Fa/codex-rate-limits?session_id=conv_1&model=route-b%2Fmodel-x",
+    );
+    expect(result.current.data).toEqual({
+      captured_at: 1_900_000_000,
+      limits: [],
+      pool: "pool-b",
+      provider_usage_limits: {
+        provider: "Codex",
+        scope: "Pool B",
+        pool: "pool-b",
+        capturedAt: 1_900_000_000,
+        windows: [
+          {
+            label: "5h",
+            ariaLabel: "5 hour",
+            usedPercent: 14,
+            durationMinutes: 300,
+          },
+        ],
+      },
+    });
+  });
+
+  it("preserves pool scope when an external route pool has no fresh reading", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        rate_limits: null,
+        provider_usage_limits: null,
+        pool: "pool-b",
+      }),
+    );
+
+    const { result } = renderHook(
+      () =>
+        useCodexRateLimits("host-a", true, {
+          sessionId: "conv_2",
+          model: "route-b/model-x",
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({
+      captured_at: 0,
+      limits: [],
+      pool: "pool-b",
+      provider_usage_limits: null,
+    });
+  });
 });
 
 describe("Host CLI retention hooks", () => {

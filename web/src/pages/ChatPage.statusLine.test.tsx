@@ -153,8 +153,8 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
 vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHostsModule>()),
   useHosts: (opts: unknown) => useHostsMock(opts),
-  useCodexRateLimits: (hostId: string | null, enabled: boolean) =>
-    useCodexRateLimitsMock(hostId, enabled),
+  useCodexRateLimits: (hostId: string | null, enabled: boolean, options?: unknown) =>
+    useCodexRateLimitsMock(hostId, enabled, options),
 }));
 vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   ...(await importOriginal<typeof RunnerHealthProviderModule>()),
@@ -707,6 +707,76 @@ describe("Composer status line (branch + context ring)", () => {
     renderComposer({ modelPickerKind: "claude" });
 
     expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:21% w:9%");
+  });
+
+  it("shows route pool limits for a routed Codex session and never falls back to official cache", () => {
+    bindHost("workstation");
+    const sourceKey = usageContextSourceKey({
+      hostId: "host_a1b2",
+      agentName: "codex",
+      harness: "codex-native",
+      model: "route-b/model-x",
+    });
+    localStorage.setItem(
+      USAGE_CONTEXT_STORAGE_KEY,
+      JSON.stringify({
+        version: 4,
+        showProviderUsageLimits: true,
+        overrides: {},
+        lastProviderUsageLimits: {
+          [sourceKey]: {
+            provider: "Codex",
+            scope: "Codex",
+            capturedAt: Math.floor(Date.now() / 1000),
+            windows: [{ label: "w", ariaLabel: "weekly", usedPercent: 98 }],
+          },
+        },
+      }),
+    );
+    useChatStore.setState({
+      boundAgentName: "codex",
+      sessionHarness: "codex-native",
+      llmModel: "route-b/model-x",
+    });
+
+    // When the routed pool has no reading, the stale official cache must not appear.
+    const { unmount } = renderComposer({
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        captured_at: 0,
+        limits: [],
+        pool: "pool-b",
+        provider_usage_limits: null,
+      },
+    });
+    expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+    unmount();
+
+    // When pool-b reports its own windows, those numbers appear with the pool scope.
+    renderComposer({
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        captured_at: Math.floor(Date.now() / 1000),
+        limits: [],
+        pool: "pool-b",
+        provider_usage_limits: {
+          provider: "Codex",
+          scope: "Pool B",
+          pool: "pool-b",
+          capturedAt: Math.floor(Date.now() / 1000),
+          windows: [
+            { label: "5h", ariaLabel: "5 hour", usedPercent: 14 },
+            { label: "w", ariaLabel: "weekly", usedPercent: 27 },
+          ],
+        },
+      },
+    });
+    const quota = screen.getByTestId("composer-provider-usage-limits");
+    expect(quota).toHaveTextContent("5h:14% w:27%");
+    expect(quota).toHaveAttribute(
+      "aria-label",
+      "Codex Pool B usage: 5 hour 14% used, weekly 27% used",
+    );
   });
 
   it("keeps a bound host visible in the shared toolbar without an empty footer", () => {

@@ -956,6 +956,7 @@ function sameDisplayedProviderUsage(
   return (
     left.provider === right.provider &&
     left.scope === right.scope &&
+    left.pool === right.pool &&
     JSON.stringify(displayWindows(left)) === JSON.stringify(displayWindows(right))
   );
 }

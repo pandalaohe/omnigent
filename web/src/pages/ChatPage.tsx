@@ -933,13 +933,28 @@ export function ChatPage() {
   }, [activeConv?.title, sessionTabTitle, showsWorking, urlConvId, appName]);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
+  const sessionLlmModel = useChatStore((s) => s.llmModel);
+  const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
   const fallbackPickerKind = modelPickerKindForConv({
     labels: activeSession ? (activeSession.labels ?? {}) : (activeConv?.labels ?? {}),
     harness: activeSession?.harness ?? null,
   });
+  const codexRateLimitHostId = activeSession?.hostId ?? activeSession?.effectiveHostId ?? null;
+  const codexRateLimitModel =
+    sessionModelOverride ??
+    sessionLlmModel ??
+    activeSession?.modelOverride ??
+    activeSession?.running ??
+    activeSession?.launched ??
+    activeSession?.requested ??
+    null;
   const { data: codexRateLimits } = useCodexRateLimits(
-    activeSession?.hostId ?? null,
-    fallbackPickerKind === "codex" && activeSession?.hostId != null,
+    codexRateLimitHostId,
+    fallbackPickerKind === "codex" && codexRateLimitHostId != null,
+    {
+      sessionId: sessionConvId ?? null,
+      model: codexRateLimitModel,
+    },
   );
   // A launching sandbox has no host to probe until it is bound, so fall back to
   // its provider's preview for the harnesses sandboxes run.
@@ -2508,6 +2523,7 @@ function ComposerStatusLine({
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
   const sessionProviderUsageLimits = useChatStore((s) => s.providerUsageLimits);
   const llmModel = useChatStore((s) => s.llmModel);
+  const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
   const sessionHarness = useChatStore((s) => s.sessionHarness);
   const boundAgentName = useChatStore((s) => s.boundAgentName);
   const codexPlanMode = useChatStore((s) => s.codexPlanMode);
@@ -2516,6 +2532,7 @@ function ComposerStatusLine({
   // to the host/agent/harness that produced it.
   const { session } = useSession(sessionId);
   const isCodexSession = sessionHarness === "codex" || sessionHarness === "codex-native";
+  const effectiveModel = sessionModelOverride ?? llmModel;
   const usageSourceKey = usageContextSourceKey({
     hostId: session?.hostId,
     agentName: boundAgentName,
@@ -2526,10 +2543,12 @@ function ComposerStatusLine({
     preferences: usageContextPreferences,
     sourceKey: usageSourceKey,
     fresh: isCodexSession
-      ? providerUsageLimitsFromCodex(codexRateLimits, llmModel)
+      ? providerUsageLimitsFromCodex(codexRateLimits, effectiveModel)
       : sessionProviderUsageLimits,
     agentName: boundAgentName,
     harness: sessionHarness,
+    pool: isCodexSession ? codexRateLimits?.pool : undefined,
+    model: effectiveModel,
   });
   useRecordReportedContext(usageContextPreferences, usageSourceKey);
   const formattedRateLimits = formatProviderUsageLimits(stableProviderUsageLimits);

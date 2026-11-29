@@ -380,6 +380,232 @@ async def test_codex_reading_outlives_disconnect_for_display_only(db_uri: str) -
     assert codex.windows[0].percent_used == 25
 
 
+async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
+    """Session-scoped Codex rate limits return the route's pool and never leak official."""
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.usage.contract import UsageReportV2, UsageWindow
+
+    now = int(time.time())
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    host_store = HostStore(db_uri)
+    app, registry, _hs, conv_store = _build_host_api_app(db_uri)
+    service = AgentQuotaService(
+        conv_store,
+        None,
+        prefs,
+        registry,
+        host_store,
+    )
+    app.state.agent_quota_service = service
+    comm = await _connect_host(app, registry)
+
+    official_snapshot = {
+        "captured_at": now,
+        "limits": [
+            {
+                "limit_id": "codex",
+                "limit_name": "Codex",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 91.0,
+                        "window_duration_mins": 300,
+                        "resets_at": now + 3600,
+                    },
+                    {
+                        "kind": "secondary",
+                        "used_percent": 98.0,
+                        "window_duration_mins": 10_080,
+                        "resets_at": now + 86_400,
+                    },
+                ],
+            }
+        ],
+    }
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostCodexRateLimitsFrame(codex_rate_limits=official_snapshot)
+            ),
+        }
+    )
+
+    prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        {
+            "codexRoutePools": {
+                "official": "pool-a",
+                "route-b": "pool-b",
+            },
+        },
+        prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    routed_conv = conv_store.create_conversation(
+        title="route-b",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="route-b/model-x",
+    )
+    official_conv = conv_store.create_conversation(
+        title="official",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="model-x",
+    )
+    unmapped_conv = conv_store.create_conversation(
+        title="unmapped",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="other-route/model-x",
+    )
+    pinned_conv = conv_store.create_conversation(
+        title="pinned-pool-b",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="model-x",
+        labels={CHOICE_LABEL: '{"pool":"pool-b","model":"model-x"}'},
+    )
+    ag_conv = conv_store.create_conversation(
+        title="ag-acp",
+        harness_override="ag-acp",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for _ in range(50):
+            legacy = await client.get(f"/v1/hosts/{_HOST_ID}/codex-rate-limits")
+            if legacy.json()["rate_limits"] is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert legacy.json() == {"rate_limits": official_snapshot}
+
+        # Routed session without any pool-b report must NOT fall back to official.
+        routed_empty = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": routed_conv.id, "model": "route-b/model-x"},
+        )
+        assert routed_empty.status_code == 200
+        assert routed_empty.json() == {
+            "rate_limits": None,
+            "provider_usage_limits": None,
+            "pool": "pool-b",
+        }
+
+        # Report a fresh pool-b reading; routed and CHOICE_LABEL-pinned sessions see it.
+        service.report_account(
+            RESERVED_USER_LOCAL,
+            "pool-b",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=float(now),
+                display_name="Pool B",
+                product="codex",
+                windows=[
+                    UsageWindow(
+                        id="5h",
+                        kind="session",
+                        label="5h",
+                        percent_used=14.0,
+                        window_minutes=300,
+                        resets_at=float(now + 7200),
+                    ),
+                    UsageWindow(
+                        id="7d",
+                        kind="weekly",
+                        label="7d",
+                        percent_used=27.0,
+                        window_minutes=10_080,
+                        resets_at=float(now + 86_400),
+                    ),
+                ],
+            ),
+            now=float(now),
+        )
+
+        routed_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": routed_conv.id, "model": "route-b/model-x"},
+        )
+        assert routed_res.status_code == 200
+        routed_body = routed_res.json()
+        assert routed_body["rate_limits"] is None
+        assert routed_body["pool"] == "pool-b"
+        assert routed_body["provider_usage_limits"] == {
+            "provider": "Codex",
+            "scope": "Pool B",
+            "pool": "pool-b",
+            "captured_at": now,
+            "windows": [
+                {
+                    "label": "5h",
+                    "aria_label": "5 hour",
+                    "used_percent": 14.0,
+                    "duration_mins": 300,
+                    "resets_at": now + 7200,
+                },
+                {
+                    "label": "w",
+                    "aria_label": "weekly",
+                    "used_percent": 27.0,
+                    "duration_mins": 10_080,
+                    "resets_at": now + 86_400,
+                },
+            ],
+        }
+
+        pinned_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": pinned_conv.id, "model": "model-x"},
+        )
+        assert pinned_res.status_code == 200
+        assert pinned_res.json()["pool"] == "pool-b"
+        assert pinned_res.json()["rate_limits"] is None
+        assert pinned_res.json()["provider_usage_limits"]["scope"] == "Pool B"
+
+        # Official session still gets the native Codex snapshot tagged with its pool.
+        official_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": official_conv.id, "model": "model-x"},
+        )
+        assert official_res.status_code == 200
+        assert official_res.json() == {
+            "rate_limits": official_snapshot,
+            "provider_usage_limits": None,
+            "pool": "pool-a",
+        }
+
+        # Unmapped external route and non-Codex sessions stay isolated from official.
+        unmapped_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": unmapped_conv.id, "model": "other-route/model-x"},
+        )
+        assert unmapped_res.status_code == 200
+        assert unmapped_res.json() == {
+            "rate_limits": None,
+            "provider_usage_limits": None,
+            "pool": None,
+        }
+
+        ag_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": ag_conv.id},
+        )
+        assert ag_res.status_code == 200
+        assert ag_res.json() == {
+            "rate_limits": None,
+            "provider_usage_limits": None,
+            "pool": None,
+        }
+
+
 async def test_claude_usage_frame_becomes_a_host_tagged_claude_reading(db_uri: str) -> None:
     conversation_store = SqlAlchemyConversationStore(db_uri)
     service = AgentQuotaService(conversation_store, None, None, None, HostStore(db_uri))

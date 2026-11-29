@@ -2024,6 +2024,223 @@ class AgentQuotaService:
             catalog[pool_id] = (pool_quota, pool_routes[pool_id], has_source)
         return default_pool, catalog
 
+    @staticmethod
+    def _provider_window_labels(window: UsageWindow) -> tuple[str, str]:
+        minutes = window.window_minutes
+        wid = window.id.strip().lower()
+        if window.kind != "weekly_model":
+            if (minutes is not None and abs(minutes - 300) <= 15) or (
+                minutes is None and window.kind == "session" and wid in {"5h", "session"}
+            ):
+                return "5h", "5 hour"
+            if (minutes is not None and abs(minutes - 10_080) <= 504) or (
+                minutes is None and window.kind == "weekly" and wid in {"7d", "w", "weekly"}
+            ):
+                return "w", "weekly"
+            if (minutes is not None and abs(minutes - 43_200) <= 2160) or (
+                minutes is None and window.kind == "monthly" and wid in {"30d", "m", "monthly"}
+            ):
+                return "m", "monthly"
+            if (minutes is not None and abs(minutes - 1440) <= 72) or (
+                minutes is None and window.kind == "daily" and wid in {"1d", "24h", "d", "daily"}
+            ):
+                return "d", "daily"
+        raw = (window.label or window.id).strip()
+        return raw[:16], raw[:64]
+
+    def _provider_usage_limits_from_account(
+        self,
+        account_id: str,
+        pool_id: str,
+        record: dict[str, Any],
+        *,
+        now: float,
+    ) -> dict[str, Any] | None:
+        if self._freshness(record, now) != "fresh":
+            return None
+        read_at = record.get("read_at")
+        if not isinstance(read_at, (int, float)) or isinstance(read_at, bool) or read_at <= 0:
+            return None
+        raw = record.get("report")
+        if raw is None:
+            return None
+        try:
+            report = parse_usage_report(raw)
+        except ValidationError:
+            return None
+        if not report.windows:
+            return None
+        windows: list[dict[str, Any]] = []
+        used_labels: set[str] = set()
+        for window in report.windows:
+            if len(windows) >= 8:
+                break
+            if window.resets_at is not None and float(window.resets_at) <= now:
+                continue
+            if window.percent_used is not None:
+                used_percent = float(window.percent_used)
+            elif (
+                window.used_value is not None
+                and window.limit_value is not None
+                and window.limit_value > 0
+            ):
+                used_percent = min(
+                    100.0, max(0.0, float(window.used_value) / float(window.limit_value) * 100.0)
+                )
+            else:
+                continue
+            label, aria_label = self._provider_window_labels(window)
+            if label in used_labels:
+                fallback = window.id.strip()[:16]
+                if not fallback or fallback in used_labels:
+                    continue
+                label = fallback
+                aria_label = (window.label or window.id).strip()[:64] or label
+            if not label or not aria_label:
+                continue
+            used_labels.add(label)
+            entry: dict[str, Any] = {
+                "label": label,
+                "aria_label": aria_label,
+                "used_percent": used_percent,
+            }
+            if (
+                isinstance(window.window_minutes, int)
+                and not isinstance(window.window_minutes, bool)
+                and window.window_minutes > 0
+            ):
+                entry["duration_mins"] = window.window_minutes
+            if (
+                window.resets_at is not None
+                and isinstance(window.resets_at, (int, float))
+                and not isinstance(window.resets_at, bool)
+                and int(window.resets_at) > 0
+            ):
+                entry["resets_at"] = int(window.resets_at)
+            windows.append(entry)
+        if not windows:
+            return None
+        scope = ((report.display_name or account_id).strip() or account_id)[:64]
+        return {
+            "provider": "Codex",
+            "scope": scope,
+            "pool": pool_id[:64],
+            "captured_at": int(read_at),
+            "windows": windows,
+        }
+
+    def codex_rate_limits_for_session(
+        self,
+        *,
+        owner_id: str,
+        host_id: str,
+        conversation: Conversation | None = None,
+        model: str | None = None,
+        native_snapshot: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Resolve Codex rate limits for one session's active route pool."""
+        from omnigent.models.model_reference import canonical_pool
+
+        now = time.time() if now is None else now
+        fresh_native = fresh_codex_rate_limits(native_snapshot, now=now)
+        clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+        if conversation is not None:
+            context = self.context(conversation, owner_hint=owner_id)
+            if context.product != "codex":
+                return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+            if context.host_id is None:
+                context = replace(context, host_id=host_id)
+            if clean_model is not None and (
+                not context.model
+                or ("/" in clean_model and "/" not in (context.model or ""))
+                or (context.model_override is None and context.reported_model is None)
+            ):
+                context = replace(context, model=clean_model)
+        else:
+            context = QuotaContext(owner_id, host_id, model=clean_model, product="codex")
+
+        (
+            storage_available,
+            settings,
+            model_groups,
+            _tiers,
+            _candidates,
+            accounts,
+            _native_codex,
+        ) = self._snapshot_quota_inputs(context, all_hosts=False)
+        if not storage_available:
+            return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+
+        choice = settings.session_choice
+        default_pool, native_codex_pool = self._codex_official_pool(choice, model_groups, accounts)
+        active_pool = self._resolve_session_codex_pool(context, choice, model_groups, default_pool)
+        if active_pool is None:
+            return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+
+        has_routed_model = any(
+            isinstance(pin, str) and "/" in pin
+            for pin in (
+                context.model_override,
+                context.saved_model,
+                context.model,
+                context.reported_model,
+            )
+        )
+        allow_native_codex = (
+            native_codex_pool is not None
+            and active_pool == native_codex_pool
+            and (bool(choice.codex_route_pools) or not has_routed_model)
+        )
+
+        matching: list[tuple[int, float, str, dict[str, Any]]] = []
+        for account_id, record in accounts:
+            if canonical_pool(account_id, model_groups) == active_pool:
+                rec_host = record.get("host_id")
+                host_rank = 1 if context.host_id is not None and rec_host == context.host_id else 0
+                ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
+                matching.append((host_rank, ts, account_id, record))
+
+        reported_limits: dict[str, Any] | None = None
+        reported_ts = 0.0
+        if matching:
+            _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
+            rejection = record.get("quota_source_rejection")
+            if isinstance(rejection, dict) and _fresh(rejection, now):
+                return {
+                    "rate_limits": None,
+                    "provider_usage_limits": None,
+                    "pool": active_pool,
+                }
+            reported_limits = self._provider_usage_limits_from_account(
+                matched_id, active_pool, record, now=now
+            )
+            reported_ts = float(record.get("read_at") or 0)
+
+        if allow_native_codex and fresh_native is not None:
+            raw_native_ts = fresh_native.get("captured_at")
+            native_ts = (
+                float(raw_native_ts)
+                if isinstance(raw_native_ts, (int, float)) and not isinstance(raw_native_ts, bool)
+                else 0.0
+            )
+            if reported_limits is not None and reported_ts > native_ts:
+                return {
+                    "rate_limits": None,
+                    "provider_usage_limits": reported_limits,
+                    "pool": active_pool,
+                }
+            return {
+                "rate_limits": fresh_native,
+                "provider_usage_limits": None,
+                "pool": active_pool,
+            }
+        return {
+            "rate_limits": None,
+            "provider_usage_limits": reported_limits,
+            "pool": active_pool,
+        }
+
     def payload(
         self,
         conversation: Conversation,

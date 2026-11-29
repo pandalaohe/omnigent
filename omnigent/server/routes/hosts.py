@@ -1735,9 +1735,13 @@ def create_hosts_router(
 
     @router.get("/hosts/{host_id}/codex-rate-limits")
     async def get_host_codex_rate_limits(
-        request: Request, host_id: str, response: Response
+        request: Request,
+        host_id: str,
+        response: Response,
+        session_id: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        """Return the live Host's sanitized Codex subscription quota snapshot."""
+        """Return the Host's Codex quota snapshot, scoped to a session's route pool."""
         user_id = require_user(request, auth_provider)
         host = await asyncio.to_thread(host_store.get_host, host_id)
         if host is None:
@@ -1748,7 +1752,66 @@ def create_hosts_router(
         response.headers["Cache-Control"] = "private, no-store"
         conn = host_registry.get(host.host_id)
         snapshot = conn.hello.codex_rate_limits if conn is not None else None
-        return {"rate_limits": fresh_codex_rate_limits(snapshot, now=now_epoch())}
+        now = now_epoch()
+        if session_id is None and model is None:
+            return {"rate_limits": fresh_codex_rate_limits(snapshot, now=now)}
+
+        conv: Conversation | None = None
+        if session_id:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None:
+                from omnigent.server.auth import LEVEL_READ
+                from omnigent.server.routes._auth_helpers import require_access
+
+                await require_access(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+
+        quota_service = getattr(request.app.state, "agent_quota_service", None)
+        if quota_service is not None:
+            return await asyncio.to_thread(
+                quota_service.codex_rate_limits_for_session,
+                owner_id=user_id or RESERVED_USER_LOCAL,
+                host_id=host.host_id,
+                conversation=conv,
+                model=model,
+                native_snapshot=snapshot,
+                now=now,
+            )
+
+        if conv is not None:
+            from omnigent.runtime.instruction_layers import quota_product_for_harness
+            from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+            caps = tuple(
+                cap
+                for cap in (getattr(conn.hello, "capabilities", ()) if conn is not None else ())
+                if isinstance(cap, str)
+            )
+            harness = _resolve_harness_impl(
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                preserve_acp_namespace=True,
+            )
+            if quota_product_for_harness(harness, host_capabilities=caps) != "codex":
+                return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+
+        candidate_models = (
+            model,
+            conv.model_override if conv is not None else None,
+            conv.reported_model if conv is not None else None,
+        )
+        for pinned in candidate_models:
+            if isinstance(pinned, str):
+                route, sep, name = pinned.strip().partition("/")
+                if sep and route and name:
+                    return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+        return {
+            "rate_limits": fresh_codex_rate_limits(snapshot, now=now),
+            "provider_usage_limits": None,
+            "pool": None,
+        }
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(

@@ -58,6 +58,7 @@ import {
   type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { isTempConvId } from "@/lib/tempConversationId";
 import {
   addUsageContextEntry,
   fixedBufferFitsCapacity,
@@ -1557,9 +1558,12 @@ export function ContextUsageSettings() {
   }, [rowById, openGroups]);
 
   const codexSession = liveHarness === "codex" || liveHarness === "codex-native";
+  const rateLimitHostId = session?.hostId ?? session?.effectiveHostId ?? null;
+  const rateLimitSessionId = isTempConvId(conversationId) ? null : conversationId;
   const { data: codexRateLimits, isLoading: rateLimitsLoading } = useCodexRateLimits(
-    session?.hostId ?? null,
-    codexSession && session?.hostId != null,
+    rateLimitHostId,
+    codexSession && rateLimitHostId != null,
+    { sessionId: rateLimitSessionId, model: liveModel },
   );
   const providerLimits: ProviderUsageLimitsSnapshot | null = useStableProviderUsageLimits({
     preferences,
@@ -1569,6 +1573,8 @@ export function ContextUsageSettings() {
       : sessionProviderUsageLimits,
     agentName: liveAgentName,
     harness: liveHarness,
+    pool: codexSession ? codexRateLimits?.pool : undefined,
+    model: liveModel,
   });
   const currentProviderLimits = formatProviderUsageLimits(providerLimits) ? providerLimits : null;
   const harnessName = registrySourceLabels(registry.items, liveAgentName, liveHarness).harnessLabel;
