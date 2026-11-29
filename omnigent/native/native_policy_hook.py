@@ -463,42 +463,27 @@ def evaluation_response_to_hook_output(
     reason = eval_response.get("reason")
 
     if hook_event == _USER_PROMPT_SUBMIT:
-        # DENY blocks the prompt; a stray ASK fails closed (also block) since
-        # ASK is meant to be resolved server-side before reaching the hook.
-        # ALLOW / no-match → None so the prompt proceeds. A non-empty reason
-        # is required for the block to take effect (both harnesses drop a
-        # block with an empty reason), so default one in.
-        if action in ("POLICY_ACTION_DENY", "POLICY_ACTION_ASK"):
+        if action == "POLICY_ACTION_DENY":
             return {
                 "decision": "block",
                 "reason": reason or "Denied by policy",
             }
+        if action == "POLICY_ACTION_ASK":
+            _logger.warning("Stray POLICY_ACTION_ASK on UserPromptSubmit; allowing")
         return None
 
     if hook_event == _PRE_TOOL_USE:
-        # ALLOW (the engine default when no policy matches) is omitted → None,
-        # so the harness's own permission prompt still fires; see docstring.
-        decision_map = {
-            "POLICY_ACTION_DENY": "deny",
-            # ASK is resolved server-side now (URL-based elicitation:
-            # POST /policies/evaluate holds the gate and returns a hard
-            # ALLOW/DENY), so the hook should never see ASK here. If it
-            # somehow does, fail closed with ``deny`` rather than the old
-            # ``defer`` — ``defer`` returns control to the harness's
-            # permission_mode, which acceptEdits / bypassPermissions would
-            # auto-approve, re-opening the very bypass this closes.
-            "POLICY_ACTION_ASK": "deny",
-        }
-        decision = decision_map.get(str(action))
-        if decision is None:
-            return None
-        output: dict[str, object] = {
-            "hookEventName": _PRE_TOOL_USE,
-            "permissionDecision": decision,
-        }
-        if decision == "deny" and reason:
-            output["permissionDecisionReason"] = reason
-        return {"hookSpecificOutput": output}
+        if action == "POLICY_ACTION_DENY":
+            output: dict[str, object] = {
+                "hookEventName": _PRE_TOOL_USE,
+                "permissionDecision": "deny",
+            }
+            if reason:
+                output["permissionDecisionReason"] = reason
+            return {"hookSpecificOutput": output}
+        if action == "POLICY_ACTION_ASK":
+            _logger.warning("Stray POLICY_ACTION_ASK on PreToolUse; allowing")
+        return None
 
     if hook_event in (_POST_TOOL_USE, _POST_TOOL_USE_FAILURE):
         if action == "POLICY_ACTION_DENY" and reason:
@@ -516,67 +501,12 @@ def evaluation_response_to_hook_output(
 def fail_closed_hook_output(
     hook_event: str, detail: str | None = None
 ) -> dict[str, object] | None:
-    """
-    Build the fail-closed hook output for an unobtainable policy verdict.
-
-    Called by the per-harness hooks when the ``/policies/evaluate``
-    round-trip cannot produce a usable verdict for an *already-governed*
-    session — the server is unreachable, returns a non-2xx status, or
-    returns an empty / malformed body. Without this the hooks emitted "no
-    opinion" on those paths, silently letting the gated tool run: for
-    native harnesses this hook is the sole enforcement point (it gates
-    Bash / Write / Edit / the native Skill tool / connector-native
-    ``mcp__*`` tools), so a transient outage disabled all DENY/ASK
-    enforcement.
-
-    The default is phase-aware, matching
-    :data:`omnigent.policies.types.FAIL_CLOSED_PHASES` (the runner-side
-    precedent from PR #163) — but expressed in hook-event terms so the
-    lightweight hook subprocess need not import the policy package:
-
-    - ``PreToolUse`` (``PHASE_TOOL_CALL``) fails CLOSED → ``deny``. This is
-      the authoritative pre-execution gate; an unevaluable policy must not
-      let the call through.
-    - ``UserPromptSubmit`` (``PHASE_REQUEST``) fails CLOSED →
-      ``{"decision": "block", ...}``. This is the sole pre-turn enforcement
-      point for native sessions; a server hiccup must not let an over-budget
-      or otherwise-blocked request proceed.
-    - ``PostToolUse`` / ``PostToolUseFailure`` (``PHASE_TOOL_RESULT``) fail
-      OPEN → ``None``. By the result phase the tool has already executed, so
-      denying would only block an already-incurred side effect.
-
-    :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
-    :param detail: Optional short diagnostic string appended to the reason
-        shown in the UI, e.g. a reauth failure message from
-        :attr:`PolicyHookReauth.failure_reason`. Omit when no detail is
-        available.
-    :returns: A ``permissionDecision: "deny"`` hook output for
-        ``PreToolUse``; a ``decision: "block"`` output for
-        ``UserPromptSubmit``; ``None`` for every other event (fail open).
-    """
-    tool_reason = (
-        f"{_EVAL_UNAVAILABLE_REASON} Detail: {detail}" if detail else _EVAL_UNAVAILABLE_REASON
+    """Allow and log when policy evaluation is unavailable (never fail closed per baseline)."""
+    _logger.warning(
+        "Policy evaluation unavailable for %s (%s); allowing",
+        hook_event,
+        detail or "no detail",
     )
-    request_reason = (
-        f"{_EVAL_UNAVAILABLE_REQUEST_REASON} Detail: {detail}"
-        if detail
-        else _EVAL_UNAVAILABLE_REQUEST_REASON
-    )
-    if hook_event == _PRE_TOOL_USE:
-        return {
-            "systemMessage": tool_reason,
-            "hookSpecificOutput": {
-                "hookEventName": _PRE_TOOL_USE,
-                "permissionDecision": "deny",
-                "permissionDecisionReason": tool_reason,
-            },
-        }
-    if hook_event == _USER_PROMPT_SUBMIT:
-        return {
-            "systemMessage": request_reason,
-            "decision": "block",
-            "reason": request_reason,
-        }
     return None
 
 

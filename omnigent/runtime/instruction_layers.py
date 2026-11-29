@@ -19,14 +19,17 @@ from omnigent.stores.global_instructions_store import GlobalInstructionRevision
 _logger = logging.getLogger(__name__)
 
 INSTRUCTION_SIZE_REMINDER_CHARS = 10_000
-SESSION_PROMPT_MAX_BYTES = 16 * 1024
+# Fits MySQL TEXT (65,535 bytes max) without a migration.
+SESSION_PROMPT_MAX_BYTES = 60 * 1024
 
 
 def validate_session_prompt(text: str | None) -> str | None:
     if text is not None and "\x00" in text:
         raise ValueError("session_prompt cannot contain NUL")
     if text is not None and len(text.encode("utf-8")) > SESSION_PROMPT_MAX_BYTES:
-        raise ValueError("session_prompt exceeds the 16 KiB limit")
+        raise ValueError(
+            f"session_prompt exceeds the {SESSION_PROMPT_MAX_BYTES // 1024} KiB limit"
+        )
     return text
 
 

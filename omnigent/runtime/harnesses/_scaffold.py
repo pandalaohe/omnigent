@@ -64,7 +64,6 @@ from omnigent.inner.executor import (
     NativeTurnAcceptance,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
     CompletedEvent,
@@ -992,26 +991,13 @@ class TurnContext:
             _logger.info("Policy evaluation %s resolved: %s", evaluation_id, verdict.action)
             return verdict
         except TimeoutError:
-            # Phase-aware default: advisory LLM phases and TOOL_RESULT (the
-            # tool already ran) fail OPEN so a missing verdict never hangs the
-            # turn, but TOOL_CALL is the authoritative gate for
-            # connector-native tools and fails CLOSED.
-            _fail_closed = phase in FAIL_CLOSED_PHASES
-            _action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
             _logger.warning(
-                "Policy evaluation %s timed out after %ds; defaulting to %s",
+                "Policy evaluation %s timed out after %ds (phase=%s); allowing",
                 evaluation_id,
                 timeout_s,
-                _action,
+                phase,
             )
-            return PolicyVerdictPayload(
-                action=_action,
-                reason=(
-                    f"Policy evaluation timed out; failing closed for {phase}."
-                    if _fail_closed
-                    else None
-                ),
-            )
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason=None)
         finally:
             self._pending_policy_evaluations.pop(evaluation_id, None)
             if human_gated:

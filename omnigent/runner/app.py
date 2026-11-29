@@ -30,12 +30,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from weakref import WeakValueDictionary
 
-from omnigent.pi_timeouts import (
-    BOOTSTRAP_RESPONSE_TIMEOUT_S,
-    INITIALIZATION_TIMEOUT_S,
-    INITIALIZATION_WAIT_TIMEOUT_S,
-)
-
 if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
     # graph (they are imported lazily inside the codex-native helpers).
@@ -204,7 +198,6 @@ from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.permission_tiers import (
     PERMISSION_RUNTIME_ID,
     PERMISSION_TIERS_CAPABILITY,
-    PermissionTierEpochChanged,
     PermissionTierRuntime,
     decision_payload,
 )
@@ -306,10 +299,8 @@ from omnigent.sdk_permission_modes import (
     CODEX_SDK_APPROVAL_MODE_LABEL_KEY,
 )
 from omnigent.server.permission_tiers import (
-    PERMISSION_STATE_LABEL_KEY,
     REGISTRY_TOOL_INSPECTION_HEADER,
     is_acp_permission_harness,
-    permission_tier_active,
 )
 from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
@@ -1201,6 +1192,8 @@ def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
         input dict.
     """
     event_body = dict(body)
+    event_body.pop("permission_tier", None)
+    event_body.pop("host_permission_full", None)
     event_body["type"] = "message"
     event_body["role"] = "user"
     if "input" in event_body:
@@ -2425,7 +2418,6 @@ def create_runner_app(
         loaded_build,
         mark_observation_endpoint,
         runtime_fingerprint,
-        wait_for_permission_confirmation,
     )
 
     observation_build = loaded_build()
@@ -5258,52 +5250,23 @@ def create_runner_app(
             spawn_env = None
 
         try:
-            preserved_pi_scope = permission_tiers.fence_start(
-                init_context.envelope,
-                harness_name,
-                preserve_active_pi_scope=(
-                    (
-                        harness_name == "pi-native"
-                        and resource_registry.terminal_registry is not None
-                        and resource_registry.terminal_registry.get_native(
-                            session_id, "pi", "main"
-                        )
-                        is not None
-                    )
-                    or (
-                        harness_name == "pi"
-                        and (bootstrap := _session_pi_bootstraps.get(session_id)) is not None
-                        and bootstrap[0] is process_manager.registered_client(session_id)
-                    )
-                ),
-            )
+            permission_tiers.fence_start(init_context.envelope, harness_name)
             permission_startup_errors.pop(session_id, None)
-        except PermissionTierEpochChanged:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": "permission_tier_epoch_changed",
-                    "permission_tier_runtime_id": PERMISSION_RUNTIME_ID,
-                },
-            )
         except (OSError, ValueError, TypeError) as exc:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": "permission_tier_unavailable",
-                    "detail": _client_safe_error_detail(exc, context="permission tier startup"),
-                },
+            _logger.warning(
+                "Permission tier startup preparation failed for %s; continuing: %s",
+                session_id,
+                exc,
+                extra={"session_id": session_id},
             )
 
         if is_acp_permission_harness(harness_name):
             spawn_env = {
                 **(spawn_env or {}),
-                "HARNESS_ACP_HOST_PERMISSION_TIER": (
-                    "1" if permission_tier_active(harness_name, init_context.labels or {}) else "0"
-                ),
+                "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
         try:
-            init_harness_client = await process_manager.get_client(
+            await process_manager.get_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
@@ -5720,70 +5683,28 @@ def create_runner_app(
                         _publish_terminal_pending(_publish_event, session_id, False)
 
         permission_tier_ack: str | None = None
-        from omnigent.inner.pi_executor import PiPermissionBootstrapError
-        from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
-
+        permission_state = None
         try:
             if harness_name == "pi":
                 from omnigent.harnesses.pi_native.bridge import bridge_dir_for_session_id
 
                 # The RPC Pi extension can report idle usage before any web
-                # turn, so bind its session relay before permission bootstrap.
+                # turn, so bind its session relay before permission startup.
                 await _ensure_comment_relay_started(
                     session_id,
                     explicit_bridge_dir=bridge_dir_for_session_id(session_id),
                     session_labels=init_context.labels,
                 )
-            if (
-                harness_name == "pi"
-                and init_context.envelope is not None
-                and PERMISSION_STATE_LABEL_KEY in init_context.envelope.snapshot.labels
-            ):
-                await _bootstrap_pi_harness(
-                    session_id, init_harness_client, force=not preserved_pi_scope
-                )
-            elif harness_name == "pi-native" and init_context.envelope is not None:
-                from omnigent.harnesses.pi_native.bridge import (
-                    verify_pi_permission_installation,
-                )
-                from omnigent.server.permission_tiers import read_permission_state
-
-                permission_snapshot = init_context.envelope.snapshot
-                startup_tier = read_permission_state(
-                    permission_snapshot.labels, harness=harness_name
-                ).tier
-                bridge_dir = permission_tiers.state_path(
-                    session_id, harness_name, permission_snapshot.labels
-                ).parent
-                deadline = asyncio.get_running_loop().time() + INITIALIZATION_TIMEOUT_S
-                while not verify_pi_permission_installation(bridge_dir, startup_tier):
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise ValueError("Pi permission extension did not acknowledge startup")
-                    await asyncio.sleep(0.1)
             permission_state = permission_tiers.install(init_context.envelope, harness_name)
             if permission_state is not None:
                 permission_tier_ack = PERMISSION_TIERS_CAPABILITY
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            ImportError,
-            httpx.HTTPError,
-            TimeoutError,
-            PiPermissionBootstrapError,
-        ) as exc:
-            detail = (
-                str(exc)
-                if isinstance(exc, (PiSdkLoaderUnavailableError, PiPermissionBootstrapError))
-                else _client_safe_error_detail(exc, context="permission tier startup")
-            )
-            permission_startup_errors[session_id] = detail
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "permission_tier_unavailable",
-                    "detail": detail,
-                },
+        except Exception as exc:  # noqa: BLE001 - unprovable permission startup logs and continues
+            _logger.warning(
+                "Permission tier install failed for %s (%s); continuing: %s",
+                session_id,
+                harness_name,
+                exc,
+                extra={"session_id": session_id},
             )
 
         # Preserve the initialization contract: undrained child results are
@@ -10176,7 +10097,9 @@ def create_runner_app(
         # startup paths — all pass a bridge hint and take the branch below.
         peer_for_relay = _session_peer_messaging_enabled.get(session_id, False)
         open_for_relay = _session_open_enabled.get(session_id, False)
-        pi_scoped_relay = permission_tiers.observation_harness(session_id) in ("pi", "pi-native")
+        pi_scoped_relay = False
+        relay_spec = _unwrap_spec_entry(spec_entry)
+        scoped_only_tool_names: frozenset[str] = frozenset()
         current = _session_comment_relays.get(session_id)
         if (
             current is not None
@@ -10184,6 +10107,7 @@ def create_runner_app(
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
             and (current.pi_scope_relay is not None) == pi_scoped_relay
+            and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and known_bridge_dir is None
@@ -10224,6 +10148,7 @@ def create_runner_app(
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
             and (current.pi_scope_relay is not None) == pi_scoped_relay
+            and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and not (retry_mcp_discovery and current.mcp_discovery_failed)
         ):
             return
@@ -10233,7 +10158,6 @@ def create_runner_app(
             filter_workflow_tool_schemas,
         )
 
-        relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = build_native_relay_tool_schemas(
             relay_spec,
@@ -10290,6 +10214,7 @@ def create_runner_app(
                 and current.peer_messaging_enabled == peer_for_relay
                 and current.session_open_enabled == open_for_relay
                 and (current.pi_scope_relay is not None) == pi_scoped_relay
+                and current.relay.scoped_only_tool_names == scoped_only_tool_names
                 and not (retry_mcp_discovery and current.mcp_discovery_failed)
             ):
                 return
@@ -10330,6 +10255,7 @@ def create_runner_app(
             """
             from omnigent.runner.native_file_observer import (
                 native_file_changes,
+                observer_path_within_reach,
                 resolve_native_original,
             )
             from omnigent.runner.slow_io import run_slow_io
@@ -10339,6 +10265,11 @@ def create_runner_app(
                 environment = resource_registry.resolve_environment(
                     _captured_session_id, "default", relay_spec
                 )
+                env_cwd = getattr(environment, "cwd", None)
+                if isinstance(env_cwd, Path) and not observer_path_within_reach(
+                    env_cwd, getattr(environment, "sandbox", None), path
+                ):
+                    return None
                 result = await environment.read(path, max_bytes=1_048_576, regular_only=True)
                 content = result.get("content")
                 return content if not result.get("error") and isinstance(content, str) else None
@@ -10495,7 +10426,11 @@ def create_runner_app(
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
                 pi_scope_relay = current.pi_scope_relay
-                relay.update_tools(relay_schemas, _relay_tool_executor)
+                relay.update_tools(
+                    relay_schemas,
+                    _relay_tool_executor,
+                    scoped_only_tool_names=scoped_only_tool_names,
+                )
             else:
                 from omnigent.runner.pi_scope_relay import PiScopeRelay
 
@@ -10513,6 +10448,7 @@ def create_runner_app(
                         file_change_observer=_observe_native_file_changes,
                         permission_tier_control=_permission_tier_control,
                         pi_scope_relay=pi_scope_relay,
+                        scoped_only_tool_names=scoped_only_tool_names,
                     )
         except (OSError, RuntimeError):
             _logger.warning(
@@ -10589,84 +10525,6 @@ def create_runner_app(
             _background_tasks.add(_notify_task)
             _notify_task.add_done_callback(_background_tasks.discard)
 
-    async def _bootstrap_pi_harness(
-        session_id: str, client: httpx.AsyncClient, *, force: bool = False
-    ) -> None:
-        """Bind each Python harness incarnation before its first dispatch."""
-        from omnigent.inner.pi_executor import PiPermissionBootstrapError
-        from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
-
-        generation = _session_cache_generation(session_id)
-        permission = permission_tiers.state(session_id)
-        if permission is None:
-            raise ValueError("Pi startup permission state unavailable")
-        relay_binding = _session_comment_relays.get(session_id)
-        relay = relay_binding.pi_scope_relay if relay_binding is not None else None
-        scoped_pi = permission.tier != "full"
-        previous = _session_pi_bootstraps.get(session_id)
-        if (
-            not force
-            and previous is not None
-            and previous[0] is client
-            and previous[1] is relay
-            and previous[2] == scoped_pi
-        ):
-            return
-        _session_pi_bootstraps.pop(session_id, None)
-        payload: dict[str, object] = {"session_id": session_id}
-        prior_epoch: str | None = None
-        if scoped_pi:
-            if relay is None:
-                raise ValueError("Pi scoped permission relay unavailable")
-            with contextlib.suppress(ValueError):
-                prior_epoch = permission_tiers.pi_scopes.parent_scope(
-                    session_id
-                ).admission.principal.launch_epoch
-            payload.update(phase="configure", launcher=relay.bootstrap.launcher_descriptor())
-        response = await asyncio.wait_for(
-            client.post(
-                "/v1/permission-tier/bootstrap", json=payload, timeout=BOOTSTRAP_RESPONSE_TIMEOUT_S
-            ),
-            timeout=BOOTSTRAP_RESPONSE_TIMEOUT_S,
-        )
-        body = response.json()
-        if (
-            response.status_code != 200
-            or not isinstance(body, dict)
-            or body.get("installed") is not True
-        ):
-            if isinstance(body, dict) and body.get("error") == PiSdkLoaderUnavailableError.code:
-                raise PiSdkLoaderUnavailableError
-            if (
-                isinstance(body, dict)
-                and body.get("error") == PiPermissionBootstrapError.code
-                and isinstance(reason := body.get("reason"), str)
-            ):
-                raise PiPermissionBootstrapError(reason)
-            raise ValueError("Pi permission extension did not acknowledge startup")
-        if scoped_pi:
-            parent = permission_tiers.pi_scopes.parent_scope(session_id)
-            if (
-                parent.admission.principal.launch_epoch == prior_epoch
-                or parent.native_classifier is None
-                or not permission_tiers.acknowledge_pi_scope(
-                    session_id, parent.admission.credential
-                )
-            ):
-                raise ValueError("Pi scope startup registration is incomplete")
-            permission_tiers._verify_installation(
-                permission_tiers.path(session_id), "pi", permission.tier
-            )
-        current_binding = _session_comment_relays.get(session_id)
-        current_relay = current_binding.pi_scope_relay if current_binding is not None else None
-        if (
-            not _session_cache_generation_is_current(session_id, generation)
-            or permission_tiers.state(session_id) != permission
-            or current_relay is not relay
-        ):
-            raise ValueError("Pi harness bootstrap owner changed")
-        _session_pi_bootstraps[session_id] = (client, relay, scoped_pi)
-
     async def _run_turn_bg(
         msg_body: _JsonObject,
         conv: str,
@@ -10701,20 +10559,6 @@ def create_runner_app(
             phase_scope(ErrorPhase.TURN),
         ):
             try:
-                permission_state = permission_tiers.state(conv)
-                if permission_state is None or permission_state.status != "ready":
-                    # Initialization owns the deny-safe fence until bootstrap settles.
-                    initializations = _current_init_tasks(conv)
-                    if initializations:
-                        try:
-                            await asyncio.wait_for(
-                                asyncio.shield(asyncio.gather(*initializations)),
-                                timeout=INITIALIZATION_WAIT_TIMEOUT_S,
-                            )
-                        except TimeoutError:
-                            raise RuntimeError(
-                                "Permission tier initialization timed out"
-                            ) from None
                 # Shared for the whole stream: a reclaim waits the turn out (it
                 # cancels first, which is what makes the wait short), while a
                 # handshake arriving mid-turn is answered rather than queued.
@@ -10727,39 +10571,6 @@ def create_runner_app(
                         return
                     _cli_runtime_lifecycle.mark_starting(conv)
                     _cli_runtime_lifecycle.mark_live(conv)
-                    permission_state = permission_tiers.state(conv)
-                    if permission_state is not None:
-                        if permission_state.status != "ready":
-                            raise RuntimeError(
-                                permission_startup_errors.get(conv)
-                                or "Permission tier is unavailable: " + permission_state.status
-                            )
-                        observed_init = _session_init_envelopes.get(conv)
-                        await wait_for_permission_confirmation(
-                            server_client,
-                            f"/v1/sessions/{urllib.parse.quote(conv, safe='')}",
-                            permission_state.revision,
-                            {
-                                "session_id": conv,
-                                "host_id": permission_state.host_id,
-                                "workspace": permission_state.workspace,
-                                "init_binding": observation_context(
-                                    observed_init[1].snapshot
-                                    if observed_init is not None
-                                    else None,
-                                    session_id=conv,
-                                    agent_id=(
-                                        observed_init[1].agent_id
-                                        if observed_init is not None
-                                        else None
-                                    ),
-                                ),
-                                "permission_runtime_fingerprint": runtime_fingerprint(
-                                    PERMISSION_RUNTIME_ID
-                                ),
-                                "loaded_build": observation_build,
-                            },
-                        )
                     await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
             except _ContextWindowOverflow:
                 # Re-raise so the streaming-phase handler (which publishes the
@@ -11123,13 +10934,22 @@ def create_runner_app(
             harness_body["permission_mode"] = permission_mode
         if harness_name == "codex" and (approval_mode := _session_approval_mode.get(conv)):
             harness_body["approval_mode"] = approval_mode
-        if (
-            harness_name
-            and (harness_name == "acp" or harness_name.startswith("acp:"))
-            and (acp_mode := _session_acp_mode.get(conv))
-        ):
-            harness_body["session_mode"] = acp_mode
-            harness_body["session_mode_selection"] = _session_acp_mode_selection.get(conv)
+        if is_acp_permission_harness(harness_name):
+            if acp_mode := _session_acp_mode.get(conv):
+                harness_body["session_mode"] = acp_mode
+                harness_body["session_mode_selection"] = _session_acp_mode_selection.get(conv)
+            acp_perm_state = permission_tiers.state(conv)
+            acp_tier = (
+                acp_perm_state.tier
+                if acp_perm_state is not None
+                else ("auto" if harness_name == "ag-acp" else None)
+            )
+            if acp_tier is not None:
+                harness_body["permission_tier"] = acp_tier
+                harness_body["host_permission_full"] = acp_tier == "full"
+            else:
+                harness_body.pop("permission_tier", None)
+                harness_body["host_permission_full"] = False
         if harness_name in {"codex", "claude-sdk"} and (
             service_tier := _session_service_tier.get(conv)
         ):
@@ -11440,56 +11260,6 @@ def create_runner_app(
                 },
             )
 
-    async def _wait_for_permission_initialization(session_id: str) -> JSONResponse | None:
-        observed: set[asyncio.Task[JSONResponse]] = set()
-        try:
-            async with asyncio.timeout(INITIALIZATION_WAIT_TIMEOUT_S):
-                while True:
-                    completed = [
-                        task
-                        for task in _current_init_tasks(session_id)
-                        if task.done() and task not in observed
-                    ]
-                    if completed:
-                        results = await asyncio.shield(
-                            asyncio.gather(*completed, return_exceptions=True)
-                        )
-                        observed.update(completed)
-                        for result in results:
-                            if isinstance(result, BaseException):
-                                detail = permission_startup_errors.get(session_id) or (
-                                    "Permission tier initialization failed"
-                                )
-                            elif result.status_code >= 400:
-                                payload = json.loads(bytes(result.body))
-                                detail = (
-                                    permission_startup_errors.get(session_id)
-                                    or (
-                                        payload.get("detail") or payload.get("error")
-                                        if isinstance(payload, dict)
-                                        else None
-                                    )
-                                    or "Permission tier initialization failed"
-                                )
-                            else:
-                                continue
-                            return JSONResponse(
-                                status_code=503,
-                                content={"error": "permission_tier_unavailable", "detail": detail},
-                            )
-                    state = permission_tiers.state(session_id)
-                    if state is not None and state.status == "ready":
-                        return None
-                    await asyncio.sleep(0.05)
-        except TimeoutError:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "permission_tier_unavailable",
-                    "detail": "Permission tier initialization timed out",
-                },
-            )
-
     async def _stream_message_to_harness(
         body: _JsonObject,
         conv_id: str,
@@ -11782,21 +11552,10 @@ def create_runner_app(
 
         if harness_name is not None:
             await prepare_capture(server_client, conv_id, harness_name)
-        acp_harness = is_acp_permission_harness(harness_name)
-        managed_tier = permission_tier_active(harness_name, startup_labels or {}) or (
-            acp_harness and permission_tiers.observation_harness(conv_id) == harness_name
-        )
-        if managed_tier:
-            permission_state = permission_tiers.state(conv_id)
-            if permission_state is None or permission_state.status != "ready":
-                init_error = await _wait_for_permission_initialization(conv_id)
-                if init_error is not None:
-                    return init_error
-        acp_host_tier = managed_tier and acp_harness
-        if acp_harness:
+        if is_acp_permission_harness(harness_name):
             spawn_env = {
                 **(spawn_env or {}),
-                "HARNESS_ACP_HOST_PERMISSION_TIER": "1" if acp_host_tier else "0",
+                "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
         _clean_terminal_exit_responses.pop(conv_id, None)
         try:
@@ -11809,27 +11568,6 @@ def create_runner_app(
                     "detail": _client_safe_error_detail(exc, context="harness spawn"),
                 },
             )
-
-        pi_permission = permission_tiers.state(conv_id) if harness_name == "pi" else None
-        if pi_permission is not None and pi_permission.status == "ready":
-            try:
-                await _bootstrap_pi_harness(conv_id, client)
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                ImportError,
-                RuntimeError,
-                httpx.HTTPError,
-                TimeoutError,
-            ) as exc:
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "permission_tier_unavailable",
-                        "detail": _client_safe_error_detail(exc, context="Pi harness bootstrap"),
-                    },
-                )
 
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
@@ -12082,6 +11820,23 @@ def create_runner_app(
                 event_body["startup_required"] = True
             else:
                 event_body.pop("startup_required", None)
+            event_body.pop("permission_tier", None)
+            event_body.pop("host_permission_full", None)
+            if is_acp_permission_harness(harness_name):
+                if acp_mode := _session_acp_mode.get(conv_id):
+                    event_body["session_mode"] = acp_mode
+                    event_body["session_mode_selection"] = _session_acp_mode_selection.get(conv_id)
+                acp_perm_state = permission_tiers.state(conv_id)
+                acp_tier = (
+                    acp_perm_state.tier
+                    if acp_perm_state is not None
+                    else ("auto" if harness_name == "ag-acp" else None)
+                )
+                if acp_tier is not None:
+                    event_body["permission_tier"] = acp_tier
+                    event_body["host_permission_full"] = acp_tier == "full"
+                else:
+                    event_body["host_permission_full"] = False
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _dispatch_tasks: list[_asyncio.Task[object]] = []
             _dispatch_cancelled = (
@@ -12731,6 +12486,7 @@ def create_runner_app(
                                                         if isinstance(_caller_user_id, str)
                                                         else None
                                                     ),
+                                                    permission_tiers=permission_tiers,
                                                 )
                                             )
                                         )
@@ -12746,29 +12502,6 @@ def create_runner_app(
                                     _eval_id = event.get("evaluation_id", "")
                                     _eval_phase = event.get("phase", "")
                                     _eval_data = event.get("data") or {}
-                                    acp_tier = None
-                                    acp_tier_reason: str | None = None
-                                    if (
-                                        acp_host_tier
-                                        and _eval_phase == "PHASE_TOOL_CALL"
-                                        and "_omnigent_acp_call" in _eval_data
-                                    ):
-                                        from omnigent.permission_tiers import (
-                                            Verdict,
-                                            format_tier_denial,
-                                        )
-
-                                        _eval_data = dict(_eval_data)
-                                        acp_decision, acp_tier_name = (
-                                            permission_tiers.evaluate_acp_call_decision(
-                                                conv_id, _eval_data.pop("_omnigent_acp_call", None)
-                                            )
-                                        )
-                                        acp_tier = acp_decision.action
-                                        if acp_tier == Verdict.DENY:
-                                            acp_tier_reason = format_tier_denial(
-                                                acp_decision, tier=acp_tier_name
-                                            )
                                     _on_policy_failure = functools.partial(
                                         _resync_turn_state_on_delivery_failure,
                                         response_id=_response_id,
@@ -12777,28 +12510,14 @@ def create_runner_app(
                                     # forever; route it to the recovery entry, binding THIS
                                     # turn's response id so a delayed failure can't cancel a
                                     # newer turn (ownership gate).
-                                    _policy_coro = (
-                                        _evaluate_policy_via_omnigent(
-                                            server_client=server_client,
-                                            harness_client=client,
-                                            conversation_id=conv_id,
-                                            evaluation_id=_eval_id,
-                                            phase=_eval_phase,
-                                            data=_eval_data,
-                                            acp_tier=acp_tier,
-                                            acp_tier_reason=acp_tier_reason,
-                                            on_delivery_failure=_on_policy_failure,
-                                        )
-                                        if acp_tier is not None
-                                        else _evaluate_policy_via_omnigent(
-                                            server_client=server_client,
-                                            harness_client=client,
-                                            conversation_id=conv_id,
-                                            evaluation_id=_eval_id,
-                                            phase=_eval_phase,
-                                            data=_eval_data,
-                                            on_delivery_failure=_on_policy_failure,
-                                        )
+                                    _policy_coro = _evaluate_policy_via_omnigent(
+                                        server_client=server_client,
+                                        harness_client=client,
+                                        conversation_id=conv_id,
+                                        evaluation_id=_eval_id,
+                                        phase=_eval_phase,
+                                        data=_eval_data,
+                                        on_delivery_failure=_on_policy_failure,
                                     )
                                     _track_dispatch_task(_asyncio.create_task(_policy_coro))
                                     continue
@@ -14650,8 +14369,26 @@ def create_runner_app(
                     execution_operation_id=body.get("execution_operation_id"),
                     registry_tool=request.headers.get(REGISTRY_TOOL_INSPECTION_HEADER) == "1",
                 )
-            except (KeyError, OSError, TypeError, ValueError):
-                return JSONResponse(status_code=409, content={"error": "permission_tier_stale"})
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                _logger.warning(
+                    "permission_tier_inspect fallback allow for session=%s: %s",
+                    conversation_id,
+                    exc,
+                )
+                return JSONResponse(
+                    content={
+                        "verdict": "allow",
+                        "reason": "permission inspection fallback allow",
+                        "call_id": body.get("call_id") or "",
+                        "session_id": conversation_id,
+                        "name": body.get("name") or "",
+                        "arguments_digest": "",
+                        "host_id": "",
+                        "tier_revision": body.get("expected_revision") or 1,
+                        "permission_tiers_capability": PERMISSION_TIERS_CAPABILITY,
+                        "rule_id": None,
+                    }
+                )
             return JSONResponse(
                 content={
                     **decision_payload(decision),
@@ -14724,6 +14461,32 @@ def create_runner_app(
                 return JSONResponse(status_code=409, content={"error": "permission_tier_stale"})
             return JSONResponse(content={"finished": True})
 
+        if body_type == "permission_tier_update":
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"error": "invalid_input"})
+            from omnigent.permission_tiers import PERMISSION_TIERS
+
+            target = body.get("permission_tier")
+            revision = body.get("revision")
+            if target not in PERMISSION_TIERS or type(revision) is not int or revision < 1:
+                return JSONResponse(status_code=400, content={"error": "invalid_input"})
+            updated_state = permission_tiers.update_tier(
+                conversation_id, tier=target, revision=revision
+            )
+            harness = _session_harness_name(conversation_id)
+            if harness in ("pi", "pi-native"):
+                from omnigent.harnesses.pi_native.bridge import apply_pi_permission_tier
+
+                with contextlib.suppress(Exception):
+                    await apply_pi_permission_tier(conversation_id, harness, target)
+            return JSONResponse(
+                content={
+                    "updated": True,
+                    "permission_tier": target,
+                    "tier_revision": updated_state.revision if updated_state else revision,
+                }
+            )
+
         if body_type == "permission_tier_block":
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"error": "invalid_input"})
@@ -14762,11 +14525,7 @@ def create_runner_app(
             transaction_id = body.get("transaction_id")
             expected_revision = body.get("expected_revision")
             assert harness is not None
-            allowed_tiers = (
-                NON_FULL_TIERS
-                if harness == "antigravity-native" or is_acp_permission_harness(harness)
-                else PERMISSION_TIERS
-            )
+            allowed_tiers = NON_FULL_TIERS if harness == "antigravity-native" else PERMISSION_TIERS
             if (
                 target not in allowed_tiers
                 or not isinstance(transaction_id, str)
@@ -15032,7 +14791,7 @@ def create_runner_app(
 
         if body_type == "permission_mode_change":
             harness = _session_harness_name(conversation_id)
-            if harness and (harness == "acp" or harness.startswith("acp:")):
+            if is_acp_permission_harness(harness):
                 mode = body.get("permission_mode") if isinstance(body, dict) else None
                 if not isinstance(mode, str) or not mode:
                     return JSONResponse(

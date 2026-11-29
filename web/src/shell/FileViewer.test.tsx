@@ -25,6 +25,7 @@ import { isFilePositionPending } from "./filePositionState";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 const codeViewerComments = vi.hoisted(() => vi.fn());
+const annotateToggle = vi.hoisted(() => vi.fn());
 const addCommentMutateAsync = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
@@ -48,6 +49,7 @@ vi.mock("./CodeViewer", () => ({
     onDirtyChange,
     onSetActiveSelection,
     onFrameChange,
+    onAnnotateControlChange,
     comments,
     previewKey,
   }: {
@@ -64,6 +66,7 @@ vi.mock("./CodeViewer", () => ({
       anchor_content: string;
     }) => void;
     onFrameChange?: (frame: { path: string; source: string } | null) => void;
+    onAnnotateControlChange?: (control: { on: boolean; toggle: () => void } | null) => void;
     comments?: Comment[];
     previewKey?: number;
   }) => {
@@ -99,6 +102,21 @@ vi.mock("./CodeViewer", () => ({
           onClick={() =>
             onSetActiveSelection?.({ start_index: 10, end_index: 14, anchor_content: "other" })
           }
+        />
+        <button
+          type="button"
+          aria-label="report annotate off"
+          onClick={() => onAnnotateControlChange?.({ on: false, toggle: annotateToggle })}
+        />
+        <button
+          type="button"
+          aria-label="report annotate on"
+          onClick={() => onAnnotateControlChange?.({ on: true, toggle: annotateToggle })}
+        />
+        <button
+          type="button"
+          aria-label="withdraw annotate"
+          onClick={() => onAnnotateControlChange?.(null)}
         />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
@@ -673,6 +691,30 @@ describe("FileViewer mobile keyboard inset", () => {
   });
 });
 
+describe("FileViewer annotate toolbar button", () => {
+  it("shows the preview's annotate toggle in the toolbar with its pressed state", () => {
+    annotateToggle.mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path: "page.html" });
+    expect(screen.queryByRole("button", { name: "Annotate" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "report annotate off" }));
+    const toggle = screen.getByRole("button", { name: "Annotate" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(annotateToggle).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "report annotate on" }));
+    expect(screen.getByRole("button", { name: "Annotate" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "withdraw annotate" }));
+    expect(screen.queryByRole("button", { name: "Annotate" })).toBeNull();
+  });
+});
+
 describe("FileViewer comments panel open/close semantics", () => {
   it("keeps the panel closed on fresh open even when the file has comments", () => {
     // The panel no longer auto-opens — users open it manually via the icon.
@@ -1244,6 +1286,22 @@ describe("FileViewer URL sync — diff param", () => {
 });
 
 describe("FileViewer URL sync — comment param", () => {
+  it("opens an HTML comment deep link before artifact source is available", () => {
+    const previousFileQuery = vi.mocked(useFileContent).getMockImplementation();
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as ReturnType<
+      typeof useFileContent
+    >);
+    try {
+      useCommentsMock.mockReturnValue(
+        makeCommentsQuery([{ ...makeComment("c1"), path: "report.html", anchor_content: null }]),
+      );
+      renderViewer({ open: true, path: "report.html", initialSearch: "comment=c1" });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    } finally {
+      if (previousFileQuery) vi.mocked(useFileContent).mockImplementation(previousFileQuery);
+    }
+  });
+
   it("opens the comments panel when ?comment= matches a loaded comment", () => {
     const comment = makeComment("c1");
     useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
@@ -2664,6 +2722,7 @@ describe("FileViewer agent preview request", () => {
       viewerTree({ open: true, path: "report.html", initialSearch: "file=report.html&preview=1" }),
     );
     expect(viewModeOf()).toBe("preview");
+    expect(useFileContent).toHaveBeenLastCalledWith("conv_1", null, { visible: true });
     expect(screen.getByTestId("url-params")).not.toHaveTextContent("preview");
 
     // Closing report.html activates its neighbour README: the stored Source
@@ -2676,6 +2735,7 @@ describe("FileViewer agent preview request", () => {
     // re-apply the request — it named one open.
     view.rerender(viewerTree({ open: true, path: "report.html" }));
     expect(viewModeOf()).toBe("source");
+    expect(useFileContent).toHaveBeenLastCalledWith("conv_1", "report.html", { visible: true });
   });
 
   it("a same-file line citation after an agent preview open lands on source", () => {
@@ -4053,6 +4113,22 @@ describe("file position navigation", () => {
     for (const [props] of codeViewerRenders.mock.calls) {
       expect(props).toMatchObject({ path: "file2.md", position: undefined });
     }
+  });
+
+  it("requests source from the first render of a different HTML file's line citation", () => {
+    const { rerender } = renderViewer({ open: true, path: "other.txt" });
+    vi.mocked(useFileContent).mockClear();
+    codeViewerRenders.mockClear();
+    rerender(viewerTree({ open: true, path: "report.html", position: { line: 12 } }));
+    expect(useFileContent).toHaveBeenCalled();
+    for (const [, requestedPath] of vi.mocked(useFileContent).mock.calls) {
+      expect(requestedPath).toBe("report.html");
+    }
+    const modes = codeViewerRenders.mock.calls
+      .map(([props]) => props)
+      .filter((props) => props.path === "report.html")
+      .map((props) => props.viewMode);
+    expect(new Set(modes)).toEqual(new Set(["source"]));
   });
 
   it("keeps a manually selected preview when the viewer remounts with the old citation", () => {

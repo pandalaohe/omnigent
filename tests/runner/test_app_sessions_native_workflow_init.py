@@ -106,6 +106,7 @@ def _stub_permission_start_for_routing_test(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_pi_rpc_relay_is_ready_before_permission_bootstrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pi session init starts the tool relay before permission tier installation."""
     from omnigent.harnesses.pi_native import bridge as pi_bridge
     from omnigent.server.permission_tiers import tier_label_key
 
@@ -115,22 +116,19 @@ async def test_pi_rpc_relay_is_ready_before_permission_bootstrap(
         name="pi-relay-agent",
         executor=ExecutorSpec(config={"harness": "pi"}),
     )
-    app, process_manager = await _build_app_for_spec(spec)
+    app, _ = await _build_app_for_spec(spec)
     session_id = "5b0c1f7a4d2e4c8fa1b3d6e9c0f2a4b6"
     observed: list[str] = []
-    original_post = process_manager._client.post
+    original_install = app.state.permission_tiers.install
 
-    async def post(url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
-        if url == "/v1/permission-tier/bootstrap":
-            import json as json_module
+    def install(envelope: Any, harness_name: str) -> Any:
+        relay_file = pi_bridge.bridge_dir_for_session_id(session_id) / "tool_relay.json"
+        info = json.loads(relay_file.read_text(encoding="utf-8"))
+        assert info["session_id"] == session_id
+        observed.append("relay-before-install")
+        return original_install(envelope, harness_name)
 
-            relay_file = pi_bridge.bridge_dir_for_session_id(session_id) / "tool_relay.json"
-            info = json_module.loads(relay_file.read_text(encoding="utf-8"))
-            assert info["session_id"] == session_id
-            observed.append("relay-before-bootstrap")
-        return await original_post(url, json=json, timeout=timeout)
-
-    process_manager._client.post = post  # type: ignore[method-assign]
+    monkeypatch.setattr(app.state.permission_tiers, "install", install)
     payload = {
         "session_id": session_id,
         "agent_id": "9d3e2b1c7a504f6e8c2d1b0a3f5e7c9d",
@@ -142,7 +140,46 @@ async def test_pi_rpc_relay_is_ready_before_permission_bootstrap(
     ) as client:
         response = await client.post("/v1/sessions", json=payload)
         assert response.status_code == 201, response.text
-        assert observed == ["relay-before-bootstrap"]
+        assert observed == ["relay-before-install"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_os_env", [True, False])
+async def test_pi_rpc_relay_dispatches_only_spec_enabled_os_tools(tmp_path, with_os_env):
+    """Scoped /pi/rpc relay is retired; tool_relay.json excludes OS tools and /pi/rpc refuses."""
+    from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.server.permission_tiers import tier_label_key
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="pi-relay-agent",
+        executor=ExecutorSpec(config={"harness": "pi"}),
+        os_env=OSEnvSpec() if with_os_env else None,
+    )
+    app, _ = await _build_app_for_spec(spec)
+    session_id = "5b0c1f7a4d2e4c8fa1b3d6e9c0f2a4b6"
+    os_tools = {"sys_os_shell", "sys_os_write", "sys_os_edit"}
+    runtime = app.state.permission_tiers
+    async with _runner_client(
+        app,
+        permission_harness="pi",
+        permission_snapshot={"workspace": str(tmp_path), "labels": {tier_label_key("pi"): "auto"}},
+    ) as client:
+        response = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": "fixture"}
+        )
+        assert response.status_code == 201, response.text
+        bridge_dir = runtime.path(session_id).parent
+        relay = json.loads((bridge_dir / "tool_relay.json").read_text())
+        assert os_tools.isdisjoint(item["name"] for item in relay["tools"])
+        async with httpx.AsyncClient(base_url=relay["url"], trust_env=False) as scoped_client:
+            resp = await scoped_client.post(
+                "/pi/rpc",
+                headers={"Authorization": f"Bearer {relay['token']}"},
+                json={"payload": json.dumps({"name": "sys_os_shell"})},
+            )
+            assert resp.status_code == 403
+            assert resp.json()["reason"] == "rpc_refused"
 
 
 @pytest.mark.asyncio
@@ -150,66 +187,37 @@ async def test_pi_rpc_relay_is_ready_before_permission_bootstrap(
 async def test_permission_bootstrap_failure_reaches_turn_without_confirmation_wait(
     monkeypatch, failure
 ):
+    """Unprovable permission startup logs and allows initialization instead of failing 503."""
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.stores.conversation_store import Conversation
+
     spec = AgentSpec(
         spec_version=1,
         name="pi-agent",
         executor=ExecutorSpec(config={"harness": "pi"}),
     )
-    app, process_manager = await _build_app_for_spec(spec)
-    harness = process_manager._client
-    original_post = harness.post
+    app, _ = await _build_app_for_spec(spec)
 
-    async def bootstrap_failure(url, *, json, timeout=None):
-        assert url == "/v1/permission-tier/bootstrap"
-        return httpx.Response(
-            503,
-            json={
-                "installed": False,
-                "error": "pi_sdk_loader_unavailable"
-                if failure == "sdk"
-                else "pi_permission_bootstrap_failed"
-                if failure in ("ack", "untrusted-ack")
-                else "unknown",
-                "reason": "ack_mismatch (field=extension_sha256)"
-                if failure == "ack"
-                else "private untrusted exception text",
-                "detail": "private untrusted exception text",
-            },
-        )
+    def failing_install(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"bootstrap failure: {failure}")
 
-    monkeypatch.setattr(harness, "post", bootstrap_failure)
+    monkeypatch.setattr(app.state.permission_tiers, "install", failing_install)
     session_id = f"pi-startup-failed-{failure}"
-    async with _runner_client(app, permission_harness="pi") as client:
+    conv = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="test-agent",
+        labels={"omnigent.pi.permission_tier": "auto"},
+    )
+    async with _runner_client(app) as client:
         response = await client.post(
-            "/v1/sessions", json={"session_id": session_id, "agent_id": "test-agent"}
-        )
-        assert response.status_code == 503
-        detail = response.json()["detail"]
-        assert "private untrusted" not in detail
-        if failure == "sdk":
-            assert "supported Pi SDK loader" in detail
-        if failure == "ack":
-            assert "ack_mismatch (field=extension_sha256)" in detail
-        assert app.state.permission_tiers.state(session_id).status == "blocked"
-        response = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": "message", "role": "user", "content": "hello"},
-        )
-        assert response.status_code == 202
-        async with asyncio.timeout(2):
-            queue = app.state.session_event_queues[session_id]
-            while True:
-                event = await queue.get()
-                if event.get("type") == "session.status" and event.get("status") == "failed":
-                    break
-        assert detail in event["error"]["message"]
-        assert "not confirmed" not in event["error"]["message"]
-        assert not harness.posted_bodies
-        monkeypatch.setattr(harness, "post", original_post)
-        response = await client.post(
-            "/v1/sessions", json={"session_id": session_id, "agent_id": "test-agent"}
+            "/v1/sessions",
+            json=build_runner_session_init_payload(conv, server_version="test"),
         )
         assert response.status_code == 201, response.text
+        assert "permission_tier_runtime_id" not in response.json()
         assert app.state.permission_tiers.state(session_id).status == "ready"
 
 

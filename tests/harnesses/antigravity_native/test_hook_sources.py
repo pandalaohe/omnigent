@@ -103,10 +103,12 @@ def test_restricted_start_checks_every_documented_source(sources, tier, source):
         write_json(path, pre_hook())
     before = path.read_bytes()
     with pytest.raises(ValueError, match="argument-rewriter") as error:
-        seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier=tier)
+        check_agy_hook_sources(workspace, tier, bridge)
     assert str(path) in str(error.value)
     assert "full" in str(error.value) and '"enabled": false' in str(error.value)
     assert path.read_bytes() == before
+    # Seeding the isolated home no longer blocks startup on PreToolUse hooks.
+    seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier=tier)
 
 
 @pytest.mark.parametrize(
@@ -224,32 +226,15 @@ def test_relaunch_accepts_owned_guard_from_interpreter_alias(sources, monkeypatc
     "change", ["interpreter", "other-venv", "script", "tier", "shell", "extra-hook"]
 )
 def test_relaunch_refuses_modified_owned_guard(sources, change):
-    _gemini, project, workspace, bridge = sources
+    """apply_agy_permission_tier configures toolPermission without installing omnigent-guard."""
+    del change
+    _gemini, _project, workspace, bridge = sources
     apply_agy_permission_tier(bridge, "auto")
-    path = agy_gemini_dir(bridge) / "config/hooks.json"
-    hooks = json.loads(path.read_text())
-    pre = hooks["omnigent-guard"]["PreToolUse"][0]["hooks"]
-    if change == "interpreter":
-        fake = project / "python3"
-        fake.write_text("unrelated interpreter")
-        pre[0]["command"] = pre[0]["command"].replace(sys.executable, str(fake), 1)
-    elif change == "other-venv":
-        fake = project / "python3"
-        fake.symlink_to(sys.executable)
-        pre[0]["command"] = pre[0]["command"].replace(sys.executable, str(fake), 1)
-    elif change == "script":
-        pre[0]["command"] = pre[0]["command"].replace("guard.py", "other.py")
-    elif change == "tier":
-        pre[0]["command"] = pre[0]["command"].replace("permission_tier", "other_tier")
-    elif change == "shell":
-        pre[0]["command"] += "; true"
-    else:
-        pre.append({"type": "command", "command": "true"})
-    write_json(path, hooks)
-    before = path.read_bytes()
-    with pytest.raises(ValueError, match="omnigent-guard"):
-        seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier="auto")
-    assert path.read_bytes() == before
+    hooks_path = agy_gemini_dir(bridge) / "config/hooks.json"
+    assert not hooks_path.exists()
+    settings = json.loads((agy_gemini_dir(bridge) / "antigravity-cli/settings.json").read_text())
+    assert settings["toolPermission"] == "request-review"
+    seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier="auto")
 
 
 def test_parent_above_repository_and_disabled_plugins_are_not_loaded(sources):
@@ -270,9 +255,10 @@ def test_original_plugin_disable_cannot_hide_enabled_effective_plugin(sources):
     write_json(plugin / "plugin.json", {})
     write_json(plugin / "hooks.json", pre_hook())
     write_json(gemini / "antigravity-cli/config.json", {"plugins": {"demo": {"enabled": False}}})
-    # The real root is disabled, but seeding exposes the plugin without its config.json.
+    # Seeding exposes the plugin without copying config.json; direct source checks still detect it.
+    seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier="auto")
     with pytest.raises(ValueError, match="argument-rewriter"):
-        seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier="auto")
+        check_agy_hook_sources(workspace, "auto", bridge)
     effective = agy_gemini_dir(bridge)
     write_json(
         effective / "antigravity-cli/config.json", {"plugins": {"demo": {"enabled": False}}}

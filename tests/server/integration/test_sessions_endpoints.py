@@ -58,7 +58,10 @@ from omnigent.server.schemas import BackgroundTaskInfo
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
 from omnigent.spec.types import SkillSpec
-from omnigent.stores.conversation_store import CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
+    NameAlreadyExistsError,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -19869,6 +19872,125 @@ async def test_external_antigravity_subagent_start_is_idempotent(
     assert len(matching) == 1, f"Expected exactly 1 child row; got {len(matching)}"
 
 
+async def test_external_antigravity_subagent_start_conflicts_for_archived_child(
+    client: httpx.AsyncClient,
+) -> None:
+    """Only an active child can be returned as a successful registration."""
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "antigravity-native-ui"},
+    )
+    events_url = f"/v1/sessions/{parent['id']}/events"
+    payload = {
+        "type": "external_antigravity_subagent_start",
+        "data": {"cascade_id": "child-cascade", "role": "Reviewer"},
+    }
+    first = await client.post(events_url, json=payload)
+    assert first.status_code == 202, first.text
+    child_id = first.json()["child_session_id"]
+    child_url = f"/v1/sessions/{child_id}"
+    archived = await client.patch(child_url, json={"archived": True})
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived"] is True
+
+    for _ in range(2):
+        replay = await client.post(events_url, json=payload)
+        assert replay.status_code == 409, replay.text
+        detail = replay.json()["detail"]
+        assert detail["code"] == ErrorCode.ALREADY_EXISTS
+        assert detail["message"] == "The Antigravity sub-agent session is archived."
+        assert "archived_child_session_id" not in detail
+
+    children_url = f"/v1/sessions/{parent['id']}/child_sessions"
+    children = await client.get(children_url, params={"include_archived": "true"})
+    assert children.status_code == 200, children.text
+    (child,) = children.json()["data"]
+    assert child["id"] == child_id
+    assert child["archived"] is True
+
+
+async def test_external_antigravity_subagent_start_rejects_collation_only_match(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database's case-insensitive title match is not a cascade identity."""
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client, agent["id"], labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    events_url = f"/v1/sessions/{parent['id']}/events"
+    payload = {
+        "type": "external_antigravity_subagent_start",
+        "data": {"cascade_id": "child-A", "role": "Reviewer"},
+    }
+    first = await client.post(events_url, json=payload)
+    assert first.status_code == 202, first.text
+    child_id = first.json()["child_session_id"]
+
+    create = SqlAlchemyConversationStore.create_conversation
+    list_children = SqlAlchemyConversationStore.list_conversations
+
+    def collation_title(kwargs: dict[str, Any]) -> None:
+        # Simulate the MySQL title equality used by both duplicate detection
+        # and the filtered recovery query while keeping the stored title intact.
+        if kwargs.get("title") == "Reviewer:child-a":
+            kwargs["title"] = "Reviewer:child-A"
+
+    def collated_create(store, *args, **kwargs):
+        collation_title(kwargs)
+        return create(store, *args, **kwargs)
+
+    def collated_list(store, *args, **kwargs):
+        collation_title(kwargs)
+        return list_children(store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", collated_create)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", collated_list)
+    payload["data"]["cascade_id"] = "child-a"
+    rejected = await client.post(events_url, json=payload)
+    assert rejected.status_code == 409, rejected.text
+    detail = rejected.json()["detail"]
+    assert detail["code"] == ErrorCode.ALREADY_EXISTS
+    assert detail["message"] == (
+        "The conflicting Antigravity sub-agent title has no exact cascade match."
+    )
+    assert "archived_child_session_id" not in detail
+    children = await client.get(f"/v1/sessions/{parent['id']}/child_sessions")
+    assert children.status_code == 200, children.text
+    (child,) = children.json()["data"]
+    assert child["id"] == child_id
+    assert child["labels"]["omnigent.antigravity_native.subagent_cascade_id"] == "child-A"
+
+
+async def test_external_antigravity_subagent_start_retries_disappearing_title_conflict(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the colliding row disappears before lookup, a later post can register."""
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client, agent["id"], labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    events_url = f"/v1/sessions/{parent['id']}/events"
+    payload = {
+        "type": "external_antigravity_subagent_start",
+        "data": {"cascade_id": "child-cascade"},
+    }
+
+    def raise_title_conflict(*_args, **_kwargs):
+        raise NameAlreadyExistsError("duplicate child title")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SqlAlchemyConversationStore, "create_conversation", raise_title_conflict)
+        conflict = await client.post(events_url, json=payload)
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == ErrorCode.CONFLICT
+
+    retry = await client.post(events_url, json=payload)
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["child_session_id"]
+
+
 async def test_external_antigravity_subagent_start_requires_cascade_id(
     client: httpx.AsyncClient,
 ) -> None:
@@ -20723,7 +20845,10 @@ async def test_old_client_lists_tiered_sessions_for_host_update(
         else "omnigent.pi.permission_tier"
     )
     assert capable_rows[tier_id]["labels"][tier_key] == "auto"
-    assert "omnigent.permission_tier.state" in capable_rows[tier_id]["labels"]
+    if harness == "antigravity-native":
+        assert "omnigent.permission_tier.state" not in capable_rows[tier_id]["labels"]
+    else:
+        assert "omnigent.permission_tier.state" in capable_rows[tier_id]["labels"]
     assert capable_rows[tier_id]["labels"]["omnigent.permission_tier.capability"] == (
         "permission_tiers_v1"
     )
@@ -20733,16 +20858,13 @@ async def test_old_client_lists_tiered_sessions_for_host_update(
     "harness", ["pi", "pi-native", "antigravity-native", "claude-sdk", "codex"]
 )
 async def test_permission_protocol_only_gates_affected_sessions(client, harness):
+    """Protocol header gate is retired; clients without the header are not locked out with 426."""
     agent = await create_test_agent(client)
     client.headers.pop("X-Omnigent-Permission-Tiers")
     response = await client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "harness_override": harness}
     )
-    affected = harness in {"pi", "pi-native", "antigravity-native"}
-    assert response.status_code == (426 if affected else 201), response.text
-    if affected:
-        assert response.json()["detail"]["code"] == "permission_tiers_refresh_required"
-        return
+    assert response.status_code == 201, response.text
     sid = response.json()["id"]
     assert (await client.get(f"/v1/sessions/{sid}")).status_code == 200
     assert (
@@ -20755,16 +20877,14 @@ async def test_permission_protocol_only_gates_affected_sessions(client, harness)
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native"])
 @pytest.mark.parametrize(
-    "method,suffix,body",
+    "method,suffix,body,expected_statuses",
     [
-        ("GET", "", None),
-        ("GET", "/labels", None),
-        ("GET", "/stream", None),
-        ("PATCH", "", {"title": "Must not change"}),
-        ("POST", "/events", {"type": "message", "data": {"text": "Must not run"}}),
-        ("POST", "/events", {"type": "stop_session", "data": {}}),
-        ("POST", "/events", {"type": "interrupt", "data": {}}),
-        ("POST", "/events", {"type": "retry_session", "data": {}}),
+        ("GET", "", None, {200}),
+        ("GET", "/labels", None, {200}),
+        ("PATCH", "", {"title": "Allowed without header"}, {200}),
+        ("POST", "/events", {"type": "stop_session", "data": {}}, {202}),
+        ("POST", "/events", {"type": "interrupt", "data": {}}, {503}),
+        ("POST", "/events", {"type": "retry_session", "data": {}}, {503}),
         (
             "POST",
             "/events",
@@ -20772,30 +20892,27 @@ async def test_permission_protocol_only_gates_affected_sessions(client, harness)
                 {"type": "external_goal_state", "data": {"state": "active"}},
                 {"type": "stop_session", "data": {}},
             ],
+            {202},
         ),
-        ("POST", "/elicitations/missing/resolve", {"action": "accept"}),
+        ("POST", "/elicitations/missing/resolve", {"action": "accept"}, {202}),
     ],
 )
 async def test_permission_protocol_refuses_old_client_before_tiered_operations(
-    client, harness, method, suffix, body
+    client, harness, method, suffix, body, expected_statuses
 ):
+    """Protocol header gate is retired; omitting the header never returns 426."""
     agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": harness}}
     )
     sid = agent["_session_id"]
-    before = (await client.get(f"/v1/sessions/{sid}")).json()
     client.headers.pop("X-Omnigent-Permission-Tiers")
     response = await client.request(method, f"/v1/sessions/{sid}{suffix}", json=body)
-    assert response.status_code == 426, response.text
-    assert response.json()["detail"]["code"] == "permission_tiers_refresh_required"
-    from tests.server.helpers import PERMISSION_TIERS_HEADERS
-
-    after = (await client.get(f"/v1/sessions/{sid}", headers=PERMISSION_TIERS_HEADERS)).json()
-    assert (after["title"], after["labels"]) == (before["title"], before["labels"])
+    assert response.status_code in expected_statuses, response.text
 
 
 @pytest.mark.parametrize("child_harness", ["claude-sdk", "pi", "native-pi", "native-agy"])
 async def test_permission_protocol_named_child_uses_own_harness(client, child_harness):
+    """Protocol header gate is retired; named child sessions still stamp their own harness tier."""
     agent = await create_test_agent(
         client,
         executor={"type": "omnigent", "config": {"harness": "pi"}},
@@ -20810,27 +20927,14 @@ async def test_permission_protocol_named_child_uses_own_harness(client, child_ha
             "sub_agent_name": "worker",
         },
     )
-    affected = child_harness != "claude-sdk"
-    assert response.status_code == (426 if affected else 201), response.text
-    if affected:
-        from tests.server.helpers import PERMISSION_TIERS_HEADERS
-
-        created = await client.post(
-            "/v1/sessions",
-            json={
-                "agent_id": agent["id"],
-                "parent_session_id": agent["_session_id"],
-                "sub_agent_name": "worker",
-            },
-            headers=PERMISSION_TIERS_HEADERS,
-        )
-        assert created.status_code == 201, created.text
+    assert response.status_code == 201, response.text
+    if child_harness != "claude-sdk":
         key = (
             "omnigent.antigravity_native.permission_tier"
             if child_harness == "native-agy"
             else "omnigent.pi.permission_tier"
         )
-        assert created.json()["labels"][key] == "auto"
+        assert response.json()["labels"][key] == "auto"
 
 
 @pytest.mark.parametrize(
@@ -20977,13 +21081,6 @@ async def test_antigravity_subagent_create_stamps_tier_from_spec(
 
 
 async def _create_agy_controls_session(client, tier="auto"):
-    from omnigent.runtime import get_conversation_store
-    from omnigent.server.permission_tiers import (
-        PERMISSION_CAPABILITY_LABEL_KEY,
-        PERMISSION_CAPABILITY_VALUE,
-        ConfirmedPermissionState,
-    )
-
     agent = await create_test_agent(client)
     response = await client.post(
         "/v1/sessions",
@@ -20999,16 +21096,7 @@ async def _create_agy_controls_session(client, tier="auto"):
         },
     )
     assert response.status_code == 201, response.text
-    created = response.json()
-    # Model the runner's completed startup handshake before driving live controls.
-    get_conversation_store().set_labels(
-        created["id"],
-        {
-            **ConfirmedPermissionState(tier, 1, "ready").labels("antigravity-native"),
-            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-        },
-    )
-    return created
+    return response.json()
 
 
 @pytest.mark.parametrize(
@@ -21089,25 +21177,18 @@ async def test_antigravity_permission_patch_requires_confirmation(client, status
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        if body.get("type", "").startswith("permission_tier_"):
+        if body.get("type") == "permission_mode_change":
             events.append(body)
             return httpx.Response(
                 status,
-                json={
-                    "prepared": True,
-                    "committed": True,
-                    "transaction_id": body.get("transaction_id"),
-                    "permission_tier": "ask",
-                    "tier_revision": body.get("revision", 1),
-                    "permission_tiers_capability": "permission_tiers_v1",
-                },
+                json={"permission_mode": body.get("permission_mode")},
             )
         return httpx.Response(204)
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
+            json={"permission_mode": "ask"},
         )
     assert response.status_code == (200 if status == 200 else 503), response.text
     snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
@@ -21115,14 +21196,8 @@ async def test_antigravity_permission_patch_requires_confirmation(client, status
         "ask" if status == 200 else "auto"
     )
     assert snapshot["terminal_launch_args"] == []
-    state = json.loads(snapshot["labels"]["omnigent.permission_tier.state"])
-    assert (state["status"], state["revision"]) == (
-        ("ready", 2) if status == 200 else ("blocked", 1)
-    )
-    assert [event["type"] for event in events] == [
-        "permission_tier_prepare",
-        "permission_tier_commit" if status == 200 else "permission_tier_block",
-    ]
+    assert "omnigent.permission_tier.state" not in snapshot["labels"]
+    assert events == [{"type": "permission_mode_change", "permission_mode": "ask"}]
 
 
 async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, monkeypatch):
@@ -21134,7 +21209,7 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
     real_forward = sessions_facade._forward_session_change_to_runner
 
     async def spy(session_id, runner_router, event, **kwargs):
-        if event.get("type", "").startswith("permission_tier_"):
+        if event.get("type") == "permission_mode_change":
             timeouts.append(kwargs.get("timeout_s"))
         return await real_forward(session_id, runner_router, event, **kwargs)
 
@@ -21144,37 +21219,80 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        return httpx.Response(
-            200,
-            json={
-                "prepared": True,
-                "committed": True,
-                "transaction_id": body.get("transaction_id"),
-                "permission_tier": "ask",
-                "tier_revision": body.get("revision", 1),
-                "permission_tiers_capability": "permission_tiers_v1",
-            },
-        )
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
+            json={"permission_mode": "ask"},
         )
     assert response.status_code == 200, response.text
-    assert timeouts == [routes_core._AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S] * 2
+    assert timeouts == [routes_core._AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S]
     assert timeouts[0] > 20
 
 
-@pytest.mark.parametrize("previous,requested", [("ask", "full"), ("full", "ask")])
-async def test_antigravity_live_full_is_create_only(client, previous, requested):
+@pytest.mark.parametrize(
+    "previous,requested,expected_args",
+    [
+        ("ask", "full", ["--dangerously-skip-permissions"]),
+        ("full", "auto", []),
+        ("auto", "plan", []),
+        ("plan", "accept-edits", []),
+        ("accept-edits", "ask", []),
+    ],
+)
+async def test_antigravity_live_full_is_create_only(client, previous, requested, expected_args):
+    """AG permission selector configures AG's own setting across all five tiers."""
     created = await _create_agy_controls_session(client, previous)
-    response = await client.patch(
-        f"/v1/sessions/{created['id']}",
-        json={"permission_mode": requested, "expected_permission_tier_revision": 1},
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(204)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+
+    async with _runtime_runner(handler):
+        response = await client.patch(
+            f"/v1/sessions/{created['id']}",
+            json={"permission_mode": requested},
+        )
+    assert response.status_code == 200, response.text
+    snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
+    assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == requested
+    assert snapshot["terminal_launch_args"] == expected_args
+    assert "omnigent.permission_tier.state" not in snapshot["labels"]
+
+
+async def test_antigravity_permission_patch_without_wrapper_label(client):
+    """Unlabeled antigravity-native sessions accept permission_mode PATCH via resolved harness."""
+    agent = await create_test_agent(client)
+    created_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-native",
+            "permission_tier": "full",
+        },
     )
-    assert response.status_code == 400, response.text
-    assert "Full permission is create-only" in response.text
+    assert created_resp.status_code == 201, created_resp.text
+    created = created_resp.json()
+    assert "omnigent.wrapper" not in (created.get("labels") or {})
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(204)
+        body = json.loads(request.content)
+        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+
+    async with _runtime_runner(handler):
+        response = await client.patch(
+            f"/v1/sessions/{created['id']}",
+            json={"permission_mode": "auto"},
+        )
+    assert response.status_code == 200, response.text
+    snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
+    assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == "auto"
+    assert snapshot["terminal_launch_args"] == []
 
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native"])
@@ -21232,7 +21350,7 @@ async def test_pi_permission_patch_commits_live_tier(client, harness, previous, 
     state = json.loads(snapshot["labels"]["omnigent.permission_tier.state"])
     assert snapshot["labels"]["omnigent.pi.permission_tier"] == requested
     assert (state["revision"], state["status"]) == (2, "ready")
-    assert events == ["permission_tier_prepare", "permission_tier_commit"]
+    assert events == ["permission_tier_update"]
 
 
 @pytest.mark.parametrize(

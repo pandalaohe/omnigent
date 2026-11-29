@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
 
@@ -21,7 +21,11 @@ from omnigent.models.model_reference import canonical_model, canonical_pool, can
 from omnigent.quota_pace import QuotaTiers
 from omnigent.runtime.instruction_layers import agent_key_for_harness
 from omnigent.server.agent_quota import QuotaContext
-from omnigent.server.model_resolution import read_provider_groups, usable_catalog
+from omnigent.server.model_resolution import (
+    read_provider_groups,
+    resolve_catalog_model,
+    usable_catalog,
+)
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
     SLOT_LABEL,
@@ -968,9 +972,9 @@ async def context_request(
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
     from omnigent.server.routes.calling_defaults import _sync_pair
 
+    options["project_config"] = project_config
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
-        options["project_config"] = project_config
 
     request = await asyncio.to_thread(
         _context_request, app, owner, host, settings, caller, **options
@@ -1055,6 +1059,8 @@ def _context_request(
     independent: bool = False,
     master: dict | None = None,
     project_config: dict | None = None,
+    block_host: str | None = None,
+    use_block_host: bool = False,
     additional_agents: tuple[str, ...] = (),
     catalog_harness_override: str | None = None,
     catalog_override_agent: str | None = None,
@@ -1176,6 +1182,8 @@ def _context_request(
                 _resolve_harness_impl(target, agent_store=agents, agent_cache=cache)
             )
             differ_family = model_family(model or product or "")
+    from omnigent.project_agent_blocks import blocked_agents
+
     request = ChoiceRequest(
         owner,
         host,
@@ -1195,6 +1203,7 @@ def _context_request(
         quota_tiers=quota_tiers,
         quota_periods=quota_periods,
         provider_groups=groups,
+        blocked=blocked_agents(project_config, block_host if use_block_host else host),
     )
     return replace(
         request, link_exclusions=external_link_exclusions(app, settings, request, time.time())
@@ -1357,6 +1366,13 @@ def limit_receipt(app, settings, revision, link, request, running, now, *, inclu
     }
 
 
+@dataclass(frozen=True)
+class _AdmitBodyOverride:
+    """Forwards a modified request body to create without recording a session choice."""
+
+    body: Any
+
+
 @dataclass
 class CreateChoice:
     body: Any
@@ -1369,6 +1385,32 @@ class CreateChoice:
     drain_lock: DrainLock | None = None
     committed_drain: bool = False
     permission_tier_source: PermissionTierSource = "host_default"
+    inherit_project_effort: bool = False
+
+    async def project_effort(
+        self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
+    ) -> str | None:
+        if not self.inherit_project_effort or harness is None:
+            return None
+        link = self.choice.link
+        assert link is not None
+        effort = await asyncio.to_thread(
+            _project_choice_effort,
+            app,
+            project_config,
+            host,
+            harness,
+            model,
+            self.owner,
+            self.choice,
+        )
+        if effort is not None:
+            self.choice = replace(
+                self.choice,
+                link=link.model_copy(update={"effort": effort}),
+                effort_source="project_host",
+            )
+        return effort
 
     async def persisted(self, app: Any, session: Conversation) -> None:
         if app.state.permission_store is not None:
@@ -1497,13 +1539,97 @@ def _explicit_named_link(
     return _with_named_pool_cap(settings, link, pool, product, request), pool, request
 
 
+def _project_choice_effort(
+    app: Any,
+    project_config: dict,
+    host: str,
+    harness: str,
+    model: str | None,
+    owner: str,
+    choice: Choice,
+) -> str | None:
+    from omnigent.calling_defaults import (
+        check_offered,
+        default_agent_for_host_or_legacy,
+        resolve_calling,
+    )
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    link = choice.link
+    assert link is not None
+    if default_agent_for_host_or_legacy(project_config, host) != link.agent_id:
+        return None
+    probe = Conversation(
+        id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=link.agent_id
+    )
+    agent_store = app.state.agent_store
+    agent_cache = getattr(app.state, "agent_cache", None)
+    agent_harness = _resolve_harness_impl(
+        probe, agent_store=agent_store, agent_cache=agent_cache, preserve_acp_namespace=True
+    )
+    if agent_harness != harness:
+        return None
+    defaults = resolve_calling(
+        explicit={"agent_id": link.agent_id},
+        explicit_fields={"agent_id"},
+        project_config=project_config,
+        master={},
+        host_id=host,
+        agent_harness=lambda _: harness,
+    )
+    if defaults.effort is None:
+        return None
+    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    if (
+        link.model is not None
+        and not choice.model_was_omitted
+        and (
+            defaults.model is None
+            or canonical_model(link.model, groups) != canonical_model(defaults.model, groups)
+        )
+    ):
+        return None
+
+    catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
+    catalog = (
+        next((row for row in catalogs.list([host]) if row["harness"] == harness), None)
+        if catalogs is not None
+        else None
+    )
+    if model is None and catalog and not catalog.get("error"):
+        catalog_defaults = [
+            model_id
+            for row in catalog["models"]
+            if row.get("isDefault") is True
+            and isinstance(model_id := row.get("id") or row.get("model"), str)
+            and model_id.strip()
+        ]
+        if len(catalog_defaults) == 1:
+            model = catalog_defaults[0]
+    model_resolution = (
+        resolve_catalog_model(model, usable_catalog(catalog), groups, harness) if model else None
+    )
+    if check_offered(
+        harness=harness,
+        model=model,
+        effort=defaults.effort,
+        catalog=catalog,
+        sources={"model": "explicit", "effort": "project_host"},
+        host_id=host,
+        row_id=model_resolution.row_id if model_resolution is not None else None,
+    ):
+        return None
+    return defaults.effort
+
+
 @asynccontextmanager
 async def admit_create(
     app: Any,
     body: Any,
     caller: Conversation | None,
     user_id: str | None,
-) -> AsyncIterator[CreateChoice | None]:
+) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
+    from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.auth import LEVEL_READ
     from omnigent.server.routes._auth_helpers import require_access
@@ -1521,7 +1647,7 @@ async def admit_create(
     if not host:
         yield None
         return
-    project_id = body.project_id or caller.project_id
+    project_id = body.project_id if "project_id" in body.model_fields_set else caller.project_id
     projects = getattr(app.state, "project_store", None)
     project = projects.get(project_id, user_id=user_id) if projects and project_id else None
     override = (
@@ -1532,16 +1658,28 @@ async def admit_create(
         return
     pin = override.get("pin") if isinstance(override, dict) else None
     named = bool(body.agent_id and (body.user_named or body.choice_reason))
+    j1_applies = (
+        body.parent_session_id is None
+        and not named
+        and project is not None
+        and default_agent_for_host_or_legacy(project.config, body.host_id) is not None
+    )
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(app.state.child_cap_locks.hold(f"owner:{owner}"))
         state = state_for(app)
         settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
-        if (
-            active_on(settings, host)
-            and not named
-            and pin is None
-            and owner in state.pending_drain_closures
-        ):
+        if not active_on(settings, host):
+            yield None
+            return
+        if j1_applies:
+            j1_body = body
+            if "agent_id" in body.model_fields_set:
+                j1_body = body.model_copy(update={"agent_id": None})
+                j1_body.model_fields_set.discard("agent_id")
+            await stack.aclose()
+            yield _AdmitBodyOverride(body=j1_body)
+            return
+        if not named and pin is None and owner in state.pending_drain_closures:
             if not await _flush_drain_closures(app, owner):
                 raise HTTPException(503, {"code": "session_choice_unavailable"})
             settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
@@ -1557,6 +1695,7 @@ async def admit_create(
             catalog_harness = None
         if catalog_harness and not is_acp_permission_harness(catalog_harness):
             catalog_harness = canonicalize_harness(catalog_harness) or catalog_harness
+        block_host = None if body.host_type == "managed" else host
         request = await context_request(
             app,
             owner,
@@ -1565,6 +1704,8 @@ async def admit_create(
             caller,
             user_id=user_id,
             project_config=project.config if project else None,
+            block_host=block_host,
+            use_block_host=True,
             additional_agents=(body.agent_id,)
             if body.agent_id and (body.user_named or body.choice_reason)
             else (),
@@ -1616,16 +1757,57 @@ async def admit_create(
             if drops and not await _close_drain_locks(app, owner, drops=drops):
                 raise HTTPException(503, {"code": "session_choice_unavailable"})
         if named:
+            if body.agent_id and project is not None:
+                from omnigent.errors import ErrorCode, OmnigentError
+                from omnigent.native.native_coding_agents import public_agent_name
+                from omnigent.project_agent_blocks import assert_agent_allowed
+                from omnigent.server.routes._session_create_validation import (
+                    validate_session_agent,
+                )
+
+                named_agent_store = getattr(app.state, "agent_store", None)
+                named_agent = None
+                if named_agent_store is not None:
+                    try:
+                        named_agent = await validate_session_agent(
+                            user_id=user_id,
+                            agent_id=body.agent_id,
+                            agent_store=named_agent_store,
+                            permission_store=getattr(app.state, "permission_store", None),
+                            conversation_store=conversations,
+                        )
+                    except OmnigentError as exc:
+                        if exc.code not in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN}:
+                            raise
+                if named_agent is not None:
+                    named_host_store = getattr(app.state, "host_store", None)
+                    named_host = (
+                        await asyncio.to_thread(named_host_store.get_host, block_host)
+                        if block_host is not None and named_host_store is not None
+                        else None
+                    )
+                    assert_agent_allowed(
+                        project=project,
+                        host_id=block_host,
+                        agent_id=body.agent_id,
+                        agent_label=public_agent_name(named_agent.name) or named_agent.name,
+                        host_label=(
+                            named_host.name
+                            if named_host is not None and named_host.name
+                            else block_host
+                        ),
+                    )
             work, _ = resolve_work_type(settings, body.work_type)
             if body.model_override is None:
-                link = resolved_link(
-                    settings, _named_chain_link(settings, host, work.id, body.agent_id), request
-                )
+                saved_link = _named_chain_link(settings, host, work.id, body.agent_id)
+                model_was_omitted = saved_link.model is None
+                link = resolved_link(settings, saved_link, request)
                 product = request.products.get(link.agent_id)
                 pool = pool_of(settings, link, product, request.provider_groups)
                 if settings.schema_version == 1:
                     link = _with_named_pool_cap(settings, link, pool, product, request)
             else:
+                model_was_omitted = False
                 link, pool, request = _explicit_named_link(app, body, settings, request)
             failure = check_candidate_limits(
                 settings,
@@ -1668,6 +1850,7 @@ async def admit_create(
                 reason="Named by user" if body.user_named else body.choice_reason,
                 flags=("user_named" if body.user_named else "choice_reason",),
                 notes=model_notes(link, request),
+                model_was_omitted=model_was_omitted,
             )
         if choice.outcome == "ask":
             payload = choice.payload()
@@ -1685,6 +1868,7 @@ async def admit_create(
             )
         assert choice.link is not None
         link = choice.link
+        effort_source: Literal["explicit", "link", "project_host"] | None = None
         if (effort := body.reasoning_effort) is not None:
             from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
@@ -1715,6 +1899,9 @@ async def admit_create(
                 if effort is None:
                     raise HTTPException(400, "reasoning_effort must be non-empty")
             link = link.model_copy(update={"effort": effort})
+            effort_source = "explicit"
+        elif link.effort is not None:
+            effort_source = "link"
         product = request.products.get(link.agent_id)
         if needs_route_model(settings, link, product, request.provider_groups):
             raise HTTPException(
@@ -1735,6 +1922,7 @@ async def admit_create(
             link=link,
             permission_tier=selected_permission_tier,
             permission_tier_source=tier_source,
+            effort_source=effort_source,
         )
         receipt = await asyncio.to_thread(
             limit_receipt, app, settings, revision, link, request, running, now
@@ -1770,6 +1958,11 @@ async def admit_create(
             ),
             plan.lock if not named else None,
             permission_tier_source=tier_source,
+            inherit_project_effort=(
+                body.parent_session_id is not None
+                and link.effort is None
+                and "reasoning_effort" not in body.model_fields_set
+            ),
         )
 
 

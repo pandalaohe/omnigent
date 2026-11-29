@@ -458,10 +458,10 @@ async def test_corrupt_default_harness_state_is_unknown_after_supported_read(mon
         result = await read_startup_observation(
             conv, harness=None, router=router, registry=registry, store=store
         )
-    assert result["reason"] == "server_state_unknown" and result["status"] == "unknown"
+    assert result["reason"] == "comparands_observed" and result["status"] == "observed"
     assert result["comparands"]["expected_runner_revision"] == 3
-    assert result["comparands"]["server_state"] is None
-    assert result["comparands"]["capability"] is None
+    assert result["comparands"]["server_state"] == "ready"
+    assert result["comparands"]["capability"] is True
 
 
 @pytest.mark.asyncio

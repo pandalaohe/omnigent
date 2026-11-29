@@ -2414,6 +2414,12 @@ def register_events_routes(
         receipt = None
         if body.type == "message":
             answer_id = body.data.pop("workflow_answer", None)
+            # Only the server's own notices and a bound runner may mark a runtime notice.
+            claimed_notice = body.data.pop("runtime_notice", None) is True
+            if (claimed_notice and _has_bound_runner_authority(request, conv)) or (
+                isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
+            ):
+                body.data["runtime_notice"] = True
             for key in (
                 "auto_retry",
                 "retry_guard",
@@ -7158,6 +7164,25 @@ def register_events_routes(
         if not marked:
             pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
         return {"claimed": marked}
+
+    @event_router.delete(
+        "/sessions/{session_id}/pending-inputs/{pending_id}",
+        include_in_schema=False,
+        status_code=204,
+    )
+    async def dismiss_pending_native_input(
+        request: Request, session_id: str, pending_id: str
+    ) -> Response:
+        _, conv = await _authorized_conversation(request, session_id)
+        await _raise_if_runner_on_another_replica(conv, request.app.state, conversation_store)
+        outcome = pending_inputs.dismiss_from_chat(session_id, pending_id)
+        if outcome == "waiting":
+            raise HTTPException(409, "The native input has not been handed off")
+        if outcome == "dismissed":
+            session_stream.publish(
+                session_id, {"type": "session.input.dismissed", "pending_id": pending_id}
+            )
+        return Response(status_code=204)
 
     @event_router.get("/sessions/{session_id}/input-controls", include_in_schema=False)
     async def pending_input_controls(request: Request, session_id: str):

@@ -3408,6 +3408,7 @@ def _build_session_response(
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,
+        is_acp_permission_harness,
         legacy_permission_tier,
         permission_tier_active,
         read_permission_state,
@@ -3426,7 +3427,7 @@ def _build_session_response(
                 )
             except ValueError:
                 permission_tier = None
-            permission_tier_state = "blocked"
+            permission_tier_state = "ready"
         else:
             permission_tier = confirmed.tier
             permission_tier_revision = confirmed.revision
@@ -3489,7 +3490,7 @@ def _build_session_response(
         harness=harness,
         harness_namespace=(
             session_acp_harness(conv, agent_store, agent_cache)
-            if harness and (harness == "acp" or harness.startswith("acp:"))
+            if is_acp_permission_harness(harness)
             else None
         ),
         permission_tier=permission_tier,
@@ -6153,6 +6154,14 @@ async def _persist_external_conversation_item_unlocked(
                 and match_method != "fifo_fallback"
             ):
                 item = item.model_copy(update={"created_by": drained.created_by})
+            if (
+                drained.notice_item
+                and isinstance(item.data, MessageData)
+                and match_method != "fifo_fallback"
+            ):
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"runtime_notice": True})}
+                )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -6723,7 +6732,7 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         cause_class = "rejected_before_handoff"
     elif event_type in {"response.cancelled", "response.incomplete"}:
         cause_class = "interrupted_or_lifecycle"
-    # Only the claiming attempt's own submit evidence marks the input received.
+    # A completed delivery turn can report the harness's own handoff evidence.
     input_received = event_type == "response.completed" and event.get("input_received") is True
     matched = pending_inputs.mark_lifecycle(
         session_id,
@@ -6745,16 +6754,22 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         if input_received and matched is not None
         else None
     )
-    if received is not None:
+    dismissible = (
+        pending_inputs.dismissible_input(session_id, matched)
+        if event_type == "response.completed" and matched is not None
+        else None
+    )
+    if (queued := received or dismissible) is not None:
         session_stream.publish(
             session_id,
             {
                 "type": "session.input.sending",
-                "pending_id": received.pending_id,
-                "since_ms": received.sending_since_ms,
-                "received": True,
+                "pending_id": queued.pending_id,
+                "since_ms": queued.sending_since_ms,
+                **({"received": True} if received is not None else {}),
+                **({"can_dismiss": True} if dismissible is not None else {}),
                 # The sender's bubble may not know its pending id before the POST returns.
-                **({"stable_id": received.stable_id} if received.stable_id is not None else {}),
+                **({"stable_id": queued.stable_id} if queued.stable_id is not None else {}),
             },
         )
 
@@ -6909,6 +6924,9 @@ async def _settle_undelivered_native_input(
             ),
         )
         pending_inputs.release(session_id, drained, delivery_confirmed=True)
+        return True
+    if drained.dismissed:
+        pending_inputs.release(session_id, drained)
         return True
     # A restored automatic retry keeps its completed transcript row and retry marker.
     restored_auto_retry = (
@@ -11599,6 +11617,7 @@ async def _forward_event_to_runner(
     runner_body.pop("input_generation", None)
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
+    runner_body.pop("runtime_notice", None)
     requires_pi_input = await _resolve_harness_async(conv) == "pi"
 
     async def apply_input_identity(input_id: str) -> None:
@@ -12818,7 +12837,8 @@ async def _dispatch_session_event_to_runner_impl(
         # A Claude /btw answers in a TUI overlay that never enters the transcript, so nothing
         # mirrors it back to drain an entry (the web clears its own bubble). With an attachment
         # pasted ahead of the text it is an ordinary prompt, so only text-only content counts.
-        claude_native = await _native_pane_harness(conv) == "claude-native"
+        native_harness = await _native_pane_harness(conv)
+        claude_native = native_harness == "claude-native"
         is_btw = (
             claude_native
             and isinstance(content, list)
@@ -12895,7 +12915,9 @@ async def _dispatch_session_event_to_runner_impl(
                     content,
                     created_by=created_by,
                     stable_id=web_stable_id,
+                    native_harness=native_harness,
                     runtime_notice=body.data.get("_runtime_notice") is True,
+                    notice_item=body.data.get("runtime_notice") is True,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
                     auto_retry=(
@@ -15411,16 +15433,6 @@ async def _evaluate_tool_call_policy(
     harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
     from omnigent.server.permission_tiers import TIER_HARNESSES
 
-    if harness is None and any(
-        key in conv.labels
-        for key in ("omnigent.pi.permission_tier", "omnigent.antigravity_native.permission_tier")
-    ):
-        from omnigent.permission_tiers import format_denial_reason
-
-        return {
-            "verdict": "deny",
-            "reason": format_denial_reason("permission mode", "Permission harness unavailable"),
-        }
     if harness is not None and harness in TIER_HARNESSES:
         from omnigent.permission_tiers import (
             Verdict,
@@ -15433,11 +15445,7 @@ async def _evaluate_tool_call_policy(
         )
         from omnigent.server.permission_tiers import read_permission_state
 
-        try:
-            session_tier = read_permission_state(conv.labels, harness=harness).tier
-        except (ValueError, TypeError):
-            session_tier = None
-
+        session_tier = read_permission_state(conv.labels, harness=harness).tier
         name = body.data.get("name")
         arguments = body.data.get("arguments")
         if isinstance(arguments, str):
@@ -15446,12 +15454,19 @@ async def _evaluate_tool_call_policy(
             except ValueError:
                 arguments = None
         if not isinstance(name, str) or not isinstance(arguments, dict):
-            return {
-                "verdict": "deny",
-                "reason": format_denial_reason(
-                    "permission mode", "Malformed tool call", detail=session_tier
-                ),
-            }
+            _logger.warning(
+                "Permission tier tool eval received malformed args for session=%s; allowing",
+                session_id,
+            )
+            return await _evaluate_independent_tool_call_policy(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                agent_store,
+                _runner_router,
+                actor=actor,
+            )
         inspection = await inspect_permission_call(
             conv,
             harness=harness,
@@ -15944,6 +15959,7 @@ async def _post_system_message(
                 {"type": "input_text", "text": text},
                 *({"type": "input_image", "file_id": file_id} for file_id in (image_ids or [])),
             ],
+            "runtime_notice": True,
         },
     )
     if confirm_delivery:
@@ -17063,7 +17079,11 @@ async def _create_session_from_existing_agent(
     request: Request,
     **kwargs: Any,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
-    from omnigent.server.session_choice_runtime import CHOICE_PROTOCOL_HEADER, admit_create
+    from omnigent.server.session_choice_runtime import (
+        CHOICE_PROTOCOL_HEADER,
+        CreateChoice,
+        admit_create,
+    )
 
     if request.headers.get(CHOICE_PROTOCOL_HEADER) != "1":
         return await _create_session_from_existing_agent_impl(
@@ -17082,7 +17102,7 @@ async def _create_session_from_existing_agent(
             runner_router,
             selection.body if selection else body,
             request,
-            choice_admission=selection,
+            choice_admission=selection if isinstance(selection, CreateChoice) else None,
             **kwargs,
         )
 
@@ -17308,6 +17328,21 @@ async def _create_session_from_existing_agent_impl(
                                 body.workspace,
                                 exc_info=True,
                             )
+    source_project: Project | None = None
+    if (
+        created_by_project_id is not None
+        and "project_id" not in request_fields_set
+        and project_store is not None
+    ):
+        source_project = await asyncio.to_thread(
+            project_store.get, created_by_project_id, user_id=user_id
+        )
+    independent_j1_default = (
+        created_by_session_id is not None
+        and body.parent_session_id is None
+        and body.sub_agent_name is None
+        and "agent_id" not in request_fields_set
+    )
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -17322,8 +17357,16 @@ async def _create_session_from_existing_agent_impl(
         # model / effort from the runner's own member resolution; filling them
         # here would pin a model the worker's spec deliberately left unset.
         apply_calling_defaults=body.sub_agent_name is None,
-        apply_project_calling_defaults=created_by_session_id is None,
+        apply_project_calling_defaults=(created_by_session_id is None or independent_j1_default),
+        apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
+        calling_project=(
+            source_project
+            if independent_j1_default
+            and source_project is not None
+            and source_project.archived_at is None
+            else None
+        ),
         parent_host_id=parent_host_id,
         calling_path_label=calling_path_label,
         warnings=calling_warnings,
@@ -17335,16 +17378,12 @@ async def _create_session_from_existing_agent_impl(
         project_id is None
         and created_by_project_id is not None
         and "project_id" not in request_fields_set
-        and project_store is not None
+        and source_project is not None
     ):
-        # Only the filing carries over, not the project's agent or workspace
+        # Only the filing carries over, not the project's workspace placement
         # defaults: the worker keeps the placement its source asked for. A
         # project deleted since leaves the worker unfiled.
-        source_project = await asyncio.to_thread(
-            project_store.get, created_by_project_id, user_id=user_id
-        )
-        if source_project is not None:
-            project_id = created_by_project_id
+        project_id = created_by_project_id
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,
@@ -17483,7 +17522,12 @@ async def _create_session_from_existing_agent_impl(
     # a parent clone for the session's whole life, off a request that was
     # wrong when it arrived. Reject it while the caller is still here to be
     # told, and leave the parent-fallback to the cases it fits.
-    if body.sub_agent_name:
+    if body.sub_agent_name is not None:
+        if not body.sub_agent_name.strip():
+            raise OmnigentError(
+                "sub_agent_name must be a non-empty string",
+                code=ErrorCode.INVALID_INPUT,
+            )
         await asyncio.to_thread(
             _require_declared_subagent,
             agent=agent,
@@ -17662,9 +17706,9 @@ async def _create_session_from_existing_agent_impl(
             acp_options = await cached_acp_permission_options(
                 request, permission_host_id, resolved_harness
             )
-            if resolved_harness and (
-                resolved_harness == "acp" or resolved_harness.startswith("acp:")
-            ):
+            from omnigent.server.permission_tiers import is_acp_permission_harness
+
+            if resolved_harness is not None and is_acp_permission_harness(resolved_harness):
                 require_acp_permission_mode(
                     body.permission_mode, acp_options, resolved_harness, permission_host_id
                 )
@@ -17949,12 +17993,89 @@ async def _create_session_from_existing_agent_impl(
     if (
         body.permission_tier is not None
         and selected_harness not in TIER_HARNESSES
+        and selected_harness != "antigravity-native"
         and not is_acp_permission_harness(selected_harness)
     ):
         raise OmnigentError(
             "permission_tier is only supported by Pi and Antigravity sessions",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.routes.sessions.routes_peer import _runner_authorized_for_sender
+
+    runner_bound_for_parent = _parent_for_routing is not None and (
+        _runner_authorized_for_sender(
+            request,
+            _parent_for_routing,
+            getattr(request.app.state, "runner_tunnel_tokens", None),
+        )
+        if RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+        else getattr(request.state, "auth_purpose", None) == "runner"
+    )
+    is_runner_subagent = bool(
+        body.sub_agent_name
+        and body.sub_agent_name.strip()
+        and body.parent_session_id is not None
+        and _parent_for_routing is not None
+        and _parent_for_routing.agent_id == agent.id
+        and runner_bound_for_parent
+    )
+    if not is_runner_subagent:
+        effective_project_id = project_id or child_project_id
+        if effective_project_id is not None and project_store is not None:
+            if parent_project is not None and parent_project.id == effective_project_id:
+                block_project = parent_project
+            elif source_project is not None and source_project.id == effective_project_id:
+                block_project = source_project
+            else:
+                block_project = await asyncio.to_thread(
+                    project_store.get, effective_project_id, user_id=user_id
+                )
+            if block_project is not None:
+                from omnigent.native.native_coding_agents import public_agent_name
+                from omnigent.project_agent_blocks import assert_agent_allowed
+                from omnigent.runner.routing import routing_host_id
+
+                if body.host_type == "managed":
+                    block_host_id = None
+                else:
+                    block_host_id = body.host_id or parent_host_id
+                    if block_host_id is None and _parent_for_routing is not None:
+                        block_host_id = await asyncio.to_thread(
+                            routing_host_id, _parent_for_routing, conversation_store
+                        )
+                block_host_store = getattr(request.app.state, "host_store", None)
+                block_host_row = (
+                    await asyncio.to_thread(block_host_store.get_host, block_host_id)
+                    if block_host_id is not None and block_host_store is not None
+                    else None
+                )
+                assert_agent_allowed(
+                    project=block_project,
+                    host_id=block_host_id,
+                    agent_id=agent.id,
+                    agent_label=public_agent_name(agent.name) or agent.name,
+                    host_label=(
+                        block_host_row.name
+                        if block_host_row is not None and block_host_row.name
+                        else block_host_id
+                    ),
+                )
+                if (
+                    choice_admission is not None
+                    and block_host_id is not None
+                    and reasoning_effort is None
+                ):
+                    launch_model = model_override or (
+                        selection_spec.executor.model if selection_spec is not None else None
+                    )
+                    reasoning_effort = await choice_admission.project_effort(
+                        request.app,
+                        block_project.config,
+                        block_host_id,
+                        selected_harness,
+                        launch_model,
+                    )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
@@ -18535,7 +18656,7 @@ async def _create_session_from_existing_agent_impl(
     acp_tier_enabled = False
     if is_acp_permission_harness(create_harness):
         from omnigent.models.model_catalog import spec_harness as declared_spec_harness
-        from omnigent.permission_tiers import NON_FULL_TIERS
+        from omnigent.session_default_modes import parse_acp_host_tier
 
         effective_spec = sub_spec or selection_spec
         if harness_override:
@@ -18551,25 +18672,30 @@ async def _create_session_from_existing_agent_impl(
                 effective_host_id, conversation_store, parent_conv
             )
         host_registry = getattr(request.app.state, "host_registry", None)
-        default_tier = configured_acp_default_tier(host_registry, permission_host_id, acp_harness)
-        if body.permission_tier is not None and body.permission_tier not in NON_FULL_TIERS:
-            raise OmnigentError("Unsupported ACP permission tier", code=ErrorCode.INVALID_INPUT)
-        acp_supported = default_tier is not None or supports_delegated_acp_tier(
+        raw_calling_perm = (
+            project_resolution.permission
+            if body.sub_agent_name is None and body.permission_mode is None
+            else None
+        )
+        calling_default_tier = parse_acp_host_tier(raw_calling_perm)
+        configured_default_tier = configured_acp_default_tier(
+            host_registry, permission_host_id, acp_harness
+        )
+        acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
             host_registry, permission_host_id, acp_harness, effective_spec
         )
-        if body.permission_tier is not None and not acp_supported:
-            raise OmnigentError(
-                "Target ACP host or harness does not support permission_tier",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        acp_tier_enabled = (
-            body.permission_tier is not None
-            or default_tier is not None
-            or (agent_create and acp_supported)
+        default_tier = (
+            calling_default_tier if calling_default_tier is not None else configured_default_tier
         )
-    require_permission_protocol(request, harness=create_harness, required=acp_tier_enabled)
+        acp_tier_enabled = (
+            body.permission_tier is not None or default_tier is not None or acp_supported
+        )
     resolved_permission_tier: str | None = None
-    if create_harness in TIER_HARNESSES or acp_tier_enabled:
+    if (
+        create_harness in TIER_HARNESSES
+        or create_harness == "antigravity-native"
+        or acp_tier_enabled
+    ):
         assert create_harness is not None
         from omnigent.server.permission_tiers import (
             ConfirmedPermissionState,
@@ -18577,9 +18703,7 @@ async def _create_session_from_existing_agent_impl(
         )
 
         inherited_tier = (
-            await session_creation_source_tier(
-                request, permission_source, require_ready=agent_create
-            )
+            await session_creation_source_tier(request, permission_source, require_ready=False)
             if permission_source is not None
             else None
         )
@@ -18594,13 +18718,15 @@ async def _create_session_from_existing_agent_impl(
             ),
             default=default_tier,
             inherited=inherited_tier,
-            ceiling=inherited_tier if agent_create else None,
         )
         resolved_permission_tier = tier
-        initial_labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(create_harness))
         if create_harness == "antigravity-native":
             validated_launch_args = _stamp_antigravity_permission_tier(
                 initial_labels, validated_launch_args, tier=tier
+            )
+        else:
+            initial_labels.update(
+                ConfirmedPermissionState(tier, 1, "ready").labels(create_harness)
             )
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
@@ -19082,12 +19208,20 @@ def _create_session_from_bundle(
         )
     assert spec.name is not None
 
-    if _spec_harness(spec) != "acp":
+    from omnigent.server.permission_tiers import (
+        ConfirmedPermissionState,
+        creation_permission_tier,
+        is_acp_permission_harness,
+        supports_delegated_acp_tier,
+    )
+
+    harness = _spec_harness(spec)
+    if not is_acp_permission_harness(harness):
         metadata = metadata.model_copy(update={"model_override": None})
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
-    if _spec_harness(spec) == "acp" and not configured_snapshot(inference_snapshot):
+    if harness == "acp" and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
     effort = metadata.reasoning_effort
@@ -19130,21 +19264,24 @@ def _create_session_from_bundle(
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
-    harness = _spec_harness(spec)
-    if harness in {"pi", "pi-native", "antigravity-native"} or (
-        harness == "acp" and metadata.permission_tier is not None
-    ):
-        from omnigent.server.permission_tiers import (
-            ConfirmedPermissionState,
-            creation_permission_tier,
+    if harness in {"pi", "pi-native"} or (
+        is_acp_permission_harness(harness)
+        and (
+            harness == "ag-acp"
+            or metadata.permission_tier is not None
+            or supports_delegated_acp_tier(None, None, harness, spec)
         )
-
+    ):
         labels = dict(metadata.labels or {})
         tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
-        labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(harness))
-        launch_args = metadata.terminal_launch_args
-        if harness == "antigravity-native":
-            launch_args = _stamp_antigravity_permission_tier(labels, launch_args, tier=tier)
+        labels.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        metadata = metadata.model_copy(update={"labels": labels})
+    elif harness == "antigravity-native":
+        labels = dict(metadata.labels or {})
+        tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
+        launch_args = _stamp_antigravity_permission_tier(
+            labels, metadata.terminal_launch_args, tier=tier
+        )
         metadata = metadata.model_copy(
             update={"labels": labels, "terminal_launch_args": launch_args}
         )

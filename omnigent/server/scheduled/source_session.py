@@ -84,11 +84,12 @@ def copied_permission_labels(
         legacy_permission_tier,
     )
 
-    if target_harness not in TIER_HARNESSES:
+    copied_tier_harnesses = frozenset((*TIER_HARNESSES, "antigravity-native"))
+    if target_harness not in copied_tier_harnesses:
         return {}
     assert target_harness is not None
     inherited = None
-    if source_harness in TIER_HARNESSES:
+    if source_harness in copied_tier_harnesses:
         assert source_harness is not None
         try:
             inherited = legacy_permission_tier(
@@ -101,7 +102,7 @@ def copied_permission_labels(
                 f"Source permission tier requires recovery: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
     tier = creation_permission_tier(harness=target_harness, inherited=inherited)
-    return ConfirmedPermissionState(tier, 1, "blocked").labels(target_harness)
+    return ConfirmedPermissionState(tier, 1, "ready").labels(target_harness)
 
 
 def carries_native_history(agent: Agent) -> bool:

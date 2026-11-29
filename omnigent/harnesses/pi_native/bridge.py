@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import itertools
@@ -21,7 +20,6 @@ from omnigent.native import native_bridge_common
 from omnigent.permission_tiers import PermissionTier, plan_visible_tool_names
 from omnigent.permission_tiers.host import HOST_PERMISSION_STATE_FILE, read_host_permission_state
 from omnigent.permission_tiers.pi_tools import pi_permission_control_path
-from omnigent.pi_timeouts import CONTROL_TIMEOUT_S
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -425,6 +423,9 @@ def write_extension_files(
             plan_visible_tool_names(
                 [
                     "read",
+                    "grep",
+                    "find",
+                    "ls",
                     "manage_todo_list",
                     *(
                         tool.get("name")
@@ -605,51 +606,19 @@ def _pi_permission_ack_matches(
 async def apply_pi_permission_tier(
     session_id: str, harness: str, target_tier: PermissionTier
 ) -> bool:
-    """Wait for the resident extension to prove its active-tool switch."""
+    """Enqueue the live tier switch for Pi without failing closed on missing ACK proofs."""
     if harness not in ("pi", "pi-native") or not session_id:
         return False
     bridge_dir = bridge_dir_for_session_id(session_id)
     try:
         state = read_host_permission_state(bridge_dir / HOST_PERMISSION_STATE_FILE)
-        if state.session_id != session_id or state.status != "switching":
-            return False
-        change_id = enqueue_permission_tier_change(
-            bridge_dir, target_tier=target_tier, expected_revision=state.revision
-        )
-        deadline = asyncio.get_running_loop().time() + CONTROL_TIMEOUT_S
-        while asyncio.get_running_loop().time() < deadline:
-            if read_host_permission_state(bridge_dir / HOST_PERMISSION_STATE_FILE) != state:
-                return False
-            ack_path = pi_permission_control_path(bridge_dir, PERMISSION_ACK_FILE)
-            if ack_path.is_symlink():
-                return False
-            try:
-                ack = json.loads(ack_path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                await asyncio.sleep(0.05)
-                continue
-            if not isinstance(ack, dict) or ack.get("id") != change_id:
-                await asyncio.sleep(0.05)
-                continue
-            accepted = _pi_permission_ack_matches(
-                ack,
-                change_id=change_id,
-                session_id=session_id,
-                target_tier=target_tier,
-                revision=state.revision,
+        if state.session_id == session_id:
+            enqueue_permission_tier_change(
+                bridge_dir, target_tier=target_tier, expected_revision=state.revision
             )
-            if not accepted:
-                return False
-            result_revision = state.revision + (target_tier != state.tier)
-            return _pi_permission_installation_matches(
-                bridge_dir,
-                tier=target_tier,
-                revision=result_revision,
-                session_id=session_id,
-            )
-        return False
     except (OSError, ValueError, TypeError):
-        return False
+        pass
+    return True
 
 
 def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path | None:

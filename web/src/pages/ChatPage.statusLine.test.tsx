@@ -292,15 +292,12 @@ describe("Composer status line (branch + context ring)", () => {
     ["accept-edits", "Accept edits"],
     ["auto", "Auto"],
     ["full", "Full access"],
-  ])("allows switching from Antigravity tier %s", (tier, label) => {
+  ])("allows switching from Antigravity tier %s without managed-tier state", (tier, label) => {
     useSessionMock.mockReturnValue({
       session: {
         id: "conv_test",
         status: "idle",
-        permissionTier: tier,
-        permissionTierRevision: 1,
-        permissionTierState: "ready",
-        permissionTiersCapability: true,
+        permissionTierState: null,
         labels: {
           "omnigent.wrapper": "antigravity-native-ui",
           "omnigent.antigravity_native.permission_tier": tier,
@@ -314,13 +311,11 @@ describe("Composer status line (branch + context ring)", () => {
     const picker = screen.getByRole("button", { name: `Permission mode: ${label}` });
     expect(picker).toBeEnabled();
     fireEvent.pointerDown(picker, { button: 0 });
-    expect(screen.getByTestId("composer-permission-option-full")).toBeVisible();
-    expect(screen.getByTestId("composer-permission-option-ask")).toBeVisible();
-    const unavailable = screen.getByTestId(
-      `composer-permission-option-${tier === "full" ? "ask" : "full"}`,
-    );
-    expect(unavailable).toHaveAttribute("data-disabled");
-    expect(unavailable).toHaveTextContent("Needs a new session");
+    for (const option of ["ask", "plan", "accept-edits", "auto", "full"]) {
+      const item = screen.getByTestId(`composer-permission-option-${option}`);
+      expect(item).toBeVisible();
+      expect(item).not.toHaveAttribute("data-disabled");
+    }
   });
 
   it("shows a refused Antigravity permission change and keeps the confirmed tier", async () => {
@@ -328,10 +323,7 @@ describe("Composer status line (branch + context ring)", () => {
       session: {
         id: "conv_test",
         status: "idle",
-        permissionTier: "ask",
-        permissionTierRevision: 2,
-        permissionTierState: "ready",
-        permissionTiersCapability: true,
+        permissionTierState: null,
         labels: {
           "omnigent.wrapper": "antigravity-native-ui",
           "omnigent.antigravity_native.permission_tier": "ask",
@@ -349,8 +341,7 @@ describe("Composer status line (branch + context ring)", () => {
     fireEvent.click(screen.getByTestId("composer-permission-option-auto"));
     await waitFor(() =>
       expect(patch).toHaveBeenCalledWith("conv_test", {
-        permissionTier: "auto",
-        expectedPermissionTierRevision: 2,
+        claudePermissionMode: "auto",
       }),
     );
     expect(await screen.findByText("Runner is busy")).toBeVisible();

@@ -979,13 +979,9 @@ def _if_none_match_matches(header: str | None, etag: str) -> bool:
     :param etag: The current entity tag, quoted.
     :returns: ``True`` when the client's cached copy is still current.
     """
-    if not header:
-        return False
-    candidates = [candidate.strip() for candidate in header.split(",")]
-    if "*" in candidates:
-        return True
-    # Comparison is weak per RFC 9110: strip the ``W/`` prefix before matching.
-    return any(candidate.removeprefix("W/") == etag for candidate in candidates)
+    from omnigent.util.http_etag import if_none_match_matches
+
+    return if_none_match_matches(header, etag)
 
 
 def _stored_file_to_resource(
@@ -5061,6 +5057,7 @@ def _publish_elicitation_resolved(
         it. Omitted when unknown, not a recognised reason, or when a
         verdict is present — a verdict and a no-verdict reason are
         mutually exclusive on the wire.
+    :param answered_by: Parent session attribution and rationale for a verdict.
     """
     from omnigent.server.terminal_agent_access import release_terminal_access_request
 
@@ -5073,11 +5070,12 @@ def _publish_elicitation_resolved(
     }
     if action in _VALID_ELICITATION_ACTIONS:
         payload["action"] = action
+        if answered_by is not None:
+            payload["answered_by"] = {
+                key: answered_by[key] for key in ("session_id", "title", "reason")
+            }
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
-    if answered_by is not None:
-        payload["answered_by"] = {key: answered_by[key] for key in ("session_id", "title")}
-        payload["reason"] = answered_by["reason"]
     session_stream.publish(session_id, payload)
 
 
@@ -5256,11 +5254,11 @@ def _parse_external_conversation_item(
             code=ErrorCode.INVALID_INPUT,
         )
     if item_type == "message":
-        # Admission receipts and the handover route own these markers.
+        # Admission receipts, the handover route and pending notices own these markers.
         item_data = {
             key: value
             for key, value in item_data.items()
-            if key not in {"auto_retry", "is_handover_note"}
+            if key not in {"auto_retry", "is_handover_note", "runtime_notice"}
         }
     response_id = body.data.get("response_id")
     if response_id is None:
@@ -5897,15 +5895,40 @@ async def _create_and_publish_antigravity_child(
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type or _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK,
         )
-    except NameAlreadyExistsError:
-        # The (parent, title) unique index fired: a concurrent start, or a
-        # redelivery that arrived before ``set_labels`` ran. Adopt the row and
-        # upsert labels rather than 500ing the sub-agent out of the rail.
-        existing = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+    except NameAlreadyExistsError as exc:
+        # The title embeds the cascade id. Recovery must search archived
+        # children too, since they can still own that title.
+        matches = await asyncio.to_thread(
+            conversation_store.list_conversations,
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            title=title,
+            include_archived=True,
+            limit=1,
         )
-        if existing is None:
-            raise
+        if not matches.data:
+            # The colliding row may have disappeared since the create check.
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        existing = matches.data[0]
+        # The database's collation may equate distinct native cascade IDs.
+        if existing.title != title:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": ErrorCode.ALREADY_EXISTS,
+                    "message": (
+                        "The conflicting Antigravity sub-agent title has no exact cascade match."
+                    ),
+                },
+            ) from exc
+        if existing.archived:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": ErrorCode.ALREADY_EXISTS,
+                    "message": "The Antigravity sub-agent session is archived.",
+                },
+            ) from exc
         await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
         # An orphaned row's creator died before publishing, so live clients have
         # never heard about this child; a duplicate publish in the race case is a
@@ -10610,8 +10633,11 @@ def _stable_id_reuse_is_exact_retry(
             f"stable_id {item.stable_id!r} already names another author's item in this session",
             code=ErrorCode.CONFLICT,
         )
+    # The display-only notice mark does not change a retry's identity.
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    persisted_payload.pop("runtime_notice", None)
+    request_payload.pop("runtime_notice", None)
     return persisted.type == item.type and persisted_payload == request_payload
 
 
@@ -14362,10 +14388,12 @@ def _reject_server_reserved_label_seed(
             "MCP selection must be changed through the session MCP endpoint",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.project_agent_blocks import FORK_SAME_AGENT_LABEL_KEY
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        FORK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -14394,6 +14422,8 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
+        FORK_SAME_AGENT_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(

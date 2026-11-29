@@ -461,12 +461,12 @@ def test_store_patch_touches_only_its_namespace_row(db_uri: str) -> None:
 
 
 def test_store_size_limit_spans_namespaces(db_uri: str) -> None:
-    """The 64 KiB cap covers the merged envelope, not one namespace row."""
+    """The 256 KiB cap covers the merged envelope, not one namespace row."""
     store = SqlAlchemyUserPreferencesStore(db_uri)
-    padding = "x" * (40 * 1024)
+    padding = "x" * (150 * 1024)
     store.patch_namespace("alice@example.com", "usage_context", padding)
 
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
         store.patch_namespace("alice@example.com", "keyboard_shortcuts", padding)
 
     assert store.get("alice@example.com") == {
@@ -514,6 +514,55 @@ def test_store_rejects_an_unpaired_unicode_surrogate_as_a_validation_error() -> 
         validate_preferences_envelope({"version": 1, "settings": {"usage_context": "\ud800"}})
 
 
+def test_validate_preferences_envelope_counts_session_choice_under_its_own_budget() -> None:
+    base_envelope: dict[str, Any] = {"version": 1, "settings": {"usage_context": {"pad": ""}}}
+    base_bytes = len(
+        json.dumps(
+            base_envelope,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    exact_pad = "x" * (256 * 1024 - base_bytes)
+    choice_base = len(b'{"blob":"","enabled":true}')
+    exact_choice = {"enabled": True, "blob": "c" * (256 * 1024 - choice_base)}
+    envelope = {
+        "version": 1,
+        "settings": {
+            "usage_context": {"pad": exact_pad},
+            "session_collab": {"sessionChoice": exact_choice},
+        },
+    }
+    assert validate_preferences_envelope(envelope) == envelope
+
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        validate_preferences_envelope(
+            {
+                "version": 1,
+                "settings": {
+                    "usage_context": {"pad": exact_pad},
+                    "session_collab": {"childCap": 2, "sessionChoice": exact_choice},
+                },
+            }
+        )
+
+    over_choice = {"enabled": True, "blob": "c" * (256 * 1024 - choice_base + 1)}
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        validate_preferences_envelope(
+            {
+                "version": 1,
+                "settings": {"session_collab": {"sessionChoice": over_choice}},
+            }
+        )
+
+    with pytest.raises(UserPreferencesValidationError, match="valid UTF-8"):
+        validate_preferences_envelope(
+            {"version": 1, "settings": {"session_collab": {"sessionChoice": {"bad": "\ud800"}}}}
+        )
+
+
 def test_terminal_bar_and_saved_preset_share_the_utf8_envelope_budget() -> None:
     """Legal per-key limits do not imply that a layout plus preset fits."""
     bar = {
@@ -535,10 +584,13 @@ def test_terminal_bar_and_saved_preset_share_the_utf8_envelope_budget() -> None:
         for row in ("top", "bottom")
     }
     mobile = {"version": 2, "enabled": True, "buttons": [], "terminalBar": bar}
-    envelope = {"version": 1, "settings": {"mobile_assistant": mobile}}
+    envelope = {
+        "version": 1,
+        "settings": {"mobile_assistant": mobile, "usage_context": "u" * (200 * 1024)},
+    }
     assert validate_preferences_envelope(envelope) == envelope
     mobile["terminalBarPreset"] = bar
-    with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
         validate_preferences_envelope(envelope)
 
 
@@ -556,10 +608,10 @@ def test_terminal_bar_size_fixtures_match_the_server_boundary() -> None:
             )
             == fixture["expected_bytes"]
         )
-        if fixture["expected_bytes"] == 65_536:
+        if fixture["expected_bytes"] == 262_144:
             assert validate_preferences_envelope(envelope) == envelope
         else:
-            with pytest.raises(UserPreferencesValidationError, match="64 KiB"):
+            with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
                 validate_preferences_envelope(envelope)
 
 
@@ -944,11 +996,11 @@ async def test_checkin_instructions_defaults_validation_and_reset(
             (None, 200),
             ("", 200),
             ("  custom\ntext  ", 200),
-            ("x" * 4000, 200),
-            ("x" * 4001, 422),
+            ("x" * 16_000, 200),
+            ("x" * 16_001, 422),
             ("   ", 422),
             (123, 422),
-            ("\x00" + "x" * 4000, 200),
+            ("\x00" + "x" * 16_000, 200),
             (None, 200),
         ]:
             response = await client.patch(
@@ -1012,7 +1064,7 @@ async def test_preferences_api_isolates_users_and_rejects_invalid_payloads(
             headers=alice,
             json={
                 "version": 1,
-                "settings": {"usage_context": {"padding": "x" * (64 * 1024)}},
+                "settings": {"usage_context": {"padding": "x" * (256 * 1024)}},
             },
         )
         assert oversized.status_code == 422
@@ -3111,6 +3163,7 @@ def test_keep_warm_convert_legacy_first_cold_only_and_null_guard(db_uri: str) ->
 
 def test_keep_warm_convert_size_refusal_is_atomic(db_uri: str) -> None:
     store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace("alice", "usage_context", {"blob": "u" * (192 * 1024)})
     before = store.patch_namespace("alice", "keep_warm", {"default": {"coldAfterSeconds": 0}})
     identities = [
         KeepWarmIdentity(f"agent_{number:04d}", "opencode-native") for number in range(200)
@@ -3765,6 +3818,7 @@ async def test_keep_warm_conversion_api_reports_size_counts_without_writing(
         hosts.upsert_on_connect(f"{number:032x}", f"host-{number}", owner)
     app = _preferences_app(db_uri, tmp_path, host_store=hosts, custom_agents_store=library)
     store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(owner, "usage_context", {"blob": "u" * (192 * 1024)})
     before = store.patch_namespace(owner, "keep_warm", {"default": {"coldAfterSeconds": 0}})
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"

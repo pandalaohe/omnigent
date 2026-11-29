@@ -26,9 +26,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.compression import encode
 from omnigent.db.utils import now_epoch
 from omnigent.entities import SessionPeerMessage
 from omnigent.entities.conversation import (
@@ -802,17 +803,35 @@ def format_peer_back_notice(
     )
 
 
+# MySQL session_peer_messages.text is BLOB (65,535 bytes compressed).
+PEER_MESSAGE_MAX_STORED_BYTES = 65_535
+
+
+def validate_peer_message_storage(value: str) -> str:
+    """Reject messages whose compressed frame exceeds MySQL BLOB capacity."""
+    if len(value.encode("utf-8")) > PEER_MESSAGE_MAX_STORED_BYTES - 64:
+        encoded = encode(value)
+        if encoded is not None and len(encoded) > PEER_MESSAGE_MAX_STORED_BYTES:
+            raise ValueError("message exceeds the 64 KiB compressed storage limit")
+    return value
+
+
 class _PeerDeliveryRequest(BaseModel):
     sender_session_id: str = Field(min_length=1)
     text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
     correlation_id: str | None = Field(default=None, min_length=1, max_length=64)
     wait_seconds: int = Field(default=0, ge=0)
 
+    @field_validator("text")
+    @classmethod
+    def _fits_storage(cls, value: str) -> str:
+        return validate_peer_message_storage(value)
+
 
 class PeerSendRequest(_PeerDeliveryRequest):
     """Body of ``POST /sessions/{receiver_id}/peer-messages``."""
 
-    text: str = Field(min_length=1, max_length=16000)
+    text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
 
 
 class PeerActionRequest(BaseModel):

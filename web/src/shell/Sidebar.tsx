@@ -561,6 +561,8 @@ const RowActivationContext = createContext<
 const SuppressedScrollIdContext = createContext<RefObject<string | null>>({ current: null });
 // True while a pin, unpin, or reorder is saving; pin controls are disabled then.
 const PinSavingContext = createContext(false);
+// Defers per-row worktree-status polling until the active session has painted.
+const SidebarWorktreeStatusEnabledContext = createContext(true);
 // Set only around the Pinned section, so its rows become drag-to-reorder targets.
 // `draggingId` is the session being dragged; `overId` the row it's over, and
 // `below` whether the pointer is in that row's lower half.
@@ -605,6 +607,7 @@ function SidebarRowDataProvider({
   suppressedScrollIdRef,
   onReorder,
   nestMoves,
+  worktreeStatusEnabled,
   children,
 }: {
   projectNamesById: Map<string, string>;
@@ -618,6 +621,7 @@ function SidebarRowDataProvider({
   suppressedScrollIdRef: RefObject<string | null>;
   onReorder: (fromId: string, toId: string) => void;
   nestMoves: ContextType<typeof NestMoveContext>;
+  worktreeStatusEnabled: boolean;
   children: ReactNode;
 }) {
   return (
@@ -632,7 +636,11 @@ function SidebarRowDataProvider({
                     <SuppressedScrollIdContext.Provider value={suppressedScrollIdRef}>
                       <SessionReorderContext.Provider value={onReorder}>
                         <NestMoveContext.Provider value={nestMoves}>
-                          {children}
+                          <SidebarWorktreeStatusEnabledContext.Provider
+                            value={worktreeStatusEnabled}
+                          >
+                            {children}
+                          </SidebarWorktreeStatusEnabledContext.Provider>
                         </NestMoveContext.Provider>
                       </SessionReorderContext.Provider>
                     </SuppressedScrollIdContext.Provider>
@@ -3092,6 +3100,28 @@ function ConversationList({
   const startingId = useStartingConversationId(statusView);
   const mutedProjects = useMutedProjects();
   const { conversationId: activeId } = useParams<{ conversationId: string }>();
+  const activeRouteKey = activeId ?? "";
+  const activeSessionHydrating = useChatStore((s) => {
+    if (!activeId || isTempConvId(activeId)) return false;
+    return s.loadingConversation || s.conversationId !== activeId;
+  });
+  const [worktreeStatusReadyRoute, setWorktreeStatusReadyRoute] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeSessionHydrating) {
+      setWorktreeStatusReadyRoute(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(() => setWorktreeStatusReadyRoute(activeRouteKey), 0);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [activeSessionHydrating, activeRouteKey]);
+  const worktreeStatusReady =
+    !activeSessionHydrating && worktreeStatusReadyRoute === activeRouteKey;
   // Resolve the active conversation's top-level root once here (rows get a plain
   // `isActive` prop, not their own query). Falls back to the raw id while the
   // parent walk loads — a top-level session resolves to itself.
@@ -5211,6 +5241,7 @@ function ConversationList({
       suppressedScrollIdRef={suppressedScrollIdRef}
       onReorder={reorderSessions}
       nestMoves={nestMoveValue}
+      worktreeStatusEnabled={worktreeStatusReady}
     >
       <SidebarLayoutContext.Provider value={sidebarLayoutContextValue}>
         {pollingArchivePrompt.dialog}
@@ -8708,6 +8739,7 @@ function ConversationRowImpl({
 }) {
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
+  const worktreeStatusEnabled = useContext(SidebarWorktreeStatusEnabledContext);
   const layoutContext = useSidebarLayoutContext();
   const resolvedInstanceKey = instanceKey ?? conversation.id;
   const isCanonical = canonical ?? true;
@@ -9223,7 +9255,7 @@ function ConversationRowImpl({
             null
           }
         />
-        <WorktreeStatusMark sessionId={conversation.id} />
+        <WorktreeStatusMark sessionId={conversation.id} enabled={worktreeStatusEnabled} />
         <span
           className={cn(
             "relative min-w-0 truncate",

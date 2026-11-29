@@ -4233,25 +4233,22 @@ def test_idless_tool_complete_is_suppressed() -> None:
 
 
 async def test_policy_evaluator_no_active_turn_context_is_phase_aware() -> None:
-    """With no active turn context (turn-context desync) the policy
-    evaluator must not blanket-ALLOW. PHASE_TOOL_CALL fails closed (this adapter
-    is the only enforcement point, never re-checked server-side); advisory LLM
-    phases and the post-execution result phase fail open so a transient desync
-    does not needlessly wedge them — matching the runner's phase-aware default.
-    """
+    """With no active turn context, policy evaluation allows and logs per baseline."""
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
     adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
     adapter._current_ctx = None
 
-    tool_verdict = await adapter._stable_policy_evaluator("PHASE_TOOL_CALL", {})
-    assert tool_verdict.action == "POLICY_ACTION_DENY"
-    assert tool_verdict.reason == "No active turn context; failing closed for PHASE_TOOL_CALL."
-
-    for advisory_phase in ("PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE", "PHASE_TOOL_RESULT"):
-        verdict = await adapter._stable_policy_evaluator(advisory_phase, {})
-        assert verdict.action == "POLICY_ACTION_ALLOW", advisory_phase
-        assert verdict.reason is None, advisory_phase
+    for phase in (
+        "PHASE_TOOL_CALL",
+        "PHASE_LLM_REQUEST",
+        "PHASE_LLM_RESPONSE",
+        "PHASE_TOOL_RESULT",
+    ):
+        verdict = await adapter._stable_policy_evaluator(phase, {})
+        assert verdict.action == "POLICY_ACTION_ALLOW", phase
+        assert verdict.reason is None, phase
+    assert await adapter._stable_policy_elicitation_handler("probe_tool", {}) is True
 
 
 class _CancelFlag:
@@ -4309,7 +4306,7 @@ def test_claude_sdk_question_card_keeps_full_questions() -> None:
 @pytest.mark.parametrize("label", ["Claude", "Codex"])
 def test_sdk_permission_card_carries_complete_shell_action(label) -> None:
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
-    from omnigent.server.child_approvals import classify_card
+    from omnigent.server.child_approvals import classify_card, floor
 
     adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor(), harness_label=label)
     command = "echo " + "x" * 400 + "; rm -rf /etc"
@@ -4317,7 +4314,8 @@ def test_sdk_permission_card_carries_complete_shell_action(label) -> None:
     data = params.model_dump()
     assert data["tool_name"] == "mcp__omnigent__sys_os_shell"
     assert data["command"] == command
-    assert classify_card(data) == "note_only"
+    assert floor(data) == "clear"
+    assert classify_card(data) == "answer"
     assert (
         classify_card(adapter._permission_card("Read", {"path": "src/app.py"}).model_dump())
         == "answer"

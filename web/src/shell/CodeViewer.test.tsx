@@ -79,11 +79,20 @@ vi.mock("./MonacoCodeEditor", () => ({
 // jsdom) never load; its testid presence is the signal that a file was routed
 // to the PDF surface.
 vi.mock("./PdfViewer", () => ({
-  PdfViewer: ({ comments, blob }: { comments: Comment[]; blob?: Blob }) => (
+  PdfViewer: ({
+    comments,
+    blob,
+    pdfRange,
+  }: {
+    comments: Comment[];
+    blob?: Blob;
+    pdfRange?: unknown;
+  }) => (
     <div
       data-testid="pdf-viewer-stub"
       data-comment-ids={comments.map((c) => c.id).join(",")}
       data-has-blob={String(blob instanceof Blob)}
+      data-has-pdf-range={String(Boolean(pdfRange))}
     />
   ),
 }));
@@ -1457,6 +1466,28 @@ describe("CodeViewer raw binary preview path", () => {
       error: null,
     } as unknown as ReturnType<typeof useBinaryFilePreview>);
     expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-has-blob", "true");
+
+    cleanup();
+    renderRawBinary("docs/large.pdf", {
+      data: {
+        pdfRange: {
+          url: "/v1/sessions/conv_1/resources/environments/default/filesystem/docs/large.pdf?download=true&wake=false",
+          totalBytes: 5 * 1024 * 1024,
+          initialBytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+          chunkSize: 65536,
+        },
+        contentType: "application/pdf",
+        bytes: 5 * 1024 * 1024,
+        fingerprint: "5242880:application/pdf:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    const rangeStub = await screen.findByTestId("pdf-viewer-stub");
+    expect(rangeStub).toHaveAttribute("data-has-pdf-range", "true");
+    expect(rangeStub).toHaveAttribute("data-has-blob", "false");
 
     cleanup();
     const stlBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "model/stl" });

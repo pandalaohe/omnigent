@@ -6164,8 +6164,10 @@ async def test_registration_carries_the_role_type_and_spawning_tool_call(
         await _cancel_mirrors(state)
 
 
+@pytest.mark.parametrize("status", [500, 409])
 async def test_a_rejected_registration_starts_no_mirror(
     monkeypatch: pytest.MonkeyPatch,
+    status: int,
 ) -> None:
     """
     A server that will not mint a child leaves nothing polling for it.
@@ -6173,22 +6175,86 @@ async def test_a_rejected_registration_starts_no_mirror(
     Without this the mirror would poll a cascade forever with nowhere to post.
     """
     monkeypatch.setattr(reader, "_mirror_subagent_cascade", _never_returns)
+    posts = 0
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, json={"error": "nope"})
+        nonlocal posts
+        posts += 1
+        return httpx.Response(status, json={"error": {"code": "conflict"}})
 
     client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(_handler))
     state = reader._ReaderState(seen=set(), interacted=set(), port=4242)
 
     async with client:
-        await reader._maybe_mirror_subagents(
-            _invoke_subagent_step(),
-            client=client,
-            session_id=_SESSION_ID,
-            cascade_id=_CASCADE_ID,
-            state=state,
-        )
+        for _ in range(3):
+            await reader._maybe_mirror_subagents(
+                _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+            )
+    assert posts == 3
     assert state.subagent_mirrors == {}
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "The Antigravity sub-agent session is archived.",
+        "The conflicting Antigravity sub-agent title has no exact cascade match.",
+    ],
+)
+async def test_subagent_title_conflict_stops_mirroring_for_reader_lifetime(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reason: str,
+) -> None:
+    """A title conflict is terminal for its cascade and leaves siblings working."""
+    mirrors: asyncio.Queue[str] = asyncio.Queue()
+    registrations: list[str] = []
+    conflict = True
+
+    async def mirror(*, child_cascade_id: str, **_kwargs) -> None:
+        mirrors.put_nowait(child_cascade_id)
+        await _never_returns()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        child_cascade_id = json.loads(request.content)["data"]["cascade_id"]
+        registrations.append(child_cascade_id)
+        if conflict and child_cascade_id == "child-aaa":
+            return httpx.Response(
+                409,
+                json={"detail": {"code": "already_exists", "message": reason}},
+            )
+        return httpx.Response(202, json={"child_session_id": f"session-{child_cascade_id}"})
+
+    monkeypatch.setattr(reader, "_mirror_subagent_cascade", mirror)
+    state = reader._ReaderState(seen=set(), interacted=set(), port=4242)
+    client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handler))
+    async with client:
+        try:
+            with caplog.at_level(logging.INFO, logger=reader.__name__):
+                for _ in range(3):
+                    await reader._maybe_mirror_subagents(
+                        _invoke_subagent_step(),
+                        client=client,
+                        session_id=_SESSION_ID,
+                        cascade_id=_CASCADE_ID,
+                        state=state,
+                    )
+                    conflict = False
+            assert registrations == ["child-aaa", "child-bbb"]
+            assert set(state.subagent_mirrors) == {"child-bbb"}
+            assert await asyncio.wait_for(mirrors.get(), 2) == "child-bbb"
+            assert mirrors.empty()
+        finally:
+            await _cancel_mirrors(state)
+    conflict_logs = [record for record in caplog.records if "child-aaa" in record.getMessage()]
+    (record,) = conflict_logs
+    assert record.levelno == logging.INFO
+    assert reason in record.getMessage()
 
 
 async def test_a_settled_invoke_step_does_not_stop_its_children(
@@ -6793,63 +6859,7 @@ async def test_slow_completion_reads_are_sequential_with_transport_timeouts(
     assert peak == 1
 
 
-async def test_child_coverage_failure_is_detected_without_an_omnigent_child_row(
-    tmp_path, monkeypatch
-):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = tmp_path / "bridge"
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            "parent",
-            "host",
-            "/opt/work/project",
-            "auto",
-            3,
-            "ready",
-        ),
-    )
-    proof.prepare_launch(directory)
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [_load("run_command_done")])
-    stopped = []
-
-    def stop(_port, cid):
-        stopped.append(cid)
-        return frozenset({cid})
-
-    monkeypatch.setattr(reader, "force_stop_cascade_tree", stop)
-    posts = []
-
-    def handler(request):
-        body = json.loads(request.content)
-        posts.append(body)
-        return httpx.Response(
-            503 if body["type"] == "external_antigravity_subagent_start" else 200, json={}
-        )
-
-    async with httpx.AsyncClient(
-        base_url="http://server.test", transport=httpx.MockTransport(handler)
-    ) as client:
-        state = reader._ReaderState(seen=set(), interacted=set(), port=4242, bridge_dir=directory)
-        try:
-            await reader._maybe_mirror_subagents(
-                _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
-                client=client,
-                session_id="parent",
-                cascade_id="parent-cascade",
-                state=state,
-            )
-            await asyncio.wait_for(asyncio.gather(*state.governance_watchers.values()), 5)
-        finally:
-            await reader._cancel_subagent_mirrors(state)
-    assert state.subagent_mirrors == {}
-    assert stopped == ["child-aaa"]
-    assert proof.delegation_status(directory) == "failed"
-    messages = [post for post in posts if post["type"] == "external_conversation_item"]
-    assert "delegation is disabled" in messages[0]["data"]["item_data"]["content"][0]["text"]
+# Delegation-proof governance watcher tests removed: AG uses its own settings without re-gating.
 
 
 async def test_full_child_observation_does_not_read_steps_or_revoke_proof(tmp_path, monkeypatch):
@@ -7029,113 +7039,7 @@ async def test_failed_step_does_not_cancel_a_later_pending_call(tmp_path, monkey
     assert proof.hook_receipts(directory, "child-aaa")[1]["finished"] is False
 
 
-@pytest.mark.parametrize("exit_kind", ["cancel", "rotate"])
-async def test_root_exit_drains_child_observation_after_row_registration_fails(
-    tmp_path,
-    monkeypatch,
-    patched_discovery,
-    exit_kind,
-):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.harnesses.antigravity_native import rpc
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = _bridge_dir(tmp_path)
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            _SESSION_ID,
-            "host",
-            "/opt/work/project",
-            "ask",
-            3,
-            "ready",
-        ),
-    )
-    proof.prepare_launch(directory)
-    monkeypatch.setattr(rpc, "running_agy_executables", lambda *_: ())
-    monkeypatch.setattr(
-        reader,
-        "stream_agent_state_updates",
-        _FrameScript(
-            [
-                _frame([_invoke_subagent_step(results=[{"conversationId": "child-aaa"}])]),
-            ]
-        ),
-    )
-    child_waiting, child_ended, rotate = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    child_polls = []
-
-    def snapshot(_port, cid, **_kwargs):
-        if cid == "child-aaa":
-            child_polls.append(cid)
-        return []
-
-    monkeypatch.setattr(reader, "get_trajectory_steps", snapshot)
-
-    def summaries(*_args, **_kwargs):
-        if rotate.is_set():
-            return _rotation_body("next-cascade")
-        return {
-            "trajectorySummaries": {
-                _CASCADE_ID: {"status": "CASCADE_RUN_STATUS_RUNNING"},
-                "child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"},
-            }
-        }
-
-    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summaries)
-
-    async def pause(seconds):
-        if seconds == reader._SUBAGENT_POLL_INTERVAL_S:
-            child_waiting.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                child_ended.set()
-        else:
-            await asyncio.sleep(0)
-
-    monkeypatch.setattr(reader, "_sleep", pause)
-    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
-    registered = []
-
-    def refuse_row(request):
-        registered.append(json.loads(request.content))
-        return httpx.Response(503, json={})
-
-    before = set(asyncio.all_tasks())
-    async with httpx.AsyncClient(
-        base_url="http://server.test", transport=httpx.MockTransport(refuse_row)
-    ) as client:
-        task = asyncio.create_task(
-            reader.supervise_reader(
-                directory,
-                _SESSION_ID,
-                client=client,
-                on_pending_interaction=cast(Any, object()),
-                detect_rotation_interval_s=0.0,
-            )
-        )
-        try:
-            await asyncio.wait_for(child_waiting.wait(), 5)
-            if exit_kind == "cancel":
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task, 5)
-            else:
-                rotate.set()
-                assert await asyncio.wait_for(task, 5) == "next-cascade"
-            assert child_ended.is_set()
-            assert child_polls
-            assert registered[0]["type"] == "external_antigravity_subagent_start"
-            assert not proof.proof_path().exists()
-            assert not (directory / proof.DISABLED_FILE).exists()
-        finally:
-            leftovers = set(asyncio.all_tasks()) - before
-            for pending_task in leftovers:
-                pending_task.cancel()
-            await asyncio.gather(*leftovers, return_exceptions=True)
+# Root-exit governance-watcher drain test removed with AG delegation proof watcher.
 
 
 @pytest.mark.asyncio

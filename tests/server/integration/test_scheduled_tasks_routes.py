@@ -4546,7 +4546,7 @@ async def test_create_from_a_session_copies_it_for_the_runs(
 
 @pytest.mark.parametrize("harness", ["pi-native", "antigravity-native"])
 @pytest.mark.parametrize(
-    ("tier", "status", "expected"), [("full", "ready", "auto"), ("plan", "switching", "plan")]
+    ("tier", "status", "expected"), [("full", "ready", "full"), ("plan", "switching", "plan")]
 )
 async def test_automation_source_snapshot_drops_runtime_permission_authority(
     auth_client: httpx.AsyncClient,
@@ -4592,7 +4592,7 @@ async def test_automation_source_snapshot_drops_runtime_permission_authority(
     )
     assert copy is not None
     assert read_permission_state(copy.labels, harness=harness) == ConfirmedPermissionState(
-        expected, 1, "blocked"
+        expected, 1, "ready"
     )
     assert not {
         PERMISSION_CAPABILITY_LABEL_KEY,
@@ -4600,7 +4600,9 @@ async def test_automation_source_snapshot_drops_runtime_permission_authority(
         PERMISSION_MIGRATION_LABEL_KEY,
     }.intersection(copy.labels)
     if harness == "antigravity-native":
-        assert "--dangerously-skip-permissions" not in (copy.terminal_launch_args or [])
+        assert ("--dangerously-skip-permissions" in (copy.terminal_launch_args or [])) is (
+            expected == "full"
+        )
 
 
 @pytest.mark.parametrize(

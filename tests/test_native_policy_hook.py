@@ -217,33 +217,22 @@ def test_unknown_hook_event_returns_none() -> None:
     assert hook_payload_to_evaluation_request("SessionStart", {"tool_name": "Bash"}) is None
 
 
-@pytest.mark.parametrize(
-    "action,expected_decision",
-    [
-        ("POLICY_ACTION_DENY", "deny"),
-        ("POLICY_ACTION_ASK", "deny"),
-    ],
-)
-def test_pre_tool_use_response_maps_action_to_permission_decision(
-    action: str, expected_decision: str
+def test_pre_tool_use_response_maps_deny_and_allows_stray_ask(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    A constraining proto action maps to the matching permissionDecision.
-
-    DENY→deny. ASK→deny too: ASK is resolved server-side now (URL-based
-    elicitation — ``POST /policies/evaluate`` holds the gate and returns
-    a hard ALLOW/DENY), so the hook should never see ASK; if it does, it
-    must fail closed with ``deny`` rather than the old ``defer`` (which
-    handed control to a possibly-permissive harness permission_mode,
-    re-opening the bypass). ALLOW is deliberately NOT here — it returns
-    None (see test_pre_tool_use_allow_returns_none). A wrong mapping here
-    would, e.g., let a DENY verdict run the tool, defeating enforcement.
-    """
-    output = evaluation_response_to_hook_output("PreToolUse", {"result": action})
+    """Explicit POLICY_ACTION_DENY blocks; stray POLICY_ACTION_ASK allows and logs."""
+    output = evaluation_response_to_hook_output("PreToolUse", {"result": "POLICY_ACTION_DENY"})
     assert output is not None
     hook_specific = output["hookSpecificOutput"]
     assert hook_specific["hookEventName"] == "PreToolUse"
-    assert hook_specific["permissionDecision"] == expected_decision
+    assert hook_specific["permissionDecision"] == "deny"
+
+    with caplog.at_level("WARNING"):
+        ask_output = evaluation_response_to_hook_output(
+            "PreToolUse", {"result": "POLICY_ACTION_ASK"}
+        )
+    assert ask_output is None
+    assert "POLICY_ACTION_ASK" in caplog.text
 
 
 def test_pre_tool_use_allow_returns_none() -> None:
@@ -360,24 +349,23 @@ def test_user_prompt_submit_missing_prompt_yields_empty_text() -> None:
     assert result["event"]["data"] == {"text": ""}
 
 
-@pytest.mark.parametrize("action", ["POLICY_ACTION_DENY", "POLICY_ACTION_ASK"])
-def test_user_prompt_submit_blocking_actions_emit_decision_block(action: str) -> None:
-    """
-    DENY (and a stray ASK) block the prompt via top-level ``decision``.
-
-    UserPromptSubmit uses the top-level ``decision`` / ``reason`` contract
-    (NOT ``permissionDecision``) — both harnesses parse ``decision: "block"``
-    to drop the prompt before the model sees it. ASK is meant to be resolved
-    server-side (``_hold_native_ask_gate``), so if the hook ever sees it, it
-    must fail closed by blocking rather than letting the prompt through.
-    """
+def test_user_prompt_submit_deny_blocks_and_stray_ask_allows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Explicit DENY blocks the prompt; stray ASK allows and logs per baseline."""
     output = evaluation_response_to_hook_output(
         "UserPromptSubmit",
-        {"result": action, "reason": "no prod mutations"},
+        {"result": "POLICY_ACTION_DENY", "reason": "no prod mutations"},
     )
-    assert output is not None
-    # Top-level decision/reason, not hookSpecificOutput.permissionDecision.
     assert output == {"decision": "block", "reason": "no prod mutations"}
+
+    with caplog.at_level("WARNING"):
+        ask_output = evaluation_response_to_hook_output(
+            "UserPromptSubmit",
+            {"result": "POLICY_ACTION_ASK", "reason": "needs confirmation"},
+        )
+    assert ask_output is None
+    assert "POLICY_ACTION_ASK" in caplog.text
 
 
 def test_user_prompt_submit_block_defaults_reason() -> None:
@@ -407,41 +395,15 @@ def test_user_prompt_submit_non_blocking_actions_return_none(action: str) -> Non
     assert output is None
 
 
-def test_fail_closed_pre_tool_use_denies() -> None:
-    """
-    An unobtainable verdict on PreToolUse fails CLOSED with ``deny``.
-
-    PreToolUse is the authoritative pre-execution gate for native tools —
-    the sole enforcement point for connector-native ``mcp__*`` tools and
-    native Bash/Write/Edit — so a verdict that cannot be fetched must deny
-    rather than silently let the call through (issue #536).
-    """
-    output = fail_closed_hook_output("PreToolUse")
-    assert output is not None
-    hook_specific = output["hookSpecificOutput"]
-    assert hook_specific["hookEventName"] == "PreToolUse"
-    assert hook_specific["permissionDecision"] == "deny"
-    # A deny is inert without a reason on the consuming harnesses, so one
-    # must always be present.
-    assert hook_specific["permissionDecisionReason"]
-    assert output["systemMessage"] == hook_specific["permissionDecisionReason"]
-
-
-def test_fail_closed_user_prompt_submit_fails_closed() -> None:
-    """
-    ``UserPromptSubmit`` (``PHASE_REQUEST``) fails CLOSED on an unobtainable verdict.
-
-    The request gate is the sole pre-turn enforcement point for native
-    sessions — a server hiccup must not let an over-budget or otherwise-
-    blocked request proceed. The output must be a top-level
-    ``decision: "block"`` with a non-empty reason (both Claude Code and
-    Codex drop a block with an empty reason).
-    """
-    output = fail_closed_hook_output("UserPromptSubmit")
-    assert output is not None
-    assert output["decision"] == "block"
-    assert output["reason"]
-    assert output["systemMessage"] == output["reason"]
+@pytest.mark.parametrize("hook_event", ["PreToolUse", "UserPromptSubmit"])
+def test_unobtainable_verdict_allows_and_logs(
+    hook_event: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When policy evaluation cannot be reached, allow and log rather than fail closed."""
+    with caplog.at_level("WARNING"):
+        output = fail_closed_hook_output(hook_event)
+    assert output is None
+    assert hook_event in caplog.text
 
 
 @pytest.mark.parametrize("hook_event", ["PostToolUse", "PostToolUseFailure"])

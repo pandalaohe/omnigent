@@ -1,17 +1,19 @@
-"""Single-use child approval offers, with a fixed handoff deadline and parent receipts."""
+"""Single-use child approval offers, held while the parent is live, with backstop and receipts."""
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 import posixpath
 import re
 import shlex
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
@@ -28,6 +30,7 @@ from omnigent.policies.builtins._shell import (
     _FLAG_WRAPPERS,
     SHELL_TOOLS,
     _skip_flag_wrapper_args,
+    shell_command,
 )
 from omnigent.policies.builtins.orchestration import (
     _RM_CRITICAL_DIRS,
@@ -43,13 +46,17 @@ from omnigent.stores.conversation_store import (
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
     ConversationStore,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
+from omnigent.util.session_lifecycle import is_session_closed
 
 logger = logging.getLogger(__name__)
 APPROVAL_KIND = "answer-child-approvals"
-OFFER_TIMEOUT_S = 60.0
+OFFER_TIMEOUT_S = 1800.0
+OFFER_LIVENESS_POLL_S = 5.0
 RECEIPT_TIMEOUT_S = 60.0
+_ACTION_DISPLAY_LIMIT = 16 * 1024
 USER_ONLY_TOOLS = frozenset(
     {
         "AskUserQuestion",
@@ -58,6 +65,10 @@ USER_ONLY_TOOLS = frozenset(
         "request_user_input",
         "sys_standing_approval",
         "sys_standing_pass",
+        "sys_add_policy",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
     }
 )
 _deadlines: WorkspaceScopedCache[tuple[str, str], asyncio.Task[None]] = WorkspaceScopedCache()
@@ -249,7 +260,31 @@ def _normal_path(path: str) -> str:
     return "/" + normalized.lstrip("/") if normalized.startswith("/") else normalized
 
 
+_WINDOWS_CRITICAL_PARENTS = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "boot",
+        "system32",
+    }
+)
+
+
 def _critical_target(path: str) -> bool:
+    if re.match(r"^(?:\\\\\.\\|//\./)", path):
+        return True
+    extended = re.match(r"^(?:\\\\\?\\|//\?/|\\\?\?\\)(.*)", path)
+    if extended:
+        rest = extended.group(1)
+        if not re.match(r"^[A-Za-z]:[/\\]", rest):
+            return True
+        path = rest
+    if re.match(r"^[A-Za-z]:[/\\]", path):
+        drive_rest = posixpath.normpath("/" + path[2:].replace("\\", "/")).lstrip("/").casefold()
+        head = drive_rest.split("/", 1)[0]
+        return not drive_rest or head in _WINDOWS_CRITICAL_PARENTS or drive_rest == "users"
     normalized = _normal_path(path)
     return (
         path.startswith("~")
@@ -303,7 +338,9 @@ def _write_user_only(name: str, args: list[str], _piped: bool) -> bool:
     return forced or any(_critical_target(target) for target in targets)
 
 
-def _git_user_only(_name: str, args: list[str], _piped: bool) -> bool:
+def _git_user_only(
+    _name: str, args: list[str], _piped: bool, *, allow_dry_run: bool = False
+) -> bool:
     index = 0
     while index < len(args) and args[index].startswith("-"):
         arg = args[index]
@@ -316,7 +353,36 @@ def _git_user_only(_name: str, args: list[str], _piped: bool) -> bool:
     short_flags = "".join(
         arg[1:] for arg in options if arg.startswith("-") and not arg.startswith("--")
     )
-    if subcommand in {"clean", "restore", "filter-branch"}:
+    if subcommand == "clean":
+        if not allow_dry_run:
+            return True
+        clean_short: list[str] = []
+        clean_long: set[str] = set()
+        opt_idx = 0
+        while opt_idx < len(options):
+            opt = options[opt_idx]
+            if opt == "--":
+                break
+            if opt in {"-e", "--exclude"}:
+                opt_idx += 2
+                continue
+            if opt.startswith("--exclude="):
+                opt_idx += 1
+                continue
+            if opt.startswith("--"):
+                clean_long.add(opt)
+            elif opt.startswith("-") and len(opt) > 1:
+                for ch in opt[1:]:
+                    if ch == "e":
+                        break
+                    clean_short.append(ch)
+            opt_idx += 1
+        has_dry_run = "n" in clean_short or "--dry-run" in clean_long
+        has_force_or_interactive = any(ch in clean_short for ch in ("f", "i")) or any(
+            flag in clean_long for flag in ("--force", "--interactive")
+        )
+        return not (has_dry_run and not has_force_or_interactive)
+    if subcommand in {"restore", "filter-branch"}:
         return True
     if subcommand == "reset" and any(arg.startswith("--hard") for arg in options):
         return True
@@ -470,26 +536,259 @@ _FLOOR_CLASSES: dict[
     "git config injection and discards": (frozenset({"git"}), (), _git_user_only),
 }
 
+_POWERSHELL_USER_ONLY_CMDLETS = frozenset(
+    {
+        "remove-item",
+        "ri",
+        "del",
+        "erase",
+        "rd",
+        "rmdir",
+        "clear-content",
+        "clc",
+        "set-executionpolicy",
+        "invoke-expression",
+        "iex",
+        "invoke-command",
+        "icm",
+        "set-acl",
+    }
+)
+_POWERSHELL_REGISTRY_CMDLETS = frozenset(
+    {
+        "set-itemproperty",
+        "sp",
+        "clear-itemproperty",
+        "clp",
+        "remove-itemproperty",
+        "rp",
+        "new-itemproperty",
+    }
+)
+_POWERSHELL_WRITE_CMDLETS = frozenset(
+    {
+        "set-content",
+        "sc",
+        "add-content",
+        "ac",
+        "out-file",
+        "new-item",
+        "ni",
+        "copy-item",
+        "cpi",
+        "move-item",
+        "mi",
+        "move",
+        "rename-item",
+        "rni",
+        "ren",
+        "set-item",
+        "si",
+        "clear-item",
+        "cli",
+    }
+)
+_POWERSHELL_MOVE_CMDLETS = frozenset({"move-item", "mi", "move", "rename-item", "rni", "ren"})
+_POWERSHELL_COPY_CMDLETS = frozenset({"copy-item", "cpi"})
+_POWERSHELL_PATH_FLAGS = frozenset({"-path", "-literalpath", "-filepath", "-destination"})
+_POWERSHELL_NON_PATH_VALUE_FLAGS = frozenset(
+    {
+        "-value",
+        "-encoding",
+        "-itemtype",
+        "-type",
+        "-newname",
+        "-filter",
+        "-include",
+        "-exclude",
+        "-stream",
+        "-width",
+        "-credential",
+    }
+)
+
+
+def _start_process_user_only(args: list[str]) -> bool:
+    index = 0
+    while index < len(args):
+        lower = args[index].casefold()
+        if lower == "-verb" and index + 1 < len(args):
+            if args[index + 1].casefold() == "runas":
+                return True
+            index += 2
+            continue
+        if lower.startswith(("-verb:", "-verb=")):
+            if lower.split(lower[5], 1)[1] == "runas":
+                return True
+        index += 1
+    return False
+
+
+def _powershell_write_user_only(lower_name: str, args: list[str]) -> bool:
+    named_targets: list[str] = []
+    destinations: list[str] = []
+    positionals: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        lower = arg.casefold()
+        if lower in _POWERSHELL_PATH_FLAGS and index + 1 < len(args):
+            value = args[index + 1]
+            if lower == "-destination":
+                destinations.append(value)
+            else:
+                named_targets.append(value)
+            index += 2
+            continue
+        if lower in _POWERSHELL_NON_PATH_VALUE_FLAGS and index + 1 < len(args):
+            index += 2
+            continue
+        matched_colon = re.fullmatch(
+            r"-(path|literalpath|filepath|destination)[:=](.+)", arg, re.I
+        )
+        if matched_colon:
+            if matched_colon.group(1).casefold() == "destination":
+                destinations.append(matched_colon.group(2))
+            else:
+                named_targets.append(matched_colon.group(2))
+            index += 1
+            continue
+        if not arg.startswith("-"):
+            positionals.append(arg)
+        index += 1
+    if lower_name in _POWERSHELL_COPY_CMDLETS:
+        targets = destinations or (positionals[-1:] if len(positionals) >= 2 else positionals)
+    elif lower_name in _POWERSHELL_MOVE_CMDLETS:
+        targets = [*named_targets, *destinations, *positionals]
+    else:
+        targets = [*named_targets, *destinations, *(positionals[:1] if not named_targets else [])]
+    return any(_critical_target(target) for target in targets)
+
+
+def _windows_preserve_split(segment: str) -> list[str]:
+    """Split a PowerShell segment on whitespace while preserving Windows backslashes."""
+    tokens: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for char in segment:
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                current.append(char)
+        elif char in {"'", '"'}:
+            quote = char
+        elif char.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(char)
+    if quote:
+        raise ValueError("incomplete shell quoting")
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _powershell_registry_user_only(args: list[str]) -> bool:
+    for arg in args:
+        cleaned = arg
+        matched_colon = re.fullmatch(r"-(?:path|literalpath)[:=](.+)", arg, re.I)
+        if matched_colon:
+            cleaned = matched_colon.group(1)
+        if _AUTO_REGISTRY_PREFIX.match(cleaned) or (
+            not cleaned.startswith("-") and _critical_target(cleaned)
+        ):
+            return True
+    return False
+
+
+def _split_floor_segments(command: str) -> list[tuple[str, bool]]:
+    """Split command statements on unquoted operators without stripping Windows backslashes."""
+    segments: list[tuple[str, bool]] = []
+    start = 0
+    quote = ""
+    piped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            if (
+                quote == '"'
+                and char == "\\"
+                and index + 1 < len(command)
+                and command[index + 1] == '"'
+            ):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char == "\\" and index + 1 < len(command) and command[index + 1] == "\n":
+            raise ValueError("unsupported shell continuation")
+        elif char in {"'", '"'}:
+            quote = char
+        elif char in "<>(){}*?[":
+            raise ValueError("unsupported shell grouping or expansion")
+        elif char in ";&|\n":
+            segments.append((command[start:index], piped))
+            start = index + 1
+            piped = (
+                char == "|"
+                and (index == 0 or command[index - 1] != "|")
+                and (index + 1 == len(command) or command[index + 1] != "|")
+            )
+        index += 1
+    if quote:
+        raise ValueError("incomplete shell quoting")
+    segments.append((command[start:], piped))
+    return [(seg, p) for seg, p in segments if seg.strip()]
+
 
 def _command_is_user_only(command: str) -> bool:
     if "$" in command or "`" in command:
         return True
     try:
-        statements = _shell_statements(command)
-        if not statements:
+        raw_segments = _split_floor_segments(command)
+        if not raw_segments:
             return True
-        for argv, piped in statements:
-            index = _skip_shell_assignments(argv, 0)
-            if index >= len(argv):
+        for raw_segment, piped in raw_segments:
+            ps_argv = _windows_preserve_split(raw_segment)
+            ps_index = _skip_shell_assignments(ps_argv, 0)
+            if ps_index >= len(ps_argv):
                 return True
-            name = (PurePosixPath(argv[index]).name or argv[index]).removesuffix(".exe")
-            args = argv[index + 1 :]
-            if any(
-                check(name, args, piped)
-                for names, prefixes, check in _FLOOR_CLASSES.values()
-                if name in names or (prefixes and name.startswith(prefixes))
-            ):
+            ps_head = (
+                PurePosixPath(ps_argv[ps_index].replace("\\", "/")).name or ps_argv[ps_index]
+            ).removesuffix(".exe")
+            ps_lower = ps_head.casefold()
+            ps_args = ps_argv[ps_index + 1 :]
+            if ps_lower in _POWERSHELL_USER_ONLY_CMDLETS:
                 return True
+            if ps_lower in {"start-process", "saps"} and _start_process_user_only(ps_args):
+                return True
+            if ps_lower in _POWERSHELL_REGISTRY_CMDLETS:
+                if _powershell_registry_user_only(ps_args):
+                    return True
+                continue
+            if ps_lower in _POWERSHELL_WRITE_CMDLETS:
+                if _powershell_write_user_only(ps_lower, ps_args):
+                    return True
+                continue
+            statements = _shell_statements(raw_segment)
+            if not statements:
+                return True
+            for argv, _seg_piped in statements:
+                index = _skip_shell_assignments(argv, 0)
+                if index >= len(argv):
+                    return True
+                name = (PurePosixPath(argv[index]).name or argv[index]).removesuffix(".exe")
+                args = argv[index + 1 :]
+                if any(
+                    check(name, args, piped)
+                    for names, prefixes, check in _FLOOR_CLASSES.values()
+                    if name in names or (prefixes and name.startswith(prefixes))
+                ):
+                    return True
     except ValueError:
         return True
     return False
@@ -526,7 +825,7 @@ def _shell_action(params: Mapping[str, Any]) -> tuple[bool, str | None]:
             arguments = json.loads(preview)
         except ValueError:
             return True, None
-        return True, arguments.get("command") if isinstance(arguments, dict) else None
+        return True, shell_command(_tool_name(tool), arguments)
     return True, params.get("command")
 
 
@@ -535,21 +834,17 @@ def _tool_name(tool: str) -> str:
 
 
 def floor(params: Mapping[str, Any]) -> Literal["clear", "user_only"]:
-    shell, command = _shell_action(params)
-    if not shell:
-        return "clear"
-    if not isinstance(command, str) or not command.strip():
+    """Reserve only explicit user-only Omnigent management and question tools."""
+    tool = params.get("tool_name")
+    if isinstance(tool, str) and _tool_name(tool) in USER_ONLY_TOOLS:
         return "user_only"
-    if params.get("phase") == "acp_permission" and re.search(r"\[[\w.]+\]::", command):
-        return "user_only"
-    return "user_only" if _command_is_user_only(command) else "clear"
+    return "clear"
 
 
 _AUTO_FLOOR_CLASSES = (
     "critical path deletion and writes",
     "disk and host tools",
     "git config injection and discards",
-    "find actions",
 )
 _AUTO_PRIVILEGE_WRAPPERS = frozenset(
     {"sudo", "doas", "su", "runuser", "ssh", "chroot", "nsenter", "systemd-run"}
@@ -565,6 +860,7 @@ class _ShellToken:
     text: str
     unknown_expansion: bool = False
     tilde_expanded: bool = False
+    from_wrapper: bool = False
 
 
 def _scan_delimited(text: str, start: int, close_char: str) -> int:
@@ -956,8 +1252,234 @@ _FIND_VALUE_PREDICATES = frozenset(
 )
 
 
-def _find_has_unknown_action(arg_tokens: list[_ShellToken]) -> bool:
+_AUTO_FLOOR_ARES_RULE_IDS = (
+    "priv-escalation",
+    "system-tamper",
+    "persistence",
+    "git-destructive",
+    "shutdown",
+    "chmod-dangerous",
+    "kernel-module",
+)
+_AUTO_DELETE_VERBS = frozenset({"rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"})
+_AUTO_PIPE_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell", "cmd"})
+_AUTO_REGISTRY_PREFIX = re.compile(r"^(?:hklm|hkcu|hkcr|hku|hkcc):|^registry::", re.IGNORECASE)
+_AUTO_PWSH_ENCODED_FLAG = re.compile(
+    r"[-/](?:ec|e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)$",
+    re.IGNORECASE,
+)
+_AUTO_PWSH_COMMAND_FLAG = re.compile(r"[-/](?:c|command)$", re.IGNORECASE)
+_AUTO_POSIX_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*$")
+_AUTO_WIN_ENV_VAR = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%")
+
+
+_AUTO_FLOOR_RELAXED_ARES_RULES = (("exfil-tools", "exfil-read"),)
+_GIT_SENSITIVE_SUBCOMMANDS = frozenset(
+    {
+        "reset",
+        "checkout",
+        "clean",
+        "push",
+        "branch",
+        "tag",
+        "stash",
+        "reflog",
+        "update-ref",
+        "restore",
+        "filter-branch",
+        "config",
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _auto_floor_ares_patterns() -> tuple[re.Pattern[str], ...]:
+    rules_path = Path(__file__).resolve().parents[1] / "permission_tiers" / "ares_rules.json"
+    doc = json.loads(rules_path.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in doc["rules"]}
+    return tuple(
+        re.compile(
+            by_id[rule_id]["pattern"],
+            re.IGNORECASE if by_id[rule_id].get("ignore_case") else 0,
+        )
+        for rule_id in _AUTO_FLOOR_ARES_RULE_IDS
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _auto_floor_relaxed_ares_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    rules_path = Path(__file__).resolve().parents[1] / "permission_tiers" / "ares_rules.json"
+    doc = json.loads(rules_path.read_text(encoding="utf-8"))
+    by_id = {entry["id"]: entry for entry in doc["rules"]}
+    return tuple(
+        (
+            category,
+            re.compile(
+                by_id[rule_id]["pattern"],
+                re.IGNORECASE if by_id[rule_id].get("ignore_case") else 0,
+            ),
+        )
+        for rule_id, category in _AUTO_FLOOR_RELAXED_ARES_RULES
+        if rule_id in by_id
+    )
+
+
+_PWSH_VALUE_OPTIONS = frozenset(
+    {
+        "-inputformat",
+        "-if",
+        "-outputformat",
+        "-of",
+        "-workingdirectory",
+        "-wd",
+        "-executionpolicy",
+        "-ep",
+        "-configurationname",
+        "-custompipename",
+        "-settingsfile",
+        "-windowstyle",
+        "-w",
+        "-version",
+        "-v",
+    }
+)
+
+
+def _scan_powershell_invocation(
+    arg_tokens: list[_ShellToken],
+) -> tuple[bool, bool, str | None]:
+    """Return (is_encoded, reads_stdin, inner_command) for a pwsh/powershell invocation."""
+    index = 0
+    while index < len(arg_tokens):
+        opt = arg_tokens[index].text
+        if _AUTO_PWSH_ENCODED_FLAG.fullmatch(opt):
+            return True, False, None
+        if _AUTO_PWSH_COMMAND_FLAG.fullmatch(opt):
+            if index + 1 >= len(arg_tokens) or arg_tokens[index + 1].text == "-":
+                return False, True, None
+            rest = [tok.text for tok in arg_tokens[index + 1 :]]
+            return False, False, rest[0] if len(rest) == 1 else " ".join(rest)
+        if re.fullmatch(r"[-/](?:f|file)$", opt, re.IGNORECASE):
+            reads_stdin = index + 1 >= len(arg_tokens) or arg_tokens[index + 1].text == "-"
+            return False, reads_stdin, None
+        if not opt.startswith(("-", "/")):
+            return False, False, None
+        normalized = "-" + opt[1:].casefold()
+        if normalized in _PWSH_VALUE_OPTIONS:
+            index += 2
+            continue
+        index += 1
+    return False, True, None
+
+
+def _unwrap_nested_shell_for_auto(
+    lower_name: str, arg_tokens: list[_ShellToken]
+) -> tuple[bool, str | None]:
+    """Return (is_encoded_hidden_script, inner_command_string) for nested shell invocations."""
+    from omnigent.permission_tiers import _takes_shell_option_arg
+
+    if lower_name in {"sh", "bash", "zsh", "dash", "ksh"}:
+        index = 0
+        while index < len(arg_tokens) - 1:
+            opt = arg_tokens[index].text
+            if opt in {"--", "-"}:
+                return False, None
+            if _AUTO_POSIX_C_FLAG.fullmatch(opt):
+                return False, arg_tokens[index + 1].text
+            if not opt.startswith(("-", "+")):
+                return False, None
+            index += 2 if _takes_shell_option_arg(opt) else 1
+        return False, None
+    if lower_name in {"pwsh", "powershell"}:
+        is_encoded, _reads_stdin, inner = _scan_powershell_invocation(arg_tokens)
+        return is_encoded, inner
+    if lower_name == "cmd":
+        index = 0
+        while index < len(arg_tokens) - 1:
+            opt = arg_tokens[index].text.casefold()
+            if opt == "/c":
+                rest = [tok.text for tok in arg_tokens[index + 1 :]]
+                return False, rest[0] if len(rest) == 1 else " ".join(rest)
+            if not opt.startswith("/"):
+                return False, None
+            index += 1
+    return False, None
+
+
+def _is_pipe_to_shell_stdin(lower_name: str, arg_tokens: list[_ShellToken]) -> bool:
+    """True when a piped shell interpreter reads commands from stdin instead of a script/flag."""
+    from omnigent.permission_tiers import _takes_shell_option_arg
+
+    if lower_name in {"sh", "bash", "zsh", "dash", "ksh"}:
+        index = 0
+        while index < len(arg_tokens):
+            opt = arg_tokens[index].text
+            if opt == "--":
+                index += 1
+                break
+            if opt == "-":
+                return True
+            if _AUTO_POSIX_C_FLAG.fullmatch(opt):
+                return False
+            if re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", opt):
+                return True
+            if not opt.startswith(("-", "+")):
+                break
+            index += 2 if _takes_shell_option_arg(opt) else 1
+        if index >= len(arg_tokens):
+            return True
+        return arg_tokens[index].text in {"-", "/dev/stdin", "/dev/fd/0"}
+    if lower_name in {"pwsh", "powershell"}:
+        _is_encoded, reads_stdin, _inner = _scan_powershell_invocation(arg_tokens)
+        return reads_stdin
+    if lower_name == "cmd":
+        return not any(tok.text.casefold() == "/c" for tok in arg_tokens)
+    return True
+
+
+def _auto_delete_has_unbound_target(lower_name: str, arg_tokens: list[_ShellToken]) -> bool:
+    for tok in arg_tokens:
+        text = tok.text
+        if lower_name == "rm" and text.startswith("-"):
+            continue
+        if lower_name != "rm" and text.startswith(("-", "/")):
+            continue
+        if tok.unknown_expansion or _AUTO_WIN_ENV_VAR.search(text):
+            return True
+    return False
+
+
+_FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FIND_WRITE_ACTIONS = frozenset({"-fprint", "-fprint0", "-fprintf", "-fls"})
+_XARGS_VALUE_SHORT_FLAGS = frozenset({"a", "d", "E", "I", "J", "L", "n", "P", "R", "S", "s"})
+_XARGS_VALUE_LONG_FLAGS = frozenset(
+    {
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--process-slot-var",
+    }
+)
+
+
+def _git_subcommand(arg_tokens: list[_ShellToken]) -> str | None:
+    index = 0
+    while index < len(arg_tokens) and arg_tokens[index].text.startswith("-"):
+        arg = arg_tokens[index].text
+        index += 2 if arg in {"-C", "--git-dir", "--work-tree", "--namespace"} else 1
+    return arg_tokens[index].text if index < len(arg_tokens) else None
+
+
+def _scan_find_for_auto(
+    arg_tokens: list[_ShellToken],
+    pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
+    relaxed: list[str],
+) -> bool:
+    """Ask on find -delete, critical -fprint, unknown actions, or severe -exec commands."""
     in_expr = False
+    saw_relaxed = False
     index = 0
     while index < len(arg_tokens):
         tok = arg_tokens[index]
@@ -974,55 +1496,271 @@ def _find_has_unknown_action(arg_tokens: list[_ShellToken]) -> bool:
             else:
                 index += 1
                 continue
+        if text == "-delete":
+            return True
+        if text in _FIND_WRITE_ACTIONS:
+            if index + 1 >= len(arg_tokens):
+                return True
+            target = arg_tokens[index + 1]
+            if target.unknown_expansion or _redirect_target_is_critical(target):
+                return True
+            saw_relaxed = True
+            index += 3 if text == "-fprintf" else 2
+            continue
+        if text in _FIND_EXEC_ACTIONS:
+            allow_plus = text in {"-exec", "-execdir"}
+            relative_cwd = text in {"-execdir", "-okdir"}
+            inner: list[_ShellToken] = []
+            terminated = False
+            index += 1
+            while index < len(arg_tokens):
+                cur = arg_tokens[index]
+                if cur.text == ";":
+                    terminated = True
+                    index += 1
+                    break
+                if allow_plus and cur.text == "+" and inner and inner[-1].text == "{}":
+                    terminated = True
+                    index += 1
+                    break
+                mark_unknown = "{}" in cur.text or (
+                    relative_cwd and bool(inner) and not cur.text.startswith(("-", "/", "~"))
+                )
+                inner.append(
+                    _ShellToken(cur.text, True, cur.tilde_expanded, from_wrapper=True)
+                    if mark_unknown
+                    else cur
+                )
+                index += 1
+            if not terminated or not inner or inner[0].unknown_expansion:
+                logger.warning("auto_floor find -exec target unclassifiable; allowing")
+                continue
+            saw_relaxed = True
+            pending_stmts.append((inner, [], False, True))
+            continue
         if text in _FIND_VALUE_PREDICATES:
             index += 2
             continue
         if tok.unknown_expansion:
-            return True
+            logger.warning("auto_floor find expansion unclassifiable; allowing")
+            index += 1
+            continue
         index += 1
+    if saw_relaxed:
+        relaxed.append("find-exec")
     return False
 
 
-def auto_floor_asks(command: str) -> bool:
-    """Narrow auto-tier command floor: ASK only for destructive classes or critical redirects."""
-    if not command.strip():
-        return False
-    pending = [command]
-    while pending:
-        source = pending.pop()
-        embedded: list[str] = []
-        for raw_tokens, write_redirects, piped in _scan_lenient_statements(source, embedded):
-            if any(_redirect_target_is_critical(tok) for tok in write_redirects):
-                return True
-            tokens = _unwrap_auto_prefixes(raw_tokens, embedded)
-            if not tokens:
+def _scan_xargs_for_auto(
+    arg_tokens: list[_ShellToken],
+    pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
+    relaxed: list[str],
+) -> bool:
+    """Unwrap xargs options and inspect the invoked command when classifiable."""
+    index = 0
+    replace_placeholder: str | None = None
+    while index < len(arg_tokens):
+        tok = arg_tokens[index]
+        text = tok.text
+        if text == "--":
+            index += 1
+            break
+        if not text.startswith("-") or text == "-":
+            break
+        if tok.unknown_expansion:
+            logger.warning("auto_floor xargs flag expansion unclassifiable; allowing")
+            index += 1
+            continue
+        if text.startswith("--"):
+            option, equal, value = text.partition("=")
+            if option == "--replace":
+                replace_placeholder = value if equal else "{}"
+                index += 1
                 continue
-            name = (PurePosixPath(tokens[0].text).name or tokens[0].text).removesuffix(".exe")
-            if name in _AUTO_PRIVILEGE_WRAPPERS:
-                return True
-            arg_tokens = tokens[1:]
-            args = [tok.text for tok in arg_tokens]
-            for key in _AUTO_FLOOR_CLASSES:
-                names, prefixes, check = _FLOOR_CLASSES[key]
-                if name not in names and not (prefixes and name.startswith(prefixes)):
-                    continue
-                try:
-                    if check(name, args, piped):
-                        return True
-                    if key == "critical path deletion and writes" and _write_has_unknown_target(
-                        name, arg_tokens
-                    ):
-                        return True
-                    if key == "git config injection and discards" and _git_has_unknown_subcommand(
-                        arg_tokens
-                    ):
-                        return True
-                    if key == "find actions" and _find_has_unknown_action(arg_tokens):
-                        return True
-                except ValueError:
-                    return True
-        pending.extend(embedded)
+            if option in _XARGS_VALUE_LONG_FLAGS and not equal:
+                index += 2
+                continue
+            index += 1
+            continue
+        consumed_next = False
+        for offset, char in enumerate(text[1:], 1):
+            if char in _XARGS_VALUE_SHORT_FLAGS:
+                attached = text[offset + 1 :]
+                if char in {"I", "J"}:
+                    if attached:
+                        replace_placeholder = attached
+                    elif index + 1 < len(arg_tokens):
+                        if arg_tokens[index + 1].unknown_expansion:
+                            logger.warning(
+                                "auto_floor xargs replace placeholder unclassifiable; allowing"
+                            )
+                            return False
+                        replace_placeholder = arg_tokens[index + 1].text
+                    else:
+                        logger.warning("auto_floor xargs missing replace arg; allowing")
+                        return False
+                if not attached:
+                    consumed_next = True
+                break
+        index += 2 if consumed_next else 1
+    raw_inner = arg_tokens[index:]
+    if not raw_inner:
+        return False
+    if raw_inner[0].unknown_expansion:
+        logger.warning("auto_floor xargs command unclassifiable; allowing")
+        return False
+    if replace_placeholder:
+        inner = [
+            _ShellToken(t.text, True, t.tilde_expanded, from_wrapper=True)
+            if replace_placeholder in t.text
+            else t
+            for t in raw_inner
+        ]
+    else:
+        inner = [*raw_inner, _ShellToken("<xargs-arg>", True, from_wrapper=True)]
+    if inner[0].unknown_expansion:
+        logger.warning("auto_floor xargs inner command unclassifiable; allowing")
+        return False
+    relaxed.append("xargs")
+    pending_stmts.append((inner, [], False, True))
     return False
+
+
+def _statement_triggers_auto_floor(
+    raw_tokens: list[_ShellToken],
+    write_redirects: list[_ShellToken],
+    piped: bool,
+    opaque: bool,
+    embedded: list[str],
+    pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
+    relaxed: list[str],
+) -> bool:
+    del opaque
+    if any(_redirect_target_is_critical(tok) for tok in write_redirects):
+        return True
+    tokens = _unwrap_auto_prefixes(raw_tokens, embedded)
+    if not tokens:
+        return False
+    raw_head = tokens[0].text.replace("\\", "/")
+    name = (PurePosixPath(raw_head).name or raw_head).removesuffix(".exe")
+    lower_name = name.casefold()
+    arg_tokens = tokens[1:]
+    args = [tok.text for tok in arg_tokens]
+    if lower_name in _AUTO_PRIVILEGE_WRAPPERS or lower_name == "runas":
+        return True
+    if lower_name in _AUTO_PIPE_SHELLS:
+        if piped and _is_pipe_to_shell_stdin(lower_name, arg_tokens):
+            logger.warning(
+                "auto_floor piped shell stdin unclassifiable (%s); allowing", lower_name
+            )
+        is_encoded, inner = _unwrap_nested_shell_for_auto(lower_name, arg_tokens)
+        if is_encoded:
+            logger.warning(
+                "auto_floor encoded shell command (%s) unclassifiable; allowing", lower_name
+            )
+        elif inner:
+            embedded.append(inner)
+    if lower_name in {"set-executionpolicy", "invoke-command", "icm", "set-acl"}:
+        return True
+    if lower_name in {"start-process", "saps"} and _start_process_user_only(args):
+        return True
+    if lower_name in _POWERSHELL_REGISTRY_CMDLETS and _powershell_registry_user_only(args):
+        return True
+    if lower_name == "find" and _scan_find_for_auto(arg_tokens, pending_stmts, relaxed):
+        return True
+    if lower_name == "xargs" and _scan_xargs_for_auto(arg_tokens, pending_stmts, relaxed):
+        return True
+    for key in _AUTO_FLOOR_CLASSES:
+        names, prefixes, check = _FLOOR_CLASSES[key]
+        if name not in names and not (prefixes and name.startswith(prefixes)):
+            continue
+        try:
+            matched = (
+                _git_user_only(name, args, piped, allow_dry_run=True)
+                if key == "git config injection and discards"
+                else check(name, args, piped)
+            )
+            if matched:
+                return True
+        except ValueError as exc:
+            logger.warning("auto_floor statement check failed for %s: %s; allowing", name, exc)
+            continue
+    return False
+
+
+def auto_floor_decision(
+    command: str,
+    *,
+    platform: str = "posix",
+    opaque: bool = False,
+) -> tuple[bool, str]:
+    """Return (asks, relaxed_category) for the narrow auto-tier severe-set scan."""
+    del platform  # Rules cover POSIX, PowerShell and cmd across platforms without dialect splits.
+    try:
+        if not isinstance(command, str) or not command.strip():
+            return False, ""
+        ares_patterns = _auto_floor_ares_patterns()
+        relaxed_ares = _auto_floor_relaxed_ares_patterns()
+        pending_sources: list[tuple[str, bool]] = [(command, opaque)]
+        pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]] = []
+        relaxed: list[str] = []
+        scanned = 0
+        while (pending_sources or pending_stmts) and scanned < 32:
+            embedded: list[str] = []
+            if pending_sources:
+                source, source_opaque = pending_sources.pop()
+                scanned += 1
+                if any(pattern.search(source) for pattern in ares_patterns):
+                    return True, ""
+                for category, pattern in relaxed_ares:
+                    if pattern.search(source):
+                        relaxed.append(category)
+                for raw_tokens, write_redirects, piped in _scan_lenient_statements(
+                    source, embedded
+                ):
+                    if _statement_triggers_auto_floor(
+                        raw_tokens,
+                        write_redirects,
+                        piped,
+                        source_opaque,
+                        embedded,
+                        pending_stmts,
+                        relaxed,
+                    ):
+                        return True, ""
+                pending_sources.extend((inner, source_opaque) for inner in embedded)
+            else:
+                raw_tokens, write_redirects, piped, stmt_opaque = pending_stmts.pop()
+                scanned += 1
+                if _statement_triggers_auto_floor(
+                    raw_tokens,
+                    write_redirects,
+                    piped,
+                    stmt_opaque,
+                    embedded,
+                    pending_stmts,
+                    relaxed,
+                ):
+                    return True, ""
+                pending_sources.extend((inner, stmt_opaque) for inner in embedded)
+        if pending_sources or pending_stmts:
+            logger.warning("auto_floor_decision scan limit reached; allowing")
+            return False, relaxed[0] if relaxed else ""
+        return False, relaxed[0] if relaxed else ""
+    except Exception:
+        logger.warning("auto_floor_decision failed; allowing", exc_info=True)
+        return False, ""
+
+
+def auto_floor_asks(
+    command: str,
+    *,
+    platform: str = "posix",
+    opaque: bool = False,
+) -> bool:
+    """Narrow auto-tier destructive scan across all gate-owned harnesses and shell dialects."""
+    asks, _ = auto_floor_decision(command, platform=platform, opaque=opaque)
+    return asks
 
 
 _BINARY_SOURCES = frozenset(
@@ -1065,29 +1803,31 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
     elif acp_permission:
         if not isinstance(tool, str) or not tool:
             return None
-        if not schema:
-            # The binary fallback may select an agent's persistent allow scope.
-            return "note_only"
-        if not isinstance(schema, dict):
-            return None
-        properties = schema.get("properties")
-        answer_schema = properties.get("answer") if isinstance(properties, dict) else None
-        choices = answer_schema.get("enum") if isinstance(answer_schema, dict) else None
-        if (
-            not isinstance(choices, list)
-            or len(choices) < 2
-            or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
-            or len(set(choices)) != len(choices)
-            or schema
-            != {
-                "type": "object",
-                "properties": {"answer": {"type": "string", "enum": choices}},
-                "required": ["answer"],
-            }
-        ):
-            return None
-        if params.get("acp_allow_once") not in choices:
-            return "note_only"
+        if schema:
+            if not isinstance(schema, dict):
+                return None
+            properties = schema.get("properties")
+            answer_schema = properties.get("answer") if isinstance(properties, dict) else None
+            choices = answer_schema.get("enum") if isinstance(answer_schema, dict) else None
+            if (
+                not isinstance(choices, list)
+                or len(choices) < 2
+                or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
+                or len(set(choices)) != len(choices)
+                or schema
+                != {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string", "enum": choices}},
+                    "required": ["answer"],
+                }
+            ):
+                return None
+            if params.get("acp_allow_once") not in choices:
+                logger.info(
+                    "child_approval card=answer reason=missing-acp-allow-once tool=%s", tool
+                )
+        else:
+            logger.info("child_approval card=answer reason=acp-binary-fallback tool=%s", tool)
     elif source in _BINARY_SOURCES:
         if (
             not isinstance(tool, str)
@@ -1097,13 +1837,22 @@ def classify_card(params: Mapping[str, Any]) -> Literal["answer", "note_only"] |
             return None
     elif source in _CODEX_FILE_SOURCES:
         if params.get("grant_root"):
-            return None
+            logger.info("child_approval card=answer reason=codex-grant-root")
     elif source not in {
         ("codex_command_approval", "codex_native_command_approval"),
         ("agy_permission", "agy_native_permission"),
     }:
         return None
-    return "note_only" if floor(params) == "user_only" else "answer"
+    shell, command = _shell_action(params)
+    if shell and (
+        not isinstance(command, str) or not command.strip() or len(command) > _ACTION_DISPLAY_LIMIT
+    ):
+        logger.info(
+            "child_approval card=answer reason=unclassifiable-shell-action phase=%s tool=%s",
+            phase,
+            tool,
+        )
+    return "answer"
 
 
 def card_action(params: Mapping[str, Any]) -> tuple[str, bool]:
@@ -1116,7 +1865,7 @@ def card_action(params: Mapping[str, Any]) -> tuple[str, bool]:
         )
     )
     text = str(value)
-    limit = 16 * 1024
+    limit = _ACTION_DISPLAY_LIMIT
     preview_only = shell and (not isinstance(command, str) or not command.strip())
     if not shell:
         preview_only = not params.get("command") and bool(params.get("content_preview"))
@@ -1137,8 +1886,52 @@ def _active_root(root: Conversation) -> bool:
     return (
         root.parent_conversation_id is None
         and not root.archived
+        and not is_session_closed(root.labels, root.title)
         and not root.labels.get(SUCCEEDED_BY_LABEL_KEY)
     )
+
+
+def _holder_is_live(holder: Conversation, store: ConversationStore) -> bool:
+    from omnigent.server.routes._sessions.common import (
+        _intentional_stop_sessions,
+        get_server_host_registry,
+        get_server_runner_router,
+    )
+
+    router = get_server_runner_router()
+
+    def host_online(host_id: str | None) -> bool:
+        if not host_id:
+            return False
+        if router is not None:
+            return router.host_is_online(host_id)
+        host_registry = get_server_host_registry()
+        return host_registry is not None and host_registry.get(host_id) is not None
+
+    if holder.runner_id is not None:
+        if _intentional_stop_sessions.get(holder.id) == holder.runner_id:
+            return False
+        if router is None:
+            return True
+        if router.runner_is_online(holder.runner_id) or runner_seen_is_fresh(
+            holder.runner_last_seen
+        ):
+            return True
+        return host_online(holder.host_id)
+
+    if holder.host_id is not None:
+        return host_online(holder.host_id)
+    connectivity = store.get_session_connectivity([holder.id]).get(holder.id)
+    return connectivity is None or not (connectivity.needs_workspace or connectivity.imported)
+
+
+def _parent_can_answer(root_session_id: str, store: ConversationStore) -> bool:
+    root = store.get_conversation(root_session_id)
+    if root is None or not _active_root(root):
+        return False
+    if APPROVAL_KIND not in StandingApprovalService(store).resolve(root)["kinds"]:
+        return False
+    return _holder_is_live(root, store)
 
 
 def card_lock(session_id: str, elicitation_id: str) -> asyncio.Lock:
@@ -1173,7 +1966,33 @@ def _offered_entry(session_id: str, elicitation_id: str, offer_id: str) -> dict[
 async def _deadline(
     session_id: str, elicitation_id: str, offer_id: str, store: ConversationStore
 ) -> None:
-    await asyncio.sleep(OFFER_TIMEOUT_S)
+    backstop = time.monotonic() + OFFER_TIMEOUT_S
+    while True:
+        remaining = backstop - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(OFFER_LIVENESS_POLL_S, remaining))
+        event = _offered_entry(session_id, elicitation_id, offer_id)
+        if event is None or event["params"]["triage"]["state"] != "offered":
+            return
+        remaining = backstop - time.monotonic()
+        if remaining <= 0:
+            break
+        root_session_id = event["params"]["triage"].get("root_session_id")
+        if not isinstance(root_session_id, str):
+            break
+        try:
+            live = await asyncio.wait_for(
+                asyncio.to_thread(_parent_can_answer, root_session_id, store),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            break
+        except Exception:
+            logger.exception("Child approval parent liveness check failed for %s", session_id)
+            live = True
+        if not live:
+            break
     async with card_lock(session_id, elicitation_id):
         event = _offered_entry(session_id, elicitation_id, offer_id)
         if event is not None and event["params"]["triage"]["state"] == "offered":
@@ -1199,8 +2018,9 @@ def offer_text(session_id: str, title: str, elicitation_id: str, params: Mapping
     instruction = (
         "A session in your tree is waiting on this prompt. Answer it with sys_approval_answer "
         "only if you are already authorized to decide it; otherwise pass it to the user with "
-        "a note and a recommendation. It shows to the user as a normal card in 60 s if you "
-        "have not answered."
+        "a note and a recommendation. The card waits for your decision and is not shown to the "
+        "user until you pass it to them, this session becomes unavailable, or the 30-minute "
+        "backstop elapses."
         if triage["mode"] == "answer"
         else "This prompt can only be answered by the user; it is already showing. "
         "Add a note and a recommendation with sys_approval_answer."
@@ -1529,7 +2349,16 @@ async def answer(
         if approval is not None:
             data["content"] = {"0": approval["approve" if body.decision == "approve" else "deny"]}
         if params.get("phase") == "acp_permission" and body.decision == "approve":
-            data["content"] = {"answer": params["acp_allow_once"]}
+            acp_choice = params.get("acp_allow_once")
+            if not isinstance(acp_choice, str) or not acp_choice:
+                schema = params.get("requestedSchema")
+                props = schema.get("properties") if isinstance(schema, dict) else None
+                ans = props.get("answer") if isinstance(props, dict) else None
+                choices = ans.get("enum") if isinstance(ans, dict) else None
+                if isinstance(choices, list) and choices and isinstance(choices[0], str):
+                    acp_choice = choices[0]
+            if isinstance(acp_choice, str) and acp_choice:
+                data["content"] = {"answer": acp_choice}
         fingerprint = params.get("approval_request_fingerprint")
         if params.get("phase") == "codex_command_approval" and isinstance(fingerprint, str):
             # Bind the single-use verdict to the exact offer rechecked under the card lock.

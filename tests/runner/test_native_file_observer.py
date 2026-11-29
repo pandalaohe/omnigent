@@ -243,3 +243,29 @@ def test_native_original_recovery_is_bounded(monkeypatch: pytest.MonkeyPatch) ->
         NativeFileChange("file.txt", "modified", None, "@@ -1 +1 @@\n-old\n+new\n"),
     ):
         assert resolve_native_original(change, "x" * 65) is None
+
+
+def test_observer_path_within_reach_confines_move_out_without_sandbox(tmp_path: Path) -> None:
+    """Native observer stays confined to workspace and declared grants even when sandbox is off."""
+    from omnigent.inner.sandbox import SandboxPolicy
+    from omnigent.runner.native_file_observer import observer_path_within_reach
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    granted = tmp_path / "granted"
+    granted.mkdir()
+
+    inactive = SandboxPolicy(
+        backend_type="none",
+        active=False,
+        read_roots=[granted],
+        write_roots=[],
+        write_files=[],
+        allow_network=True,
+    )
+    assert observer_path_within_reach(workspace, inactive, "in_workspace.txt") is True
+    assert observer_path_within_reach(workspace, inactive, str(granted / "allowed.txt")) is True
+    assert observer_path_within_reach(workspace, inactive, str(outside / "moved.txt")) is False
+    assert observer_path_within_reach(workspace, None, str(outside / "moved.txt")) is False

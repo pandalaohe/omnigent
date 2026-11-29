@@ -59,6 +59,7 @@ import {
   Loader2Icon,
   MessageSquareTextIcon,
   MoreHorizontalIcon,
+  MousePointerClickIcon,
   PencilLineIcon,
   RowsIcon,
   SearchIcon,
@@ -80,6 +81,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -140,6 +142,7 @@ import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileVie
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { CodeViewer } from "./CodeViewer";
+import type { AnnotateControl } from "./HtmlCommentViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
@@ -440,6 +443,8 @@ interface FileViewerProps {
   onExitFullScreen?: () => void;
   /** Called when the comments panel opens or closes inside the viewer. */
   onCommentsOpenChange?: (open: boolean) => void;
+  /** True while unmounting could drop an editor or comment draft. */
+  onUnsafeToUnmountChange?: (unsafe: boolean) => void;
   /**
    * Sort order for the prev/next navigation. Must match the order the
    * Changes list (`FilesPanel` → `FlatFileList`) is sorted by, or the
@@ -492,6 +497,7 @@ function FileViewerBody({
   mobileOverlay = false,
   viewport,
   onCommentsOpenChange,
+  onUnsafeToUnmountChange,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
@@ -540,6 +546,20 @@ function FileViewerBody({
   // effects below only force it open, never closed, so a restored-open value
   // survives and a restored-closed value can still be opened by ?comment=.
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const commentsOpenRef = useRef(false);
+  const isEditorDirtyRef = useRef(false);
+  const changeCommentsOpen = useCallback(
+    (next: boolean) => {
+      commentsOpenRef.current = next;
+      setCommentsOpen(next);
+      onUnsafeToUnmountChange?.(next || isEditorDirtyRef.current);
+    },
+    [onUnsafeToUnmountChange],
+  );
+  useLayoutEffect(() => {
+    onUnsafeToUnmountChange?.(isEditorDirtyRef.current || commentsOpenRef.current);
+    return () => onUnsafeToUnmountChange?.(false);
+  }, [onUnsafeToUnmountChange]);
   // In frameless mode the panel is embedded in the parent aside — no own
   // width or slide animation. Still call the hook unconditionally to
   // satisfy Rules of Hooks; just pass false so it never animates.
@@ -569,18 +589,56 @@ function FileViewerBody({
     comparisonListing?.headIsWorkingCopy === true
       ? comparisonListing.deleted
       : (changedFiles.data?.data.some((f) => f.path === path && f.status === "deleted") ?? false);
+  const changedFile = comparisonListing
+    ? comparisonListing.changed
+    : (changedFiles.data?.data.some((f) => f.path === path) ?? false);
   const serverInfo = useServerInfo();
   // The host's SSH alias lets the desktop read a host on another machine directly.
   const directReads =
     workspaceSocketBridge() !== null && isFeatureEnabled(serverInfo, "workspace_direct_access");
   const sessionHostId = useSessionHostId(conversationId);
   const sshTarget = useHostSshTarget(directReads ? sessionHostId : null, conversationId);
+  const lang = detectLang(path);
+  // Read the global preferences once. Explicit diff links override the saved mode.
+  const persistedPrefsRef = useRef(readFileViewPreferences());
+  const [diffActive, setDiffActive] = useState(
+    () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
+  );
+  // A comment link shows the file its thread is on, this visit only; the saved preference stays.
+  const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
+  const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
+    () => persistedPrefsRef.current.previewableViewMode,
+  );
+  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
+  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
+  const appliedPosition =
+    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
+      ? appliedNavigation.position
+      : undefined;
+  const filePosition =
+    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
+      ? appliedPosition
+      : undefined;
+  const previewRequested = searchParams.get("preview") === "1" || previewOverridePath === path;
+  const positionRequested =
+    position !== undefined && position !== dismissedPosition && !isFilePositionDismissed(position);
+  const artifactPreview =
+    !isEmbed &&
+    lang === "html" &&
+    !isDeletedFile &&
+    (previewRequested ||
+      (!filePosition &&
+        !positionRequested &&
+        !(effectiveDiffActive && changedFile) &&
+        previewableViewMode !== "source"));
   // Video playback and known image/PDF/3D previews read raw bytes via
-  // ?download=true instead of the capped JSON+base64 preview envelope.
+  // ?download=true instead of the capped JSON+base64 preview envelope;
+  // standalone HTML previews read their own artifact resource on demand.
   const isRawBinaryPreview = isRawBinaryPreviewPath(path);
   const fileQuery = useFileContent(
     conversationId,
-    isVideoFile(path) || isRawBinaryPreview || isDeletedFile ? null : path,
+    isVideoFile(path) || isRawBinaryPreview || isDeletedFile || artifactPreview ? null : path,
     {
       visible: onScreen,
       ...(sshTarget ? { sshTarget } : {}),
@@ -617,9 +675,15 @@ function FileViewerBody({
   // an in-frame navigation shows a sibling bundle file, which has its own
   // comment thread — and fall back to the opened file when no frame is up.
   const [frame, setFrame] = useState<{ path: string; source: string } | null>(null);
+  const openedFileSourceReady = hasFileData || (artifactPreview && frame?.path === path);
   const commentPath = frame?.path ?? path;
   // Ids of this page's element annotations the frame could not re-find.
   const [orphanIds, setOrphanIds] = useState<ReadonlySet<string>>(EMPTY_ORPHANS);
+  // The HTML preview's annotate toggle, shown in the toolbar while it is set.
+  const [annotateControl, setAnnotateControl] = useState<AnnotateControl | null>(null);
+  // An overflow toggle that hands focus elsewhere runs once the menu has
+  // stopped restoring focus to its trigger.
+  const overflowAfterCloseRef = useRef<(() => void) | null>(null);
   // Latest page for post settlement: by the time a request lands, an in-frame
   // navigation may already have pointed the viewer at another page.
   const commentPathRef = useRef(commentPath);
@@ -660,11 +724,14 @@ function FileViewerBody({
   const pendingBodyRef = useRef("");
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
-  const isEditorDirtyRef = useRef(false);
-  const handleDirtyChange = useCallback((dirty: boolean) => {
-    isEditorDirtyRef.current = dirty;
-    setIsEditorDirty(dirty);
-  }, []);
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      isEditorDirtyRef.current = dirty;
+      setIsEditorDirty(dirty);
+      onUnsafeToUnmountChange?.(dirty || commentsOpenRef.current);
+    },
+    [onUnsafeToUnmountChange],
+  );
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
@@ -995,29 +1062,37 @@ function FileViewerBody({
     setActiveSelection(nextSelection);
     if (selection !== null) {
       commentsInitializedRef.current = true;
-      setCommentsOpen(true);
+      changeCommentsOpen(true);
     }
   };
 
   // Apply the linked comment (from ?comment= URL param) once per lifecycle.
-  // Waits for file data so classifyAndRemapComments has run with real content,
+  // Waits for file data or the opened HTML frame so classifyAndRemapComments has run with real content,
   // ensuring activeSelection uses remapped indices that match open comments.
   useEffect(() => {
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
-    if (!commentId || !hasFileData) return;
+    if (!commentId || (!artifactPreview && !openedFileSourceReady)) return;
     const comment = openComments.find((c) => c.id === commentId);
     if (!comment) return;
-    linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
-    setCommentsOpen(true);
+    changeCommentsOpen(true);
+    const anchor = comment.anchor_content;
+    if (
+      anchor &&
+      !isElementAnchor(anchor) &&
+      !isRenderedTextAnchor(anchor) &&
+      !openedFileSourceReady
+    )
+      return;
+    linkedCommentAppliedRef.current = true;
     handleSetActiveSelection({
       start_index: comment.start_index,
       end_index: comment.end_index,
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments, hasFileData]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments, openedFileSourceReady, artifactPreview]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1087,7 +1162,6 @@ function FileViewerBody({
 
   // View mode toggle — markdown defaults to the rich-text editor, HTML and
   // notebooks to their rendered preview, and everything else to source.
-  const lang = detectLang(path);
   const [markdownRouting, setMarkdownRouting] = useState<{
     conversationId: string;
     path: string;
@@ -1151,35 +1225,10 @@ function FileViewerBody({
   const isBinary = fileQuery.data?.encoding === "base64" || isBinaryPath(path);
   // Show Δ button only when the file appears in the session's changed-files list.
   const isDiffAvailable =
-    !isImage &&
-    !isPdf &&
-    !isVideo &&
-    !isModel &&
-    !isSpreadsheet &&
-    (comparisonListing
-      ? comparisonListing.changed
-      : (changedFiles.data?.data.some((f) => f.path === path) ?? false));
+    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && changedFile;
   const revealTarget = useRevealTarget(path);
   const openInActions = useOpenInActions(isDeletedFile ? null : path);
 
-  // Diff is a global toggle — turning it on/off on any file carries over as you
-  // navigate to the next file. Source ↔ preview is also shared across previewable
-  // files (markdown/html/notebooks), while non-previewable files always render
-  // as source.
-  // These are app-global *preferences*, persisted to localStorage so they also
-  // survive a page refresh (and seed a brand-new conversation). Seed precedence:
-  //   1. an explicit ?diff=1 link (shareable override, diff only),
-  //   2. the persisted preference,
-  //   3. the hardcoded default.
-  // Read once on mount so our own writes (and within-tab file navigation) don't
-  // re-run the initializers.
-  const persistedPrefsRef = useRef(readFileViewPreferences());
-  const [diffActive, setDiffActive] = useState(
-    () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
-  );
-  // A comment link shows the file its thread is on, this visit only; the saved preference stays.
-  const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
-  const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;
   // A saved preference also applies to unchanged files; only explicit links skip discovery.
@@ -1209,9 +1258,6 @@ function FileViewerBody({
     () => persistedPrefsRef.current.hideWhitespace,
   );
   const [wrapLines, setWrapLines] = useState(() => persistedPrefsRef.current.wrapLines);
-  const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
-    () => persistedPrefsRef.current.previewableViewMode,
-  );
   // Consume a preview request when this viewer owns the URL: record the override
   // for the path it opened, leave diff mode, and strip the param so the request
   // can't leak into a copied link, a neighbour tab, or a later plain open.
@@ -1302,29 +1348,18 @@ function FileViewerBody({
     preference: previewableViewMode,
   });
   // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
-  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
-  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
   const lastNavigationRef = useRef(appliedNavigation);
-  const appliedPosition =
-    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
-      ? appliedNavigation.position
-      : undefined;
-  const filePosition =
-    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
-      ? appliedPosition
-      : undefined;
   // Citations preserve diff mode; previewable files need source to expose line
   // numbers. A one-shot preview request (the agent's open_in_panel) outranks both:
   // the unconsumed ?preview=1 covers the first render, the override the rest.
-  const previewRequested = searchParams.get("preview") === "1";
-  const previewActive = isPreviewable && (previewRequested || previewOverridePath === path);
+  const previewActive = isPreviewable && previewRequested;
   const viewMode: "editor" | "preview" | "source" | "diff" = previewActive
     ? "preview"
     : effectiveDiffActive && isDiffAvailable
       ? "diff"
       : isSpreadsheet
         ? "preview"
-        : filePosition
+        : filePosition || (lang === "html" && positionRequested)
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
@@ -1589,6 +1624,11 @@ function FileViewerBody({
     icon: ReactNode;
     onSelect?: () => void;
     active?: boolean;
+    /** A toggle whose label does not name its state: sets aria-pressed, and its
+     * overflow row is a checkbox item labelled without the tooltip. */
+    pressed?: boolean;
+    /** Leave focus where it was on click (e.g. a chat caret or the preview frame). */
+    keepFocus?: boolean;
     disabled?: boolean;
     disabledLabel?: string;
     /** When set, render a picker (dropdown/submenu) over these mutually
@@ -1716,7 +1756,11 @@ function FileViewerBody({
   // HTML artifacts can be popped out into their own browser tab for full-window
   // viewing. The artifact still runs in the same sandboxed, opaque-origin iframe
   // as the in-app preview (isolated from the host app) — just full-screen.
-  if (lang === "html" && fileQuery.data && viewMode !== "diff") {
+  if (
+    lang === "html" &&
+    (openedFileSourceReady || (artifactPreview && frame)) &&
+    viewMode !== "diff"
+  ) {
     toolbarActions.push({
       key: "open-new-tab",
       label: "Open in new tab",
@@ -1742,9 +1786,21 @@ function FileViewerBody({
     active: commentsOpen,
     onSelect: () => {
       commentsInitializedRef.current = true;
-      setCommentsOpen((prev) => !prev);
+      changeCommentsOpen(!commentsOpenRef.current);
     },
   });
+  if (annotateControl) {
+    toolbarActions.push({
+      key: "annotate",
+      label: "Annotate",
+      tooltip: "Annotate (⌘⇧.) — screenshots reach agents that accept images",
+      icon: <MousePointerClickIcon className="size-4" />,
+      active: annotateControl.on,
+      pressed: annotateControl.on,
+      keepFocus: true,
+      onSelect: annotateControl.toggle,
+    });
+  }
   if (!isPdf && !isDeletedFile && isDiffAvailable) {
     toolbarActions.push({
       key: "diff",
@@ -1796,7 +1852,10 @@ function FileViewerBody({
       onSelect: () => revealInFileManager(revealTarget),
     });
   }
-  if (!isDeletedFile && (hasFileData || isVideo || isRawBinaryPreview)) {
+  if (
+    !isDeletedFile &&
+    (hasFileData || (artifactPreview && frame) || isVideo || isRawBinaryPreview)
+  ) {
     settingsMenu.push({
       key: "download",
       label: "Download file",
@@ -1928,8 +1987,10 @@ function FileViewerBody({
         variant={action.active ? "default" : "ghost"}
         size="icon-sm"
         aria-label={action.disabledLabel ?? action.label}
+        aria-pressed={action.pressed}
         disabled={action.disabled}
         tabIndex={interactive ? undefined : -1}
+        onMouseDown={action.keepFocus ? (e) => e.preventDefault() : undefined}
         onClick={interactive ? action.onSelect : undefined}
       >
         {action.icon}
@@ -2186,13 +2247,30 @@ function FileViewerBody({
           <div className="flex items-center justify-end gap-1">
             {toolbarCollapsed ? (
               <>
-                <DropdownMenu>
+                <DropdownMenu
+                  onOpenChange={(menuOpen) => {
+                    // A reopen during the close animation drops a stale queued toggle.
+                    if (menuOpen) overflowAfterCloseRef.current = null;
+                  }}
+                >
                   <DropdownMenuTrigger asChild>
                     <Button type="button" variant="ghost" size="icon-sm" aria-label="More actions">
                       <MoreHorizontalIcon className="size-4" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-auto min-w-40">
+                  <DropdownMenuContent
+                    align="end"
+                    className="w-auto min-w-40"
+                    onCloseAutoFocus={(e) => {
+                      const run = overflowAfterCloseRef.current;
+                      if (!run) return;
+                      overflowAfterCloseRef.current = null;
+                      const focused = document.activeElement;
+                      run();
+                      // Keep focus the action moved; otherwise return it to the trigger.
+                      if (document.activeElement !== focused) e.preventDefault();
+                    }}
+                  >
                     {toolbarActions
                       .filter((action) => !action.splitMenu)
                       .map((action) =>
@@ -2263,6 +2341,18 @@ function FileViewerBody({
                               <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
                             </Tooltip>
                           </TooltipProvider>
+                        ) : action.pressed !== undefined ? (
+                          <DropdownMenuCheckboxItem
+                            key={action.key}
+                            className="whitespace-nowrap"
+                            checked={action.pressed}
+                            onSelect={() => {
+                              overflowAfterCloseRef.current = action.onSelect ?? null;
+                            }}
+                          >
+                            {action.icon}
+                            {action.label}
+                          </DropdownMenuCheckboxItem>
                         ) : (
                           <DropdownMenuItem
                             key={action.key}
@@ -2437,6 +2527,7 @@ function FileViewerBody({
                 onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
                 onFrameChange={setFrame}
                 onAnnotationOrphansChange={setOrphanIds}
+                onAnnotateControlChange={setAnnotateControl}
                 previewKey={previewKey}
                 attachToAgent={attachToAgent}
               />

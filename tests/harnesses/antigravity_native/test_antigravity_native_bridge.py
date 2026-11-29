@@ -4379,6 +4379,7 @@ def test_tier_launch_args(tier: str, expected: list[str]) -> None:
 def test_permission_settings_snapshot_restore_and_hooks_merge(
     bridge_dir: Path, original: bool | None
 ) -> None:
+    """Session permission selector configures AG's own settings and never installs a guard hook."""
     settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True)
     user = {
@@ -4403,8 +4404,10 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
             {"matcher": ".*", "hooks": [{"type": "command", "command": "echo hello"}]}
         ],
     }
-    hooks.write_text(json.dumps({"user": user_hook, "omnigent-guard": {"enabled": False}}))
-    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    hooks.write_text(json.dumps({"user": user_hook, "omnigent-guard": {"enabled": True}}))
+
+    # Full maps to AG's always-proceed + non-workspace access, stripping stale guard hook.
+    _mod.apply_agy_permission_tier(bridge_dir, "full")
     merged = json.loads(settings.read_text())
     assert merged["toolPermission"] == "always-proceed"
     assert merged["allowNonWorkspaceAccess"] is True
@@ -4421,38 +4424,26 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
     assert json.loads(saved) == {
         "allowNonWorkspaceAccess": {"present": original is not None, "value": original}
     }
-    guard_hook = json.loads(hooks.read_text())
-    assert guard_hook["user"] == user_hook
-    entry = guard_hook["omnigent-guard"]
-    assert entry["enabled"] is True
-    assert entry["PreToolUse"][0]["matcher"] == ".*"
-    command_hook = entry["PreToolUse"][0]["hooks"][0]
-    assert command_hook["type"] == "command"
-    assert command_hook["timeout"] == 86400
-    import sys
+    merged_hooks = json.loads(hooks.read_text())
+    assert merged_hooks == {"user": user_hook}
+    assert "omnigent-guard" not in merged_hooks
 
-    assert shlex.split(command_hook["command"]) == [
-        sys.executable,
-        "-I",
-        str(Path(_mod.__file__).with_name("guard.py").resolve()),
-        "--tier-file",
-        str(bridge_dir / "permission_tier"),
-    ]
-    files = [settings, hooks, snapshot, bridge_dir / "permission_tier"]
+    # Idempotent re-application leaves files byte-identical.
+    files = [settings, hooks, snapshot]
     contents = [path.read_bytes() for path in files]
-    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    _mod.apply_agy_permission_tier(bridge_dir, "full")
     assert [path.read_bytes() for path in files] == contents
-    for tier in ["ask", "plan", "accept-edits", "full"]:
+
+    # Non-full tiers configure AG's own asking mode (request-review) and restore user setting.
+    for tier in ["auto", "ask", "plan", "accept-edits"]:
         _mod.apply_agy_permission_tier(bridge_dir, tier)
         merged = json.loads(settings.read_text())
-        assert merged.get("toolPermission") == (None if tier == "full" else "request-review")
+        assert merged["toolPermission"] == "request-review"
         assert ("allowNonWorkspaceAccess" in merged) == (original is not None)
         if original is not None:
             assert merged["allowNonWorkspaceAccess"] is original
         assert snapshot.read_bytes() == saved
-        assert (bridge_dir / "permission_tier").read_text() == tier + "\n"
-        assert json.loads(hooks.read_text())["user"] == user_hook
-        assert "omnigent-guard" in json.loads(hooks.read_text())
+        assert json.loads(hooks.read_text()) == {"user": user_hook}
 
 
 @pytest.mark.parametrize(
@@ -4461,43 +4452,35 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
         "agy-home/.gemini/antigravity-cli/settings.json",
         "agy-home/.gemini/config/hooks.json",
         "agy_user_settings.json",
-        "permission_tier",
     ],
 )
 def test_apply_tier_refuses_symlink_destination(
     bridge_dir: Path, tmp_path: Path, relative: str
 ) -> None:
     target = tmp_path / "user.json"
-    target.write_text("{}")
+    target.write_text('{"omnigent-guard": {"enabled": true}}')
     destination = bridge_dir / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.symlink_to(target)
     with pytest.raises(ValueError, match="symlink"):
         _mod.apply_agy_permission_tier(bridge_dir, "auto")
     assert destination.is_symlink()
-    assert target.read_text() == "{}"
+    assert target.read_text() == '{"omnigent-guard": {"enabled": true}}'
     assert (
         not (bridge_dir / "agy_user_settings.json").exists()
         or relative == "agy_user_settings.json"
     )
 
 
-def test_tier_reassert_repairs_drift_without_churning(bridge_dir: Path) -> None:
-    tier = bridge_dir / "permission_tier"
+def test_tier_reassert_is_noop(bridge_dir: Path) -> None:
     _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.read_text() == "auto\n"
-    before = tier.stat().st_mtime_ns
-    _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.stat().st_mtime_ns == before
-    tier.write_text("ask\n")
-    _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.read_text() == "auto\n"
+    assert not (bridge_dir / "permission_tier").exists()
 
 
-def test_apply_creates_missing_hooks(bridge_dir: Path) -> None:
+def test_apply_does_not_create_guard_hooks(bridge_dir: Path) -> None:
     _mod.apply_agy_permission_tier(bridge_dir, "ask")
     hooks = agy_gemini_dir(bridge_dir) / "config" / "hooks.json"
-    assert list(json.loads(hooks.read_text())) == ["omnigent-guard"]
+    assert not hooks.exists()
 
 
 def test_invalid_tier_and_malformed_settings_refused(bridge_dir: Path) -> None:
@@ -4545,12 +4528,34 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
     "previous,tier,expected",
     [
         (
+            "auto",
+            "full",
+            [
+                ("Tool Permission", "always-proceed"),
+                ("Non-Workspace Access", "on"),
+            ],
+        ),
+        (
+            "full",
+            "auto",
+            [
+                ("Tool Permission", "request-review"),
+                ("Non-Workspace Access", "off"),
+            ],
+        ),
+        (
+            "full",
+            "ask",
+            [
+                ("Tool Permission", "request-review"),
+                ("Non-Workspace Access", "off"),
+                ("mode", "default"),
+            ],
+        ),
+        (
             "ask",
             "auto",
             [
-                ("tier", "auto"),
-                ("Tool Permission", "always-proceed"),
-                ("Non-Workspace Access", "on"),
                 ("mode", "accept-edits"),
             ],
         ),
@@ -4558,13 +4563,10 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
             "auto",
             "plan",
             [
-                ("Tool Permission", "request-review"),
-                ("Non-Workspace Access", "off"),
                 ("mode", "plan"),
-                ("tier", "plan"),
             ],
         ),
-        ("auto", "auto", [("tier", "auto")]),
+        ("auto", "auto", [("mode", "accept-edits")]),
         ("ask", "plan", [("mode", "plan")]),
     ],
 )
@@ -4574,9 +4576,6 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
     )
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
-    monkeypatch.setattr(
-        _mod, "reassert_agy_permission_tier", lambda _, value: calls.append(("tier", value))
-    )
     monkeypatch.setattr(
         _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
     )
@@ -4595,18 +4594,6 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
 
 @pytest.mark.parametrize("undo_fails", [False, True])
 def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        HostPermissionState,
-        read_host_permission_state,
-        write_host_permission_state,
-    )
-
-    state_path = tmp_path / HOST_PERMISSION_STATE_FILE
-    write_host_permission_state(
-        state_path,
-        HostPermissionState("s", "h", str(tmp_path), "auto", 1, "switching", "transaction"),
-    )
     calls = []
     (tmp_path / "agy_user_settings.json").write_text(
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
@@ -4626,34 +4613,60 @@ def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
         _mod, "apply_agy_permission_tier", lambda _, tier: calls.append(("settings", tier))
     )
     with pytest.raises(_mod.AgyPermissionRollbackError if undo_fails else RuntimeError):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="auto", timeout_s=0.1)
+        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
     assert calls[:4] == [
         ("Tool Permission", "request-review"),
         ("Non-Workspace Access", "off"),
         ("Non-Workspace Access", "on"),
         ("Tool Permission", "always-proceed"),
     ]
-    if undo_fails:
-        assert read_host_permission_state(state_path).status == "blocked"
-        assert not (tmp_path / "permission_tier").exists()
-    else:
-        assert calls[-1] == ("settings", "auto")
+    if not undo_fails:
+        assert calls[-1] == ("settings", "full")
 
 
-def test_agy_busy_and_full_refuse_before_mutation(tmp_path, monkeypatch):
+def test_agy_busy_refuses_before_mutation_while_full_to_auto_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: "esc to cancel")
     with pytest.raises(RuntimeError, match="busy"):
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
-    with pytest.raises(ValueError, match="create-only"):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
-    assert not (tmp_path / "permission_tier").exists()
-
-
-def test_agy_live_switch_requires_user_settings_snapshot(tmp_path, monkeypatch):
+    calls = []
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
-    with pytest.raises(ValueError, match="missing user settings snapshot"):
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
+    )
+    monkeypatch.setattr(
+        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+    )
+    assert (
+        _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="full", timeout_s=0.1)
+        == "auto"
+    )
+    assert calls == [
+        ("Tool Permission", "request-review"),
+        ("Non-Workspace Access", "off"),
+        ("settings", "auto"),
+    ]
+
+
+def test_agy_live_switch_succeeds_without_user_settings_snapshot(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
+    )
+    monkeypatch.setattr(
+        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+    )
+    assert (
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
-    assert not (tmp_path / "agy_user_settings.json").exists()
+        == "auto"
+    )
+    assert calls == [("mode", "accept-edits"), ("settings", "auto")]
 
 
 def test_agy_config_driver_verifies_reopen(tmp_path, monkeypatch, agy_controls_captures):
@@ -4814,7 +4827,7 @@ def test_agy_controls_do_not_treat_old_footer_as_idle(
         )
 
 
-def test_agy_unwritable_safe_tier_still_requests_cold_resume(tmp_path, monkeypatch):
+def test_agy_unverified_rollback_raises_rollback_error(tmp_path, monkeypatch):
     (tmp_path / "agy_user_settings.json").write_text(
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
     )
@@ -4823,16 +4836,10 @@ def test_agy_unwritable_safe_tier_still_requests_cold_resume(tmp_path, monkeypat
     def fail(*args, **kwargs):
         raise RuntimeError("Tool Permission verification failed")
 
-    def fail_tier(*args, **kwargs):
-        raise ValueError("Refusing symlink permission file")
-
     monkeypatch.setattr(_mod, "_set_agy_config_row", fail)
-    monkeypatch.setattr(_mod, "reassert_agy_permission_tier", fail_tier)
     monkeypatch.setattr(_mod, "_agy_control_pane", fail)
-    with pytest.raises(
-        _mod.AgyPermissionRollbackError, match="permission cache remains unavailable"
-    ):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="auto", timeout_s=0.1)
+    with pytest.raises(_mod.AgyPermissionRollbackError, match="rollback unverified"):
+        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
 
 
 def test_agy_old_active_marker_does_not_block_idle_footer(tmp_path, monkeypatch):
@@ -4994,7 +5001,7 @@ def test_permission_switch_charges_preflight_and_diagnostics_to_deadline(
         _mod._require_agy_idle(tmp_path)
     with pytest.raises(_mod.AgyPermissionRollbackError, match="rollback unverified"):
         _mod.switch_agy_permission_tier(
-            tmp_path, tier="ask", previous="auto", timeout_s=60, deadline=deadline
+            tmp_path, tier="ask", previous="full", timeout_s=60, deadline=deadline
         )
     assert changes == [20, 60]
     assert captures == ([60, 30] if rollback_delay == 60 else [60, 30, 50])

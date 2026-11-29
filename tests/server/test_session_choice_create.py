@@ -1776,6 +1776,7 @@ async def test_explicit_create_persists_effort_alias_for_selected_harness(
     assert response.status_code == 201, response.text
     result = response.json()
     assert result["reasoning_effort"] == result["session_choice"]["effort"] == "xhigh"
+    assert result["session_choice"]["effortSource"] == "explicit"
     assert env.store.get_conversation(result["id"]).reasoning_effort == "xhigh"
 
 
@@ -3581,7 +3582,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     assert refused_harness.status_code == 400, refused_harness.text
     assert "permission_tier" in refused_harness.text
 
-    # 5. Link permissionTier cannot exceed creator's permission tier ceiling.
+    # 5. Creator tier ceiling is retired: link permissionTier applies without 403.
     plan_parent = env.store.create_conversation(
         agent_id=pi_agent["id"],
         host_id=HOST,
@@ -3591,13 +3592,13 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
         },
     )
-    refused_ceiling = await env.client.post(
+    allowed_escalated = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": plan_parent.id, "work_type": "escalated"},
     )
-    assert refused_ceiling.status_code == 403, refused_ceiling.text
-    assert "exceed" in refused_ceiling.text
+    assert allowed_escalated.status_code == 201, allowed_escalated.text
+    assert allowed_escalated.json()["permission_tier"] == "auto"
 
     # 6. Runner sys_session_create handle forwards permission_tier and permission_tier_source.
     from omnigent.runner.tool_dispatch import _CreatePlacement, _finalize_created_session
@@ -3619,8 +3620,9 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     assert handle["permission_tier_source"] == "link"
     assert handle["session_choice"]["permissionTierSource"] == "link"
 
-    # 7. ACP host capability check refuses link and explicit permission_tier when host lacks
-    #    delegated ACP tier support, and accepts + requires protocol header once supported.
+    # 7. ag-acp (acp:ag) answers ACP permission requests by the session's selected tier, so
+    #    link and explicit permission_tier succeed with state ready regardless of legacy host
+    #    capability flags.
     acp_agent = await create_test_agent(
         env.client,
         name="choice-acp",
@@ -3641,15 +3643,20 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             },
         }
     )
-    refused_acp_link = await env.client.post(
+    acp_from_link = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
-    assert refused_acp_link.status_code == 400, refused_acp_link.text
-    assert "ACP" in refused_acp_link.text
+    assert acp_from_link.status_code == 201, acp_from_link.text
+    acp_link_body = acp_from_link.json()
+    assert acp_link_body["permission_tier"] == "accept-edits"
+    assert acp_link_body["permission_tier_source"] == "link"
+    assert acp_link_body["permission_tier_state"] == "ready"
+    assert acp_link_body["session_choice"]["permissionTier"] == "accept-edits"
+    assert acp_link_body["session_choice"]["permissionTierSource"] == "link"
 
-    refused_acp_explicit = await env.client.post(
+    acp_from_explicit = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={
@@ -3658,8 +3665,13 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "permission_tier": "plan",
         },
     )
-    assert refused_acp_explicit.status_code == 400, refused_acp_explicit.text
-    assert "ACP" in refused_acp_explicit.text
+    assert acp_from_explicit.status_code == 201, acp_from_explicit.text
+    acp_explicit_body = acp_from_explicit.json()
+    assert acp_explicit_body["permission_tier"] == "plan"
+    assert acp_explicit_body["permission_tier_source"] == "explicit"
+    assert acp_explicit_body["permission_tier_state"] == "ready"
+    assert acp_explicit_body["session_choice"]["permissionTier"] == "plan"
+    assert acp_explicit_body["session_choice"]["permissionTierSource"] == "explicit"
 
     from omnigent.host.frames import HostHelloFrame
 
@@ -3680,24 +3692,16 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             return self._conn if host_id == HOST else None
 
     env.app.state.host_registry = _AcpHostRegistry(["agy_acp_permissions:acp:ag"])
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=env.app), base_url="http://test"
-    ) as legacy_client:
-        acp_no_header = await legacy_client.post(
-            "/v1/sessions",
-            headers=HEADERS,
-            json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
-        )
-    assert acp_no_header.status_code == 426, acp_no_header.text
-
-    acp_ok = await env.client.post(
+    acp_with_cap = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
-    assert acp_ok.status_code == 201, acp_ok.text
-    assert acp_ok.json()["permission_tier"] == "accept-edits"
-    assert acp_ok.json()["permission_tier_source"] == "link"
+    assert acp_with_cap.status_code == 201, acp_with_cap.text
+    acp_cap_body = acp_with_cap.json()
+    assert acp_cap_body["permission_tier"] == "accept-edits"
+    assert acp_cap_body["permission_tier_source"] == "link"
+    assert acp_cap_body["permission_tier_state"] == "ready"
 
     # 8. Independent (same_host / sys_session_open / non-child) admission selects the link
     #    without applying link permissionTier, matching explicit permission_tier placement rules.
@@ -3716,3 +3720,703 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
         assert selection.permission_tier_source == "host_default"
         assert selection.choice.permission_tier is None
         assert selection.choice.permission_tier_source == "host_default"
+
+
+@pytest.fixture
+async def project_choice_env(runtime_init, db_uri, tmp_path, mock_llm, monkeypatch):
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.routes import sessions
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.conftest import _app_client
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(HOST, "sample-host", RESERVED_USER_LOCAL)
+    project_store = SqlAlchemyProjectStore(db_uri)
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        comment_store=SqlAlchemyCommentStore(db_uri),
+        project_store=project_store,
+        user_preferences_store=prefs,
+    )
+    app.state.host_store = host_store
+    app.state.host_registry = None
+    app.state.startup_admission = None
+    from omnigent.server.routes import _session_create_validation, _workspace_validation
+    from omnigent.server.routes._sessions import helpers as helpers_mod
+    from omnigent.server.routes._sessions import orchestration as orch_mod
+
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        _session_create_validation,
+        "_authorize_host_for_workspace",
+        AsyncMock(return_value="sample-host"),
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "_authorize_host_for_workspace",
+        AsyncMock(return_value="sample-host"),
+    )
+    monkeypatch.setattr(
+        _workspace_validation,
+        "validate_workspace",
+        AsyncMock(side_effect=lambda **kw: kw["workspace"]),
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "validate_workspace",
+        AsyncMock(side_effect=lambda **kw: kw["workspace"]),
+    )
+    monkeypatch.setattr(
+        _session_create_validation,
+        "validate_existing_host_workspace",
+        AsyncMock(side_effect=lambda **kw: kw["workspace"]),
+    )
+    monkeypatch.setattr(
+        helpers_mod,
+        "validate_existing_host_workspace",
+        AsyncMock(side_effect=lambda **kw: kw["workspace"]),
+    )
+    async with _app_client(app, mock_llm, tmp_path) as client:
+        agents = [await create_test_agent(client, name=f"choice-{index}") for index in range(2)]
+        store = app.state.conversation_store
+        parent = store.create_conversation(
+            agent_id=agents[0]["id"], host_id=HOST, workspace="/opt/work/project"
+        )
+        links = [
+            {"agent": agent["id"], "model": "test-model", "meter": f"pool-{index}"}
+            for index, agent in enumerate(agents)
+        ]
+        settings = {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "presets": [
+                {"id": f"p{index}", "name": f"Choice {index}", "links": [link]}
+                for index, link in enumerate(links)
+            ],
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [{"preset": "p0", "links": [links[0]], "weight": 1}],
+                        [{"preset": "p1", "links": [links[1]], "weight": 1}],
+                    ]
+                }
+            },
+            "limits": {"pool-0": {"maxRunning": 1}},
+        }
+        prefs.replace_session_choice(
+            RESERVED_USER_LOCAL, settings, prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+        )
+        yield SimpleNamespace(
+            app=app,
+            client=client,
+            store=store,
+            prefs=prefs,
+            projects=project_store,
+            parent=parent,
+            agents=agents,
+            settings=settings,
+        )
+
+
+@pytest.fixture
+async def claude_choice_env(project_choice_env, request):
+    env = project_choice_env
+    executor = {"type": "omnigent", "config": {"harness": "claude-native"}}
+    if (model := getattr(request, "param", None)) is not None:
+        executor["model"] = model
+    agent = await create_test_agent(
+        env.client,
+        name="choice-claude",
+        include_llm=False,
+        executor=executor,
+    )
+    env.claude_agent_id = agent["id"]
+    return env
+
+
+def save_claude_link(env, schema_version, model, effort=None):
+    link = {"agent": env.claude_agent_id, "model": model, "effort": effort}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = [link]
+    if schema_version == 2:
+        save_rules(env, [])
+    else:
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL,
+            env.settings,
+            env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+        )
+
+
+def claude_calling_defaults(agent_id, defaults):
+    return {
+        "calling_defaults": {
+            HOST: {"agent_id": agent_id, "harnesses": {"claude-native": defaults}}
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_version", [1, 2], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    ("link_model", "link_effort", "defaults", "offered_efforts", "expected_effort"),
+    [
+        pytest.param(
+            "opus", None, {"model": "opus", "effort": "xhigh"}, None, "xhigh", id="same-model"
+        ),
+        pytest.param(None, None, {"effort": "xhigh"}, ["xhigh"], "xhigh", id="model-less-link"),
+        pytest.param(
+            "opus",
+            "high",
+            {"model": "opus", "effort": "xhigh"},
+            None,
+            "high",
+            id="explicit-link-effort",
+        ),
+        pytest.param(
+            "sonnet", None, {"model": "opus", "effort": "xhigh"}, None, None, id="different-model"
+        ),
+        pytest.param(
+            "opus",
+            None,
+            {"model": "opus", "effort": "xhigh"},
+            ["high"],
+            None,
+            id="unsupported-by-model",
+        ),
+        pytest.param(
+            None, None, {"effort": "xhigh"}, ["high"], None, id="unsupported-by-implicit-model"
+        ),
+        pytest.param(
+            "opus",
+            None,
+            {"model": "opus", "effort": "minimal"},
+            None,
+            None,
+            id="unsupported-by-harness",
+        ),
+        pytest.param("opus", None, None, None, None, id="no-project-default"),
+    ],
+)
+async def test_child_choice_effort_uses_matching_project_default(
+    claude_choice_env,
+    db_uri,
+    schema_version,
+    link_model,
+    link_effort,
+    defaults,
+    offered_efforts,
+    expected_effort,
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = claude_choice_env
+    save_claude_link(env, schema_version, link_model, link_effort)
+    config = claude_calling_defaults(env.claude_agent_id, defaults) if defaults else {}
+    project = env.projects.create("c" * 32, "Example project", None, config=config)
+    env.store.set_conversation_project(env.parent.id, project.id)
+    if offered_efforts is not None:
+        catalogs = HostModelCatalogCacheStore(db_uri)
+        catalogs.upsert(
+            HOST,
+            "claude-native",
+            [{"id": "opus", "isDefault": True, "efforts": offered_efforts}],
+            int(time.time()),
+        )
+        env.app.state.host_model_catalog_cache_store = catalogs
+
+    response = await create(env)
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["agent_id"] == env.claude_agent_id
+    assert body["model_override"] == (
+        "opus" if schema_version == 2 and link_model is None else link_model
+    )
+    assert body["reasoning_effort"] == expected_effort
+    assert env.store.get_conversation(body["id"]).reasoning_effort == expected_effort
+    choice = body["session_choice"]
+    assert choice.get("effort") == expected_effort
+    assert choice.get("effortSource") == (
+        "link"
+        if link_effort is not None
+        else "project_host"
+        if expected_effort is not None
+        else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_child_choice_effort_respects_explicit_null(claude_choice_env):
+    env = claude_choice_env
+    save_claude_link(env, 2, "opus")
+    project = env.projects.create(
+        "c" * 32,
+        "Example project",
+        None,
+        config=claude_calling_defaults(env.claude_agent_id, {"model": "opus", "effort": "xhigh"}),
+    )
+    env.store.set_conversation_project(env.parent.id, project.id)
+
+    response = await create(env, reasoning_effort=None)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["reasoning_effort"] is None
+    assert "effortSource" not in response.json()["session_choice"]
+
+
+@pytest.mark.asyncio
+async def test_child_choice_effort_uses_workspace_project(claude_choice_env, monkeypatch):
+    from omnigent.server.routes._sessions import orchestration
+
+    env = claude_choice_env
+    save_claude_link(env, 2, "opus")
+    source, target = (
+        env.projects.create(
+            project_id,
+            name,
+            None,
+            config=claude_calling_defaults(
+                env.claude_agent_id, {"model": "opus", "effort": effort}
+            ),
+        )
+        for project_id, name, effort in (
+            ("c" * 32, "Source project", "xhigh"),
+            ("d" * 32, "Workspace project", "high"),
+        )
+    )
+    env.store.set_conversation_project(env.parent.id, source.id)
+    env.app.state.host_registry = SimpleNamespace(get=lambda _: None)
+    monkeypatch.setattr(orchestration, "project_owning_workspace", AsyncMock(return_value=target))
+
+    response = await create(env, workspace="/opt/work/target")
+
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["project_id"] == target.id
+    assert body["reasoning_effort"] == "high"
+    assert body["session_choice"]["effortSource"] == "project_host"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claude_choice_env", ["old/opus"], indirect=True)
+async def test_child_choice_effort_checks_renamed_default_model(claude_choice_env, db_uri):
+    from omnigent.models.model_reference import ALIASES_NAMESPACE
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = claude_choice_env
+    save_claude_link(env, 1, None)
+    project = env.projects.create(
+        "c" * 32,
+        "Example project",
+        None,
+        config=claude_calling_defaults(
+            env.claude_agent_id, {"model": "old/opus", "effort": "xhigh"}
+        ),
+    )
+    env.store.set_conversation_project(env.parent.id, project.id)
+    env.prefs.patch_namespace(RESERVED_USER_LOCAL, ALIASES_NAMESPACE, {"pairs": [["old", "new"]]})
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        HOST, "claude-native", [{"id": "new/opus", "efforts": ["high"]}], int(time.time())
+    )
+    env.app.state.host_model_catalog_cache_store = catalogs
+
+    response = await create(env)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["reasoning_effort"] is None
+    assert "effortSource" not in response.json()["session_choice"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("claude_choice_env", "catalog_rows", "expected_effort"),
+    [
+        pytest.param(
+            None,
+            [{"id": 123, "isDefault": True}, {"id": "opus", "efforts": ["xhigh"]}],
+            "xhigh",
+            id="malformed-catalog-default",
+        ),
+        pytest.param(
+            "sonnet",
+            [
+                {"id": "opus", "isDefault": True, "efforts": ["xhigh"]},
+                {"id": "sonnet", "efforts": ["high"]},
+            ],
+            None,
+            id="executor-model-beats-catalog-default",
+        ),
+    ],
+    indirect=["claude_choice_env"],
+)
+async def test_child_choice_effort_checks_native_launch_model(
+    claude_choice_env, db_uri, catalog_rows, expected_effort
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = claude_choice_env
+    save_claude_link(env, 1, None)
+    project = env.projects.create(
+        "c" * 32,
+        "Example project",
+        None,
+        config=claude_calling_defaults(env.claude_agent_id, {"model": "opus", "effort": "xhigh"}),
+    )
+    env.store.set_conversation_project(env.parent.id, project.id)
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(HOST, "claude-native", catalog_rows, int(time.time()))
+    env.app.state.host_model_catalog_cache_store = catalogs
+
+    response = await create(env)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["reasoning_effort"] == expected_effort
+
+
+@pytest.mark.asyncio
+async def test_project_blocked_agents_enforced_at_funnel_choice_routing_and_subagent(
+    project_choice_env, monkeypatch
+):
+    """Scenarios 1-6, 30: funnel, '*', other host, host None, choice, Smart Routing, sub-agent."""
+    env = project_choice_env
+    projects = env.projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+    other_host = "2" * 32
+    env.app.state.host_store.upsert_on_connect(other_host, "other-host", RESERVED_USER_LOCAL)
+
+    # Create project blocking agent_a on HOST only
+    proj = projects.create(
+        "a" * 32,
+        "Alpha",
+        None,
+        config={"blocked_agents": {HOST: [agent_a]}},
+    )
+    proj_id = proj.id
+
+    # Scenario 1: direct POST /v1/sessions with blocked agent on HOST → 409 naming P, A, H
+    r1 = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+        },
+    )
+    assert r1.status_code == 409, r1.text
+    err1 = r1.json()["error"]
+    assert err1["code"] == "agent_blocked_for_project"
+    assert "Alpha" in err1["message"]
+    assert "sample-host" in err1["message"]
+
+    # Scenario 3: other host unaffected
+    r3 = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": other_host,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+        },
+    )
+    assert r3.status_code == 201, r3.text
+
+    # Scenario 4: host None allowed when blocked only on HOST; blocked when '*' includes agent_a
+    r4_ok = await env.client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_a, "project_id": proj_id},
+    )
+    assert r4_ok.status_code == 201, r4_ok.text
+
+    # Scenario 5: session choice auto skips agent_a (blocked_for_project) and picks agent_b
+    r5 = await create(env, project_id=proj_id, host_id=HOST, workspace="/opt/work/project")
+    assert r5.status_code == 201, r5.text
+    assert r5.json()["agent_id"] == agent_b
+    rec = choice_record(env.store.get_conversation(r5.json()["id"]))
+    assert rec is not None
+    assert any(
+        s["link"]["agent"] == agent_a and s["why"] == "blocked_for_project"
+        for s in rec.get("skipped", [])
+    )
+
+    # Scenario 6: session choice named pick with blocked agent → 409
+    r6 = await create(
+        env,
+        project_id=proj_id,
+        host_id=HOST,
+        workspace="/opt/work/project",
+        agent_id=agent_a,
+        user_named=True,
+    )
+    assert r6.status_code == 409, r6.text
+    assert r6.json()["error"]["code"] == "agent_blocked_for_project"
+
+    # Scenario 30 (sub-agent): runner sub-agent of a running session is exempt after blocking;
+    # blank sub_agent_name is rejected (400) and mismatched parent agent is still blocked (409).
+    r30_blank = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+            "sub_agent_name": "   ",
+        },
+    )
+    assert r30_blank.status_code == 400, r30_blank.text
+
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.routes._sessions import orchestration as orch_mod
+
+    monkeypatch.setattr(orch_mod, "_require_declared_subagent", lambda **_kw: None)
+
+    parent_b = env.store.create_conversation(
+        agent_id=agent_b, host_id=HOST, project_id=proj_id, workspace="/opt/work/project"
+    )
+    r30_spoof = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+            "parent_session_id": parent_b.id,
+            "sub_agent_name": "helper-worker",
+        },
+    )
+    assert r30_spoof.status_code == 409, r30_spoof.text
+    assert r30_spoof.json()["error"]["code"] == "agent_blocked_for_project"
+
+    parent_a = env.store.create_conversation(
+        agent_id=agent_a, host_id=HOST, project_id=proj_id, workspace="/opt/work/project"
+    )
+    # Without runner authentication, sub_agent_name does NOT bypass the project blocklist.
+    r30_unauth_sub = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+            "parent_session_id": parent_a.id,
+            "sub_agent_name": "helper-worker",
+        },
+    )
+    assert r30_unauth_sub.status_code == 409, r30_unauth_sub.text
+
+    monkeypatch.setattr(
+        env.app.state, "runner_tunnel_tokens", frozenset({"tok-sub"}), raising=False
+    )
+    r30_sub = await env.client.post(
+        "/v1/sessions",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "tok-sub"},
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+            "parent_session_id": parent_a.id,
+            "sub_agent_name": "helper-worker",
+        },
+    )
+    assert r30_sub.status_code == 201, r30_sub.text
+
+    # Scenario 30 (Smart Routing): harness_override=auto rebinding to blocked agent → 409
+    from omnigent.server.routes._sessions import orchestration as orch_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(env.app.state, "startup_admission", None)
+        mp.setattr(
+            orch_mod,
+            "native_coding_agent_for_agent_name",
+            lambda name: "claude-native" if name == "choice-1" else None,
+        )
+        mp.setattr(
+            orch_mod,
+            "_resolve_native_smart_routing",
+            AsyncMock(return_value=("choice-0", None, None, None)),
+        )
+        mp.setattr(
+            env.app.state.agent_store,
+            "get_by_name",
+            lambda name: env.app.state.agent_store.get(agent_a) if name == "choice-0" else None,
+        )
+        r30_sr = await env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent_b,
+                "harness_override": "auto",
+                "host_id": HOST,
+                "workspace": "/opt/work/project",
+                "project_id": proj_id,
+            },
+        )
+    assert r30_sr.status_code == 409, r30_sr.text
+    assert r30_sr.json()["error"]["code"] == "agent_blocked_for_project"
+
+    # Scenarios 2 & 4 ('*'): all-hosts block refuses both other_host and host=None
+    projects.update(proj_id, user_id=None, config={"blocked_agents": {"*": [agent_a]}})
+    r2 = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent_a,
+            "host_id": other_host,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+        },
+    )
+    assert r2.status_code == 409
+    r4_star = await env.client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_a, "project_id": proj_id},
+    )
+    assert r4_star.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_j1_independent_opens_use_project_host_default_and_respect_boundaries(
+    project_choice_env, monkeypatch
+):
+    """Scenarios 19, 20, 21, 23: J1 with/without session choice, naming, and boundaries."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server import session_families
+    from omnigent.server.routes.sessions import routes_core
+
+    env = project_choice_env
+    monkeypatch.setattr(
+        routes_core, "require_orchestration_source", lambda *_args, **_kwargs: env.parent
+    )
+    monkeypatch.setattr(
+        session_families, "authorize_sibling_source", lambda *_args, **_kwargs: env.parent
+    )
+    projects = env.projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+    # Project P: default agent on HOST is agent_b with model "opus-default"
+    proj = projects.create(
+        "b" * 32,
+        "J1Project",
+        None,
+        config={
+            "calling_defaults": {
+                HOST: {
+                    "agent_id": agent_b,
+                    "harnesses": {"claude-sdk": {"model": "opus-default"}},
+                }
+            },
+            "orchestration": {"session_choice": {"pin": "p0"}},
+        },
+    )
+    proj_id = proj.id
+    # File parent in proj_id so opener's project is proj_id
+    env.store.set_conversation_project(env.parent.id, proj_id)
+    env.parent = env.store.get_conversation(env.parent.id)
+
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+    from omnigent.server.session_choice_runtime import _AdmitBodyOverride, admit_create
+
+    # Scenario 19: independent create with session choice active, no agent → J1 override
+    body_19 = ProjectSessionCreateRequest(
+        host_id=HOST, workspace="/opt/work/project", work_type="work"
+    )
+    async with admit_create(env.app, body_19, env.parent, None) as sel_19:
+        assert isinstance(sel_19, _AdmitBodyOverride)
+        assert "agent_id" not in sel_19.body.model_fields_set
+
+    # Scenario 20a: reasonless agent_id=agent_a with session choice active → J1 strips it → agent_b
+    body_20a = ProjectSessionCreateRequest(
+        agent_id=agent_a, host_id=HOST, workspace="/opt/work/project", work_type="work"
+    )
+    async with admit_create(env.app, body_20a, env.parent, None) as sel_20a:
+        assert isinstance(sel_20a, _AdmitBodyOverride)
+        assert "agent_id" not in sel_20a.body.model_fields_set
+
+    # Scenario 20b: user_named=True agent_id=agent_a → named, NOT overridden by J1
+    body_20b = ProjectSessionCreateRequest(
+        agent_id=agent_a,
+        user_named=True,
+        host_id=HOST,
+        workspace="/opt/work/project",
+        work_type="work",
+    )
+    async with admit_create(env.app, body_20b, env.parent, None) as sel_20b:
+        assert sel_20b is not None
+        assert not isinstance(sel_20b, _AdmitBodyOverride)
+        assert sel_20b.body.agent_id == agent_a
+
+    # Scenario 23b: independent create with explicit project_id=None → unfiled, J1 does NOT fire
+    body_23_null = ProjectSessionCreateRequest(
+        project_id=None, host_id=HOST, workspace="/opt/work/project", work_type="work"
+    )
+    async with admit_create(env.app, body_23_null, env.parent, None) as sel_23_null:
+        assert sel_23_null is not None
+        assert not isinstance(sel_23_null, _AdmitBodyOverride)
+        assert sel_23_null.body.agent_id == agent_a
+
+    # Scenario 23a: child create in P keeps session choice pin ("p0" -> agent_a), NOT J1
+    r23_child = await create(env, project_id=proj_id, host_id=HOST, workspace="/opt/work/project")
+    assert r23_child.status_code == 201, r23_child.text
+    assert r23_child.json()["agent_id"] == agent_a
+    assert choice_record(env.store.get_conversation(r23_child.json()["id"])) is not None
+
+    # Scenario 21: project session_choice="off", independent orchestrated create without agent_id
+    # gets project default agent_b, while explicit agent_id=agent_a keeps agent_a
+    projects.update(
+        proj_id,
+        user_id=None,
+        config={
+            "calling_defaults": {
+                HOST: {
+                    "agent_id": agent_b,
+                    "harnesses": {"claude-sdk": {"model": "opus-default"}},
+                }
+            },
+            "orchestration": {"session_choice": "off"},
+        },
+    )
+
+    # Scenario 21: omit both project_id and agent_id without choice header → J1 fills default
+    r21_no_choice_hdr = await env.client.post(
+        "/v1/sessions/orchestrated",
+        headers={ORCHESTRATION_SOURCE_HEADER: env.parent.id},
+        json={"host_id": HOST, "workspace": "/opt/work/project"},
+    )
+    assert r21_no_choice_hdr.status_code == 201, r21_no_choice_hdr.text
+    assert r21_no_choice_hdr.json()["agent_id"] == agent_b
+
+    r21_default = await env.client.post(
+        "/v1/sessions/orchestrated",
+        headers={**HEADERS, ORCHESTRATION_SOURCE_HEADER: env.parent.id},
+        json={"host_id": HOST, "workspace": "/opt/work/project", "project_id": proj_id},
+    )
+    assert r21_default.status_code == 201, r21_default.text
+    assert r21_default.json()["agent_id"] == agent_b
+    assert choice_record(env.store.get_conversation(r21_default.json()["id"])) is None
+
+    r21_named = await env.client.post(
+        "/v1/sessions/orchestrated",
+        headers={**HEADERS, ORCHESTRATION_SOURCE_HEADER: env.parent.id},
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "project_id": proj_id,
+        },
+    )
+    assert r21_named.status_code == 201, r21_named.text
+    assert r21_named.json()["agent_id"] == agent_a

@@ -358,9 +358,9 @@ async def test_mcp_proxy_only_attests_catalog_approved_session_tools(
     from omnigent.spec.types import AgentSpec, MCPServerConfig
 
     conv = _make_conversation()
-    conv.harness_override = "antigravity-native"
+    conv.harness_override = "pi"
     conv.host_id = "host"
-    conv.labels.update(ConfirmedPermissionState("auto", 2, "ready").labels("antigravity-native"))
+    conv.labels.update(ConfirmedPermissionState("auto", 2, "ready").labels("pi"))
     conv.labels[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
     spec = AgentSpec(spec_version=1)
     overlapping = selection in (
@@ -572,7 +572,6 @@ async def test_inline_execution_finishes_tier_lease_on_success_and_error(monkeyp
     assert [event["type"] for event in events] == [
         "permission_tier_inspect",
         "permission_tier_inspect",
-        "permission_tier_authorize",
         "permission_tier_finish",
     ]
     assert events[-1]["call_id"] == events[-2]["call_id"]

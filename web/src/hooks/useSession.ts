@@ -36,6 +36,49 @@ const MAX_ROOT_WALK_HOPS = 8;
 // Bound cold host-routing lookups, including malformed acyclic ancestry.
 const MAX_HOST_CHAIN_READS = 16;
 
+// Tracks active TanStack Query promises whose queryFn requested `refreshState: true`
+// so cold bind joins only an equivalent in-flight fetch (never a metadata-only read
+// or a replacement fetch started after cancellation).
+const activeRefreshedSessionPromises = new WeakSet<Promise<unknown>>();
+
+export async function trackRefreshedSessionRead<T>(
+  client: QueryClient,
+  sessionId: string,
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const promise = client
+    .getQueryCache()
+    .find({ queryKey: ["session", sessionId], exact: true })?.promise;
+  const release = () => {
+    if (promise) activeRefreshedSessionPromises.delete(promise);
+  };
+  if (promise && !signal?.aborted) {
+    activeRefreshedSessionPromises.add(promise);
+    signal?.addEventListener("abort", release, { once: true });
+  }
+  try {
+    return await read();
+  } finally {
+    signal?.removeEventListener("abort", release);
+    release();
+  }
+}
+
+export function inspectSessionQuery(
+  client: QueryClient,
+  sessionId: string,
+): { active: boolean; refreshed: boolean; promise: Promise<unknown> | undefined } {
+  const query = client.getQueryCache().find({ queryKey: ["session", sessionId], exact: true });
+  const active = query !== undefined && query.state.fetchStatus !== "idle";
+  const promise = active ? query.promise : undefined;
+  return {
+    active,
+    refreshed: promise !== undefined && activeRefreshedSessionPromises.has(promise),
+    promise,
+  };
+}
+
 interface UseSessionResult {
   session: Session | null;
   isLoading: boolean;
@@ -64,11 +107,18 @@ export function isCachedAncestor(
 export function sessionQueryOptions(sessionId: string | null) {
   return {
     queryKey: ["session", sessionId] as const,
-    queryFn: async () => {
+    queryFn: async ({ client, signal }: { client: QueryClient; signal: AbortSignal }) => {
       const id = sessionId as string;
-      const before = streamModelDisplayRevisions(id);
-      const session = await getSessionSlim(id, { refreshState: true });
-      return preserveStreamModelDisplay(session, before);
+      return trackRefreshedSessionRead(
+        client,
+        id,
+        async () => {
+          const before = streamModelDisplayRevisions(id);
+          const session = await getSessionSlim(id, { refreshState: true, signal });
+          return preserveStreamModelDisplay(session, before);
+        },
+        signal,
+      );
     },
     enabled: sessionId !== null,
     staleTime: Infinity,

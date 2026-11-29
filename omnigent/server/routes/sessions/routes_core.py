@@ -383,6 +383,10 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.standing_approval import (
+    STANDING_APPROVAL_ITEM_MAX_CHARS,
+    STANDING_APPROVAL_MAX_KINDS,
+)
 from omnigent.session_default_modes import (
     SPEED_TIER_LABEL_KEY,
     SPEED_TIER_REQUESTED_LABEL_KEY,
@@ -761,7 +765,9 @@ class ChildCapPatch(BaseModel):
 class StandingApprovalChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["revoke", "grant"]
-    kinds: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(max_length=32)
+    kinds: list[
+        Annotated[str, Field(min_length=1, max_length=STANDING_APPROVAL_ITEM_MAX_CHARS)]
+    ] = Field(max_length=STANDING_APPROVAL_MAX_KINDS)
     source: str | None = Field(default=None, max_length=256)
 
 
@@ -3135,10 +3141,7 @@ def register_core_routes(
                 if isinstance(payload, dict)
                 and (
                     payload.get("project_id") is not None
-                    or (
-                        request.headers.get("x-omnigent-session-choice") == "1"
-                        and ORCHESTRATION_SOURCE_HEADER in request.headers
-                    )
+                    or ORCHESTRATION_SOURCE_HEADER in request.headers
                     or (
                         payload.get("parent_session_id") is not None
                         and payload.get("agent_id") is None
@@ -3744,6 +3747,7 @@ def register_core_routes(
         if (
             parsed_metadata.permission_tier is not None
             and spec.executor.harness_kind not in TIER_HARNESSES
+            and spec.executor.harness_kind != "antigravity-native"
             and not is_acp_permission_harness(spec.executor.harness_kind)
         ):
             raise OmnigentError(
@@ -4015,7 +4019,8 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
-        if spec.executor.harness_kind == "acp" or spec.executor.harness_kind.startswith("acp:"):
+        bundle_calling_permission: str | None = None
+        if is_acp_permission_harness(spec.executor.harness_kind):
             from omnigent.server.routes._session_create_validation import resolve_create_calling
 
             project = None
@@ -4046,6 +4051,7 @@ def register_core_routes(
                 parent_session_id=parsed_metadata.parent_session_id,
                 warnings=calling_warnings,
             )
+            bundle_calling_permission = resolution.permission
             updates = {}
             if "model_override" not in explicit_fields and resolution.model is not None:
                 updates["model_override"] = resolution.model
@@ -4151,26 +4157,35 @@ def register_core_routes(
         bundle_harness = spec_harness(spec)
         agent_create = agent_originated_create(request.headers)
         acp_tier_enabled = False
-        default_tier = project_resolution.permission
+        default_tier = (
+            bundle_calling_permission
+            if bundle_calling_permission is not None
+            else project_resolution.permission
+        )
         if is_acp_permission_harness(bundle_harness):
+            from omnigent.session_default_modes import parse_acp_host_tier
+
             host_registry = getattr(request.app.state, "host_registry", None)
             permission_host_id = parsed_metadata.host_id or (
                 effective_host_id(conversation_store, parent_conv) if parent_conv else None
             )
-            default_tier = configured_acp_default_tier(
+            calling_default_tier = parse_acp_host_tier(default_tier)
+            configured_default_tier = configured_acp_default_tier(
                 host_registry, permission_host_id, bundle_harness
+            )
+            acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
+                host_registry, permission_host_id, bundle_harness, spec
+            )
+            default_tier = (
+                calling_default_tier
+                if calling_default_tier is not None
+                else configured_default_tier
             )
             acp_tier_enabled = (
                 parsed_metadata.permission_tier is not None
                 or default_tier is not None
-                or (
-                    agent_create
-                    and supports_delegated_acp_tier(
-                        host_registry, permission_host_id, bundle_harness, spec
-                    )
-                )
+                or acp_supported
             )
-            require_permission_protocol(request, harness=bundle_harness, required=acp_tier_enabled)
         if (
             getattr(request.app.state, "startup_admission", None) is not None
             and parsed_metadata.host_id is not None
@@ -4289,7 +4304,11 @@ def register_core_routes(
                             )
                 with creation_stage("create_persistence_ms"):
                     metadata = parsed_metadata
-                    if bundle_harness in TIER_HARNESSES or acp_tier_enabled:
+                    if (
+                        bundle_harness in TIER_HARNESSES
+                        or bundle_harness == "antigravity-native"
+                        or acp_tier_enabled
+                    ):
                         assert bundle_harness is not None
                         source = parent_conv
                         if source is not None and agent_create:
@@ -4300,7 +4319,7 @@ def register_core_routes(
                                 raise _session_not_found()
                         inherited_tier = (
                             await session_creation_source_tier(
-                                request, source, require_ready=agent_create
+                                request, source, require_ready=False
                             )
                             if source is not None
                             else None
@@ -4310,7 +4329,6 @@ def register_core_routes(
                             explicit=metadata.permission_tier,
                             default=default_tier,
                             inherited=inherited_tier,
-                            ceiling=inherited_tier if agent_create else None,
                         )
                         metadata = metadata.model_copy(update={"permission_tier": tier})
                     result = await complete_child_write(
@@ -6754,6 +6772,7 @@ def register_core_routes(
                     getattr(request.app.state, "user_preferences_store", None),
                     action="unarchive",
                 )
+        from omnigent.permission_tiers import PERMISSION_TIERS
         from omnigent.server.permission_tiers import (
             is_acp_permission_harness,
             permission_tier_active,
@@ -6769,6 +6788,7 @@ def register_core_routes(
                 conv_for_protocol,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                preserve_acp_namespace=True,
             )
             managed_tier = permission_tier_active(effective_harness, conv_for_protocol.labels)
             require_permission_protocol(
@@ -6776,60 +6796,28 @@ def register_core_routes(
                 harness=effective_harness,
                 required=managed_tier,
             )
-            if managed_tier and body.permission_mode is not None:
+            acp_tier_patch = (
+                is_acp_permission_harness(effective_harness)
+                and body.permission_mode in PERMISSION_TIERS
+            )
+            if (
+                managed_tier
+                and body.permission_mode is not None
+                and (not is_acp_permission_harness(effective_harness) or acp_tier_patch)
+            ):
                 assert effective_harness is not None
-                from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS
                 from omnigent.server.permission_tiers import (
-                    PERMISSION_CAPABILITY_VALUE,
-                    PERMISSION_STATE_LABEL_KEY,
                     ConfirmedPermissionState,
                     read_permission_state,
-                    tier_label_key,
                 )
 
-                if body.model_fields_set - {
-                    "permission_mode",
-                    "expected_permission_tier_revision",
-                }:
-                    raise OmnigentError(
-                        "Permission tier must be changed separately",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
                 target = body.permission_mode
-                allowed_tiers = (
-                    NON_FULL_TIERS
-                    if effective_harness == "antigravity-native"
-                    or is_acp_permission_harness(effective_harness)
-                    else PERMISSION_TIERS
-                )
-                if target not in allowed_tiers or (
-                    effective_harness == "antigravity-native"
-                    and conv_for_protocol.labels.get(tier_label_key(effective_harness)) == "full"
-                ):
+                if target not in PERMISSION_TIERS:
                     raise OmnigentError(
-                        "Full permission is create-only",
+                        f"permission_mode must be one of {sorted(PERMISSION_TIERS)}",
                         code=ErrorCode.INVALID_INPUT,
                     )
-                raw_state = conv_for_protocol.labels.get(PERMISSION_STATE_LABEL_KEY)
-                try:
-                    state = read_permission_state(
-                        conv_for_protocol.labels, harness=effective_harness
-                    )
-                except (ValueError, TypeError) as exc:
-                    raise OmnigentError(
-                        "Permission tier requires controlled recovery",
-                        code=ErrorCode.CONFLICT,
-                    ) from exc
-                if (
-                    state.status != "ready"
-                    or (effective_harness == "antigravity-native" and state.tier == "full")
-                    or body.expected_permission_tier_revision != state.revision
-                    or raw_state is None
-                ):
-                    raise OmnigentError(
-                        "Permission tier revision is stale or unavailable",
-                        code=ErrorCode.CONFLICT,
-                    )
+                state = read_permission_state(conv_for_protocol.labels, harness=effective_harness)
                 if target == state.tier:
                     level = await _get_permission_level(user_id, session_id, permission_store)
                     return await _get_session_snapshot(
@@ -6845,173 +6833,22 @@ def register_core_routes(
                         viewer_id=user_id,
                         request=request,
                     )
-                transaction_id = uuid.uuid4().hex
-                switching = ConfirmedPermissionState(
-                    state.tier, state.revision, "switching", transaction_id
-                )
-                blocked = ConfirmedPermissionState(
-                    state.tier, state.revision, "blocked", transaction_id
-                )
-                async with request.app.state.child_cap_locks.hold(session_id):
-                    changed = await asyncio.to_thread(
-                        conversation_store.compare_and_set_label,
-                        session_id,
-                        PERMISSION_STATE_LABEL_KEY,
-                        raw_state,
-                        switching.state_label(),
-                    )
-                if not changed:
-                    raise OmnigentError(
-                        "Permission tier revision changed",
-                        code=ErrorCode.CONFLICT,
-                    )
-                prepare = await _forward_session_change_to_runner(
-                    session_id,
-                    runner_router,
-                    {
-                        "type": "permission_tier_prepare",
-                        "permission_tier": target,
-                        "expected_revision": state.revision,
-                        "transaction_id": transaction_id,
-                    },
-                    timeout_s=_AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S,
-                )
-                if (
-                    prepare is not None
-                    and prepare.status_code == 409
-                    and _runner_reply_field(prepare.body, "error") == "session_busy"
-                ):
-                    restored = await asyncio.to_thread(
-                        conversation_store.compare_and_set_label,
-                        session_id,
-                        PERMISSION_STATE_LABEL_KEY,
-                        switching.state_label(),
-                        state.state_label(),
-                    )
-                    if not restored:
-                        raise OmnigentError(
-                            "Permission tier changed while restoring a busy session",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
-                        )
-                    raise OmnigentError(
-                        "Session is busy; permission tier was not changed",
-                        code=ErrorCode.CONFLICT,
-                    )
-                if (
-                    prepare is None
-                    or prepare.status_code != 200
-                    or _runner_reply_field(prepare.body, "prepared") is not True
-                    or _runner_reply_field(prepare.body, "transaction_id") != transaction_id
-                    or _runner_reply_field(prepare.body, "permission_tier") != target
-                    or _runner_reply_field(prepare.body, "tier_revision") != state.revision
-                    or _runner_reply_field(prepare.body, "permission_tiers_capability")
-                    != PERMISSION_CAPABILITY_VALUE
-                ):
-                    await asyncio.to_thread(
-                        conversation_store.compare_and_set_label,
-                        session_id,
-                        PERMISSION_STATE_LABEL_KEY,
-                        switching.state_label(),
-                        blocked.state_label(),
-                    )
-                    # The host may have prepared even if its ACK was lost.
-                    # Keep the server blocked and request the same host fence.
-                    await _forward_session_change_to_runner(
-                        session_id,
-                        runner_router,
-                        {
-                            "type": "permission_tier_block",
-                            "expected_revision": state.revision,
-                            "transaction_id": transaction_id,
-                        },
-                        timeout_s=_AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S,
-                    )
-                    raise OmnigentError(
-                        "Permission tier switch was not confirmed; session is blocked",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
-                    )
+                ready = ConfirmedPermissionState(target, state.revision + 1, "ready")
                 await asyncio.to_thread(
                     conversation_store.set_labels,
                     session_id,
-                    {tier_label_key(effective_harness): target},
+                    ready.labels(effective_harness),
                 )
-                ready = ConfirmedPermissionState(target, state.revision + 1, "ready")
-                changed = await asyncio.to_thread(
-                    conversation_store.compare_and_set_label,
-                    session_id,
-                    PERMISSION_STATE_LABEL_KEY,
-                    switching.state_label(),
-                    ready.state_label(),
-                )
-                if not changed:
-                    raise OmnigentError(
-                        "Permission tier changed concurrently; session remains fenced",
-                        code=ErrorCode.CONFLICT,
-                    )
-                commit = await _forward_session_change_to_runner(
+                await _forward_session_change_to_runner(
                     session_id,
                     runner_router,
                     {
-                        "type": "permission_tier_commit",
+                        "type": "permission_tier_update",
                         "permission_tier": target,
-                        "expected_revision": state.revision,
                         "revision": ready.revision,
-                        "transaction_id": transaction_id,
                     },
                     timeout_s=_AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S,
                 )
-
-                def commit_confirmed(reply: _RunnerForwardResult | None) -> bool:
-                    return (
-                        reply is not None
-                        and reply.status_code == 200
-                        and _runner_reply_field(reply.body, "committed") is True
-                        and _runner_reply_field(reply.body, "transaction_id") == transaction_id
-                        and _runner_reply_field(reply.body, "permission_tier") == target
-                        and _runner_reply_field(reply.body, "tier_revision") == ready.revision
-                        and _runner_reply_field(reply.body, "permission_tiers_capability")
-                        == PERMISSION_CAPABILITY_VALUE
-                    )
-
-                if not commit_confirmed(commit):
-                    # A lost ACK can follow a successful host commit. The
-                    # runner responds idempotently for this transaction.
-                    commit = await _forward_session_change_to_runner(
-                        session_id,
-                        runner_router,
-                        {
-                            "type": "permission_tier_commit",
-                            "permission_tier": target,
-                            "expected_revision": state.revision,
-                            "revision": ready.revision,
-                            "transaction_id": transaction_id,
-                        },
-                        timeout_s=_AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S,
-                    )
-                if not commit_confirmed(commit):
-                    await asyncio.to_thread(
-                        conversation_store.compare_and_set_label,
-                        session_id,
-                        PERMISSION_STATE_LABEL_KEY,
-                        ready.state_label(),
-                        ConfirmedPermissionState(
-                            target, ready.revision, "blocked", transaction_id
-                        ).state_label(),
-                    )
-                    await _forward_session_change_to_runner(
-                        session_id,
-                        runner_router,
-                        {
-                            "type": "permission_tier_block",
-                            "expected_revision": ready.revision,
-                            "transaction_id": transaction_id,
-                        },
-                        timeout_s=_AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S,
-                    )
-                    raise OmnigentError(
-                        "Permission tier commit was not confirmed; session is blocked",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
-                    )
                 level = await _get_permission_level(user_id, session_id, permission_store)
                 return await _get_session_snapshot(
                     conversation_store,
@@ -7138,6 +6975,7 @@ def register_core_routes(
             wrapper_for_permission_mode = conv_for_permission_mode.labels.get(
                 _CLAUDE_NATIVE_WRAPPER_LABEL_KEY
             )
+            from omnigent.server.permission_tiers import is_acp_permission_harness
             from omnigent.server.routes._session_create_validation import (
                 cached_acp_permission_options,
                 require_acp_permission_mode,
@@ -7147,9 +6985,7 @@ def register_core_routes(
             permission_harness = await asyncio.to_thread(
                 session_acp_harness, conv_for_permission_mode, agent_store, agent_cache
             )
-            if permission_harness and (
-                permission_harness == "acp" or permission_harness.startswith("acp:")
-            ):
+            if permission_harness is not None and is_acp_permission_harness(permission_harness):
                 permission_host_id = await asyncio.to_thread(
                     effective_host_id, conversation_store, conv_for_permission_mode
                 )
@@ -7168,35 +7004,30 @@ def register_core_routes(
                 allowed_permission_modes: tuple[str, ...] = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
             elif wrapper_for_permission_mode == ANTIGRAVITY_NATIVE_WRAPPER_VALUE:
                 agy_permission_mode = True
-                if (
-                    body.permission_mode == "full"
-                    or resolve_agy_permission_tier(
-                        conv_for_permission_mode.labels,
-                        conv_for_permission_mode.terminal_launch_args or [],
-                    )
-                    == "full"
-                ):
-                    raise OmnigentError(
-                        "Skip permissions is create-only", code=ErrorCode.INVALID_INPUT
-                    )
-                allowed_permission_modes = tuple(
-                    tier for tier in AGY_PERMISSION_TIERS if tier != "full"
-                )
+                allowed_permission_modes = tuple(AGY_PERMISSION_TIERS)
             elif wrapper_for_permission_mode == _DEVIN_NATIVE_WRAPPER_LABEL_VALUE:
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
                 allowed_permission_modes = DEVIN_PERMISSION_MODES
-            elif wrapper_for_permission_mode is None and (
-                await asyncio.to_thread(
+            elif wrapper_for_permission_mode is None:
+                resolved_permission_harness = await asyncio.to_thread(
                     _resolve_harness,
                     conv_for_permission_mode,
                     agent_store=agent_store,
                     agent_cache=agent_cache,
                 )
-                == "claude-sdk"
-            ):
-                allowed_permission_modes = tuple(CLAUDE_NATIVE_LAUNCH_PERMISSION_MODES)
-                sdk_permission_mode = True
+                if resolved_permission_harness == "antigravity-native":
+                    agy_permission_mode = True
+                    allowed_permission_modes = tuple(AGY_PERMISSION_TIERS)
+                elif resolved_permission_harness == "claude-sdk":
+                    allowed_permission_modes = tuple(CLAUDE_NATIVE_LAUNCH_PERMISSION_MODES)
+                    sdk_permission_mode = True
+                else:
+                    raise OmnigentError(
+                        "permission_mode is only supported for claude-native and "
+                        "devin-native, antigravity-native or claude-sdk sessions",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
             else:
                 raise OmnigentError(
                     "permission_mode is only supported for claude-native and "
@@ -7766,11 +7597,18 @@ def register_core_routes(
                             runner_init_resp = await initializer.confirm_permission_ready(
                                 conv, runner_init_resp, store_slots=None
                             )
+                        if runner_init_resp.status_code < 400 and not runner_permission_verified(
+                            conv, runner_init_resp
+                        ):
+                            _logger.warning(
+                                "Runner did not confirm permission tier revision on rebind for "
+                                "session %s; allowing",
+                                session_id,
+                            )
 
                         parent_initialized = (
                             runner_init_resp.status_code < 400
                             and runner_inference_verified(conv, runner_init_resp)
-                            and runner_permission_verified(conv, runner_init_resp)
                         )
                 if (
                     conv is not None
@@ -8444,7 +8282,17 @@ def register_core_routes(
                         "Antigravity tier change was not confirmed",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
-                labels_to_set[AGY_PERMISSION_TIER_LABEL_KEY] = _confirmed_permission_mode
+                _merged_agy_args = _stamp_antigravity_permission_tier(
+                    labels_to_set,
+                    updated.terminal_launch_args,
+                    tier=_confirmed_permission_mode,
+                )
+                if updated.terminal_launch_args != _merged_agy_args:
+                    await asyncio.to_thread(
+                        conversation_store.update_conversation,
+                        session_id,
+                        terminal_launch_args=_merged_agy_args,
+                    )
             elif not sdk_permission_mode:
                 labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = (
                     _confirmed_permission_mode
@@ -9276,13 +9124,13 @@ def register_core_routes(
         target_managed = target_harness in TIER_HARNESSES or (
             target_acp
             and (
-                body.permission_tier is not None
+                target_harness == "ag-acp"
+                or body.permission_tier is not None
                 or (is_acp_permission_harness(source_harness) and source_managed)
             )
         )
-        require_permission_protocol(request, harness=source_harness, required=source_managed)
-        require_permission_protocol(request, harness=target_harness, required=target_managed)
-        if body.permission_tier is not None and not target_managed:
+        target_agy = target_harness == "antigravity-native"
+        if body.permission_tier is not None and not (target_managed or target_agy):
             raise OmnigentError(
                 "The target harness does not support permission tiers",
                 code=ErrorCode.INVALID_INPUT,
@@ -9309,7 +9157,7 @@ def register_core_routes(
             acp_options = await cached_acp_permission_options(
                 request, permission_host_id, target_harness
             )
-            if target_harness and (target_harness == "acp" or target_harness.startswith("acp:")):
+            if target_harness is not None and is_acp_permission_harness(target_harness):
                 require_acp_permission_mode(
                     body.permission_mode, acp_options, target_harness, permission_host_id
                 )
@@ -9340,7 +9188,7 @@ def register_core_routes(
                 )
         dropped_label_keys_set.update(PERMISSION_LABEL_KEYS)
         tier = None
-        if target_managed:
+        if target_managed or target_agy:
             assert target_harness is not None
             tier = creation_permission_tier(
                 harness=target_harness,
@@ -9349,9 +9197,10 @@ def register_core_routes(
                     source_harness, source.labels, source.terminal_launch_args or []
                 ),
             )
-            extra_labels.update(
-                ConfirmedPermissionState(tier, 1, "blocked").labels(target_harness)
-            )
+            if target_managed:
+                extra_labels.update(
+                    ConfirmedPermissionState(tier, 1, "ready").labels(target_harness)
+                )
         if target_harness == "antigravity-native":
             assert tier is not None
             inherited_args = (
@@ -9565,6 +9414,35 @@ def register_core_routes(
         if body.host_id is not None:
             await _check_requested_host_id(request, body.host_id, user_id)
 
+        if switching_agent and fork_project_id is not None and project_store is not None:
+            fork_project = await asyncio.to_thread(
+                project_store.get, fork_project_id, user_id=user_id
+            )
+            if fork_project is not None:
+                from omnigent.native.native_coding_agents import public_agent_name
+                from omnigent.project_agent_blocks import assert_agent_allowed
+
+                fork_host_id = (
+                    effective_host_id(conversation_store, source) if body.side_chat else None
+                )
+                fork_host_store = getattr(request.app.state, "host_store", None)
+                fork_host_row = (
+                    await asyncio.to_thread(fork_host_store.get_host, fork_host_id)
+                    if fork_host_id is not None and fork_host_store is not None
+                    else None
+                )
+                assert_agent_allowed(
+                    project=fork_project,
+                    host_id=fork_host_id,
+                    agent_id=base_agent.id,
+                    agent_label=public_agent_name(base_agent.name) or base_agent.name,
+                    host_label=(
+                        fork_host_row.name
+                        if fork_host_row is not None and fork_host_row.name
+                        else fork_host_id
+                    ),
+                )
+
         if validate_only:
             return None
         # Copied last, after every validation above; the copy row itself is
@@ -9589,6 +9467,19 @@ def register_core_routes(
                     _delete_stored_session_bundle_after_failure, artifact_store, clone_location
                 )
 
+        from omnigent.project_agent_blocks import FORK_SAME_AGENT_LABEL_KEY
+
+        fork_extra_labels = (
+            {**(extra_labels or {}), FORK_SAME_AGENT_LABEL_KEY: "1"}
+            if not switching_agent
+            else extra_labels
+        )
+        fork_dropped_label_keys = (
+            {*(dropped_label_keys or ()), FORK_SAME_AGENT_LABEL_KEY}
+            if switching_agent
+            else dropped_label_keys
+        )
+
         try:
             new_conv = await asyncio.to_thread(
                 conversation_store.fork_conversation,
@@ -9610,8 +9501,8 @@ def register_core_routes(
                 override_reasoning_effort_set=effort_set,
                 override_terminal_launch_args=override_launch_args,
                 override_terminal_launch_args_set=launch_args_set,
-                dropped_label_keys=dropped_label_keys,
-                extra_labels=extra_labels,
+                dropped_label_keys=frozenset(fork_dropped_label_keys),
+                extra_labels=fork_extra_labels,
                 # Launch flags are CLI-specific. On an agent switch the fork may
                 # bind a different CLI (e.g. claude-code → pi), whose flag set
                 # differs — Claude Code's ``--permission-mode`` makes pi exit at
@@ -9928,9 +9819,9 @@ def register_core_routes(
             or key.startswith(MEMBER_LABEL_PREFIX)
         }
         from omnigent.server.permission_tiers import (
+            TIER_HARNESSES,
             ConfirmedPermissionState,
-            is_acp_permission_harness,
-            require_permission_protocol,
+            permission_tier_active,
             source_permission_tier,
         )
         from omnigent.server.session_mcp_selection import resolve_session_mcp_selection
@@ -9938,15 +9829,23 @@ def register_core_routes(
         continued_harness = await asyncio.to_thread(
             _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
         )
-        if continued_harness is not None and is_acp_permission_harness(continued_harness):
+        if continued_harness is not None and (
+            continued_harness in TIER_HARNESSES
+            or permission_tier_active(continued_harness, source.labels)
+        ):
             tier = source_permission_tier(
                 continued_harness, source.labels, source.terminal_launch_args or []
             )
             if tier is not None:
-                require_permission_protocol(request, harness=continued_harness, required=True)
                 continued_labels.update(
-                    ConfirmedPermissionState(tier, 1, "blocked").labels(continued_harness)
+                    ConfirmedPermissionState(tier, 1, "ready").labels(continued_harness)
                 )
+        elif continued_harness == "antigravity-native":
+            tier = source_permission_tier(
+                continued_harness, source.labels, source.terminal_launch_args or []
+            )
+            if tier is not None:
+                continued_labels[AGY_PERMISSION_TIER_LABEL_KEY] = tier
 
         continued_labels.update(
             resolve_session_mcp_selection(None, None, user_id, source_labels=source.labels).labels

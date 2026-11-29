@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -12,7 +13,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.permission_tiers import (
     AGY_PERMISSION_TIER_LABEL_KEY,
     DEFAULT_PERMISSION_TIER,
-    NON_FULL_TIERS,
+    PERMISSION_TIERS,
     PI_PERMISSION_TIER_LABEL_KEY,
     PermissionTier,
     normalize_permission_tier,
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from omnigent.server.host_registry import HostRegistry
     from omnigent.spec.types import AgentSpec
 
+_logger = logging.getLogger(__name__)
+
 PERMISSION_STATE_LABEL_KEY = "omnigent.permission_tier.state"
 PERMISSION_MIGRATION_LABEL_KEY = "omnigent.permission_tier.migrated_from"
 PERMISSION_CAPABILITY_LABEL_KEY = "omnigent.permission_tier.capability"
@@ -33,7 +36,7 @@ PERMISSION_PROTOCOL_HEADER = "X-Omnigent-Permission-Tiers"
 PERMISSION_PROTOCOL_VERSION = "1"
 # Sent only on a server-to-runner inspection after catalog and selection checks.
 REGISTRY_TOOL_INSPECTION_HEADER = "X-Omnigent-Registry-Tool-Inspection"
-TIER_HARNESSES = frozenset({"pi", "pi-native", "antigravity-native"})
+TIER_HARNESSES = frozenset({"pi", "pi-native"})
 ACP_PERMISSION_TIER_LABEL_KEY = "omnigent.acp.permission_tier"
 PERMISSION_LABEL_KEYS = frozenset(
     {
@@ -64,18 +67,20 @@ def configured_acp_default_tier(
         return None
     tiers = getattr(connection.hello, "acp_permission_tiers", None) or {}
     tier = tiers.get(harness)
-    return tier if tier in NON_FULL_TIERS else None
+    return tier if tier in PERMISSION_TIERS else None
 
 
 def supports_delegated_acp_tier(
     registry: HostRegistry | None, host_id: str | None, harness: str | None, spec: AgentSpec | None
 ) -> bool:
-    """Default to managed tiers only for ACP launches with a known tool schema."""
-    from omnigent.acp_cli_harnesses import is_antigravity_acp_command
+    """ACP AG sessions answer agent permission requests by Omnigent's selected tier."""
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_antigravity_acp_command
     from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
 
+    if harness == "ag-acp":
+        return True
     config = spec.executor.config if spec is not None else {}
-    if "acp_agent" in config:
+    if "acp_agent" in config and harness not in ACP_CLI_HARNESSES:
         embedded = config["acp_agent"]
         command = embedded.get("command") if isinstance(embedded, dict) else None
         return isinstance(command, str) and is_antigravity_acp_command(command)
@@ -88,7 +93,7 @@ def supports_delegated_acp_tier(
 
 
 def permission_tier_active(harness: str | None, labels: Mapping[str, str]) -> bool:
-    """ACP opts into managed tiers; existing managed harnesses always require them."""
+    """Pi always uses tiers; ACP sessions use tiers when stamped on the session."""
     return harness in TIER_HARNESSES or (
         is_acp_permission_harness(harness)
         and (ACP_PERMISSION_TIER_LABEL_KEY in labels or PERMISSION_STATE_LABEL_KEY in labels)
@@ -156,55 +161,52 @@ class ConfirmedPermissionState:
 
 
 def read_permission_state(labels: Mapping[str, str], *, harness: str) -> ConfirmedPermissionState:
-    """Require a canonical tier and a confirmed state; missing state is not full."""
-    tier = normalize_permission_tier(
-        labels.get(tier_label_key(harness)), harness=harness, legacy=False
-    )
+    """Read the session tier without failing closed on missing state or capability labels."""
+    raw_tier = labels.get(tier_label_key(harness))
+    try:
+        tier = normalize_permission_tier(raw_tier, harness=harness, legacy=True)
+    except ValueError:
+        _logger.warning(
+            "Invalid or missing permission tier %r for harness=%s; defaulting to %s",
+            raw_tier,
+            harness,
+            DEFAULT_PERMISSION_TIER,
+        )
+        tier = DEFAULT_PERMISSION_TIER
     raw = labels.get(PERMISSION_STATE_LABEL_KEY)
     if raw is None:
-        raise ValueError("Permission state requires controlled recovery")
-    state = json.loads(raw)
-    if not isinstance(state, dict):
-        raise ValueError("Permission state must be an object")
-    revision, status = state.get("revision"), state.get("status")
-    transaction_id = state.get("transaction_id")
-    if type(revision) is not int or revision < 1:
-        raise ValueError("Permission revision must be a positive integer")
-    if not isinstance(status, str) or status not in {"ready", "switching", "blocked"}:
-        raise ValueError("Unknown permission runtime state")
-    if transaction_id is not None and (not isinstance(transaction_id, str) or not transaction_id):
-        raise ValueError("Invalid permission transaction id")
-    if status == "switching" and transaction_id is None:
-        raise ValueError("Switching permission state requires a transaction id")
-    if (
-        status == "ready"
-        and labels.get(PERMISSION_CAPABILITY_LABEL_KEY) != PERMISSION_CAPABILITY_VALUE
-    ):
-        raise ValueError("Ready permission state requires confirmed runner capability")
-    return ConfirmedPermissionState(tier, revision, status, transaction_id)
+        return ConfirmedPermissionState(tier, 1, "ready")
+    try:
+        state = json.loads(raw)
+        if not isinstance(state, dict):
+            raise ValueError("Permission state must be an object")
+        revision = state.get("revision")
+        status = state.get("status")
+        transaction_id = state.get("transaction_id")
+        if type(revision) is not int or revision < 1:
+            revision = 1
+        if not isinstance(status, str) or status not in {"ready", "switching", "blocked"}:
+            status = "ready"
+        if transaction_id is not None and (
+            not isinstance(transaction_id, str) or not transaction_id
+        ):
+            transaction_id = None
+        return ConfirmedPermissionState(
+            tier, revision, "ready", transaction_id if status != "ready" else None
+        )
+    except (ValueError, TypeError):
+        _logger.warning(
+            "Malformed permission state label for harness=%s; treating as ready", harness
+        )
+        return ConfirmedPermissionState(tier, 1, "ready")
 
 
 def require_permission_protocol(
     request: object, *, harness: str | None, allow_query: bool = False, required: bool = False
 ) -> None:
-    """Refuse an old client before a tiered session is exposed or changed."""
-    if harness not in TIER_HARNESSES and not required:
-        return
-    from fastapi import HTTPException
-
-    headers = getattr(request, "headers", {})
-    query = getattr(request, "query_params", {})
-    if headers.get(PERMISSION_PROTOCOL_HEADER) != PERMISSION_PROTOCOL_VERSION and not (
-        allow_query and query.get("permission_tiers") == PERMISSION_PROTOCOL_VERSION
-    ):
-        raise HTTPException(
-            status_code=426,
-            detail={
-                "code": "permission_tiers_refresh_required",
-                "message": "Refresh this client to use permission tiers.",
-            },
-            headers={"Upgrade": "permission-tiers-v1"},
-        )
+    """Protocol header gate retired per permission baseline (no 426 lockouts)."""
+    del request, harness, allow_query, required
+    return
 
 
 def creation_permission_tier(
@@ -215,26 +217,16 @@ def creation_permission_tier(
     inherited: PermissionTier | None = None,
     ceiling: PermissionTier | None = None,
 ) -> PermissionTier:
-    """Honor explicit selections and saved defaults without copying full authority."""
+    """Honor explicit selections, inherited tiers, and saved defaults without a creator ceiling."""
+    del ceiling
     tier_label_key(harness)
     if explicit is not None:
         try:
-            selected = normalize_permission_tier(explicit, harness=harness, legacy=True)
+            return normalize_permission_tier(explicit, harness=harness, legacy=True)
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        # Auto denies some edits outright that accept-edits would run without a card.
-        if (
-            ceiling not in (None, "full", selected)
-            and selected != "plan"
-            and not (selected == "ask" and ceiling in ("accept-edits", "auto"))
-        ):
-            raise OmnigentError(
-                "A child session cannot exceed its creator's permission tier",
-                code=ErrorCode.FORBIDDEN,
-            )
-        return selected
     if inherited is not None:
-        return DEFAULT_PERMISSION_TIER if inherited == "full" else inherited
+        return inherited
     if default is None:
         return DEFAULT_PERMISSION_TIER
     return normalize_permission_tier(default, harness=harness, legacy=True)
@@ -268,20 +260,19 @@ def source_permission_tier(
     *,
     require_ready: bool = False,
 ) -> PermissionTier | None:
-    """Read the source's tier in its own harness, including legacy sessions."""
-    if harness is None or not permission_tier_active(harness, labels):
+    """Read the source's tier in its own harness, including AG, ACP, and legacy sessions."""
+    del require_ready
+    if harness is None or (
+        harness not in TIER_HARNESSES
+        and harness != "antigravity-native"
+        and not permission_tier_active(harness, labels)
+    ):
         return None
     try:
-        if require_ready and PERMISSION_STATE_LABEL_KEY in labels:
-            state = read_permission_state(labels, harness=harness)
-            if state.status != "ready":
-                raise ValueError("Source runtime permission state is not ready")
-            return state.tier
         return legacy_permission_tier(harness=harness, labels=labels, launch_args=launch_args)
-    except ValueError as exc:
-        raise OmnigentError(
-            f"Source permission tier requires recovery: {exc}", code=ErrorCode.INVALID_INPUT
-        ) from exc
+    except ValueError:
+        _logger.warning("Unreadable source permission tier for harness=%s; using default", harness)
+        return DEFAULT_PERMISSION_TIER
 
 
 @dataclass(frozen=True)
