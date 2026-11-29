@@ -45,7 +45,9 @@ async def test_default_six_second_timeout_is_forwarded(
     voice_store: SqlAlchemyUserPreferencesStore, llm: SimpleNamespace
 ) -> None:
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     llm.responses.create.side_effect = TimeoutError()
     async with httpx.AsyncClient(
@@ -222,7 +224,7 @@ async def test_cleanup_follows_row_and_missing_row_keeps_legacy(voice_store, llm
     save_settings(
         voice_store,
         VoiceInputSettings(
-            cleanup_connection="example", cleanup_row="row", model="legacy"
+            cleanup_connection="example", cleanup_row="row", model="legacy", mode="automatic"
         ).model_dump(),
         user_id=None,
     )
@@ -236,7 +238,10 @@ async def test_cleanup_follows_row_and_missing_row_keeps_legacy(voice_store, llm
         save_settings(
             voice_store,
             VoiceInputSettings(
-                cleanup_connection="example", cleanup_row="missing", model="legacy"
+                cleanup_connection="example",
+                cleanup_row="missing",
+                model="legacy",
+                mode="automatic",
             ).model_dump(),
             user_id=None,
         )
@@ -259,6 +264,7 @@ async def test_only_segment_and_saved_list_are_sent(
         VoiceInputSettings(
             words="ExampleApp may be heard as example app",
             model="openai/test-cleanup",
+            mode="automatic",
             reasoning={"effort": "low"},
             thinking={"type": "disabled"},
             timeout=3,
@@ -303,7 +309,14 @@ def test_settings_ignore_keys_written_by_a_newer_build(
     assert saved["settings"]["voice_input"] == stored
 
 
-@pytest.mark.parametrize("settings", [{}, {"model": "openai/test-cleanup", "mode": "off"}])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"model": "openai/test-cleanup"},
+        {"model": "openai/test-cleanup", "mode": "off"},
+    ],
+)
 async def test_unconfigured_or_off_refuses(
     voice_store: SqlAlchemyUserPreferencesStore, llm: SimpleNamespace, settings: dict
 ) -> None:
@@ -314,6 +327,12 @@ async def test_unconfigured_or_off_refuses(
         response = await client.post("/v1/dictation/cleanup", json={"text": "raw"})
     assert response.status_code == 409
     llm.responses.create.assert_not_called()
+
+
+def test_default_voice_settings_are_server_first_and_cleanup_off() -> None:
+    defaults = VoiceInputSettings()
+    assert defaults.speech_source == "server"
+    assert defaults.mode == "off"
 
 
 @pytest.mark.parametrize(
@@ -333,7 +352,9 @@ async def test_failure_keeps_text_client_side(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     llm.responses.create.side_effect = failure
     async with httpx.AsyncClient(
@@ -372,7 +393,9 @@ async def test_failure_keeps_text_client_side(
 async def test_cleanup_logs_only_failure_class(voice_store, llm, caplog, output, status, kind):
     caplog.set_level("INFO", logger=voice_input.__name__)
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     llm.responses.create.return_value.output[0].content[0].text = output
     llm.responses.create.return_value.status = status
@@ -394,7 +417,9 @@ async def test_cleanup_logs_only_failure_class(voice_store, llm, caplog, output,
 @pytest.mark.parametrize("fence", ["```", "```json"])
 async def test_cleanup_applies_one_fenced_json_object(voice_store, llm, fence):
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     llm.responses.create.return_value.output[0].content[0].text = (
         fence + '\n{"complete":true,"text":"Do not deploy at 12:30."}\n```'
@@ -418,7 +443,9 @@ async def test_cleanup_applies_one_fenced_json_object(voice_store, llm, fence):
 )
 async def test_cleanup_rejects_prose_or_multiple_fences(voice_store, llm, output):
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     llm.responses.create.return_value.output[0].content[0].text = output
     async with httpx.AsyncClient(
@@ -433,7 +460,7 @@ async def test_wall_timeout_cancels_the_call(
 ) -> None:
     save_settings(
         voice_store,
-        VoiceInputSettings(model="openai/test-cleanup", timeout=1).model_dump(),
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic", timeout=1).model_dump(),
         user_id=None,
     )
     cancelled = asyncio.Event()
@@ -490,7 +517,9 @@ async def test_rejects_nonempty_incomplete_actual_client(voice_store, monkeypatc
     from omnigent.llms import Client
 
     save_settings(
-        voice_store, VoiceInputSettings(model="openai/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     monkeypatch.setattr(
         voice_input,
@@ -537,7 +566,9 @@ async def test_actual_client_payload_and_model_completion(
 
     save_settings(
         voice_store,
-        VoiceInputSettings(model=f"{provider}/test-cleanup", reasoning_effort="low").model_dump(),
+        VoiceInputSettings(
+            model=f"{provider}/test-cleanup", mode="automatic", reasoning_effort="low"
+        ).model_dump(),
         user_id=None,
     )
     monkeypatch.setattr(
@@ -586,7 +617,9 @@ async def test_chat_client_rejects_partial_output(voice_store, monkeypatch, fini
     from omnigent.llms import Client
 
     save_settings(
-        voice_store, VoiceInputSettings(model="groq/test-cleanup").model_dump(), user_id=None
+        voice_store,
+        VoiceInputSettings(model="groq/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
     )
     monkeypatch.setattr(
         voice_input,
@@ -622,7 +655,9 @@ async def test_cleanup_uses_saved_rules_and_fixed_format(voice_store, llm, rules
 
     save_settings(
         voice_store,
-        VoiceInputSettings(model="openai/test-cleanup", instructions=rules).model_dump(),
+        VoiceInputSettings(
+            model="openai/test-cleanup", mode="automatic", instructions=rules
+        ).model_dump(),
         user_id=None,
     )
     async with httpx.AsyncClient(
@@ -671,7 +706,9 @@ async def test_deleted_cleanup_provider_returns_conflict(voice_store, llm, monke
 
     monkeypatch.setattr(voice_input, "resolve_connection", missing)
     save_settings(
-        voice_store, {"model": "test-model", "cleanup_connection": "removed"}, user_id=None
+        voice_store,
+        {"model": "test-model", "mode": "automatic", "cleanup_connection": "removed"},
+        user_id=None,
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
@@ -691,7 +728,9 @@ async def test_external_adapter_redacts_provider_error_body(voice_store, monkeyp
         lambda name: ResolvedConnection("https://provider.example/v1", "fake-credential"),
     )
     save_settings(
-        voice_store, {"model": "test-model", "cleanup_connection": "example"}, user_id=None
+        voice_store,
+        {"model": "test-model", "mode": "automatic", "cleanup_connection": "example"},
+        user_id=None,
     )
     original = httpx.AsyncClient
 

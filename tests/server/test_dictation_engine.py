@@ -183,6 +183,91 @@ def test_max_streams_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dictation.max_streams() == dictation.DEFAULT_MAX_STREAMS
 
 
+def test_num_threads_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thread count env var accepts positive integers and falls back to default."""
+    monkeypatch.delenv(dictation.NUM_THREADS_ENV, raising=False)
+    assert dictation.num_threads() == dictation.DEFAULT_NUM_THREADS
+    monkeypatch.setenv(dictation.NUM_THREADS_ENV, "2")
+    assert dictation.num_threads() == 2
+    monkeypatch.setenv(dictation.NUM_THREADS_ENV, "0")
+    assert dictation.num_threads() == dictation.DEFAULT_NUM_THREADS
+    monkeypatch.setenv(dictation.NUM_THREADS_ENV, "bad")
+    assert dictation.num_threads() == dictation.DEFAULT_NUM_THREADS
+
+
+def test_asr_has_punctuation_detects_sentencepiece_and_plain_tokens(tmp_path: Path) -> None:
+    """Detects native punctuation vocabularies (e.g. bilingual punct transducers)."""
+    punct_tokens = tmp_path / "tokens_punct.txt"
+    punct_tokens.write_text("<blk> 0\n\u2581， 8\n\u2581。 9\n", encoding="utf-8")
+    assert dictation._asr_has_punctuation(punct_tokens) is True
+
+    plain_tokens = tmp_path / "tokens_plain.txt"
+    plain_tokens.write_text("<blk> 0\n你 1\n好 2\n", encoding="utf-8")
+    assert dictation._asr_has_punctuation(plain_tokens) is False
+    assert dictation._asr_has_punctuation(tmp_path / "missing.txt") is False
+
+
+def test_native_punctuation_skips_final_restorer_and_normalizes_cjk_spacing() -> None:
+    """Native-punct ASR output is not double-punctuated by CT-Transformer."""
+    calls: list[str] = []
+
+    class SpyRestorer:
+        def restore(self, text: str) -> str:
+            calls.append(text)
+            return f"SHOULD_NOT_RUN:{text}"
+
+    engine = object.__new__(dictation.SherpaDictationEngine)
+    engine._punct = None
+    engine._native_punctuation = True
+    engine._final_punctuation = SpyRestorer()
+
+    raw = "今天天气不错， 我们检查一下 websocket 接口， 看看延迟"
+    expected = "今天天气不错，我们检查一下 websocket 接口，看看延迟"
+    assert engine._beautify(raw) == expected
+    assert engine._beautify_final(raw) == expected
+    assert calls == []
+    assert engine._beautify("昨天是 Monday， today is 礼拜二") == "昨天是 Monday， today is 礼拜二"
+
+
+def test_build_sherpa_engine_skips_final_restorer_when_asr_has_native_punctuation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cold start must not load CT-Transformer weights when ASR punctuates natively."""
+    asr_dir = tmp_path / "asr"
+    asr_dir.mkdir()
+    for name in ("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"):
+        (asr_dir / name).write_bytes(b"stub")
+    tokens = asr_dir / "tokens.txt"
+    tokens.write_text("<blk> 0\n\u2581， 1\n", encoding="utf-8")
+
+    monkeypatch.setenv(dictation.MODEL_DIR_ENV, str(asr_dir))
+    restorer_calls = 0
+
+    def fake_optional_restorer() -> object:
+        nonlocal restorer_calls
+        restorer_calls += 1
+        return object()
+
+    captured: list[tuple[Path, Path, object]] = []
+
+    class StubSherpaEngine:
+        def __init__(self, asr: Path, punct: Path, restorer: object = None) -> None:
+            captured.append((asr, punct, restorer))
+
+    monkeypatch.setattr(dictation, "_optional_punctuation_restorer", fake_optional_restorer)
+    monkeypatch.setattr(dictation, "SherpaDictationEngine", StubSherpaEngine)
+
+    dictation._build_sherpa_engine()
+    assert restorer_calls == 0
+    assert captured[-1][2] is None
+
+    # Non-punctuated ASR vocabulary still loads the optional final restorer.
+    tokens.write_text("<blk> 0\n你 1\n好 2\n", encoding="utf-8")
+    dictation._build_sherpa_engine()
+    assert restorer_calls == 1
+    assert captured[-1][2] is not None
+
+
 def test_get_engine_is_a_singleton_and_failure_caches_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

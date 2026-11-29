@@ -10,6 +10,7 @@ rows before the sessions discovery scan resolves. Every input is the
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import time
@@ -168,25 +169,30 @@ def test_recent_harness_ranking_requires_host_readiness(
     _open_picker(page)
 
     primary = (
-        [_PI_AGENT_ID, _CLAUDE_AGENT_ID, _CURSOR_AGENT_ID]
+        [_PI_AGENT_ID, _CLAUDE_AGENT_ID, _CODEX_AGENT_ID, _CURSOR_AGENT_ID]
         if pi_ready
-        else [_CLAUDE_AGENT_ID, _CURSOR_AGENT_ID, _CODEX_AGENT_ID]
+        else [_CLAUDE_AGENT_ID, _CODEX_AGENT_ID, _CURSOR_AGENT_ID]
     )
-    other = _CODEX_AGENT_ID if pi_ready else _PI_AGENT_ID
-    expect(page.locator('[data-testid^="new-chat-landing-agent-ag_"]')).to_have_count(3)
+    expect(page.locator('[data-testid^="new-chat-landing-agent-ag_"]')).to_have_count(len(primary))
     for agent_id in primary:
         expect(_agent_row(page, agent_id)).to_be_visible()
-    assert _renders_before(page, primary[0], primary[1])
-    assert _renders_before(page, primary[1], primary[2])
-    expect(_agent_row(page, other)).to_have_count(0)
-    page.get_by_test_id("new-chat-landing-harness-more").click()
-    expect(_agent_row(page, other)).to_be_visible()
+    for first, second in itertools.pairwise(primary):
+        assert _renders_before(page, first, second)
+    if pi_ready:
+        expect(page.get_by_test_id("new-chat-landing-harness-more")).to_have_count(0)
+    else:
+        expect(_agent_row(page, _PI_AGENT_ID)).to_have_count(0)
+        page.get_by_test_id("new-chat-landing-harness-more").click()
+        expect(_agent_row(page, _PI_AGENT_ID)).to_be_visible()
+        expect(page.get_by_test_id(f"new-chat-landing-agent-status-{_PI_AGENT_ID}")).to_have_text(
+            "Not installed"
+        )
 
 
 def test_picker_leads_with_primary_harnesses(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    """Primary harnesses lead; the selected secondary harness joins them on reopen."""
+    """Installed harnesses appear inline up to 6; selecting Pi keeps it active on reopen."""
     _stub_picker(
         page,
         chat_session_contract,
@@ -195,35 +201,22 @@ def test_picker_leads_with_primary_harnesses(
     )
     _open_landing(page, chat_session_contract)
 
-    # 1. The fully supported harnesses lead the list inline.
+    # All four installed harnesses fit within the top-6 list inline.
     _open_picker(page)
-    expect(_agent_row(page, _CLAUDE_AGENT_ID)).to_be_visible(timeout=30_000)
-    expect(_agent_row(page, _CODEX_AGENT_ID)).to_be_visible(timeout=30_000)
+    for agent_id in (_CLAUDE_AGENT_ID, _CODEX_AGENT_ID, _CURSOR_AGENT_ID, _PI_AGENT_ID):
+        expect(_agent_row(page, agent_id)).to_be_visible(timeout=30_000)
+    expect(page.get_by_test_id("new-chat-landing-harness-more")).to_have_count(0)
+    assert _renders_before(page, _CLAUDE_AGENT_ID, _CODEX_AGENT_ID)
+    assert _renders_before(page, _CODEX_AGENT_ID, _CURSOR_AGENT_ID)
+    assert _renders_before(page, _CURSOR_AGENT_ID, _PI_AGENT_ID)
 
-    # Cursor is primary; Pi appears only after opening Other.
-    expect(_agent_row(page, _CURSOR_AGENT_ID)).to_be_visible()
-    expect(_agent_row(page, _PI_AGENT_ID)).to_have_count(0)
-
-    page.get_by_test_id("new-chat-landing-harness-more").click()
-    cursor_row = _agent_row(page, _CURSOR_AGENT_ID)
-    pi_row = _agent_row(page, _PI_AGENT_ID)
-    expect(cursor_row).to_be_visible(timeout=30_000)
-    expect(pi_row).to_be_visible()
-    # Primary rows precede the Other submenu.
-    assert _renders_before(page, _CURSOR_AGENT_ID, _PI_AGENT_ID), (
-        "expected primary Cursor row to precede Pi in Other"
-    )
-
-    # Selecting Pi keeps its config reachable, then promotes it on reopen.
-    pi_row.click()
+    # Selecting Pi persists it across menu close/reopen.
+    _agent_row(page, _PI_AGENT_ID).click()
     expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
         "aria-label", re.compile("Pi")
     )
-    page.keyboard.press("Escape")
-    expect(page.get_by_role("menu")).to_have_count(0)
     _open_picker(page)
-    expect(page.get_by_test_id("new-chat-landing-harness-more")).to_have_count(0)
-    expect(pi_row).to_be_visible()
+    expect(_agent_row(page, _PI_AGENT_ID)).to_be_visible()
     expect(_agent_row(page, _PI_AGENT_ID)).to_have_attribute("data-active", "true")
 
 
@@ -235,7 +228,7 @@ def test_roster_without_primary_harnesses_keeps_one_inline(
         page,
         chat_session_contract,
         agents=[_PI, _POLLY],
-        configured_harnesses={"pi-native": True},
+        configured_harnesses={"pi-native": True, "claude-sdk": True},
     )
     # A selected harness is always promoted, so select the agent instead.
     page.add_init_script(f"localStorage.setItem('omnigent:last-agent-id', '{_POLLY_AGENT_ID}')")

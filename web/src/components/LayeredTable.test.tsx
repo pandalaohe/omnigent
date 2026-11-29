@@ -94,12 +94,12 @@ function StatefulTable({
   initial = baseStore,
   unavailable = NO_UNAVAILABLE,
   showExtraRows = false,
-  foldUnconfigured = false,
+  foldUnavailable = false,
 }: {
   initial?: Store;
   unavailable?: Record<string, string>;
   showExtraRows?: boolean;
-  foldUnconfigured?: boolean;
+  foldUnavailable?: boolean;
 }) {
   const [store, setStore] = useState(initial);
   const [undo, setUndo] = useState<Store | null>(null);
@@ -146,7 +146,7 @@ function StatefulTable({
     <LayeredTable
       label="Keep-warm test layers"
       cornerLabel="All agents on all hosts"
-      foldUnconfiguredBy={foldUnconfigured ? ["desktop"] : undefined}
+      foldUnavailableBy={foldUnavailable ? ["desktop"] : undefined}
       rows={[
         {
           id: "codex",
@@ -413,10 +413,26 @@ describe("LayeredTable and LayeredEditor", () => {
     expect(screen.getByText("0 selected")).toBeVisible();
   });
 
-  it("folds rows without a marked cell, keeps them out of selection, and refolds a cleared row", async () => {
+  it("folds only rows unavailable on every listed host, keeps unmarked available rows on top, and preserves identity on change", async () => {
     const user = userEvent.setup();
-    render(<StatefulTable showExtraRows foldUnconfigured />);
-    const toggle = screen.getByRole("button", { name: "Not configured (2)" });
+    const unmarkedStore: Store = {
+      corner: { state: "On" },
+      rows: { codex: {} },
+      cols: { desktop: {} },
+      cells: { desktop: { codex: {} } },
+    };
+    const { rerender } = render(
+      <StatefulTable
+        initial={unmarkedStore}
+        showExtraRows
+        foldUnavailable
+        unavailable={{
+          "native/desktop": "Not installed here",
+          "acp/desktop": "Not installed here",
+        }}
+      />,
+    );
+    const toggle = screen.getByRole("button", { name: "Not installed (2)" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByTestId("layered-row-codex")).toBeVisible();
     expect(screen.queryByTestId("layered-row-native")).toBeNull();
@@ -430,31 +446,48 @@ describe("LayeredTable and LayeredEditor", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(rowOrder()).toEqual([
       "layered-row-codex",
-      "Not configured (2)",
+      "Not installed (2)",
       "layered-row-native",
       "layered-row-acp",
     ]);
-    const moved = screen.getByTestId("layered-cell-native-desktop");
-    await user.click(moved);
-    await user.click(screen.getByRole("button", { name: "Set On" }));
-    await user.keyboard("{Escape}");
-    expect(screen.getByTestId("layered-cell-native-desktop")).toBe(moved);
-    expect(rowOrder().slice(0, 3)).toEqual([
+
+    expect(screen.queryByRole("button", { name: "Edit Native" })).toBeNull();
+    const nativeRow = screen.getByTestId("layered-row-native").closest("tr");
+    rerender(
+      <StatefulTable
+        initial={unmarkedStore}
+        showExtraRows
+        foldUnavailable
+        unavailable={{ "acp/desktop": "Not installed here" }}
+      />,
+    );
+    expect(screen.getByTestId("layered-row-native").closest("tr")).toBe(nativeRow);
+    expect(screen.getByRole("button", { name: "Edit Native" })).toBeVisible();
+    expect(rowOrder()).toEqual([
       "layered-row-codex",
       "layered-row-native",
-      "Not configured (1)",
+      "Not installed (1)",
+      "layered-row-acp",
     ]);
-    await user.click(moved);
-    await user.click(screen.getByRole("button", { name: "Use Off from Desktop" }));
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Not configured (2)" }));
-    await user.click(screen.getByTestId("layered-cell-codex-desktop"));
-    await user.click(screen.getByRole("button", { name: "Set Off" }));
-    expect(screen.getByRole("button", { name: "Not configured (3)" })).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Not installed (1)" }));
+    rerender(
+      <StatefulTable
+        initial={unmarkedStore}
+        showExtraRows
+        foldUnavailable
+        unavailable={{
+          "codex/desktop": "Not installed here",
+          "acp/desktop": "Not installed here",
+        }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Not installed (2)" })).toBeVisible();
     expect(screen.queryByTestId("layered-row-codex")).toBeNull();
+    expect(screen.getByTestId("layered-row-native")).toBeVisible();
   });
 
-  it("keeps a marked row or a configured cell on any listed host on top and folds detail rows", async () => {
+  it("keeps rows available on any listed host and detail rows in the main table", async () => {
     const user = userEvent.setup();
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     render(
@@ -462,36 +495,39 @@ describe("LayeredTable and LayeredEditor", () => {
         label="Read-only layers"
         cornerLabel="Agent"
         readOnly
-        foldUnconfiguredBy={["desktop", "laptop"]}
+        foldUnavailableBy={["desktop", "laptop"]}
         rows={[
-          { id: "fold", label: "Plain" },
-          { id: "marked", label: "Marked", mark: true },
-          { id: "reported", label: "Reported" },
-          { id: "remote", label: "Remote" },
+          { id: "missing", label: "Missing everywhere" },
+          { id: "local", label: "Local only" },
+          { id: "remote", label: "Remote only" },
         ]}
-        detailRows={[{ id: "marked", content: <span>Custom agent</span> }]}
+        detailRows={[{ id: "custom-one", content: <span>Custom agent</span> }]}
         columns={[{ id: "desktop", label: "Desktop" }]}
-        renderCell={(row, col) => ({
-          content: row,
-          configured: row === "reported" || (row === "remote" && col === "laptop"),
-        })}
+        renderCell={(row, col) => {
+          if (row === "missing") return { content: null, unavailable: "Not installed here" };
+          if (row === "local" && col === "laptop")
+            return { content: null, unavailable: "Not installed here" };
+          if (row === "remote" && col === "desktop")
+            return { content: null, unavailable: "Not on Windows" };
+          return { content: "Agent's default" };
+        }}
         renderEditor={(_at, trigger) => trigger}
       />,
     );
     expect(rowOrder()).toEqual([
-      "layered-row-marked",
-      "layered-row-reported",
+      "layered-row-local",
       "layered-row-remote",
-      "Not configured (2)",
-    ]);
-    await user.click(screen.getByRole("button", { name: "Not configured (2)" }));
-    expect(rowOrder()).toEqual([
-      "layered-row-marked",
-      "layered-row-reported",
-      "layered-row-remote",
-      "Not configured (2)",
-      "layered-row-fold",
       "Custom agent",
+      "Not installed (1)",
+    ]);
+    expect(screen.getByText("Not on Windows")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Not installed (1)" }));
+    expect(rowOrder()).toEqual([
+      "layered-row-local",
+      "layered-row-remote",
+      "Custom agent",
+      "Not installed (1)",
+      "layered-row-missing",
     ]);
     expect(consoleError).not.toHaveBeenCalled();
     consoleError.mockRestore();

@@ -61,6 +61,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import tempfile
 import time
 from typing import Any, TypedDict
@@ -68,9 +69,10 @@ from typing import Any, TypedDict
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from omnigent.acp_cli_harnesses import is_antigravity_acp_command
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner import _proc
-from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor, AcpLiveSettingsRejected
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
@@ -159,6 +161,42 @@ class _CatalogProbeExecutor(AcpExecutor):
             self._pending.clear()
 
 
+async def _read_agy_cli_models(executor: AcpExecutor) -> list[dict[str, object]]:
+    from omnigent.harnesses.antigravity_native.main import list_agy_model_options
+
+    try:
+        return await asyncio.to_thread(
+            list_agy_model_options,
+            executable=executor._argv[0],
+            env=executor._build_spawn_env(),
+            deny_exact=executor._config.env_unset,
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return []
+
+
+def _catalog_probe_config(entry: AcpAgentEntry) -> AcpAgentConfig:
+    return AcpAgentConfig(
+        command=entry.command,
+        name="model probe",
+        env_passthrough=entry.env_passthrough,
+        env_unset=_csv_names("OMNIGENT_ACP_ENV_UNSET"),
+        omnigent_mcp=False,
+    )
+
+
+async def probe_agy_startup_models(entry: AcpAgentEntry) -> list[dict[str, object]]:
+    """Read the CLI's launch choices without opening an ACP session."""
+    if not is_antigravity_acp_command(entry.command):
+        return []
+    with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
+        executor = AcpExecutor(config=_catalog_probe_config(entry), cwd=cwd)
+        try:
+            return await _read_agy_cli_models(executor)
+        finally:
+            executor._cleanup_agy_runtime_temp_dir()
+
+
 async def probe_acp_model_options(
     entry: AcpAgentEntry, *, timeout_s: float | None = None
 ) -> AcpProbeResult:
@@ -176,16 +214,7 @@ async def probe_acp_model_options(
         # The default leaves 55s active: 32.3s observed plus 22.7s margin, and 5s cleanup.
         cleanup_budget = min(5.0, effective_timeout_s / 5)
         with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
-            executor = _CatalogProbeExecutor(
-                config=AcpAgentConfig(
-                    command=entry.command,
-                    name="model probe",
-                    env_passthrough=entry.env_passthrough,
-                    env_unset=_csv_names("OMNIGENT_ACP_ENV_UNSET"),
-                    omnigent_mcp=False,
-                ),
-                cwd=cwd,
-            )
+            executor = _CatalogProbeExecutor(config=_catalog_probe_config(entry), cwd=cwd)
             try:
                 async with asyncio.timeout(effective_timeout_s - cleanup_budget):
                     await executor._start_process()
@@ -322,6 +351,14 @@ async def probe_acp_model_options(
             except TimeoutError:
                 timed_out_at = time.monotonic()
                 raise
+            else:
+                if models and is_antigravity_acp_command(entry.command):
+                    vendor = await _read_agy_cli_models(executor)
+                    vendor_efforts = {item["id"]: item.get("efforts") for item in vendor}
+                    for row in models:
+                        levels = vendor_efforts.get(row["id"])
+                        if levels and not row.get("efforts"):
+                            row.setdefault("start_efforts", levels)
             finally:
                 process = executor._proc
                 _proc.refresh_process_tree(process)
@@ -484,8 +521,53 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
     async def model_options(request: Request) -> Response:
         if (denied := adapter._check_auth(request)) is not None:
             return denied
-        if executor is None or not executor.model_options_ready:
-            return JSONResponse({"models": []}, status_code=503)
-        return JSONResponse({"models": executor.model_options()})
+        async with adapter._lock:
+            if executor is None or not executor.model_options_ready:
+                return JSONResponse({"models": []}, status_code=503)
+            return JSONResponse({"models": executor.model_options(include_observation=True)})
+
+    @app.post("/v1/sessions/{conversation_id}/acp-settings")
+    async def apply_settings(conversation_id: str, request: Request) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        adapter._check_conversation_id(request, conversation_id)
+        try:
+            changes = await request.json()
+        except ValueError:
+            changes = None
+        if (
+            not isinstance(changes, dict)
+            or not changes
+            or any(
+                key not in {"model", "effort", "permission_mode"}
+                or (value is not None and (not isinstance(value, str) or not value.strip()))
+                or (key == "permission_mode" and value is None)
+                for key, value in changes.items()
+            )
+        ):
+            return JSONResponse({"detail": "Invalid ACP settings."}, status_code=400)
+        async with adapter._lock:
+            if adapter._active_turn_ctx is not None:
+                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
+            if executor is None:
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            try:
+                applied = await executor.apply_live_settings(changes)
+            except AcpLiveSettingsRejected as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=400)
+            except TimeoutError:
+                return JSONResponse(
+                    {"detail": "ACP settings readback timed out."}, status_code=504
+                )
+            except Exception:
+                _logger.exception("Applying live ACP settings failed")
+                return JSONResponse(
+                    {"detail": "ACP settings could not be confirmed."}, status_code=502
+                )
+            if applied is None:
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            return JSONResponse(
+                {**applied, "models": executor.model_options(include_observation=True)}
+            )
 
     return app

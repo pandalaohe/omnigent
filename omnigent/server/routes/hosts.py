@@ -297,12 +297,10 @@ async def _proxy_model_options(
     from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
     from omnigent.server.routes._host_model_options import request_host_model_options
 
-    if refresh in ("force", "auto") and (
-        canonicalize_harness(harness) == "acp" or is_acp_harness(harness)
-    ):
+    if refresh != "cached" and is_acp_harness(harness):
         row = ACP_CLI_HARNESSES.get(harness)
         timeout_s = (
-            max(_ACP_MODEL_REFRESH_TIMEOUT_S, row.init_timeout_s + 5.0)
+            max(_ACP_MODEL_REFRESH_TIMEOUT_S, row.init_timeout_s + 20.0)
             if row is not None and row.init_timeout_s is not None
             else _ACP_MODEL_REFRESH_TIMEOUT_S
         )

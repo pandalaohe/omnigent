@@ -36,8 +36,6 @@ export interface LayeredCell {
   summary?: string;
   clash?: string;
   unavailable?: string;
-  /** Counts as a set value for `foldUnconfigured` in tables that show no marks. */
-  configured?: boolean;
 }
 
 export type LayeredCellLevel = Extract<LayeredLevel, { level: "cell" }>;
@@ -66,8 +64,8 @@ export interface LayeredTableProps {
   className?: string;
   testId?: string;
   readOnly?: boolean;
-  /** Column ids, shown or not, that decide folding: a row with no marked, clashing or configured cell among them joins one collapsed group at the bottom. */
-  foldUnconfiguredBy?: readonly string[];
+  /** Column ids, shown or not, that decide folding: a row unavailable on every one of them joins one collapsed "Not installed" group at the bottom. */
+  foldUnavailableBy?: readonly string[];
 }
 
 function selectionKey(row: string, col: string): string {
@@ -209,7 +207,7 @@ export function LayeredTable({
   className,
   testId,
   readOnly = false,
-  foldUnconfiguredBy,
+  foldUnavailableBy,
 }: LayeredTableProps) {
   const firstColumn = cn(FIRST_COLUMN, rows.some((row) => row.action) && "min-w-50 max-w-50");
   const [selecting, setSelecting] = useState(false);
@@ -218,19 +216,13 @@ export function LayeredTable({
   const topRows: LayeredTableRow[] = [];
   const foldedRows: LayeredTableRow[] = [];
   for (const row of rows) {
-    const set =
-      !foldUnconfiguredBy ||
-      row.mark ||
-      foldUnconfiguredBy.some((col) => {
-        const cell = renderCell(row.id, col);
-        return cell.mark || cell.configured || !!cell.clash;
-      });
-    (set ? topRows : foldedRows).push(row);
+    const installed =
+      !foldUnavailableBy || foldUnavailableBy.some((col) => !renderCell(row.id, col).unavailable);
+    (installed ? topRows : foldedRows).push(row);
   }
-  const foldedCount = foldUnconfiguredBy ? foldedRows.length + (detailRows?.length ?? 0) : 0;
-  const foldOpen = !foldUnconfiguredBy || unfolded;
+  const foldedCount = foldedRows.length;
   // Folded rows stay out of header and corner selection while they are hidden.
-  const shownRows = foldOpen ? [...topRows, ...foldedRows] : topRows;
+  const shownRows = unfolded ? [...topRows, ...foldedRows] : topRows;
   const availableLevels: LayeredCellLevel[] = shownRows.flatMap((row) =>
     columns.flatMap((col) =>
       renderCell(row.id, col.id).unavailable
@@ -307,29 +299,41 @@ export function LayeredTable({
     return renderEditor(at, button);
   }
 
-  function renderRow(row: LayeredTableRow) {
+  function renderRow(row: LayeredTableRow, folded = false) {
+    const rowHeading = (
+      <>
+        <span className={LEVEL_NAME}>
+          <LevelLabel label={row.label}>{row.content ?? row.label}</LevelLabel>
+        </span>
+        {row.detail && <LevelState mark={row.mark}>{row.detail}</LevelState>}
+      </>
+    );
     return (
       <tr key={`row:${row.id}`} className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
           <div className="flex size-full min-w-0 items-stretch">
             <div className="min-w-0 flex-1">
-              {editorButton(
-                { level: "row", row: row.id },
-                <>
-                  <span className={LEVEL_NAME}>
-                    <LevelLabel label={row.label}>{row.content ?? row.label}</LevelLabel>
-                  </span>
-                  {row.detail && <LevelState mark={row.mark}>{row.detail}</LevelState>}
-                </>,
-                selecting ? `Select ${row.label} cells` : `Edit ${row.label}`,
-                undefined,
-                columns.flatMap((col) =>
-                  renderCell(row.id, col.id).unavailable
-                    ? []
-                    : [{ level: "cell" as const, row: row.id, col: col.id }],
-                ),
-                `layered-row-${row.id}`,
-                row.summary,
+              {folded ? (
+                <div
+                  data-testid={`layered-row-${row.id}`}
+                  className="flex size-full min-h-11 min-w-0 flex-col items-start justify-center gap-0.5 px-2.5 py-1.75 text-left"
+                >
+                  {rowHeading}
+                </div>
+              ) : (
+                editorButton(
+                  { level: "row", row: row.id },
+                  rowHeading,
+                  selecting ? `Select ${row.label} cells` : `Edit ${row.label}`,
+                  undefined,
+                  columns.flatMap((col) =>
+                    renderCell(row.id, col.id).unavailable
+                      ? []
+                      : [{ level: "cell" as const, row: row.id, col: col.id }],
+                  ),
+                  `layered-row-${row.id}`,
+                  row.summary,
+                )
               )}
             </div>
             {row.action}
@@ -486,7 +490,8 @@ export function LayeredTable({
           <tbody>
             {/* One keyed list, so a row keeps its controls when it moves between groups. */}
             {[
-              ...topRows.map(renderRow),
+              ...topRows.map((row) => renderRow(row)),
+              ...(detailRows?.map(renderDetailRow) ?? []),
               foldedCount > 0 && (
                 <tr key="fold" className="[&:last-child>*]:border-b-0">
                   <td colSpan={columns.length + 1} className={cn(LEVEL_CELL, "bg-muted/40")}>
@@ -507,13 +512,12 @@ export function LayeredTable({
                           unfolded && "rotate-90",
                         )}
                       />
-                      <span>Not configured ({foldedCount})</span>
+                      <span>Not installed ({foldedCount})</span>
                     </button>
                   </td>
                 </tr>
               ),
-              ...(foldOpen ? foldedRows.map(renderRow) : []),
-              ...(foldOpen ? (detailRows?.map(renderDetailRow) ?? []) : []),
+              ...(unfolded ? foldedRows.map((row) => renderRow(row, true)) : []),
             ]}
           </tbody>
         </table>

@@ -2889,11 +2889,11 @@ def _resolve_harness_impl(
         from omnigent.harness_aliases import canonicalize_harness
         from omnigent.runtime import get_agent_cache
 
-        if agent is not None:
+        if agent is not None and agent.id == conv.agent_id:
             pass
         elif agents_by_id is not None:
             agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
+        else:
             if agent_store is None:
                 from omnigent.runtime._globals import _agent_store
 
@@ -10192,10 +10192,9 @@ async def _forward_session_change_to_runner_impl(
         runner answers by driving the TUI pass
         :data:`_TUI_INJECT_FORWARD_TIMEOUT_S`.
     :param conversation: Pin routing to the already-read session binding when supplied.
-    :returns: The runner's HTTP status/body, or ``None`` when no
-        runner client could be resolved or the POST failed at the
-        transport layer (in both cases the AP-side persisted value /
-        operation is the authoritative fallback).
+    :returns: The runner's HTTP status/body, or ``None`` when no runner
+        client could be resolved. A transport failure returns 503 for an idle
+        runtime settings change and ``None`` for other controls.
     """
     from omnigent.runtime import get_runner_client
     from omnigent.server.runtime_compatibility import RuntimeSupportError
@@ -10228,6 +10227,10 @@ async def _forward_session_change_to_runner_impl(
     if runner_client is None:
         from omnigent.server.subagent_retry_admission import control_not_sent
 
+        if event_type in {"permission_tier_prepare", "permission_mode_change"} and event.get(
+            "transaction_id"
+        ):
+            return _RunnerForwardResult(409, '{"error":"session_cold"}')
         if event.get("type") in {"interrupt", "stop_session"}:
             control_not_sent()
         return None
@@ -10240,6 +10243,11 @@ async def _forward_session_change_to_runner_impl(
             timeout=timeout_s,
         )
     except (httpx.HTTPError, ConnectionError):
+        if event_type in {"acp_settings_change", "pi_settings_change"}:
+            runtime = "Pi" if event_type == "pi_settings_change" else "ACP"
+            return _RunnerForwardResult(
+                503, json.dumps({"detail": f"{runtime} settings could not be confirmed."})
+            )
         # Transport-level miss (runner asleep, tunnel still reconnecting). The
         # persisted AP-side value stays authoritative and the runner re-reads it,
         # so this is a recovered condition — WARNING, matching the non-2xx branch
@@ -13940,13 +13948,13 @@ def _spec_config_flag_explicitly_enabled(spec: AgentSpec, key: str) -> bool:
 def _stamp_antigravity_permission_tier(
     labels: dict[str, str], launch_args: list[str] | None, *, tier: str
 ) -> list[str]:
+    from omnigent.harnesses.antigravity_native.bridge import replace_agy_tier_launch_args
     from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
 
     tier = normalize_permission_tier(tier, harness="antigravity-native", legacy=False)
-    args = [arg for arg in (launch_args or []) if arg != "--dangerously-skip-permissions"]
+    tier_args = ("--dangerously-skip-permissions",) if tier == "full" else ()
+    args = list(replace_agy_tier_launch_args(launch_args or (), tier_args))
     labels[AGY_PERMISSION_TIER_LABEL_KEY] = tier
-    if tier == "full":
-        args.append("--dangerously-skip-permissions")
     return args
 
 

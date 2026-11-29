@@ -253,12 +253,22 @@ def test_interactive_shell_args_preserves_posix_argv(
 
 @pytest.mark.parametrize("name", ["pwsh", "powershell"])
 @pytest.mark.parametrize("standalone", [True, False])
-def test_interactive_shell_args_suppresses_windows_powershell_banner(
+def test_interactive_shell_args_configures_windows_powershell_utf8(
     name: str, standalone: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Windows PowerShell skips its logo in both standalone and session modes."""
+    """Windows PowerShell skips its logo and initializes UTF-8 without touching $PROFILE."""
     monkeypatch.setattr(_platform, "IS_WINDOWS", True)
-    assert _platform.interactive_shell_args(name, standalone=standalone) == ["-NoLogo"]
+    expected = [
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        "[Console]::InputEncoding = [Console]::OutputEncoding = "
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    ]
+    args = _platform.interactive_shell_args(name, standalone=standalone)
+    assert args == expected
+    assert "-NoProfile" not in args
+    assert args is not _platform.interactive_shell_args(name, standalone=standalone)
 
 
 @pytest.mark.parametrize("name", ["cmd", "bash"])

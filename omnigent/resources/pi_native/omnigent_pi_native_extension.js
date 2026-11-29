@@ -277,8 +277,9 @@ function activeToolsForTier(pi, config, baselineTools, tier) {
   try {
     pi.setActiveTools(desired);
     const actual = pi.getActiveTools();
-    return Array.isArray(actual) && actual.length === desired.length &&
-      actual.every((name, index) => name === desired[index]) ? actual : null;
+    const expected = new Set(desired);
+    return Array.isArray(actual) && new Set(actual).size === expected.size &&
+      actual.every((name) => expected.has(name)) ? actual : null;
   } catch (_err) {
     return null;
   }
@@ -3184,27 +3185,25 @@ module.exports = function (pi) {
         const idle = safeIsIdle(latestContext);
         const turnActive = idle === null ? agentRunning : !idle;
         const valid = state && state.status === "switching" &&
+          state.transaction_id === payload.transaction_id &&
           state.revision === payload.expected_revision &&
           PERMISSION_TIERS.has(target) && baselineActiveTools &&
-          (target === "full" || permissionExtensionOrderProven()) &&
+          typeof config?.permissionInstallationId === "string" &&
           !turnActive;
         const active = valid
           ? activeToolsForTier(pi, config, baselineActiveTools, target)
           : null;
-        const attested = active && markPermissionInstallation(
-          pi,
-          config,
-          { ...state, tier: target,
-            revision: state.revision + (target === state.tier ? 0 : 1) },
-          active,
-        );
+        const revision = valid ? state.revision + (target === state.tier ? 0 : 1) : null;
+        if (active) markPermissionInstallation(pi, config, { ...state, tier: target, revision }, active);
         try {
           writePermissionControlFile(config, "permission_ack.json", {
             id: payload.id,
             session_id: config.sessionId,
             target_tier: target,
             expected_revision: payload.expected_revision,
-            ok: !!attested,
+            installation_id: config?.permissionInstallationId,
+            revision,
+            ok: !!active,
             active_tools: active || [],
           });
         } catch (_err) {}

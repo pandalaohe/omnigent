@@ -5588,7 +5588,14 @@ class _ClearSuccessorRefused(RuntimeError):
 
 
 _CLEAR_REFUSAL_REASONS = {
+    "not_found": "Source session no longer exists.",
     "not_top_level": "Only a top-level session can rotate.",
+    "missing_agent": "Source session has no agent.",
+    "missing_runner": "Source session has no runner.",
+    "unsupported_harness": "This harness does not support session succession.",
+    "permission_state_invalid": "Source permission state requires recovery.",
+    "permission_state_not_ready": "Source permission state is not ready.",
+    "host_admission_busy": "Another operation is using the host admission lease.",
     "source_changed": "Source session changed.",
     "archived": "Source session is archived.",
     "target_archived": "Successor is archived.",
@@ -5823,7 +5830,9 @@ async def _create_clear_replacement_session(
         if create_resp.is_error:
             try:
                 error = create_resp.json().get("error", {})
-                reason_code = error.get("code") if isinstance(error, dict) else None
+                reason_code = (
+                    (error.get("reason") or error.get("code")) if isinstance(error, dict) else None
+                )
             except (ValueError, AttributeError):
                 reason_code = None
             reason = (

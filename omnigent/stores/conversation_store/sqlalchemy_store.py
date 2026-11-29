@@ -8479,6 +8479,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         archive_project_id: str | None = None,
         archive_op_id: str | None = None,
         label_updates: dict[str, str] | None = None,
+        expected_binding: Conversation | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -8542,6 +8543,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             as does unarchive.
         :param label_updates: Labels to merge in the same transaction as model
             and effort settings. Omitted labels remain unchanged.
+        :param expected_binding: Apply only while this runner and host still own the session.
         :returns: The updated conversation and requested model-setting change
             flags, or ``None`` if the conversation does not exist.
         """
@@ -8566,6 +8568,18 @@ class SqlAlchemyConversationStore(ConversationStore):
             ]
             | None
         ):
+            if expected_binding is not None:
+                guard_session = archive_admission_session or ap_sess
+                metadata = guard_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                binding = (metadata.runner_id, metadata.host_id) if metadata else (None, None)
+                if binding != (expected_binding.runner_id, expected_binding.host_id):
+                    raise OmnigentError(
+                        "ACP session binding changed; retry the selection", code=ErrorCode.CONFLICT
+                    )
             if archived is not None and self._supports_for_update:
                 ancestors: list[str] = []
                 ancestor_parents: dict[str, str | None] = {}
@@ -8982,10 +8996,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         if (
-            archived is False or archive_project_id is not None
+            archived is False or archive_project_id is not None or expected_binding is not None
         ) and self._conv_engine is not self._engine:
 
-            def update_with_project_lock(meta_sess: Session):
+            def update_with_metadata_lock(meta_sess: Session):
                 nonlocal archive_admission_session
                 archive_admission_session = meta_sess
                 return run_write_transaction(
@@ -8994,8 +9008,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             ap_result = run_write_transaction(
                 self._session_immediate,
-                "restore_conversation_project_admission",
-                update_with_project_lock,
+                "check_conversation_settings_binding"
+                if expected_binding is not None
+                else "restore_conversation_project_admission",
+                update_with_metadata_lock,
             )
         else:
             ap_result = run_write_transaction(

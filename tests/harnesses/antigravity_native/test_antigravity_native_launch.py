@@ -793,3 +793,18 @@ def test_launch_rewrites_xhigh_aliases_in_extra_args(
     assert sum(arg == "--effort" or arg.startswith("--effort=") for arg in argv) == 1
     assert argv[argv.index("--model") + 1] == expected_model
     assert argv[argv.index("--effort") + 1] == expected_effort
+
+
+def test_launch_preserves_full_flag_when_preceded_by_option_value_named_like_skip_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An opaque option value matching --dangerously-skip-permissions never drops the real flag."""
+    monkeypatch.setattr(_mod, "agy_binary_path", lambda: "agy")
+    argv = build_agy_launch(
+        conversation_id=None,
+        resume=False,
+        model=None,
+        effort=None,
+        extra_args=("--log-file", _SKIP_FLAG, _SKIP_FLAG, "--", "positional"),
+    ).argv
+    assert argv[2:] == ["--log-file", _SKIP_FLAG, _SKIP_FLAG, "--", "positional"]

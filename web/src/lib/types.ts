@@ -354,6 +354,17 @@ export interface Session {
   permissionTierRevision?: number | null;
   permissionTierState?: "ready" | "switching" | "blocked" | null;
   permissionTiersCapability?: boolean;
+  acpSettings?: {
+    state: "applied" | "unchanged" | "deferred" | "observed";
+    model: string | null;
+    effort: string | null;
+    permissionMode: string | null;
+  };
+  piSettings?: {
+    state: "applied" | "unchanged" | "deferred" | "observed";
+    model: string | null;
+    effort: string | null;
+  };
   agentId: string;
   agentTemplateId?: string | null;
   /**

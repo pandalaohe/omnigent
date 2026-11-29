@@ -890,6 +890,9 @@ def _bind_model_catalog(session_id: str, scope: tuple[object, ...]) -> None:
 _acp_effort_options_cache: WorkspaceScopedCache[str, list[dict[str, Any]]] = WorkspaceScopedCache()
 
 
+PI_SETTINGS_DEFERRED_LABEL = "omnigent.pi.settings_deferred"
+
+
 _model_options_inflight: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 
 

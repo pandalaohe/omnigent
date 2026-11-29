@@ -1726,6 +1726,42 @@ class TestBuildModelsJson(unittest.TestCase):
         self.assertIn("databricks-anthropic", providers)
         self.assertIn("databricks-completions", providers)
 
+    def test_gateway_models_use_the_family_that_advertises_them(self):
+        providers = _build_models_json(
+            "https://gateway.example.test",
+            "mock-token",
+            {"claude": "https://claude.example.test", "openai": "https://openai.example.test"},
+            gateway_models={
+                "claude-only-on-openai": {"openai"},
+                "openai-only-on-claude": {"claude"},
+            },
+        )["providers"]
+        self.assertEqual(
+            [row["id"] for row in providers["databricks-anthropic"]["models"]],
+            ["openai-only-on-claude"],
+        )
+        self.assertEqual(
+            [row["id"] for row in providers["databricks-completions"]["models"]],
+            ["claude-only-on-openai"],
+        )
+
+    def test_gateway_launch_keeps_the_confirmed_protocol_for_a_qualified_model(self):
+        providers = _build_models_json(
+            "https://gateway.example.test",
+            "mock-token",
+            {"openai": "https://openai.example.test"},
+            model="example/served-model",
+            gateway_models={"example/served-model": {"openai"}},
+            selected_provider="databricks-openai",
+        )["providers"]
+        self.assertEqual(
+            [row["id"] for row in providers["databricks-openai"]["models"]],
+            [
+                "example/served-model",
+            ],
+        )
+        self.assertEqual(providers["databricks-completions"]["models"], [])
+
     def test_dynamic_model_declared_image_capable(self):
         # #515: a dynamically-registered model must advertise image input, or
         # Pi's transformMessages strips every image block ("model does not
@@ -3808,7 +3844,7 @@ class TestPiExecutorConstructor(unittest.TestCase):
     def test_constructor_with_model_override(self):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor(model="my-model")
-        self.assertEqual(executor._model_override, "my-model")
+        self.assertEqual(_run(executor._resolve_model(ExecutorConfig())), "my-model")
 
     def test_supports_streaming(self):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
@@ -8557,6 +8593,50 @@ def _live_session_executor(
 
 def _sent_commands(rpc: _PiRpcSession) -> list[dict]:
     return [json.loads(chunk.decode()) for chunk in rpc.process.stdin.data]
+
+
+def test_live_pi_control_ignores_late_response_for_same_command() -> None:
+    executor, rpc = _live_session_executor([])
+    assert rpc.process is not None and isinstance(rpc.process.stdin, _FakeStreamWriter)
+    write = rpc.process.stdin.write
+
+    def respond(payload: bytes) -> None:
+        write(payload)
+        command = json.loads(payload)
+        for request_id, level in (("previous-request", "low"), (command["id"], "high")):
+            rpc._line_queue.put_nowait(
+                json.dumps(
+                    {
+                        "id": request_id,
+                        "type": "response",
+                        "command": "get_state",
+                        "success": True,
+                        "data": {
+                            "model": {"provider": "example", "id": "chosen"},
+                            "thinkingLevel": level,
+                        },
+                    }
+                )
+            )
+
+    rpc.process.stdin.write = respond
+    assert _run(executor._live_pi_state(rpc)) == ("example", "chosen", "high")
+
+
+def test_unconfirmed_effort_is_restored_to_the_observed_inherited_level() -> None:
+    executor, rpc = _live_session_executor(
+        [
+            _levels_response(["low", "medium", "high"]),
+            json.dumps({"type": "response", "command": "set_thinking_level", "success": True}),
+        ],
+        applied_thinking="high",
+    )
+    state = executor._session_states["s1"]
+    state.model_selection = "example/first"
+    state.inherited_thinking = ("example/first", "low")
+    _run(executor._apply_thinking_level(state, rpc, None, spawned=False))
+    assert _sent_commands(rpc)[-1]["level"] == "low"
+    assert state.applied_thinking is None
 
 
 def test_pi_thinking_from_config_translates_and_clears() -> None:

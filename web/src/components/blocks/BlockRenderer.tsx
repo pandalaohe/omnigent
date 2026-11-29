@@ -32,6 +32,7 @@ import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
 import type { SessionStatus } from "@/lib/types";
 import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
+import { useRevealedOpen } from "@/components/chat/threadFind";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
@@ -48,6 +49,7 @@ import {
   RetryIndicator,
 } from "./StatusBlocks";
 import { ToolCard, ToolGroupSummary } from "./ToolCard";
+import { McpAppCard } from "./McpAppCard";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
@@ -122,6 +124,10 @@ interface BlockRendererProps {
   defaultExpanded?: boolean;
   /** Opt-in: fold progress narration (see `narrationFolds`) with the work. */
   foldNarration?: boolean;
+  /** True while Find in chat is highlighting a match inside this bubble. */
+  findRevealActive?: boolean;
+  /** Specific item id targeted by Find in chat inside this bubble, if known. */
+  findRevealItemId?: string | null;
 }
 
 /** The subset of {@link BlockRendererProps} the fold decision reads. */
@@ -250,6 +256,8 @@ export function BlockRenderer({
   showsWorking = false,
   defaultExpanded = false,
   foldNarration = false,
+  findRevealActive = false,
+  findRevealItemId = null,
   onRetryError,
 }: BlockRendererProps) {
   const { isOwnTurnLive, possiblyLive, isTurnLive } = turnLiveness({
@@ -351,12 +359,17 @@ export function BlockRenderer({
         );
         continue;
       }
+      const foldRevealed =
+        findRevealActive &&
+        (findRevealItemId === null ||
+          segment.items.some((segmentItem) => segmentItem.itemId === findRevealItemId));
       rendered.push(
         <TurnWorkedFold
           key={`worked:${segment.startIndex}`}
           workedForS={durations.get(segment)}
           animateCollapse={animateCollapse}
           defaultOpen={defaultExpanded}
+          findRevealed={foldRevealed}
         >
           {renderSequence(segment.items, {
             liveEdge: false,
@@ -720,11 +733,13 @@ function TurnWorkedFold({
   workedForS,
   animateCollapse,
   defaultOpen,
+  findRevealed = false,
   children,
 }: {
   workedForS?: number;
   animateCollapse: boolean;
   defaultOpen: boolean;
+  findRevealed?: boolean;
   children: ReactNode;
 }) {
   const label = workedForS !== undefined ? `Worked for ${formatDuration(workedForS)}` : "Worked";
@@ -770,6 +785,7 @@ function TurnWorkedFold({
     setInPlace(false);
     setOpen(next);
   };
+  const [shownOpen, onShownOpenChange] = useRevealedOpen(findRevealed, open, handleOpenChange);
   useLayoutEffect(() => {
     if (!open || !scrollOnOpenRef.current) return;
     scrollOnOpenRef.current = false;
@@ -804,8 +820,8 @@ function TurnWorkedFold({
     // bare `group` class here would incorrectly trigger).
     <Collapsible
       key="turn-worked-fold"
-      open={open}
-      onOpenChange={handleOpenChange}
+      open={shownOpen}
+      onOpenChange={onShownOpenChange}
       className="group/turn-fold not-prose w-full"
       data-testid="turn-worked-fold"
     >
@@ -832,7 +848,10 @@ function TurnWorkedFold({
           content so the spacing and guide shrink with its existing
           height animation. */}
       <CollapsibleContent
-        className={cn("turn-fold-content", userOpened && "turn-fold-content-instant")}
+        className={cn(
+          "turn-fold-content",
+          (userOpened || findRevealed) && "turn-fold-content-instant",
+        )}
       >
         <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
           {!inPlace && (
@@ -908,6 +927,7 @@ const ADVISE_MODELS_NAMES = new Set(["sys_advise_models", "mcp__omnigent__sys_ad
 const SESSION_SEND_NAMES = new Set(["sys_session_send", "mcp__omnigent__sys_session_send"]);
 
 function isPersistentToolCard(item: RenderItem): boolean {
+  if (item.kind === "mcp_app") return true;
   return (
     item.kind === "tool" &&
     (ADVISE_MODELS_NAMES.has(item.execution.name) ||
@@ -964,6 +984,7 @@ function renderItem(
         <div
           key={key}
           data-testid="assistant-text-section"
+          data-find-item-id={item.itemId ?? undefined}
           className={cn("min-w-0", followsText && "mt-2")}
         >
           <FilePathAwareMessageResponse
@@ -1036,6 +1057,8 @@ function renderItem(
         />
       );
     }
+    case "mcp_app":
+      return <McpAppCard key={key} {...item.app} />;
     case "native_tool":
       // Reuse the same tool card. Native tools are server-side
       // (provider-managed) so they're always "completed" by the

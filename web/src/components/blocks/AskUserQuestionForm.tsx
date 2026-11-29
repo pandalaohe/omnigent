@@ -8,7 +8,7 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  ImagePlusIcon,
+  PaperclipIcon,
   EraserIcon,
   Undo2Icon,
   SquareIcon,
@@ -18,6 +18,7 @@ import {
   type ChangeEvent,
   type FocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -29,9 +30,10 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { Button } from "@/components/ui/button";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { QuestionDictationControls } from "@/components/QuestionDictationControls";
+import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { leaveQuestionCard, useQuestionCardTarget } from "@/hooks/useQuestionCardHotkeys";
 import { useQuestionCardScroll } from "@/hooks/useQuestionCardScroll";
-import { classifyAttachment, validateAttachments } from "@/lib/attachments";
+import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   applyFieldEdit,
@@ -42,6 +44,7 @@ import {
   removeTokens,
   tokenInsertion,
   tokenText,
+  type TokenKind,
 } from "@/lib/composerTokens";
 import { uploadFile } from "@/lib/filesApi";
 import { clearQuestionCardInputTarget, setQuestionCardInputTarget } from "@/lib/questionCardInput";
@@ -53,6 +56,7 @@ import {
   eventMatchesShortcutAction,
   type ShortcutActionId,
 } from "@/lib/keyboardShortcutPreferences";
+import { cn } from "@/lib/utils";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import {
   type AskUserQuestionDraft,
@@ -306,12 +310,18 @@ function QuestionForm({
   const resolvedRef = useRef(false);
   const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadedFileIdsRef = useRef<WeakMap<File, Map<string, Promise<string>>>>(new WeakMap());
   const customInputRef = useRef<HTMLTextAreaElement>(null);
   const editRevisionRef = useRef<Record<string, number>>({});
   const caretRef = useRef<Record<string, { start: number; end: number }>>({});
   const pendingCaretRef = useRef<{ key: string; offset: number } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const [rootElement, setRootElement] = useState<HTMLDivElement | null>(null);
+  const bindRoot = useCallback((el: HTMLDivElement | null) => {
+    rootRef.current = el;
+    setRootElement(el);
+  }, []);
   // Highlighted row: 0..options.length, the last index being the custom row.
   const [highlight, setHighlight] = useState(0);
   // True while focus is inside the card — the highlighted row shows then.
@@ -321,6 +331,9 @@ function QuestionForm({
   const activeQuestionKey = current ? questionKey(current) : null;
   const asyncSessionId = asyncTarget?.sessionId;
   const asyncCardId = asyncTarget?.cardId;
+  const attachmentPolicy =
+    serverInfo !== "loading" ? (serverInfo.filesystem_attachments ?? null) : null;
+  const attachmentLimits = serverInfo !== "loading" ? serverInfo.attachment_limits : undefined;
   const hasUnsentAnswer =
     asyncTarget &&
     draftQuestions.some((question) => {
@@ -328,6 +341,7 @@ function QuestionForm({
       const selection = selections[key];
       return (
         customInputs[key] !== initial.customInputs[key] ||
+        (images[key]?.length ?? 0) > 0 ||
         (!!selection?.length &&
           JSON.stringify(selection) !== JSON.stringify(initial.selections[key]))
       );
@@ -371,14 +385,9 @@ function QuestionForm({
     pendingCaretRef.current = { key, offset: caret };
   };
 
-  const addImages = (key: string, incoming: File[], insertedText = ""): File[] | null => {
+  const addAttachments = (key: string, incoming: File[], insertedText = ""): File[] | null => {
     if (submittingRef.current) return null;
-    const nonImages = incoming.filter((file) => classifyAttachment(file) !== "image");
-    const { accepted, errors } = validateAttachments(
-      incoming.filter((file) => classifyAttachment(file) === "image"),
-      serverInfo !== "loading" ? serverInfo.attachment_limits : undefined,
-    );
-    if (nonImages.length) errors.push("Only images can be attached to a question answer.");
+    const { accepted, errors } = validateAttachments(incoming, attachmentPolicy, attachmentLimits);
     setAttachmentError(errors.length ? errors.join("\n") : null);
     if (errors.length) return null;
     if (!accepted.length && !insertedText) return [];
@@ -421,6 +430,13 @@ function QuestionForm({
     return prepared;
   };
 
+  const canAttachCurrent = Boolean(
+    asyncTarget && current && current.isOther !== false && !submitting,
+  );
+  const isDragActive = useFileDropTarget(canAttachCurrent ? rootElement : null, (dropped) => {
+    if (activeQuestionKey) addAttachments(activeQuestionKey, dropped);
+  });
+
   useLayoutEffect(() => {
     const key = activeQuestionKey;
     const element = customInputRef.current;
@@ -435,7 +451,7 @@ function QuestionForm({
       element,
       insert: (text, files, ids) => {
         if (submittingRef.current) return false;
-        const prepared = addImages(key, files, text);
+        const prepared = addAttachments(key, files, text);
         if (!prepared) return false;
         if (ids.length && text)
           setStagedComments((prev) => ({
@@ -654,7 +670,28 @@ function QuestionForm({
           const files = images[key] ?? [];
           if (files.length) {
             imageIds[key] = await Promise.all(
-              files.map(async (file) => (await uploadFile(asyncTarget.sessionId, file)).id),
+              files.map((file) => {
+                let bySession = uploadedFileIdsRef.current.get(file);
+                if (bySession === undefined) {
+                  bySession = new Map<string, Promise<string>>();
+                  uploadedFileIdsRef.current.set(file, bySession);
+                }
+                let pending = bySession.get(asyncTarget.sessionId);
+                if (pending === undefined) {
+                  const sessionCache = bySession;
+                  pending = uploadFile(asyncTarget.sessionId, file).then(
+                    (uploaded) => uploaded.id,
+                    (error) => {
+                      if (sessionCache.get(asyncTarget.sessionId) === pending) {
+                        sessionCache.delete(asyncTarget.sessionId);
+                      }
+                      throw error;
+                    },
+                  );
+                  sessionCache.set(asyncTarget.sessionId, pending);
+                }
+                return pending;
+              }),
             );
           }
         }),
@@ -688,18 +725,19 @@ function QuestionForm({
         ...(ids.length ? { omnigent_comment_ids: ids } : {}),
       };
       // Delivery follows serialized metadata order, including numeric question keys.
-      let imageNumber = 0;
+      const counters: Record<TokenKind, number> = { image: 0, file: 0 };
       for (const key of Object.keys(imageIds)) {
         const labels = new Map<string, string>();
         for (const file of images[key] ?? []) {
-          imageNumber += 1;
           const label = labelOf(file);
-          if (label) labels.set(tokenText(label), `[image ${imageNumber}]`);
+          if (!label) continue;
+          counters[label.kind] += 1;
+          labels.set(tokenText(label), `[${label.kind} ${counters[label.kind]}]`);
         }
         if (!customSelected[key]) continue;
         const customText = (customInputs[key] ?? "").trim();
         const deliveredText = customText.replace(
-          /\[image \d+\]/g,
+          /\[(?:image|file) \d+\]/g,
           (token) => labels.get(token) ?? token,
         );
         const answer = finalAnswers[key];
@@ -715,7 +753,7 @@ function QuestionForm({
       }
     } catch (error) {
       setAttachmentError(
-        error instanceof Error ? error.message : "Could not attach the image. Try again.",
+        error instanceof Error ? error.message : "Could not attach the file. Try again.",
       );
     } finally {
       submittingRef.current = false;
@@ -1028,13 +1066,10 @@ function QuestionForm({
       onPaste={
         asyncTarget
           ? (event) => {
-              const pasted = Array.from(event.clipboardData?.items ?? [])
-                .filter((item) => item.kind === "file")
-                .map((item) => item.getAsFile())
-                .filter((file): file is File => file !== null);
+              const pasted = clipboardFiles(event.clipboardData);
               if (pasted.length) {
                 event.preventDefault();
-                addImages(currentKey, pasted);
+                addAttachments(currentKey, pasted);
               }
             }
           : undefined
@@ -1047,11 +1082,15 @@ function QuestionForm({
 
   const renderBody = () => (
     <div
-      ref={rootRef}
+      ref={bindRoot}
       tabIndex={-1}
       data-question-card
       data-ask-user-question-form=""
-      className="flex flex-col gap-2 text-foreground"
+      data-file-drop-active={isDragActive ? "true" : undefined}
+      className={cn(
+        "flex flex-col gap-2 text-foreground",
+        isDragActive && "rounded-md ring-2 ring-ring/60",
+      )}
       data-testid="ask-user-question-form"
       onKeyDown={handleCardKeyDown}
       onKeyUp={handleCardKeyUp}
@@ -1270,16 +1309,16 @@ function QuestionForm({
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Button
-                          aria-label="Add image"
+                          aria-label="Add file"
                           type="button"
                           size="icon-sm"
                           variant="outline"
                           onClick={() => fileInputRef.current?.click()}
                         >
-                          <ImagePlusIcon className="size-3.5" />
+                          <PaperclipIcon className="size-3.5" />
                         </Button>
                       </TooltipTrigger>
-                      <TooltipContent>Add image</TooltipContent>
+                      <TooltipContent>Add file</TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
                 )}
@@ -1289,12 +1328,12 @@ function QuestionForm({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={attachmentAccept(attachmentPolicy)}
                     multiple
                     className="sr-only"
-                    aria-label="Choose answer images"
+                    aria-label="Choose answer files"
                     onChange={(event) => {
-                      addImages(currentKey, Array.from(event.currentTarget.files ?? []));
+                      addAttachments(currentKey, Array.from(event.currentTarget.files ?? []));
                       event.currentTarget.value = "";
                     }}
                   />

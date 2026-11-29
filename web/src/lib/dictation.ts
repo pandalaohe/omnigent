@@ -25,8 +25,9 @@ import { authenticatedFetch } from "@/lib/identity";
  * replicas instead of piling a tenant onto one replica's concurrent-take cap
  * ({@link DictationBusyError} / `OMNIGENT_DICTATION_MAX_STREAMS`).
  */
-function buildDictationUrl(): string {
-  return resolveWebSocketUrl("/v1/dictation/stream");
+function buildDictationUrl(wholeTakeRetry = false): string {
+  const path = wholeTakeRetry ? "/v1/dictation/stream?mode=whole_take" : "/v1/dictation/stream";
+  return resolveWebSocketUrl(path);
 }
 
 /** A transcript event pushed by the server over the dictation stream. */
@@ -45,6 +46,7 @@ export interface ErrorMeta {
 }
 export interface DictationTail extends FinalMeta {
   text: string;
+  failed?: boolean;
   undelivered?: Undelivered;
   retry_ranges?: [number, number][];
 }
@@ -275,6 +277,16 @@ export class DictationSession {
   private closed = false;
   private stopTimer: ReturnType<typeof setTimeout> | undefined;
 
+  /** True when the server negotiated whole-take upload instead of live streaming. */
+  get isWholeTake(): boolean {
+    return this.wholeTake;
+  }
+
+  /** True when retained whole-take PCM is available for an explicit Retry. */
+  get hasRetainedAudio(): boolean {
+    return this.wholeTake && this.audio.length > 0;
+  }
+
   private constructor(
     events: DictationSessionEvents,
     ws: WebSocket,
@@ -358,8 +370,13 @@ export class DictationSession {
       // handler-swap in the constructor would otherwise never see it and
       // start() would resolve a dead session that silently drops audio.
       let closedDuringSetup = false;
+      let resolveClosed!: () => void;
+      const closedSignal = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
       const markClosed = () => {
         closedDuringSetup = true;
+        resolveClosed();
       };
       ws.addEventListener("close", markClosed);
 
@@ -370,6 +387,30 @@ export class DictationSession {
         audioContext = new AudioContext({ sampleRate: TARGET_RATE });
       } catch {
         audioContext = new AudioContext();
+      }
+      // iOS Safari may construct AudioContext suspended after async handshakes;
+      // bound resume so blocked audio policy or socket close can never hang startup.
+      if (audioContext.state === "suspended" && typeof audioContext.resume === "function") {
+        let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            audioContext.resume(),
+            closedSignal,
+            new Promise<void>((resolve) => {
+              resumeTimer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
+            }),
+          ]);
+        } catch {
+          /* Fall through to the running-state check below so cleanup tears down resources. */
+        } finally {
+          clearTimeout(resumeTimer);
+        }
+      }
+      if (closedDuringSetup || ws.readyState !== WebSocket.OPEN) {
+        throw new Error("dictation connection closed during setup");
+      }
+      if (audioContext.state === "suspended") {
+        throw new Error("microphone audio capture remained suspended");
       }
       await audioContext.audioWorklet.addModule(workletUrl());
       const source = audioContext.createMediaStreamSource(mediaStream);
@@ -415,7 +456,7 @@ export class DictationSession {
     this.teardownAudio();
     if (this.ws.readyState !== WebSocket.OPEN) {
       this.closed = true;
-      return this.wholeTake ? this.failedTail() : { text: "" };
+      return this.failedTail();
     }
     return new Promise<DictationTail>((resolve) => {
       this.stopResolve = resolve;
@@ -431,13 +472,16 @@ export class DictationSession {
   /** Replay only retained failed audio, without opening the microphone again. */
   async retry(): Promise<DictationTail> {
     if (!this.audio.length) return { text: "" };
-    const ws = new WebSocket(buildDictationUrl());
+    const ws = new WebSocket(buildDictationUrl(true));
     this.ws = ws;
     this.closed = false;
     this.pendingFinals = [];
     try {
-      await waitForReady(ws);
+      const ready = await waitForReady(ws);
       if (this.closed) return { text: "" };
+      if (ready.whole_take !== true) {
+        throw new Error("dictation retry requires whole-take mode");
+      }
       this.bindSocket();
       for (const data of this.audio) ws.send(data);
       return await this.stop();
@@ -450,8 +494,8 @@ export class DictationSession {
   private failedTail(): DictationTail {
     const bytes = this.audio.reduce((sum, frame) => sum + frame.byteLength, 0);
     return bytes
-      ? { text: "", undelivered: { segments: 1, seconds: bytes / 32000 } }
-      : { text: "" };
+      ? { text: "", failed: true, undelivered: { segments: 1, seconds: bytes / 32000 } }
+      : { text: "", failed: true };
   }
 
   private retainFailedAudio(tail: DictationTail): void {
@@ -497,7 +541,7 @@ export class DictationSession {
 
   private waitForStop(timeoutMs: number): void {
     clearTimeout(this.stopTimer);
-    this.stopTimer = setTimeout(() => this.resolveStop({ text: "" }), timeoutMs);
+    this.stopTimer = setTimeout(() => this.resolveStop({ text: "", failed: true }), timeoutMs);
   }
 
   private resolveStop(value: DictationTail, commitFinals = false): void {

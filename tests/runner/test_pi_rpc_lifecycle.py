@@ -1,5 +1,6 @@
 """Real runner, harness processes and Pi tools across permission/lifetime changes."""
 
+import asyncio
 import contextlib
 import json
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from omnigent.server.permission_tiers import (
 )
 from omnigent.server.routes import sessions
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests._helpers.polling import poll_until_async
 from tests.e2e.conftest import (
     _mock_llm_server_process,
     configure_mock_llm,
@@ -35,6 +37,8 @@ from tests.runtime.harnesses.test_process_manager import short_tmp_parent as sho
     [
         "full-live",
         "full-reinitialize",
+        "full-concurrent",
+        "full-concurrent-background",
         "harness-replacement",
         "executor-replacement",
         "reconnect",
@@ -101,10 +105,12 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
             tier = "auto"
             revision = 1
 
-            def publish(self, tier, revision):
+            def publish(self, tier, revision, transaction_id=None):
                 self.tier, self.revision = tier, revision
                 conv.labels = {
-                    **ConfirmedPermissionState(tier, revision, "ready").labels("pi"),
+                    **ConfirmedPermissionState(
+                        tier, revision, "switching" if transaction_id else "ready", transaction_id
+                    ).labels("pi"),
                     PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
                     PERMISSION_RUNTIME_ID_LABEL_KEY: self.runtime_id,
                 }
@@ -209,7 +215,7 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                 server.runtime_id = response.json()["permission_tier_runtime_id"]
                 server.publish(tier, revision)
 
-            async def read_marker(stage):
+            async def read_marker(stage, *, stream=True):
                 marker = "REAL_PI_READ_" + stage
                 (workspace / "marker.txt").write_text(marker)
                 configure_mock_llm(
@@ -229,7 +235,8 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                     key="local",
                 )
                 response = await client.post(
-                    "/v1/sessions/pi-lifecycle/events?stream=true",
+                    "/v1/sessions/pi-lifecycle/events",
+                    params={"stream": str(stream).lower()},
                     json={
                         "type": "message",
                         "role": "user",
@@ -238,14 +245,15 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                         "content": [{"type": "input_text", "text": "Read marker.txt " + stage}],
                     },
                 )
-                assert response.status_code == 200, response.text
-                requests = get_mock_requests(model_url, key="local")
-                assert any(
-                    marker in json.dumps(message.get("content"))
-                    for request in requests
-                    for message in request.get("messages", [])
-                    if message.get("role") == "tool"
-                ), response.text
+                assert response.status_code == (200 if stream else 202), response.text
+                await poll_until_async(
+                    lambda: any(
+                        marker in json.dumps(message.get("content"))
+                        for request in get_mock_requests(model_url, key="local")
+                        for message in request.get("messages", [])
+                        if message.get("role") == "tool"
+                    )
+                )
 
             with patch.object(sessions, "_get_runner_client", runner_client):
                 try:
@@ -283,28 +291,72 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                         assert manager._entries[conv.id].process.pid == first_pid
                         assert manager._entries[conv.id].client is first_client
                     if change.startswith("full"):
+                        transaction_id = "live-full-transition"
+                        pending_message = None
+                        release_message = asyncio.Event()
+                        if change.startswith("full-concurrent"):
+                            from omnigent.runner import app as runner_app
+
+                            resolving_message = asyncio.Event()
+
+                            async def resolve_concurrent_message(content, **_kwargs):
+                                resolving_message.set()
+                                await release_message.wait()
+                                return content
+
+                            monkeypatch.setattr(
+                                runner_app,
+                                "_resolve_forwarded_message_content",
+                                resolve_concurrent_message,
+                            )
+                            pending_message = asyncio.create_task(
+                                client.post(
+                                    "/v1/sessions/pi-lifecycle/events",
+                                    params={"stream": str(change == "full-concurrent").lower()},
+                                    json={
+                                        "type": "message",
+                                        "role": "user",
+                                        "agent_id": "fixture",
+                                        "model": "fixture",
+                                        "content": [
+                                            {"type": "input_text", "text": "Racing input"}
+                                        ],
+                                    },
+                                )
+                            )
+                            await asyncio.wait_for(resolving_message.wait(), timeout=5)
+                        server.publish("auto", 1, transaction_id)
                         prepared = await client.post(
                             "/v1/sessions/pi-lifecycle/events",
                             json={
                                 "type": "permission_tier_prepare",
                                 "permission_tier": "full",
-                                "transaction_id": "full-transition",
+                                "transaction_id": transaction_id,
                                 "expected_revision": 1,
                             },
                         )
+                        release_message.set()
+                        if pending_message is not None:
+                            refused = await asyncio.wait_for(pending_message, timeout=5)
+                            assert refused.status_code == 409, refused.text
+                            assert refused.json()["error"] == "permission_tier_switching"
+                            assert all(
+                                "Racing input" not in json.dumps(request.get("messages"))
+                                for request in get_mock_requests(model_url, key="local")
+                            )
                         assert prepared.status_code == 200, prepared.text
-                        server.publish("full", 2)
                         committed = await client.post(
                             "/v1/sessions/pi-lifecycle/events",
                             json={
                                 "type": "permission_tier_commit",
                                 "permission_tier": "full",
-                                "transaction_id": "full-transition",
+                                "transaction_id": transaction_id,
                                 "expected_revision": 1,
                                 "revision": 2,
                             },
                         )
                         assert committed.status_code == 200, committed.text
+                        server.publish("full", 2)
                         if change == "full-reinitialize":
                             await initialize("full", 2)
                         await read_marker("after-full")
@@ -312,8 +364,16 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                         await read_marker("after-reinitialize")
                     await manager.release(conv.id)
                     assert app.state.permission_tiers.state(conv.id).status == "ready"
-                    await read_marker("after-harness-replacement")
+                    await read_marker(
+                        "after-harness-replacement",
+                        stream=not change.startswith("full-concurrent"),
+                    )
                     assert manager._entries[conv.id].process.pid != first_pid
+                    if change.startswith("full-concurrent"):
+                        assert all(
+                            "Racing input" not in json.dumps(request.get("messages"))
+                            for request in get_mock_requests(model_url, key="local")
+                        )
                 finally:
                     await client.delete("/v1/sessions/pi-lifecycle")
                     await manager.shutdown()

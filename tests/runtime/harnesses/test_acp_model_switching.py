@@ -19,17 +19,26 @@ _FAKE_ACP_AGENT = r"""
 import json
 import os
 import sys
+import threading
 
 record_path, protocol, *options = sys.argv[1:]
 failure = options[0] if options else ""
 failed_once = False
 model = "model-a"
 mode = "plan" if failure == "initial-plan" else "review"
+effort = "low"
 session_id = "fake-" + str(os.getpid())
 turn = 0
 
 def send(value):
     print(json.dumps(value), flush=True)
+
+def apply_late_effort(request_id, value):
+    global effort
+    effort = value
+    with open(record_path, "a") as record:
+        record.write(json.dumps({"pid": os.getpid(), "method": "fixture/effort_applied"}) + "\n")
+    send({"jsonrpc": "2.0", "id": request_id, "result": {"configOptions": model_options()}})
 
 def model_options():
     options = [{"id": "model", "currentValue": model,
@@ -38,6 +47,10 @@ def model_options():
         options.append({"id": "agent-mode", "category": "mode", "currentValue": mode,
                         "options": [{"value": "review", "name": "Review"},
                                     {"value": "go", "name": "Go"}]})
+    if failure.startswith("live-controls"):
+        options.append({"id": "think", "category": "thought_level", "type": "select",
+                        "currentValue": effort, "options": [{"value": "low"}, {"value":
+                        "high" if model == "model-b" else "medium"}]})
     return options
 
 for line in sys.stdin:
@@ -45,9 +58,10 @@ for line in sys.stdin:
     with open(record_path, "a") as record:
         record.write(json.dumps({"pid": os.getpid(), **request}) + "\n")
     method, params = request.get("method"), request.get("params", {})
-    if failure in ("mode-notify-refusal", "mode-multiple-readbacks") and method in (
-        "session/set_mode", "session/set_config_option"
-    ):
+    refuse_mode = failure == "mode-notify-refusal" or (
+        failure == "mode-multiple-readbacks" and turn == 0
+    )
+    if refuse_mode and method in ("session/set_mode", "session/set_config_option"):
         if protocol == "mode-config":
             update = {"sessionUpdate": "config_option_update", "configOptions": model_options()}
         else:
@@ -94,8 +108,18 @@ for line in sys.stdin:
         assert params["sessionId"] == session_id
         if params.get("configId") == "agent-mode":
             mode = params["value"]
+        elif params.get("configId") == "think":
+            if failure == "live-controls-timeout" and not failed_once:
+                failed_once = True
+                late_reply = threading.Timer(
+                    19, apply_late_effort, args=(request["id"], params["value"])
+                )
+                late_reply.start()
+                continue
+            effort = params["value"]
         else:
             model = params["value"]
+            effort = "low"
         result = {"configOptions": model_options()}
     elif method == "session/set_mode" and protocol == "mode-legacy":
         mode = params["modeId"]
@@ -126,15 +150,129 @@ for line in sys.stdin:
 @pytest.mark.parametrize(
     ("protocol", "failure"),
     [
-        ("config", ""),
-        ("catalog", ""),
-        ("config", "reject-once"),
-        ("catalog", "reject-once"),
-        ("config", "different-echo-once"),
+        ("mode-config", "live-controls"),
+        ("catalog", "live-controls"),
+        ("mode-config", "live-controls-timeout"),
+    ],
+)
+async def test_acp_idle_settings_keep_the_session_and_read_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, failure: str
+) -> None:
+    """Apply through the harness socket and retain the same ACP session and history."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP_AGENT)
+    record = tmp_path / "requests.jsonl"
+    command = shlex.join([sys.executable, str(script), str(record), protocol, failure])
+    env = {"HARNESS_ACP_COMMAND": command, "HARNESS_ACP_OMNIGENT_MCP": "0"}
+    session = "conv_acp_idle_switch"
+    endpoint = f"/v1/sessions/{session}/acp-settings"
+    with tempfile.TemporaryDirectory(
+        prefix="acp-pm-", dir="/tmp" if sys.platform != "win32" else None
+    ) as socket_root:
+        manager = HarnessProcessManager(tmp_parent=Path(socket_root))
+        await manager.start(sweep_orphans=False)
+        try:
+            client = await manager.get_client(session, "acp", env=env)
+            response = await client.post(endpoint, json={"model": "model-b"})
+            assert response.json() == {"state": "deferred"}
+            assert not record.exists()
+            response = await client.post(
+                f"/v1/sessions/{session}/events",
+                json={"type": "message", "role": "user", "model": "fixture", "content": "First"},
+            )
+            assert "turn=1;model=model-a" in response.text
+            proposed = {"model": "model-b"}
+            if protocol == "mode-config":
+                rejected = await client.post(endpoint, json={**proposed, "effort": "medium"})
+                assert rejected.status_code == 400
+                assert "not advertised" in rejected.json()["detail"]
+                actual = await client.get("/v1/model-options")
+                active = next(item for item in actual.json()["models"] if item["isActive"])
+                assert active["acpSettings"] == {
+                    "model": "model-a",
+                    "effort": "low",
+                    "permission_mode": "review",
+                }
+                proposed.update(effort="high", permission_mode="go")
+            if failure == "live-controls-timeout":
+                timeout = await client.post(endpoint, json=proposed, timeout=35)
+                assert timeout.status_code == 504, timeout.text
+                actual = await client.get("/v1/model-options")
+                active = next(item for item in actual.json()["models"] if item["isActive"])
+                assert active["acpSettings"] == {
+                    "model": "model-a",
+                    "effort": "low",
+                    "permission_mode": "review",
+                }
+            applied = await client.post(endpoint, json=proposed)
+            assert applied.status_code == 200, applied.text
+            assert applied.json()["state"] == "applied"
+            for key, value in proposed.items():
+                assert applied.json()[key] == value
+            duplicate = await client.post(endpoint, json=proposed)
+            assert duplicate.json()["state"] == "unchanged"
+            switched_client = await manager.get_client(
+                session, "acp", env={**env, "HARNESS_ACP_MODEL": "model-b"}
+            )
+            assert switched_client is client
+            response = await client.post(
+                f"/v1/sessions/{session}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "fixture",
+                    "content": "Second",
+                    "model_override": "model-b",
+                    **(
+                        {"session_mode": "go", "reasoning": {"effort": "high"}}
+                        if protocol == "mode-config"
+                        else {}
+                    ),
+                },
+            )
+            assert "turn=2;model=model-b" in response.text
+            reset = {"model": None, "effort": None}
+            applied = await client.post(endpoint, json=reset)
+            assert applied.status_code == 200, applied.text
+            assert applied.json()["model"] == "model-a"
+            if protocol == "mode-config":
+                assert applied.json()["effort"] == "low"
+        finally:
+            await manager.shutdown()
+    requests = [json.loads(line) for line in record.read_text().splitlines()]
+    assert len({entry["pid"] for entry in requests}) == 1
+    assert sum(entry.get("method") == "session/new" for entry in requests) == 1
+    assert sum(entry.get("method") == "session/prompt" for entry in requests) == 2
+    if failure == "live-controls-timeout":
+        late_index = next(
+            i for i, entry in enumerate(requests) if entry["method"] == "fixture/effort_applied"
+        )
+        assert requests[late_index + 1]["params"] | {"sessionId": None} == {
+            "sessionId": None,
+            "configId": "model",
+            "value": "model-a",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol", "failure", "inference_bound"),
+    [
+        ("config", "", False),
+        ("catalog", "", False),
+        ("config", "reject-once", False),
+        ("catalog", "reject-once", False),
+        ("config", "different-echo-once", False),
+        ("config", "", True),
     ],
 )
 async def test_acp_picker_switch_and_reset_preserve_process_and_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, failure: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+    failure: str,
+    inference_bound: bool,
 ) -> None:
     """Picks, retries, and reset preserve the session without wrong-model turns."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
@@ -158,6 +296,20 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
             }
         )
     )
+    if inference_bound:
+        config = yaml.safe_load((tmp_path / "config.yaml").read_text())
+        config["inference"] = {
+            "harnesses": {
+                "acp:fake": {
+                    "provider": "test-gateway",
+                    "default_model": "model-a",
+                    "model_allowlist": ["model-a", "model-b", "model-c"],
+                }
+            }
+        }
+        profile = tmp_path / "profile.json"
+        profile.write_text(json.dumps(config))
+        monkeypatch.setenv("OMNIGENT_INFERENCE_CONFIG", str(profile))
     script = tmp_path / "fake_acp.py"
     script.write_text(_FAKE_ACP_AGENT)
     record_path = tmp_path / "requests.jsonl"
@@ -197,7 +349,8 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
                 else ("model-b", "model-c", None)
             )
             for attempt, override in enumerate(picks, start=1):
-                env = _build_spawn_env_from_spec(spec, "acp", model_override=override)
+                env = _build_spawn_env_from_spec(spec, "acp:fake", model_override=override)
+                assert env is not None and env["HARNESS_ACP_DEFAULT_MODEL"] == "model-a"
                 client = await manager.get_client("conv_acp_switch", "acp", env=env)
                 pid = manager._entries["conv_acp_switch"].process.pid
                 if first_client is None:

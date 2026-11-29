@@ -271,21 +271,29 @@ export const OtherHarnessSelected: Story = {
       claude,
       codex,
       cursor,
-      { ...openCode, display_name: "OpenCode Experimental Extended Harness" },
       pi,
+      ...extraHarnesses,
+      { ...openCode, display_name: "OpenCode Experimental Extended Harness" },
     ],
+    host: {
+      ...readyHost,
+      configured_harnesses: {
+        ...readyHost.configured_harnesses,
+        "opencode-native": false,
+      },
+    },
   },
   render: (args) => <ExternallySelectedOtherHarness {...args} />,
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
     await expect(
       await within(canvasElement.ownerDocument.body).findByTestId("new-chat-landing-harness-more"),
-    ).toHaveTextContent("Other... (OpenCode Experimental Extended Harness)");
+    ).toHaveTextContent("More (2) · OpenCode Experimental Extended Harness");
   },
 };
 
 export const MobileMorePage: Story = {
-  args: { harnessEntries: otherHarnesses },
+  args: { harnessEntries: allHarnesses },
   beforeEach: () => {
     const original = window.matchMedia.bind(window);
     window.matchMedia = (query) => {
@@ -317,7 +325,7 @@ export const MobileMorePage: Story = {
     await openPicker(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByTestId("new-chat-landing-harness-more"));
-    await page.findByTestId("new-chat-landing-page-back");
+    await page.findByTestId("new-chat-landing-folded-section");
   },
 };
 

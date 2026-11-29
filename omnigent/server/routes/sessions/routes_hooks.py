@@ -135,6 +135,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
     _persist_answer_delivery_notice,
     _publish_and_wait_for_harness_elicitation,
+    _question_card_attachment_blocks,
     _question_card_image_ids,
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
@@ -3226,6 +3227,27 @@ def register_hooks_routes(
                     conversation_store=conversation_store,
                 )
         body = codex_request.build_response(result)
+        meta = body.get("_meta")
+        raw_question_files = (
+            meta.get("omnigent_question_images")
+            if is_async_question and isinstance(meta, dict)
+            else None
+        )
+        if isinstance(raw_question_files, dict) and raw_question_files:
+            from omnigent.runtime import get_file_store
+
+            file_store = get_file_store()
+            if file_store is not None:
+                assert isinstance(meta, dict)
+                meta["omnigent_question_attachments"] = await asyncio.to_thread(
+                    lambda: {
+                        qid: _question_card_attachment_blocks(
+                            ids, session_id=session_id, file_store=file_store
+                        )
+                        for qid, ids in raw_question_files.items()
+                        if isinstance(qid, str) and isinstance(ids, list)
+                    }
+                )
         from omnigent.harnesses.codex_native.forwarder import (
             _PLAN_IMPLEMENTATION_NO,
             _is_plan_implementation_request_user_input,

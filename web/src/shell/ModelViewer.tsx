@@ -1,7 +1,7 @@
-// Interactive 3D preview for STL / 3MF / OBJ files.
+// Interactive 3D preview for STL / 3MF / OBJ / GLB / GLTF / FBX files.
 //
-// Mirrors the ImageViewer pattern in CodeViewer: it takes the already-fetched
-// FileContentResponse, decodes it via the shared `fileContentToBlob`, and
+// Mirrors the ImageViewer pattern in CodeViewer: it takes a raw preview Blob
+// (or fallback FileContentResponse decoded via `fileContentToBlob`) and
 // renders it. three.js is imported at this module's top level so the lazy
 // dynamic import in CodeViewer keeps the whole 3D stack out of the main bundle
 // (same strategy as Monaco).
@@ -13,63 +13,11 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
-import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
-import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { type FileContentResponse, fileContentToBlob } from "@/hooks/useFileContent";
-import {
-  type ModelFormat,
-  type ModelViewerTheme,
-  getModelFormat,
-  modelViewerTheme,
-} from "./codeViewerHelpers";
+import { type ModelViewerTheme, getModelFormat, modelViewerTheme } from "./codeViewerHelpers";
+import { parseModel } from "./modelParser";
 import { TruncatedBanner } from "./TruncatedBanner";
-
-// What parseModel produces: the object to add to the scene, plus a handle to
-// the STL default material when we created one. The material handle lets the
-// theme-update effect recolor STL surfaces live; 3MF/OBJ carry their own
-// materials, so we never touch those.
-interface ParsedModel {
-  object: THREE.Object3D;
-  stlMaterial: THREE.MeshStandardMaterial | null;
-}
-
-/**
- * Parse raw model bytes into a three.js Object3D for the given format.
- *
- * The `format` comes from the shared `getModelFormat` resolver — the same one
- * that decides dispatch — so the parser only ever sees a format the viewer was
- * routed for. STL and 3MF are parsed from an ArrayBuffer; OBJ is text. Each
- * loader's `parse` is synchronous and self-contained (no network), so a
- * truncated or malformed file throws here and the caller surfaces the error
- * state.
- *
- * STL carries no material, so we give it a theme-derived surface (`theme`);
- * the returned `stlMaterial` handle lets the caller recolor it on a theme
- * toggle without reparsing.
- */
-function parseModel(
-  format: ModelFormat,
-  buffer: ArrayBuffer,
-  theme: ModelViewerTheme,
-): ParsedModel {
-  if (format === "stl") {
-    const geometry = new STLLoader().parse(buffer);
-    const material = new THREE.MeshStandardMaterial({
-      color: theme.stlMaterial,
-      metalness: 0.1,
-      roughness: 0.6,
-    });
-    return { object: new THREE.Mesh(geometry, material), stlMaterial: material };
-  }
-  if (format === "3mf") {
-    return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
-  }
-  // OBJ is ASCII text.
-  const text = new TextDecoder().decode(buffer);
-  return { object: new OBJLoader().parse(text), stlMaterial: null };
-}
 
 /**
  * Frame `object` in `camera`: center it at the origin and pull the camera back
@@ -124,39 +72,6 @@ function hasRenderableBounds(box: THREE.Box3): boolean {
   );
 }
 
-/**
- * Dispose a material and every texture it references (`map`, `normalMap`,
- * `roughnessMap`, …) so their GPU allocations are released. three.js frees
- * neither the material nor its textures automatically, so a textured 3MF would
- * otherwise leak its GPU textures on unmount. Texture slots are detected by the
- * three.js `isTexture` flag rather than `instanceof` (the loaders and the app
- * can hold different three copies).
- */
-function disposeMaterial(material: THREE.Material): void {
-  for (const value of Object.values(material)) {
-    const texture = value as THREE.Texture | null;
-    if (texture?.isTexture) texture.dispose();
-  }
-  material.dispose();
-}
-
-/**
- * Dispose all geometries and materials reachable from `object` so the GPU
- * buffers backing them are released. three.js does not do this automatically.
- */
-function disposeObject(object: THREE.Object3D): void {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    mesh.geometry?.dispose();
-    const material = mesh.material;
-    if (Array.isArray(material)) {
-      material.forEach(disposeMaterial);
-    } else if (material) {
-      disposeMaterial(material);
-    }
-  });
-}
-
 // Everything the effect creates that must be released. A single mutable bag so
 // one idempotent teardown routine can clean up whether initialization finished,
 // partially completed, or threw midway.
@@ -165,6 +80,7 @@ interface SceneResources {
   renderer: THREE.WebGLRenderer | null;
   controls: OrbitControls | null;
   object: THREE.Object3D | null;
+  disposeParsed: (() => void) | null;
   rafId: number;
   resizeObserver: ResizeObserver | null;
   // Theme-driven handles, kept so a live theme toggle can recolor the scene
@@ -207,9 +123,13 @@ function teardownScene(res: SceneResources): void {
     res.controls = null;
   }
   if (res.object) {
-    disposeObject(res.object);
     res.scene.remove(res.object);
     res.object = null;
+  }
+  if (res.disposeParsed) {
+    const cleanup = res.disposeParsed;
+    res.disposeParsed = null;
+    cleanup();
   }
   if (res.renderer) {
     res.renderer.domElement.remove();
@@ -285,6 +205,7 @@ export function ModelViewer({
       renderer: null,
       controls: null,
       object: null,
+      disposeParsed: null,
       rafId: 0,
       resizeObserver: null,
       ambient: null,
@@ -311,17 +232,21 @@ export function ModelViewer({
     // against effect cleanup.
     sourceBlob
       .arrayBuffer()
-      .then((buffer) => {
+      .then(async (buffer) => {
         if (disposed) return;
 
-        const { object, stlMaterial } = parseModel(format, buffer, theme);
+        const { object, stlMaterial, dispose } = await parseModel(format, buffer, theme);
+        if (disposed) {
+          dispose();
+          return;
+        }
+        res.disposeParsed = dispose;
         res.stlMaterial = stlMaterial;
         // Validate BEFORE building the scene: an empty/degenerate model (e.g. a
         // comment-only OBJ) has no finite bounds and would render a blank
         // canvas, so surface the error UI instead.
         const box = new THREE.Box3().setFromObject(object);
         if (!hasRenderableBounds(box)) {
-          disposeObject(object);
           fail();
           return;
         }

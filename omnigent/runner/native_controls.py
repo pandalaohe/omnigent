@@ -349,7 +349,7 @@ class NativeControls:
     """Native-harness control handlers the runner app's event dispatch calls."""
 
     handle_antigravity_native_permission_mode_change: Callable[
-        [str, str | None], Coroutine[Any, Any, Response]
+        [str, str | None, _JsonObject], Coroutine[Any, Any, Response]
     ]
     handle_antigravity_native_model_change: Callable[..., Coroutine[Any, Any, Response]]
     handle_antigravity_native_effort_change: Callable[
@@ -2145,18 +2145,26 @@ def build_native_controls(
     async def _handle_antigravity_native_permission_mode_change(
         conv_id: str,
         mode: str | None,
+        control: _JsonObject,
     ) -> Response:
         from omnigent.harnesses.antigravity_native.bridge import (
             AGY_PERMISSION_TIERS,
             AGY_SWITCH_STEP_TIMEOUT_S,
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            agy_supports_auto_mode,
             apply_agy_permission_tier,
             bridge_dir_for_bridge_id,
             read_tmux_info,
             resolve_agy_permission_tier,
             switch_agy_permission_tier,
         )
+        from omnigent.harnesses.antigravity_native.launch import agy_binary_path
         from omnigent.runner.native.orchestration import _session_payload_for_host_spawn_check
+        from omnigent.server.permission_tiers import (
+            LIVE_PERMISSION_SWITCH_PREFIX,
+            PERMISSION_CAPABILITY_VALUE,
+            read_permission_state,
+        )
 
         if mode not in AGY_PERMISSION_TIERS:
             return JSONResponse(
@@ -2171,6 +2179,21 @@ def build_native_controls(
             )
         raw_labels = snapshot.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
+        transaction_id = control.get("transaction_id")
+        revision = control.get("revision")
+        if transaction_id is not None:
+            state = read_permission_state(labels, harness="antigravity-native")
+            if (
+                not isinstance(transaction_id, str)
+                or not transaction_id.startswith(LIVE_PERMISSION_SWITCH_PREFIX)
+                or type(control.get("expected_revision")) is not int
+                or type(revision) is not int
+                or state.status != "switching"
+                or state.transaction_id != transaction_id
+                or state.revision != control["expected_revision"]
+                or revision != state.revision + 1
+            ):
+                return JSONResponse(status_code=409, content={"error": "permission_tier_stale"})
         raw_args = snapshot.get("terminal_launch_args")
         launch_args = raw_args if isinstance(raw_args, list) else []
         previous = resolve_agy_permission_tier(labels, launch_args)
@@ -2179,15 +2202,32 @@ def build_native_controls(
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         try:
             if await asyncio.to_thread(read_tmux_info, bridge_dir) is not None:
-                await asyncio.to_thread(
+                observed = await asyncio.to_thread(
                     switch_agy_permission_tier,
                     bridge_dir,
                     tier=mode,
                     previous=previous,
                     timeout_s=AGY_SWITCH_STEP_TIMEOUT_S,
                 )
+                if transaction_id is not None and observed != mode:
+                    return JSONResponse(
+                        status_code=503, content={"error": "permission_mode_unconfirmed"}
+                    )
+            elif transaction_id is not None:
+                return JSONResponse(status_code=409, content={"error": "session_cold"})
             else:
-                await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
+                if mode == "auto":
+                    agy_cmd: str | None = None
+                    with contextlib.suppress(RuntimeError):
+                        agy_cmd = agy_binary_path()
+                    supports_auto = await asyncio.to_thread(
+                        agy_supports_auto_mode, agy_cmd if agy_cmd is not None else ""
+                    )
+                    await asyncio.to_thread(
+                        apply_agy_permission_tier, bridge_dir, mode, supports_auto=supports_auto
+                    )
+                else:
+                    await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
         except (RuntimeError, ValueError, OSError) as exc:
             return JSONResponse(
                 status_code=503,
@@ -2197,7 +2237,17 @@ def build_native_controls(
                     )
                 },
             )
-        return JSONResponse(content={"permission_mode": mode})
+        if transaction_id is None:
+            return JSONResponse(content={"permission_mode": mode})
+        return JSONResponse(
+            content={
+                "committed": True,
+                "transaction_id": transaction_id,
+                "permission_tier": mode,
+                "tier_revision": revision,
+                "permission_tiers_capability": PERMISSION_CAPABILITY_VALUE,
+            }
+        )
 
     async def _handle_antigravity_native_model_change(
         conv_id: str,

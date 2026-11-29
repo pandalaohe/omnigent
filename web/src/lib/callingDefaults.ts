@@ -12,6 +12,7 @@
 // server (like agentPins.ts).
 
 import { useEffect, useState } from "react";
+import { isAcpHarness } from "./agentLabels";
 import type { ProjectConfig } from "./projectsApi";
 import { normalizeAgyPermissionTier, permissionModeConcept } from "./nativeHarnessModes";
 import {
@@ -81,7 +82,7 @@ export function callingDefaultHasModels(
     return capability.calling_defaults?.model_options ?? false;
   return (
     LEGACY_CALLING_DEFAULT_HARNESSES.some((entry) => entry === harness) ||
-    harness.startsWith("acp:")
+    isAcpHarness(harness, capabilities)
   );
 }
 
@@ -110,9 +111,7 @@ function isClearValue(value: string): boolean {
 }
 
 function isClearEffort(value: string, harness: string): boolean {
-  return harness === "acp" || harness.startsWith("acp:")
-    ? ["__none__", "__default__"].includes(value)
-    : isClearValue(value);
+  return isAcpHarness(harness) ? ["__none__", "__default__"].includes(value) : isClearValue(value);
 }
 
 function readStoredObject(storageKey: string): Record<string, unknown> {
@@ -173,12 +172,7 @@ export function callingPermissionOptions(
   capabilities?: HarnessCapabilityMap,
   acpOptions?: readonly PermissionOption[],
 ): PermissionOption[] {
-  if (
-    harness === "acp" ||
-    harness.startsWith("acp:") ||
-    capabilities?.[harness]?.integration_mode === "acp-subprocess"
-  )
-    return [...(acpOptions ?? []), ...ACP_HOST_TIER_OPTIONS];
+  if (isAcpHarness(harness, capabilities)) return [...(acpOptions ?? []), ...ACP_HOST_TIER_OPTIONS];
   const declared = capabilities?.[harness]?.session_modes?.permission?.options;
   if (declared && declared !== "per-model")
     return declared.filter((row) => row.contexts.includes("default"));

@@ -1,4 +1,4 @@
-"""Whole-take dictation through an OpenAI-compatible endpoint."""
+"""Third-party cloud dictation: native streaming WebSocket with whole-take HTTP fallback."""
 
 from __future__ import annotations
 
@@ -25,6 +25,12 @@ from filelock import Timeout as FileLockTimeout
 
 from omnigent.server.admin_list import resolve_data_dir
 from omnigent.server.dictation import DictationTakeError, DictationUpdate
+from omnigent.server.dictation_hosted_streaming import (
+    HostedStreamingError,
+    HostedStreamingStream,
+    resolve_streaming_spec,
+    transcribe_once_streaming,
+)
 from omnigent.server.model_connections import (
     ResolvedConnection,
     resolve_connection,
@@ -92,7 +98,21 @@ class HostedTranscriptionEngine:
         self.dictionary = dictionary
         self.cleanup_instructions = cleanup_instructions or CLEANUP_RULES
 
-    def create_stream(self) -> _HostedStream:
+    def create_stream(
+        self, *, force_whole_take: bool = False
+    ) -> HostedStreamingStream | _HostedStream:
+        if not force_whole_take:
+            spec = resolve_streaming_spec(self.connection.base_url, self.model, self.method)
+            if spec is not None:
+                try:
+                    return HostedStreamingStream(self, spec)
+                except HostedStreamingError as exc:
+                    if not spec.fallback_to_whole_take or exc.status_code == 401:
+                        raise
+                    _logger.warning(
+                        "hosted streaming unavailable (%s); falling back to whole-take",
+                        exc.code,
+                    )
         return _HostedStream(self)
 
 
@@ -111,6 +131,20 @@ def engine_for_settings(settings: VoiceInputSettings) -> HostedTranscriptionEngi
 
 def transcribe_once(engine: HostedTranscriptionEngine, pcm: bytes) -> OneStepOutcome:
     """Run the same bounded provider request used by a live speech segment."""
+    spec = resolve_streaming_spec(engine.connection.base_url, engine.model, engine.method)
+    if spec is not None:
+        try:
+            return OneStepOutcome(transcribe_once_streaming(engine, spec, pcm, timeout=10.0))
+        except HostedStreamingError as exc:
+            if (
+                not (spec.fallback_to_whole_take and exc.during_handshake)
+                or exc.status_code == 401
+            ):
+                raise
+            _logger.warning(
+                "hosted streaming test unavailable (%s); falling back to whole-take",
+                exc.code,
+            )
     with openai.OpenAI(
         base_url=engine.connection.base_url,
         api_key=engine.connection.api_key,

@@ -187,13 +187,15 @@ it.each([false, true])(
     const first = await stopped;
     if (disconnected) expect(first.text).toBe("");
     let replayMessage: (data: string) => void = () => {};
+    const replayUrls: string[] = [];
     vi.stubGlobal(
       "WebSocket",
       class {
         static OPEN = 1;
         readyState = 1;
         onmessage = null as ((msg: { data: string }) => void) | null;
-        constructor() {
+        constructor(url: string) {
+          replayUrls.push(url);
           replayMessage = (data) => this.onmessage?.({ data });
         }
         send(data: unknown) {
@@ -203,6 +205,7 @@ it.each([false, true])(
       },
     );
     const retried = take.retry();
+    expect(replayUrls[0]).toContain("mode=whole_take");
     replayMessage('{"type":"ready","whole_take":true}');
     await Promise.resolve();
     await Promise.resolve();
@@ -216,3 +219,219 @@ it.each([false, true])(
     take.cancel();
   },
 );
+
+it("marks streaming stop as failed on abrupt disconnect or timeout, not clean empty stopped", async () => {
+  vi.useFakeTimers();
+  const makeTake = () => {
+    const socket = {
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+      onmessage: null as ((msg: { data: string }) => void) | null,
+      onclose: null as (() => void) | null,
+    };
+    const port = {
+      onmessage: null as ((msg: { data: null }) => void) | null,
+      postMessage: () => port.onmessage?.({ data: null }),
+    };
+    const take: DictationSession = Reflect.construct(DictationSession, [
+      { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+      socket,
+      { getTracks: () => [{ stop: vi.fn() }] },
+      { state: "closed" },
+      { port },
+    ]);
+    return { take, socket };
+  };
+
+  try {
+    // 1. Abrupt socket close during stop → failed: true
+    const closed = makeTake();
+    const closedStop = closed.take.stop();
+    await Promise.resolve();
+    closed.socket.onclose?.();
+    await expect(closedStop).resolves.toMatchObject({ text: "", failed: true });
+
+    // 2. Stop timeout → failed: true
+    const timedOut = makeTake();
+    const timedOutStop = timedOut.take.stop();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(timedOutStop).resolves.toMatchObject({ text: "", failed: true });
+
+    // 3. Clean empty stopped frame → failed undefined
+    const clean = makeTake();
+    const cleanStop = clean.take.stop();
+    await Promise.resolve();
+    clean.socket.onmessage?.({ data: '{"type":"stopped","text":""}' });
+    const cleanTail = await cleanStop;
+    expect(cleanTail.text).toBe("");
+    expect(cleanTail.failed).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("exposes isWholeTake and delivers live partials and finals immediately when streaming", async () => {
+  const onPartial = vi.fn();
+  const onFinal = vi.fn();
+  const socket = {
+    readyState: 1,
+    send: vi.fn(),
+    close: vi.fn(),
+    onmessage: null as ((msg: { data: string }) => void) | null,
+    onclose: null as (() => void) | null,
+  };
+  const port = {
+    onmessage: null as ((msg: { data: null }) => void) | null,
+    postMessage: () => port.onmessage?.({ data: null }),
+  };
+  const streamingTake: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial, onFinal, onError: vi.fn() },
+    socket,
+    { getTracks: () => [{ stop: vi.fn() }] },
+    { state: "closed" },
+    { port },
+    false,
+  ]);
+  expect(streamingTake.isWholeTake).toBe(false);
+  expect(streamingTake.hasRetainedAudio).toBe(false);
+  socket.onmessage?.({ data: '{"type":"partial","text":"你好 wor"}' });
+  expect(onPartial).toHaveBeenCalledWith("你好 wor");
+  socket.onmessage?.({ data: '{"type":"final","text":"你好 world。"}' });
+  expect(onFinal).toHaveBeenCalledWith("你好 world。", { type: "final", text: "你好 world。" });
+  const stopped = streamingTake.stop();
+  await Promise.resolve();
+  socket.onmessage?.({ data: '{"type":"stopped","text":"收尾。"}' });
+  await expect(stopped).resolves.toMatchObject({ text: "收尾。" });
+
+  const wholeTake: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+    socket,
+    { getTracks: () => [{ stop: vi.fn() }] },
+    { state: "closed" },
+    { port },
+    true,
+  ]);
+  expect(wholeTake.isWholeTake).toBe(true);
+  expect(wholeTake.hasRetainedAudio).toBe(false);
+  wholeTake.cancel();
+});
+
+it("rejects and cleans up startup when a suspended AudioContext fails to resume", async () => {
+  vi.useFakeTimers();
+  const stopTrack = vi.fn();
+  const closeSocket = vi.fn();
+  const closeAudio = vi.fn(async () => {});
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] })),
+    },
+  });
+  vi.stubGlobal("URL", { createObjectURL: vi.fn(() => "blob:worklet") });
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "arraybuffer";
+      onmessage: ((msg: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        queueMicrotask(() => this.onmessage?.({ data: '{"type":"ready"}' }));
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      send() {}
+      close() {
+        this.readyState = 3;
+        closeSocket();
+      }
+    },
+  );
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      state = "suspended";
+      destination = {};
+      audioWorklet = { addModule: vi.fn(async () => {}) };
+      resume = vi.fn(() => new Promise<void>(() => {}));
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn() }));
+      close = vi.fn(async () => {
+        this.state = "closed";
+        await closeAudio();
+      });
+    },
+  );
+  vi.stubGlobal(
+    "AudioWorkletNode",
+    class {
+      port = { onmessage: null, postMessage: vi.fn() };
+      connect = vi.fn();
+    },
+  );
+
+  try {
+    const startPromise = DictationSession.start({
+      onPartial: vi.fn(),
+      onFinal: vi.fn(),
+      onError: vi.fn(),
+    });
+    const rejection = expect(startPromise).rejects.toThrow("suspended");
+    await vi.advanceTimersByTimeAsync(300);
+    await rejection;
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(closeSocket).toHaveBeenCalledTimes(1);
+    expect(closeAudio).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("preserves retained audio when retry negotiates a non-whole-take socket", async () => {
+  const sent: unknown[] = [];
+  const closed = vi.fn();
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage: ((msg: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        // Server omits whole_take: true (mode mismatch).
+        queueMicrotask(() => this.onmessage?.({ data: '{"type":"ready"}' }));
+      }
+      send(data: unknown) {
+        sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+        closed();
+      }
+    },
+  );
+  const workletPort = {
+    onmessage: null as ((msg: { data: Int16Array | null }) => void) | null,
+    postMessage: vi.fn(),
+  };
+  const session: DictationSession = Reflect.construct(DictationSession, [
+    { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+    { readyState: 3, send: vi.fn(), close: vi.fn(), onmessage: null, onclose: null },
+    { getTracks: () => [] },
+    { state: "closed" },
+    { port: workletPort },
+    true,
+  ]);
+  // Feed one PCM chunk so the session retains audio for retry.
+  workletPort.onmessage?.({ data: new Int16Array([100, -100, 200]) });
+  expect(session.hasRetainedAudio).toBe(true);
+
+  await expect(session.retry()).rejects.toThrow("whole-take");
+  expect(sent).toEqual([]);
+  expect(closed).toHaveBeenCalledTimes(1);
+  expect(session.hasRetainedAudio).toBe(true);
+});

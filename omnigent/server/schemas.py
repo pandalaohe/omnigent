@@ -2700,6 +2700,23 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class AcpSessionSettingsReadback(BaseModel):
+    """ACP selections observed on the session, or deferred until it starts."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+    permission_mode: str | None = None
+
+
+class PiSessionSettingsReadback(BaseModel):
+    """Pi RPC's effective controls, or a selection deferred to startup."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -3076,6 +3093,8 @@ class SessionResponse(BaseModel):
     effective_cwd: str | None = None
     effective_git_branch: str | None = None
     reasoning_effort: str | None = None
+    acp_settings: AcpSessionSettingsReadback | None = None
+    pi_settings: PiSessionSettingsReadback | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
@@ -3314,7 +3333,7 @@ class UpdateSessionRequest(BaseModel):
     model_override: str | None = None
     collaboration_mode: str | None = None
     permission_mode: str | None = None
-    expected_permission_tier_revision: int | None = Field(default=None, ge=1)
+    expected_permission_tier_revision: int | None = Field(default=None, ge=1, strict=True)
     approval_mode: str | None = None
     speed_tier: str | None = None
     cost_control_mode_override: str | None = None

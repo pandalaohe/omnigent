@@ -57,7 +57,7 @@ def _as_user(user: str) -> dict[str, str]:
     return {"X-Forwarded-Email": user}
 
 
-def _bundle(harness: str, effort: str | None = None) -> bytes:
+def _bundle(harness: str, effort: str | None = None, *, model: str | None = None) -> bytes:
     """A minimal valid agent bundle whose executor declares *harness*."""
     config = yaml.safe_dump(
         {
@@ -66,6 +66,7 @@ def _bundle(harness: str, effort: str | None = None) -> bytes:
             "executor": {
                 "type": "omnigent",
                 "config": {"harness": harness},
+                **({"model": model} if model else {}),
                 **({"reasoning_effort": effort} if effort else {}),
             },
             "prompt": "hi",
@@ -94,11 +95,16 @@ class _Stores:
 
 
 def _seed_agent(
-    stores: _Stores, agent_id: str, harness: str, *, name: str = "calling-defaults-agent"
+    stores: _Stores,
+    agent_id: str,
+    harness: str,
+    *,
+    name: str = "calling-defaults-agent",
+    model: str | None = None,
 ) -> None:
     """Register a template agent whose spec resolves to *harness*."""
     location = f"{agent_id}/bundle"
-    stores.artifact_store.put(location, _bundle(harness))
+    stores.artifact_store.put(location, _bundle(harness, model=model))
     stores.agent_store.create(agent_id, name, location)
 
 
@@ -792,16 +798,155 @@ async def test_acp_defaults_keep_agent_namespace_and_literal_effort(
 async def test_acp_session_patch_preserves_literal_values_and_null_reset(
     client: httpx.AsyncClient, stores: _Stores
 ) -> None:
-    _seed_agent(stores, AGENT_ID, "acp:neutral")
-    created = await client.post("/v1/sessions", json={"agent_id": AGENT_ID})
-    assert created.status_code == 201, created.text
-    sid = created.json()["id"]
+    _seed_agent(stores, AGENT_ID, "acp:neutral", model="model-b")
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    stores.cache.upsert(
+        HOST_A,
+        "acp:neutral",
+        [
+            {"id": "model-a", "isDefault": True, "efforts": ["high"]},
+            {"id": "model-b", "efforts": ["default", "off", "deliberate"]},
+        ],
+        1,
+    )
+    conversations = SqlAlchemyConversationStore(stores.agent_store.storage_location)
+    saved = conversations.create_conversation(
+        agent_id=AGENT_ID, host_id=HOST_A, workspace="/neutral/project", title="Original"
+    )
+    path = f"/v1/sessions/{saved.id}"
+    refused = await client.patch(
+        path,
+        json={"reasoning_effort": "high", "silent": True, "title": "Changed"},
+    )
+    assert refused.status_code == 400, refused.text
+    unchanged = conversations.get_conversation(saved.id)
+    assert (unchanged.title, unchanged.reasoning_effort) == ("Original", None)
     for effort in ("default", "off", "deliberate", None):
-        response = await client.patch(
-            f"/v1/sessions/{sid}", json={"reasoning_effort": effort, "silent": True}
-        )
+        response = await client.patch(path, json={"reasoning_effort": effort, "silent": True})
         assert response.status_code == 200, response.text
         assert response.json()["reasoning_effort"] == effort
+
+
+async def test_acp_live_patch_writes_only_after_runtime_confirmation(client, stores, monkeypatch):
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import ARCHIVE_LOCK_LABEL_KEY
+
+    _seed_agent(stores, AGENT_ID, "acp:neutral")
+    conversations = SqlAlchemyConversationStore(stores.agent_store.storage_location)
+    original = conversations.create_conversation(
+        agent_id=AGENT_ID,
+        runner_id="test-runner",
+        harness_override="acp:neutral",
+        model_override="model-a",
+        reasoning_effort="low",
+        title="Original",
+    )
+    response_code = 400
+    applying = asyncio.Event()
+    allow_confirmation = asyncio.Event()
+
+    async def forward(session_id, runner_router, event, *, timeout_s, conversation):
+        assert session_id == original.id
+        assert conversation.runner_id == "test-runner"
+        assert event == {
+            "type": "acp_settings_change",
+            "model": "model-b",
+            "effort": "high",
+        }
+        before_ack = conversations.get_conversation(session_id)
+        assert (before_ack.model_override, before_ack.reasoning_effort, before_ack.title) == (
+            "model-a",
+            "low",
+            "Original",
+        )
+        if response_code is None:
+            return None
+        if response_code == 400:
+            return _RunnerForwardResult(400, '{"detail":"Effort unavailable for model."}')
+        if response_code == 204:
+            return _RunnerForwardResult(204, "")
+        if response_code == 409:
+            await asyncio.to_thread(conversations.replace_runner_id, session_id, "new-test-runner")
+            return _RunnerForwardResult(
+                200, '{"state":"applied","model":"model-b","effort":"high"}'
+            )
+        applying.set()
+        await allow_confirmation.wait()
+        return _RunnerForwardResult(200, '{"state":"applied","model":"model-b","effort":"high"}')
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._forward_session_change_to_runner", forward
+    )
+    path = f"/v1/sessions/{original.id}"
+    changes = {"model_override": "model-b", "reasoning_effort": "high", "title": "Changed"}
+    for extra in ({"archive_locked": True}, {"runner_id": ""}):
+        response = await client.patch(path, json={**changes, **extra})
+        assert response.status_code == 400, response.text
+        saved = conversations.get_conversation(original.id)
+        assert saved.runner_id == "test-runner"
+        assert ARCHIVE_LOCK_LABEL_KEY not in saved.labels
+    expected_status = {400: 400, 204: 503, None: 503, 409: 409}
+    for status, expected in expected_status.items():
+        response_code = status
+        response = await client.patch(path, json=changes)
+        assert response.status_code == expected, response.text
+        saved = conversations.get_conversation(original.id)
+        assert (saved.model_override, saved.reasoning_effort, saved.title) == (
+            "model-a",
+            "low",
+            "Original",
+        )
+    assert saved.runner_id == "new-test-runner"
+    conversations.replace_runner_id(original.id, "test-runner")
+
+    reached_admission = asyncio.Event()
+    resolve_harness = orchestration._resolve_harness_async
+
+    async def observed_harness(*args, **kwargs):
+        result = await resolve_harness(*args, **kwargs)
+        reached_admission.set()
+        return result
+
+    async def forward_message(session_id, conversation, *_args, **_kwargs):
+        assert session_id == original.id
+        assert (conversation.model_override, conversation.reasoning_effort) == ("model-b", "high")
+        return "forwarded"
+
+    monkeypatch.setattr(orchestration, "_resolve_harness_async", observed_harness)
+    monkeypatch.setattr(orchestration, "_forward_event_to_runner", forward_message)
+    response_code = 200
+    async with asyncio.TaskGroup() as tasks:
+        patch_task = tasks.create_task(client.patch(path, json={**changes, "silent": True}))
+        await asyncio.wait_for(applying.wait(), timeout=5)
+        message_task = tasks.create_task(
+            orchestration._dispatch_session_event_to_runner_impl(
+                original.id,
+                original,
+                SessionEventInput(type="message", data={"role": "user", "content": "Next"}),
+                conversations,
+                client,
+                agent_name=None,
+                file_store=None,
+                artifact_store=None,
+            )
+        )
+        await asyncio.wait_for(reached_admission.wait(), timeout=5)
+        assert not message_task.done()
+        allow_confirmation.set()
+    applied = patch_task.result()
+    assert message_task.result().item_id == "forwarded"
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["acp_settings"] == {
+        "state": "applied",
+        "model": "model-b",
+        "effort": "high",
+        "permission_mode": None,
+    }
+    snapshot = await client.get(path)
+    assert snapshot.json()["llm_model"] == "model-b"
+    assert snapshot.json()["reasoning_effort"] == "high"
 
 
 async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
@@ -884,13 +1029,16 @@ async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
 
 @pytest.mark.parametrize("bundled", [True, False], ids=["upload", "registered"])
 async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
-    client, app, stores, bundled
+    client, app, stores, bundled, monkeypatch
 ):
-    """ACP sessions remain unmanaged by Omnigent permission tiers."""
+    """ag-acp create persists tiers; live tier PATCH requires revision + runner confirmation."""
     from omnigent.server.permission_tiers import (
         ACP_PERMISSION_TIER_LABEL_KEY,
+        PERMISSION_CAPABILITY_VALUE,
         PERMISSION_STATE_LABEL_KEY,
     )
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.routes.sessions.routes_core import _RunnerForwardResult
 
     stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
     stores.host_store.update_harness_readiness(HOST_A, {"acp": True, "ag-acp": True})
@@ -942,7 +1090,31 @@ async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
     assert explicit_snap.status_code == 200, explicit_snap.text
     assert explicit_snap.json()["permission_tier"] == "auto"
 
-    patched = await client.patch(f"/v1/sessions/{explicit_id}", json={"permission_mode": "full"})
+    async def _confirm_tier_switch(session_id, runner_router, event, *, timeout_s, conversation):
+        phase = "prepared" if event["type"] == "permission_tier_prepare" else "committed"
+        rev = event["expected_revision"] if phase == "prepared" else event["revision"]
+        return _RunnerForwardResult(
+            200,
+            json.dumps(
+                {
+                    phase: True,
+                    "transaction_id": event["transaction_id"],
+                    "permission_tier": event["permission_tier"],
+                    "tier_revision": rev,
+                    "permission_tiers_capability": PERMISSION_CAPABILITY_VALUE,
+                }
+            ),
+        )
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", _confirm_tier_switch)
+    patched = await client.patch(
+        f"/v1/sessions/{explicit_id}",
+        json={
+            "permission_mode": "full",
+            "expected_permission_tier_revision": explicit_snap.json()["permission_tier_revision"],
+        },
+        headers=PERMISSION_TIERS_HEADERS,
+    )
     assert patched.status_code == 200, patched.text
     assert patched.json()["permission_tier"] == "full"
 
@@ -1251,8 +1423,15 @@ async def test_acp_modes_sync_resolve_create_and_offline_patch(client, app, stor
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     assert created.json()["labels"][ACP_SESSION_MODE_LABEL_KEY] == "review"
+    offline = await client.patch(
+        f"/v1/sessions/{sid}", json={"permission_mode": "go", "silent": True}
+    )
+    assert offline.status_code == 503, offline.text
+    assert conversations.get_conversation(sid).labels[ACP_SESSION_MODE_LABEL_KEY] == "review"
+    conversations.clear_runner_id(sid)
     changed = await client.patch(f"/v1/sessions/{sid}", json={"permission_mode": "go"})
     assert changed.status_code == 200, changed.text
+    assert changed.json()["acp_settings"]["state"] == "deferred"
     assert changed.json()["labels"][ACP_SESSION_MODE_LABEL_KEY] == "go"
     refused = await client.patch(f"/v1/sessions/{sid}", json={"permission_mode": "plan"})
     assert refused.status_code == 400, refused.text
@@ -1588,6 +1767,26 @@ async def test_acp_running_model_refresh_keeps_catalog_sources_separate(
     assert orch._model_options_cache[conv.id] == curated
 
 
+async def test_ag_acp_offline_refresh_retains_live_advertisement(client, stores, monkeypatch):
+    from omnigent.server.routes._sessions import orchestration as orch
+
+    _seed_agent(stores, AGENT_ID, "ag-acp")
+    store = SqlAlchemyConversationStore(stores.agent_store.storage_location)
+    conv = store.create_conversation(agent_id=AGENT_ID, harness_override="ag-acp")
+    live = [{"id": "model-a", "isActive": True}]
+    orch._acp_effort_options_cache[conv.id] = live
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._get_runner_client",
+        AsyncMock(return_value=None),
+    )
+    response = await client.get(
+        f"/v1/sessions/{conv.id}/model-options", params={"refresh": "force"}
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AG ACP session runner unavailable"
+    assert orch._acp_effort_options_cache[conv.id] == live
+
+
 @pytest.mark.parametrize("protocol", ["mode-config", "mode-legacy"])
 @pytest.mark.parametrize(
     "failure", ["", "mode-notify-refusal", "mode-multiple-readbacks", "initial-plan"]
@@ -1821,10 +2020,18 @@ async def test_acp_mode_crosses_server_runner_and_scripted_agent(
                     )
                     return
                 monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: runner_client)
+                if failure == "mode-notify-refusal":
+                    refused = await client.patch(
+                        f"/v1/sessions/{saved.id}", json={"permission_mode": "go"}
+                    )
+                    assert refused.status_code == 400, refused.text
+                    retained = conversations.get_conversation(saved.id)
+                    assert retained.labels[ACP_SESSION_MODE_LABEL_KEY] == "review"
                 changed = await client.patch(
                     f"/v1/sessions/{saved.id}", json={"permission_mode": "review"}
                 )
                 assert changed.status_code == 200, changed.text
+                assert changed.json()["acp_settings"]["permission_mode"] == "review"
                 sent = await runner_client.post(
                     f"/v1/sessions/{saved.id}/events",
                     json={
@@ -2066,7 +2273,7 @@ async def test_sdk_session_catalog_recovers_502_empty_cache_and_host_change(
 async def test_ag_acp_calling_default_permission_and_proxy_timeout(
     client, app, stores, monkeypatch
 ):
-    """Saved and explicit ag-acp permissions apply at create, and refresh honors 125s budget."""
+    """Saved and explicit ag-acp permissions apply at create; cold probes can finish."""
     from omnigent.db.utils import builtin_agent_id
     from omnigent.sdk_permission_modes import ACP_SESSION_MODE_LABEL_KEY
     from omnigent.server.routes.hosts import _proxy_model_options
@@ -2129,10 +2336,11 @@ async def test_ag_acp_calling_default_permission_and_proxy_timeout(
         "omnigent.server.routes._host_model_options.request_host_model_options",
         fake_request_host_model_options,
     )
-    await _proxy_model_options(
-        host_registry=app.state.host_registry,
-        host_conn=conn,
-        harness="ag-acp",
-        refresh="force",
-    )
-    assert seen_timeouts == [125.0]
+    for refresh in (None, "force", "cached"):
+        await _proxy_model_options(
+            host_registry=app.state.host_registry,
+            host_conn=conn,
+            harness="ag-acp",
+            refresh=refresh,
+        )
+    assert seen_timeouts == [140.0, 140.0, 35.0]

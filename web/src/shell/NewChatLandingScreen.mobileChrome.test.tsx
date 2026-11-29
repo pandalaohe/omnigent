@@ -251,7 +251,7 @@ describe("NewChatLandingScreen keyboard behaviour", () => {
 
     fireEvent.pointerDown(harness, { button: 0, ctrlKey: false, pointerType: "mouse" });
     const harnessMenu = await screen.findByRole("menu");
-    expect(within(harnessMenu).getByText("Agents")).toBeVisible();
+    expect(within(harnessMenu).getByText("Multi-agent")).toBeVisible();
     fireEvent.keyDown(harnessMenu, { key: "Escape" });
     await waitFor(() => expect(harness).toHaveAttribute("aria-expanded", "false"));
 

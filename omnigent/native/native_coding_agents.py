@@ -134,7 +134,8 @@ def native_shell_terminal_specs(
 
     Resolution runs in the host-launched runner and honors a matching absolute
     ``$SHELL`` path, including login shells outside the standard directories.
-    Session shells take no argv on POSIX; Windows PowerShell adds ``-NoLogo``.
+    Session shells take no argv on POSIX; Windows PowerShell adds ``-NoLogo``
+    and UTF-8 console/pipeline encoding initialization.
     """
     from omnigent._platform import _resolve_interactive_shell
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec

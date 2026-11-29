@@ -656,6 +656,14 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       return;
     }
 
+    case "mcp_app":
+      yield {
+        type: "mcp_app",
+        ctx: ctx(state, event.itemId, event.responseId),
+        app: event.app,
+      };
+      return;
+
     // ── Slash command (Claude Code TUI) ─────────────
     case "slash_command": {
       adoptResponseIdIfUnset(state, event.responseId);

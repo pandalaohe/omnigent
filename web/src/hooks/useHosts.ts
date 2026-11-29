@@ -15,6 +15,9 @@ import {
   providerUsageLimitsFromWire,
   type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
+import { isAcpHarness } from "@/lib/agentLabels";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
+import { selectableModelCatalog } from "@/lib/modelReference";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -629,19 +632,25 @@ export async function refreshHostModelOptions(
   mode: "auto" | "force",
   { timeoutMs = 8_000 }: { timeoutMs?: number } = {},
 ): Promise<NativeModelOption[]> {
-  const queryKey = ["host-model-options", hostId, harness, getOmnigentServerIdentity()];
+  const server = getOmnigentServerIdentity();
+  const queryKey = ["host-model-options", hostId, harness, server];
   await queryClient.cancelQueries({ queryKey, exact: true });
   try {
-    const models = await fetchHostModelOptions(hostId, harness, mode, timeoutMs);
-    if (harness.startsWith("acp:") && models.length === 0) {
+    const models = await fetchHostModelOptions(
+      hostId,
+      harness,
+      mode,
+      harness === "ag-acp" ? 145_000 : timeoutMs,
+    );
+    if (isAcpHarness(harness) && models.length === 0) {
       throw new Error("ACP probe returned an empty model catalog");
     }
     await queryClient.cancelQueries({ queryKey, exact: true });
     queryClient.setQueryData(queryKey, models);
     return models;
   } finally {
-    if (harness.startsWith("acp:")) {
-      await queryClient.invalidateQueries({ queryKey: ["calling-default-catalogs"] });
+    if (isAcpHarness(harness)) {
+      await queryClient.invalidateQueries({ queryKey: callingDefaultCatalogQueryKey(server) });
     }
   }
 }
@@ -654,11 +663,16 @@ export function useHostModelOptions(
   hostId: string | null,
   harness: string,
   enabled = true,
-  { poll = true, timeoutMs = 8_000 }: { poll?: boolean; timeoutMs?: number } = {},
+  {
+    poll = true,
+    timeoutMs = 8_000,
+    includePreview = false,
+  }: { poll?: boolean; timeoutMs?: number; includePreview?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
   const canRefresh = enabled && hostId !== null && poll;
   const server = getOmnigentServerIdentity();
+  const queryKey = ["host-model-options", hostId, harness, server];
   const pollerKey = JSON.stringify([hostId, harness, server]);
   // Only committed selections participate; suspended renders leave retries alone.
   useLayoutEffect(() => {
@@ -677,8 +691,24 @@ export function useHostModelOptions(
     };
   }, [queryClient, pollerKey, canRefresh]);
   const query = useQuery({
-    queryKey: ["host-model-options", hostId, harness, server],
-    queryFn: () => fetchHostModelOptions(hostId as string, harness, undefined, timeoutMs),
+    queryKey,
+    select: includePreview ? undefined : selectableModelCatalog,
+    queryFn: async () => {
+      const models = await fetchHostModelOptions(
+        hostId as string,
+        harness,
+        undefined,
+        harness === "ag-acp" ? 145_000 : timeoutMs,
+      );
+      if (
+        isAcpHarness(harness) &&
+        models.length === 0 &&
+        queryClient.getQueryData<NativeModelOption[]>(queryKey)?.length
+      ) {
+        throw new Error("ACP probe returned an empty model catalog");
+      }
+      return models;
+    },
     enabled: enabled && hostId !== null,
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.

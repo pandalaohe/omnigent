@@ -12,7 +12,7 @@ class VoiceInputSettings(BaseModel):
     # user's preference writes, and unknown keys stay out of this model.
     model_config = ConfigDict(extra="ignore")
 
-    speech_source: Literal["browser", "server", "third"] = "browser"
+    speech_source: Literal["browser", "server", "third"] = "server"
     speech_connection: str = Field(default="", max_length=48)
     speech_model: str = Field(default="", max_length=200)
     speech_row: str = Field(default="", max_length=200)
@@ -21,7 +21,7 @@ class VoiceInputSettings(BaseModel):
     cleanup_connection: str = Field(default="server-llm", max_length=48)
     cleanup_row: str = Field(default="", max_length=200)
     words: str = Field(default="", max_length=8000)
-    mode: Literal["automatic", "manual", "off"] = "automatic"
+    mode: Literal["automatic", "manual", "off"] = "off"
     model: str = Field(default="", max_length=200)
     instructions: str = Field(default="", max_length=4000)
     timeout: int = Field(default=6, ge=1, le=60)

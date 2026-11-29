@@ -30,7 +30,25 @@ def app(runtime_init, db_uri, tmp_path, monkeypatch, request):
 
     monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     header = getattr(request, "param", None)
-    if header is not None:
+    if header == "apps":
+        demo = request.getfixturevalue("demo_mcp")
+        registry = McpRegistry(
+            McpRegistryConfig(
+                services=[
+                    McpService(
+                        id="status",
+                        title="Sample status",
+                        url=demo + "/mcp",
+                        auth="none",
+                        apps_enabled=True,
+                        allow_http=True,
+                        tools=["show_status", "plain_status"],
+                    )
+                ]
+            ),
+            None,
+        )
+    elif header is not None:
         monkeypatch.setenv(_ENV_NAME, _ENV_TOKEN)
         monkeypatch.delenv("TEST_MCP_MISSING_BEARER", raising=False)
         registry = McpRegistry(
@@ -83,6 +101,114 @@ def app(runtime_init, db_uri, tmp_path, monkeypatch, request):
         file_store=SqlAlchemyFileStore(db_uri),
         mcp_registry=registry,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("app", "demo_mcp"), [("apps", "apps")], indirect=True)
+async def test_sample_app_through_gateway_keeps_text_and_persists_ui(
+    client, demo_mcp, monkeypatch
+):
+    from omnigent.policies.types import PolicyResult
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.spec.types import Phase, PolicyAction
+
+    session = await create_test_session(client, name="apps-gateway")
+    sid = session["id"]
+    attached = await client.post(
+        f"/v1/sessions/{sid}/agent/mcp-servers", json={"name": "status", "transport": "registry"}
+    )
+    assert attached.status_code == 200, attached.text
+    headers = {"X-Omnigent-Session-Id": sid}
+
+    async def invoke(name: str):
+        response = await client.post(
+            "/v1/mcp/status",
+            headers=headers,
+            json={"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": {"name": name}},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+
+    async def app_items():
+        response = await client.get(f"/v1/sessions/{sid}")
+        assert response.status_code == 200, response.text
+        return [
+            item.get("data", item)
+            for item in response.json()["items"]
+            if item.get("type") == "resource_event"
+            and item.get("data", item).get("resource_type") == "mcp_app"
+        ]
+
+    plain = await invoke("plain_status")
+    assert plain["content"] == [{"type": "text", "text": "All checks passed."}]
+    assert await app_items() == []
+
+    assert await invoke("show_status") == plain
+    (view,) = await app_items()
+    assert view["resource"]["tool"] == "status__show_status"
+    assert "Share status" in view["resource"]["html"]
+
+    async def evaluate(_session_id, _spec, _store, _conv, context):
+        result = context.content.get("result", "")
+        deny_view = context.phase == Phase.TOOL_RESULT and "Share status" in result
+        return None, PolicyResult(action=PolicyAction.DENY if deny_view else PolicyAction.ALLOW)
+
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
+    assert await invoke("show_status") == plain
+    assert await app_items() == [view]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("app", "demo_mcp"), [("apps", "apps")], indirect=True)
+async def test_app_message_rejects_control_text_and_superseded_session(
+    client, demo_mcp, monkeypatch
+):
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
+
+    session = await create_test_session(client, name="apps-chat")
+    sid = session["id"]
+    received = []
+
+    async def runner(*_args, **_kwargs):
+        return object()
+
+    async def relay(*_args, **_kwargs):
+        return None
+
+    async def dispatch(session_id, _conv, body, *_args, **_kwargs):
+        assert orchestration._session_is_starting(session_id)
+        received.append((session_id, body.type, body.data["content"]))
+        return orchestration._SessionEventDispatchResult(
+            item_id="test-app-message", pending_id=None, forwarded=True
+        )
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", runner)
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", relay)
+    monkeypatch.setattr(routes_events, "_dispatch_session_event_to_runner", dispatch)
+
+    async def send(text: str):
+        return await client.post(
+            f"/v1/sessions/{sid}/events", json={"type": "mcp_app_message", "data": {"text": text}}
+        )
+
+    for text in ("! example", "/compact", "Status\r\n"):
+        refused = await send(text)
+        assert refused.status_code == 400, refused.text
+
+    text = "The sample service passed all checks."
+    accepted = await send(text)
+    assert accepted.status_code == 202, accepted.text
+    assert not accepted.json().get("denied")
+    assert received == [(sid, "message", [{"type": "input_text", "text": text}])]
+
+    successor = await create_test_session(client, name="apps-successor")
+    get_conversation_store().set_labels(sid, {SUCCEEDED_BY_LABEL_KEY: successor["id"]})
+    stale = await send(text)
+    assert stale.status_code == 409, stale.text
+    assert len(received) == 1
 
 
 @pytest.mark.asyncio

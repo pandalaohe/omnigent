@@ -139,7 +139,7 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
-import { hasCommandModifier } from "@/lib/hotkeys";
+import { FILE_FIND_OWNER_ATTRIBUTE, hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { CodeViewer } from "./CodeViewer";
 import type { AnnotateControl } from "./HtmlCommentViewer";
@@ -714,9 +714,18 @@ function FileViewerBody({
   // file viewer (vs the chat/composer, which owns find-in-page). Callback ref so
   // one handle serves both the framed <aside> and the frameless <div> root.
   const viewerRootRef = useRef<HTMLElement | null>(null);
-  const setViewerRoot = useCallback((el: HTMLElement | null) => {
-    viewerRootRef.current = el;
-  }, []);
+  const viewerIsActiveSurfaceRef = useRef(true);
+  const findActive = open && isActiveViewport;
+  const setViewerRoot = useCallback(
+    (el: HTMLElement | null) => {
+      viewerRootRef.current = el;
+      el?.toggleAttribute(
+        FILE_FIND_OWNER_ATTRIBUTE,
+        findActive && viewerIsActiveSurfaceRef.current,
+      );
+    },
+    [findActive],
+  );
   const setFramedViewerRoot = useInertRef<HTMLElement>(!open, setViewerRoot);
   const [contentWidth, setContentWidth] = useState<number | null>(null);
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
@@ -1457,26 +1466,30 @@ function FileViewerBody({
   // the last surface the user interacted with: seeded to the viewer (opening a
   // file makes it active) and flipped by clicks / focus moves. When the user
   // works in the chat/composer, Cmd+F falls through to the browser's find.
-  const viewerIsActiveSurfaceRef = useRef(true);
   const ownsFindShortcut = useCallback(() => viewerIsActiveSurfaceRef.current, []);
-  // Mirrors the ref for rendering, which marks the viewer as owning Escape.
+  // Mirrors the ref for rendering, which marks the viewer as owning Escape and Find.
   const [viewerIsActiveSurface, setViewerIsActiveSurface] = useState(true);
+  const updateViewerActiveSurface = useCallback(
+    (active: boolean) => {
+      viewerIsActiveSurfaceRef.current = active;
+      setViewerIsActiveSurface(active);
+      viewerRootRef.current?.toggleAttribute(FILE_FIND_OWNER_ATTRIBUTE, findActive && active);
+    },
+    [findActive],
+  );
   useEffect(() => {
     // Opening the viewer (or switching files within it) makes it the active
-    // surface again. Keyed on `open` too, so reopening the same path after the
-    // user had clicked into the chat re-seeds the ref instead of staying stale.
-    if (!open) return;
-    viewerIsActiveSurfaceRef.current = true;
-    setViewerIsActiveSurface(true);
-  }, [open, path]);
+    // surface again. Keyed on `findActive` so a closed or hidden-viewport copy
+    // never holds Cmd/Ctrl+F away from the chat.
+    updateViewerActiveSurface(findActive);
+  }, [findActive, path, updateViewerActiveSurface]);
   useEffect(() => {
-    if (!open) return;
+    if (!findActive) return;
     const track = (e: Event) => {
       const root = viewerRootRef.current;
       const target = e.target;
       if (root !== null && target instanceof Node) {
-        viewerIsActiveSurfaceRef.current = root.contains(target);
-        setViewerIsActiveSurface(viewerIsActiveSurfaceRef.current);
+        updateViewerActiveSurface(root.contains(target));
       }
     };
     window.addEventListener("mousedown", track, true);
@@ -1485,9 +1498,9 @@ function FileViewerBody({
       window.removeEventListener("mousedown", track, true);
       window.removeEventListener("focusin", track, true);
     };
-  }, [open]);
+  }, [findActive, updateViewerActiveSurface]);
   useEffect(() => {
-    if (!open || !isMonacoFindSurface) return;
+    if (!findActive || !isMonacoFindSurface) return;
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
@@ -1501,7 +1514,7 @@ function FileViewerBody({
     // host page, not the file).
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [open, isMonacoFindSurface, setSearchOpen]);
+  }, [findActive, isMonacoFindSurface, setSearchOpen]);
 
   // Reset the toggle when find is closed from inside Monaco (Escape or the
   // widget's ✕) so the next Cmd+F re-opens it instead of no-opping. Shared by
@@ -2512,7 +2525,7 @@ function FileViewerBody({
                 activeSelection={activeSelection}
                 onSetActiveSelection={handleSetActiveSelection}
                 pendingBodyRef={pendingBodyRef}
-                panelOpen={open}
+                panelOpen={findActive}
                 mediaActive={onScreen}
                 searchOpen={searchOpen}
                 setSearchOpen={setSearchOpen}
@@ -2687,6 +2700,7 @@ function FileViewerBody({
         ref={setViewerRoot}
         data-testid="file-viewer"
         data-escape-owner={ownsEscape ? "" : undefined}
+        data-find-owner={findActive && viewerIsActiveSurface ? "" : undefined}
         style={{ paddingBottom: keyboardInset || undefined }}
         className={cn(
           "flex flex-col flex-1 min-h-0 overflow-hidden bg-card",
@@ -2703,6 +2717,7 @@ function FileViewerBody({
       ref={setFramedViewerRoot}
       data-testid="file-viewer"
       data-escape-owner={ownsEscape ? "" : undefined}
+      data-find-owner={findActive && viewerIsActiveSurface ? "" : undefined}
       style={{ width: panelWidth, paddingBottom: keyboardInset || undefined }}
       className={cn(
         "flex flex-col overflow-hidden bg-card transition-[translate,border-color,border-width] duration-150 ease-out",

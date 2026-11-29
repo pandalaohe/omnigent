@@ -24,9 +24,11 @@ import httpx
 import yaml
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from omnigent.entities import ProviderConnection
+from omnigent.server.mcp_apps import APP_READ_TIMEOUT, read_tool_app
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
@@ -157,6 +159,7 @@ class McpService(BaseModel):
     allowed_users: list[str] | None = None
     tools: list[str] = Field(min_length=1)
     allow_http: bool = False
+    apps_enabled: bool = False
     timeout: int = Field(default=60, ge=1, le=300)
 
     @model_validator(mode="after")
@@ -167,6 +170,8 @@ class McpService(BaseModel):
             raise ValueError("oauth configuration is required only for auth=oauth")
         if self.auth != "env" and (self.token_env is not None or self.header != "Authorization"):
             raise ValueError("token_env and header are only supported for auth=env")
+        if self.apps_enabled and self.auth != "none":
+            raise ValueError("The MCP Apps pilot requires auth=none")
         urls = [self.url]
         if self.oauth:
             urls += [self.oauth.authorize_url, self.oauth.token_url]
@@ -413,6 +418,7 @@ class McpRegistry:
         *,
         tool: str | None = None,
         arguments: dict[str, Any] | None = None,
+        with_app: bool = False,
     ) -> Any:
         service = self.service(service_id, user_id)
         if tool is not None and tool not in service.tools:
@@ -425,10 +431,13 @@ class McpRegistry:
         # The MCP SDK follows same-origin redirects using its client's redirect budget.
         redirect_options: dict[str, Any] = {"max_redirects": 0} if env_token else {}
         trust_env = not (env_token and urlsplit(service.url).scheme == "http")
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + service.timeout
+        completed_app_call: CallToolResult | None = None
         try:
             with log_scope:
                 async with (
-                    asyncio.timeout(service.timeout),
+                    asyncio.timeout_at(deadline),
                     httpx.AsyncClient(
                         headers=headers,
                         follow_redirects=False,
@@ -446,7 +455,19 @@ class McpRegistry:
                     await session.initialize()
                     if tool is not None:
                         result = await session.call_tool(tool, arguments or {})
-                        return _redact_upstream(result, env_token) if env_token else result
+                        safe_result = _redact_upstream(result, env_token) if env_token else result
+                        if with_app:
+                            completed_app_call = safe_result
+                            html = (
+                                await read_tool_app(session, tool)
+                                if service.apps_enabled
+                                and token is None
+                                and not result.isError
+                                and deadline - clock() > APP_READ_TIMEOUT
+                                else None
+                            )
+                            return safe_result, html
+                        return safe_result
                     tools = []
                     cursor = None
                     for _ in range(100):
@@ -460,9 +481,11 @@ class McpRegistry:
                                 else tools
                             )
                     raise ConnectionError("MCP tool catalog exceeded the pagination limit")
-        except ConnectionError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — transport errors may contain credentials
+        except Exception as exc:
+            if completed_app_call is not None:
+                return completed_app_call, None
+            if isinstance(exc, ConnectionError):
+                raise
             failure = _upstream_error(exc)
             _logger.warning(
                 "Registry MCP request failed service=%s tool=%s failure=%s http_status=%s",

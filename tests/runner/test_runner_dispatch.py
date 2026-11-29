@@ -9210,8 +9210,7 @@ _REST_HISTORY_CONTENT_SCENARIOS = [
     # An explicit limit recovers one long item in full (a sub-agent
     # handoff longer than the inbox delivery cap stays reachable).
     pytest.param(13000, 50000, "R" * 13000, id="explicit-limit-recovers-long-item"),
-    # The total prompt budget still bounds a single read.
-    pytest.param(100050, 200000, "R" * 100000 + " [truncated]", id="budget-ceiling"),
+    pytest.param(20000, 20000, "R" * 20000, id="20k-ascii-handoff-fits-single-call"),
     # No REST request is expected because validation rejects before the GET.
     pytest.param(None, 0, "content_max_chars must be >= 1", id="non-positive"),
 ]
@@ -9335,6 +9334,134 @@ async def test_session_peek_rest_offset_pages_through_long_item() -> None:
     # The second window reaches the true end: no marker, tail present.
     assert windows[1] == text[window:]
     assert windows[0].removesuffix(" [truncated]") + windows[1] == text
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_byte_budget_pages_long_cjk_item() -> None:
+    """REST history caps each response to 30 KB UTF-8 with ``next_content_offset_chars``."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+    from omnigent.tools.builtins.spawn import _HISTORY_MAX_TOTAL_BYTES, _HISTORY_MAX_TOTAL_CHARS
+
+    full_text = "开始|" + ("中文输出内容测试" * 2500) + "|结束"
+    assert len(full_text.encode("utf-8")) > _HISTORY_MAX_TOTAL_BYTES * 2
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "i1",
+                            "created_at": 1,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": full_text}],
+                        }
+                    ],
+                },
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "researcher:auth"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    chunks: list[str] = []
+    offset = 0
+    async with _session_query_client(handler) as client:
+        while True:
+            raw = await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(
+                    {
+                        "conversation_id": "conv_target",
+                        "tail_items": 1,
+                        "content_max_chars": _HISTORY_MAX_TOTAL_CHARS * 2,
+                        "content_offset_chars": offset,
+                    }
+                ),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+            assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+            assert "\\u" not in raw
+            payload = json.loads(raw)
+            text = payload["items"][0]["text"]
+            next_offset = payload.get("next_content_offset_chars")
+            if next_offset is None:
+                assert not text.endswith(" [truncated]")
+                chunks.append(text)
+                break
+            assert text.endswith(" [truncated]")
+            chunk = text.removesuffix(" [truncated]")
+            assert next_offset == offset + len(chunk)
+            chunks.append(chunk)
+            offset = next_offset
+
+    assert len(chunks) >= 2
+    assert "".join(chunks) == full_text
+
+
+@pytest.mark.asyncio
+async def test_session_peek_rest_byte_budget_trims_older_items_and_sets_has_more() -> None:
+    """REST history trims older items to 30 KB and pages via ``before_item``."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+    from omnigent.tools.builtins.spawn import _HISTORY_MAX_TOTAL_BYTES
+
+    api_items = [
+        {
+            "id": f"i{idx}",
+            "created_at": idx,
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": f"m{idx:02d}|" + ("汉" * 1950)}],
+        }
+        for idx in range(10, 0, -1)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            after = request.url.params.get("after")
+            rows = api_items
+            if after is not None:
+                cut = next(i for i, row in enumerate(api_items) if row["id"] == after)
+                rows = api_items[cut + 1 :]
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": rows, "has_more": False},
+            )
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", "title": "researcher:auth"})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    seen_ids: list[str] = []
+    before_item: str | None = None
+    pages = 0
+    async with _session_query_client(handler) as client:
+        while True:
+            args: dict[str, object] = {"conversation_id": "conv_target", "tail_items": 10}
+            if before_item is not None:
+                args["before_item"] = before_item
+            raw = await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps(args),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+            assert len(raw.encode("utf-8")) <= _HISTORY_MAX_TOTAL_BYTES
+            payload = json.loads(raw)
+            pages += 1
+            assert 1 <= len(payload["items"]) < 10
+            assert [it["created_at"] for it in payload["items"]] == sorted(
+                it["created_at"] for it in payload["items"]
+            )
+            seen_ids = [it["id"] for it in payload["items"]] + seen_ids
+            if not payload["has_more"]:
+                break
+            before_item = payload["items"][0]["id"]
+
+    assert pages >= 2
+    assert seen_ids == [f"i{idx}" for idx in range(1, 11)]
 
 
 @pytest.mark.asyncio

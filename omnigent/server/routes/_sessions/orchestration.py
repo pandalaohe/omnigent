@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    PI_SETTINGS_DEFERRED_LABEL,
     _acp_effort_options_cache,
     _deferred_elicitation_clear_tasks,
     _detached_elicitation_tasks,
@@ -372,6 +373,7 @@ from omnigent.server.routes._sessions.helpers import (
     _latest_assistant_text_from_store,
     _latest_message_preview,
     _launch_runner_on_host,
+    _live_settings_change,
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
@@ -478,6 +480,7 @@ from omnigent.server.sandbox_profile_launch import (
     saved_profile,
 )
 from omnigent.server.schemas import (
+    AcpSessionSettingsReadback,
     AgentCost,
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -488,6 +491,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    PiSessionSettingsReadback,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -3414,7 +3418,15 @@ def _build_session_response(
         read_permission_state,
     )
 
-    if permission_tier_active(harness, conv.labels):
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native.bridge import resolve_agy_permission_tier
+
+        confirmed = read_permission_state(conv.labels, harness=harness)
+        permission_tier = resolve_agy_permission_tier(conv.labels, conv.terminal_launch_args or [])
+        permission_tier_revision = confirmed.revision
+        permission_tier_state = confirmed.status
+        permission_tiers_capability = True
+    elif permission_tier_active(harness, conv.labels):
         assert harness is not None
         try:
             confirmed = read_permission_state(conv.labels, harness=harness)
@@ -4708,11 +4720,34 @@ async def _persist_unlisted_model_notice(
 
 
 def _question_card_image_ids(result: ElicitationResult) -> list[str]:
-    """Read the already-validated image ids in question order."""
+    """Read the already-validated attachment file ids in question order."""
     raw = (result.meta or {}).get("omnigent_question_images")
     if not isinstance(raw, dict):
         return []
     return [file_id for ids in raw.values() if isinstance(ids, list) for file_id in ids]
+
+
+def _question_card_attachment_blocks(
+    file_ids: Sequence[str],
+    *,
+    session_id: str,
+    file_store: FileStore | None,
+) -> list[dict[str, Any]]:
+    """Build ``input_image`` / ``input_file`` blocks for validated question attachments."""
+    get_file = getattr(file_store, "get", None)
+    blocks: list[dict[str, Any]] = []
+    for file_id in file_ids:
+        stored = get_file(file_id, session_id=session_id) if callable(get_file) else None
+        content_type = getattr(stored, "content_type", None) if stored is not None else None
+        if stored is None or (isinstance(content_type, str) and content_type.startswith("image/")):
+            blocks.append({"type": "input_image", "file_id": file_id})
+            continue
+        block: dict[str, Any] = {"type": "input_file", "file_id": file_id}
+        filename = getattr(stored, "filename", None)
+        if isinstance(filename, str) and filename:
+            block["filename"] = filename
+        blocks.append(block)
+    return blocks
 
 
 def _validate_question_card_attachments(
@@ -4721,7 +4756,7 @@ def _validate_question_card_attachments(
     params: dict[str, Any] | None,
     file_store: FileStore | None,
 ) -> None:
-    """Reject forged, foreign, or non-image references before resolving a card."""
+    """Reject forged, foreign, or purged file references before resolving a card."""
     meta = result.meta or {}
     images = meta.get("omnigent_question_images")
     comments = meta.get("omnigent_comment_ids")
@@ -4745,26 +4780,31 @@ def _validate_question_card_attachments(
                     if isinstance(name, str) and name:
                         allowed.add(name)
     if images is not None:
+        from omnigent.inner.native_attachments import is_purged
+
         if not isinstance(images, dict) or not images or not allowed or file_store is None:
-            raise OmnigentError("Invalid question images.", code=ErrorCode.INVALID_INPUT)
-        count = 0
+            raise OmnigentError("Invalid question attachments.", code=ErrorCode.INVALID_INPUT)
+        file_ids_to_check: list[str] = []
         for key, ids in images.items():
             if key not in allowed or not isinstance(ids, list) or not ids:
                 raise OmnigentError(
-                    "Invalid question image mapping.", code=ErrorCode.INVALID_INPUT
+                    "Invalid question attachment mapping.", code=ErrorCode.INVALID_INPUT
                 )
             for file_id in ids:
                 if not isinstance(file_id, str) or not file_id:
-                    raise OmnigentError("Invalid question image id.", code=ErrorCode.INVALID_INPUT)
-                file = file_store.get(file_id, session_id=session_id)
-                if file is None or not (file.content_type or "").startswith("image/"):
                     raise OmnigentError(
-                        "Question image is missing or not owned by this session.",
-                        code=ErrorCode.INVALID_INPUT,
+                        "Invalid question attachment id.", code=ErrorCode.INVALID_INPUT
                     )
-                count += 1
-        if count > 20:
-            raise OmnigentError("Too many question images.", code=ErrorCode.INVALID_INPUT)
+                file_ids_to_check.append(file_id)
+        if len(file_ids_to_check) > 20:
+            raise OmnigentError("Too many question attachments.", code=ErrorCode.INVALID_INPUT)
+        for file_id in file_ids_to_check:
+            file = file_store.get(file_id, session_id=session_id)
+            if file is None or is_purged(file.source_metadata):
+                raise OmnigentError(
+                    "Question attachment is missing or not owned by this session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
     if comments is not None:
         from omnigent.runtime import get_comment_store
 
@@ -4793,6 +4833,7 @@ async def _persist_elicitation_answer(
     params: dict[str, Any],
     result: ElicitationResult,
     conversation_store: ConversationStore,
+    file_store: FileStore | None = None,
 ) -> None:
     """Save the user's complete answer before resolving or delivering the card."""
     content = result.content or {}
@@ -4860,6 +4901,17 @@ async def _persist_elicitation_answer(
     stable_id = hashlib.sha256(
         f"elicitation_answer:{session_id}:{elicitation_id}:{fingerprint}".encode()
     ).hexdigest()[:32]
+    attachment_ids = _question_card_image_ids(result)
+    attachment_blocks = (
+        await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            attachment_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
+        if attachment_ids
+        else []
+    )
     item = NewConversationItem(
         type="message",
         response_id=generate_task_id(),
@@ -4868,10 +4920,7 @@ async def _persist_elicitation_answer(
             user_authored=actor is None,
             content=[
                 {"type": "input_text", "text": text},
-                *(
-                    {"type": "input_image", "file_id": file_id}
-                    for file_id in _question_card_image_ids(result)
-                ),
+                *attachment_blocks,
             ],
         ),
         stable_id=stable_id,
@@ -5183,7 +5232,12 @@ async def _resolve_elicitation_locked(
         ):
             _observe_detached_result(elicitation_id, answer_result)
             await _persist_elicitation_answer(
-                session_id, elicitation_id, params, answer_result, conversation_store
+                session_id,
+                elicitation_id,
+                params,
+                answer_result,
+                conversation_store,
+                file_store=file_store,
             )
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
@@ -11986,6 +12040,8 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    elif (_routed_harness or await _resolve_harness_async(conv)) == "pi":
+        runner_body["reasoning"] = None
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -13212,26 +13268,42 @@ async def _dispatch_session_event_to_runner_impl(
         )
     if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
-    item_id = await _forward_event_to_runner(
-        session_id,
-        conv,
-        body,
-        conversation_store,
-        runner_client,
-        agent_name=agent_name,
-        file_store=file_store,
-        artifact_store=artifact_store,
-        has_mcp_servers=has_mcp_servers,
-        created_by=created_by,
-        host_store=host_store,
-        agent_revision=agent_revision,
-        startup_input_id=startup_input.input_id if startup_input is not None else None,
-        startup_attempt=startup_input.startup if startup_input is not None else None,
-        startup_required=host_registry is not None and host_registry.startup_admitter is not None,
-        usage_admission=usage_admission,
-        startup_context=startup_input,
-        before_forward=before_forward,
-    )
+    from omnigent.acp_cli_harnesses import is_acp_harness
+
+    message_harness = await _resolve_harness_async(conv) if body.type == "message" else None
+    confirmed_settings_turn = message_harness == "pi" or is_acp_harness(message_harness)
+    live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
+    guard = live_change.lock if live_change is not None else contextlib.nullcontext()
+    async with guard:
+        if confirmed_settings_turn:
+            # A settings PATCH can finish while this input awaits admission.
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if current is None:
+                raise _session_not_found()
+            if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
+                raise HTTPException(409, "Session binding changed; retry the message")
+            conv = current
+        item_id = await _forward_event_to_runner(
+            session_id,
+            conv,
+            body,
+            conversation_store,
+            runner_client,
+            agent_name=agent_name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            has_mcp_servers=has_mcp_servers,
+            created_by=created_by,
+            host_store=host_store,
+            agent_revision=agent_revision,
+            startup_input_id=startup_input.input_id if startup_input is not None else None,
+            startup_attempt=startup_input.startup if startup_input is not None else None,
+            startup_required=host_registry is not None
+            and host_registry.startup_admitter is not None,
+            usage_admission=usage_admission,
+            startup_context=startup_input,
+            before_forward=before_forward,
+        )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
 
@@ -15951,13 +16023,30 @@ async def _post_system_message(
         conversation_store,
         conversation=conv,
     )
+    if image_ids:
+        from omnigent.runtime import get_artifact_store, get_file_store
+
+        file_store = get_file_store()
+        artifact_store = get_artifact_store()
+        if file_store is None or artifact_store is None:
+            return False
+        attachment_blocks = await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            image_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
+    else:
+        file_store = None
+        artifact_store = None
+        attachment_blocks = []
     body = SessionEventInput(
         type="message",
         data={
             "role": "user",
             "content": [
                 {"type": "input_text", "text": text},
-                *({"type": "input_image", "file_id": file_id} for file_id in (image_ids or [])),
+                *attachment_blocks,
             ],
             "runtime_notice": True,
         },
@@ -15966,16 +16055,6 @@ async def _post_system_message(
         body.data["confirm_delivery"] = True
     elif card_answer_wake is None:
         body.data["_runtime_notice"] = True
-    if image_ids:
-        from omnigent.runtime import get_artifact_store, get_file_store
-
-        file_store = get_file_store()
-        artifact_store = get_artifact_store()
-        if file_store is None or artifact_store is None:
-            return False
-    else:
-        file_store = None
-        artifact_store = None
     agent = (
         await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent_store is not None and conv.agent_id
@@ -17107,12 +17186,17 @@ async def _create_session_from_existing_agent(
         )
 
 
+def _is_host_admission_lease_busy(error: OmnigentError) -> bool:
+    return error.code == ErrorCode.CONFLICT and "Host admission lease is busy" in error.message
+
+
 async def _retry_host_admission_lease(
     fn: Callable[..., Any],
     *args: Any,
     timeout_s: float = 5.0,
     interval_s: float = 0.05,
     run_in_thread: bool = True,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Retry a store operation while another writer holds its host admission lease."""
@@ -17123,13 +17207,11 @@ async def _retry_host_admission_lease(
                 return fn(*args, **kwargs)
             return await asyncio.to_thread(fn, *args, **kwargs)
         except OmnigentError as exc:
-            if (
-                exc.code != ErrorCode.CONFLICT
-                or "Host admission lease is busy" not in exc.message
-                or time.monotonic() >= deadline
-            ):
+            if not _is_host_admission_lease_busy(exc) or time.monotonic() >= deadline:
                 raise
         await asyncio.sleep(interval_s)
+        if before_retry is not None:
+            await before_retry()
 
 
 async def _create_session_from_existing_agent_impl(
@@ -17757,7 +17839,7 @@ async def _create_session_from_existing_agent_impl(
     authored_registry_services: set[str] = set()
     tcp_egress_required = False
     if agent_cache is not None:
-        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.acp_cli_harnesses import is_acp_harness
         from omnigent.runtime.workflow import _find_spec_by_name
 
         try:
@@ -17815,7 +17897,7 @@ async def _create_session_from_existing_agent_impl(
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)
-            and canonicalize_harness(harness_override or _spec_harness(selection_spec)) == "acp"
+            and is_acp_harness(harness_override or _spec_harness(selection_spec))
         ):
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
@@ -19221,7 +19303,7 @@ def _create_session_from_bundle(
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
-    if harness == "acp" and not configured_snapshot(inference_snapshot):
+    if is_acp_permission_harness(harness) and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
     effort = metadata.reasoning_effort
@@ -20128,10 +20210,94 @@ async def _handle_mcp_tools_call(
             result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
         )
 
+    html = exec_data.get("mcp_app_html")
+    if (
+        registry_config is not None
+        and isinstance(html, str)
+        and result_policy.action == PolicyAction.ALLOW
+        and result_policy.data is None
+    ):
+        try:
+            _, app_policy = await _evaluate_policy_with_fresh_engine(
+                session_id,
+                spec,
+                conversation_store,
+                conv,
+                EvaluationContext(
+                    phase=Phase.TOOL_RESULT,
+                    content={"result": html},
+                    tool_name=namespaced_name,
+                    request_data={"name": namespaced_name, "arguments": arguments},
+                    actor=actor,
+                ),
+            )
+            if (
+                app_policy.action == PolicyAction.ALLOW
+                and app_policy.data is None
+                and not app_policy.set_labels
+            ):
+                (view,) = await asyncio.to_thread(
+                    conversation_store.append,
+                    session_id,
+                    [
+                        NewConversationItem(
+                            type="resource_event",
+                            response_id=session_id,
+                            data=ResourceEventData(
+                                event_type="session.resource.created",
+                                resource_id="mcp-app-" + uuid.uuid4().hex,
+                                resource_type="mcp_app",
+                                resource={"tool": namespaced_name, "html": html},
+                            ),
+                        )
+                    ],
+                )
+                _publish_external_conversation_item(session_id, view)
+        except Exception:  # noqa: BLE001 — the app must never suppress a completed tool result
+            _logger.warning("MCP Apps view omitted for session=%s", session_id)
+
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:
         result["isError"] = exec_data["isError"]
     return _mcp_ok_response(rpc_id, result)
+
+
+def _clear_pi_model_observation(session_id: str) -> None:
+    """Keep the last available choices after the runner confirms Pi is stopped."""
+    previous = _model_options_cache.get(session_id, [])
+    visible = [
+        {key: value for key, value in row.items() if key not in ("piSettings", "isActive")}
+        for row in previous
+    ]
+    if visible != previous:
+        _model_options_cache[session_id] = visible
+        _publish_model_options(session_id)
+
+
+def _pi_options_for_inference_catalog(
+    configured: list[dict[str, Any]], advertised: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep the inference binding's identities and project Pi's model capabilities."""
+    if not any(row.get("piSettings") for row in advertised):
+        return configured
+    result = []
+    for row in configured:
+        model = row["id"]
+        exact = [option for option in advertised if option["id"] == model]
+        matches = exact or [
+            option for option in advertised if option["id"].partition("/")[2] == model
+        ]
+        runtime_fields = (
+            {
+                key: matches[0][key]
+                for key in ("efforts", "isActive", "piSettings")
+                if key in matches[0]
+            }
+            if len(matches) == 1
+            else {}
+        )
+        result.append({**row, **runtime_fields})
+    return result
 
 
 async def _fetch_model_options(
@@ -20196,6 +20362,7 @@ async def _fetch_model_options(
     :returns: Model options, or ``[]`` when the session has no model picker or
         the runner-owned options are not yet available.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
 
     from .common import _bind_model_catalog, _model_catalog_attempt_at, _model_catalog_fetched_at
@@ -20255,7 +20422,7 @@ async def _fetch_model_options(
         # Generic ACP sessions carry no native wrapper label; their picker
         # serves the deployment's curated provider ``models:`` shortlist
         # resolved from the spec instead of a runner-owned catalog.
-        if resolved_harness == "acp":
+        if is_acp_harness(resolved_harness):
             curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
@@ -20266,16 +20433,69 @@ async def _fetch_model_options(
                         session_id,
                         f"/v1/sessions/{session_id}/model-options",
                         publish_on_change_only=True,
-                        accept_empty=True,
+                        accept_empty=resolved_harness != "ag-acp",
                         acp_effort_only=True,
                     )
                 )
                 _model_options_inflight[session_id] = task
                 task.add_done_callback(lambda _task: _model_options_inflight.pop(session_id, None))
             return _acp_model_options_with_effort(
-                curated, _acp_effort_options_cache.get(session_id, [])
+                curated,
+                _acp_effort_options_cache.get(session_id, []),
+                advertised_only=resolved_harness == "ag-acp",
             )
-        if resolved_harness in {"claude-sdk", "codex", "pi"}:
+        if resolved_harness == "pi":
+            cached = _model_options_cache.get(session_id)
+            if (
+                allow_host_fill
+                and (runner_client is not None or (catalog_host_id and not cached))
+                and session_id not in _model_options_inflight
+                and time.time() - _model_catalog_attempt_at.get(session_id, 0) >= 5
+            ):
+                from .common import _model_catalog_scope
+                from .helpers import _model_options_from_wire
+
+                scope = _model_catalog_scope.get(session_id)
+                _model_catalog_attempt_at[session_id] = time.time()
+
+                async def load_pi_options() -> None:
+                    if runner_client is not None:
+                        try:
+                            reply = await runner_client.get(
+                                f"/v1/sessions/{session_id}/model-options", timeout=15.0
+                            )
+                            if reply.status_code != 404:
+                                reply.raise_for_status()
+                                rows = _model_options_from_wire(reply.json().get("models"))
+                                if _model_catalog_scope.get(session_id) == scope:
+                                    previous = _model_options_cache.get(session_id, [])
+                                    if rows:
+                                        _model_options_cache[session_id] = rows
+                                        _model_catalog_fetched_at[session_id] = time.time()
+                                        if rows != previous:
+                                            _publish_model_options(session_id)
+                                        return
+                                    _clear_pi_model_observation(session_id)
+                        except (httpx.HTTPError, ValueError, AttributeError):
+                            if cached:
+                                return
+                    if (
+                        catalog_host_id
+                        and _model_catalog_scope.get(session_id) == scope
+                        and not _model_options_cache.get(session_id)
+                    ):
+                        await _load_model_options_from_host(session_id, catalog_host_id, "pi")
+
+                task = asyncio.create_task(load_pi_options())
+                _model_options_inflight[session_id] = task
+
+                def clear_pi_inflight(finished: asyncio.Task[None]) -> None:
+                    if _model_options_inflight.get(session_id) is finished:
+                        _model_options_inflight.pop(session_id, None)
+
+                task.add_done_callback(clear_pi_inflight)
+            return cached or []
+        if resolved_harness in {"claude-sdk", "codex"}:
             cached = _model_options_cache.get(session_id)
             if cached and time.time() - _model_catalog_fetched_at.get(session_id, 0) < 300:
                 return cached
@@ -20351,21 +20571,18 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
-
-    ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    """Return whether *conv* uses the ACP executor.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: Whether the configured or builtin harness uses ACP.
     """
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
 
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return is_acp_harness(harness)
 
 
 def _validate_acp_spec_models(
@@ -20407,6 +20624,7 @@ def _validate_session_model_selection(
     :param agent_store: Store for loading the conversation's bound agent spec.
     :raises OmnigentError: If the harness cannot be resolved or its model policy rejects the pick.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
     from omnigent.runtime.workflow import _find_spec_by_name
@@ -20415,7 +20633,7 @@ def _validate_session_model_selection(
         return
 
     harness = canonicalize_harness(conv.harness_override)
-    if harness and harness != "acp":
+    if harness and not is_acp_harness(harness):
         return
     if not harness and native_coding_agent_for_wrapper_label(
         conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -20448,12 +20666,15 @@ def _validate_session_model_selection(
             "Cannot resolve the session's harness to validate model selection.",
             code=ErrorCode.INVALID_INPUT,
         )
-    if harness == "acp":
+    if is_acp_harness(harness):
         _validate_acp_spec_models(selection_spec, model, conv.harness_override)
 
 
 def _acp_model_options_with_effort(
-    curated: list[dict[str, Any]], live: list[dict[str, Any]]
+    curated: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+    *,
+    advertised_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Keep a curated shortlist; otherwise serve the agent's own advertisement."""
     effort_fields = (
@@ -20478,6 +20699,7 @@ def _acp_model_options_with_effort(
             },
         }
         for row in curated
+        if not advertised_only or row["id"] in by_id
     ]
 
 
@@ -20984,7 +21206,7 @@ async def _get_session_snapshot(
     # session's live Codex app-server ``model/list`` response. Best-effort
     # and cache-backed so a snapshot poll cannot wedge the
     # runner while a turn is active.
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.server.routes.sandbox_inference import configured_snapshot, inference_service
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
@@ -21002,6 +21224,18 @@ async def _get_session_snapshot(
             else conv.inference_snapshot["catalog"]
         )
         model_options = catalog["models"]
+        if harness == "pi":
+            pi_rows = await _fetch_model_options(
+                runner_client,
+                session_id,
+                conv,
+                agent_store,
+                agent=agent,
+                harness=harness,
+                allow_host_fill=allow_host_fill,
+                host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
+            )
+            model_options = _pi_options_for_inference_catalog(model_options, pi_rows)
         inference_error = catalog.get("error")
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
@@ -21018,7 +21252,7 @@ async def _get_session_snapshot(
             allow_host_fill=allow_host_fill,
             host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
         )
-        if not conv.reported_model and canonicalize_harness(harness) == "acp":
+        if not conv.reported_model and is_acp_harness(harness):
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)
             if active and active != "__default__":
@@ -21180,6 +21414,34 @@ async def _get_session_snapshot(
             response.labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     response.inference_configured = inference_configured
     response.inference_error = inference_error
+    if is_acp_harness(harness) and runner_client is not None:
+        active = next(
+            (
+                row.get("acpSettings")
+                for row in _acp_effort_options_cache.get(session_id, [])
+                if row.get("isActive") is True
+            ),
+            None,
+        )
+        if isinstance(active, dict):
+            with contextlib.suppress(ValidationError):
+                response.acp_settings = AcpSessionSettingsReadback.model_validate(
+                    {**active, "state": "observed"}
+                )
+    if harness == "pi" and runner_client is not None:
+        pi_observation = next(
+            (row.get("piSettings") for row in model_options if row.get("isActive") is True),
+            None,
+        )
+        if isinstance(pi_observation, dict):
+            with contextlib.suppress(ValidationError):
+                response.pi_settings = PiSessionSettingsReadback.model_validate(pi_observation)
+    if (
+        harness == "pi"
+        and response.pi_settings is None
+        and conv.labels.get(PI_SETTINGS_DEFERRED_LABEL) == "true"
+    ):
+        response.pi_settings = PiSessionSettingsReadback(state="deferred")
     response.usage_included = include_usage
     response.running_since = running_since
     from omnigent.server.host_load_queue import presentation

@@ -152,6 +152,7 @@ class ToolIntent:
     command_write_paths: tuple[str, ...] = ()
     command_delete_paths: tuple[str, ...] = ()
     target_text: str = ""
+    upload_paths: tuple[ResolvedPath, ...] = ()
     recursive_read_paths: tuple[str, ...] = ()
     command_read_only: bool = False
     command_uncertain: bool = False
@@ -355,6 +356,7 @@ _READ_NO_PATH = frozenset(
         "read_skill_file",
         "browser_snapshot",
         "browser_screenshot",
+        "browser_wait_for",
         "sys_terminal_read",
         "sys_terminal_list",
         "command_status",
@@ -397,6 +399,9 @@ _OPERATIONAL_TOOLS = frozenset(
         "browser_fill_saved_login",
         "browser_click",
         "browser_type",
+        "browser_dialog",
+        "browser_set_viewport",
+        "browser_set_theme",
         "sys_terminal_close",
         "define_subagent",
         "schedule",
@@ -1086,6 +1091,26 @@ def _adapt_unbound_call(
             )
             target_resolved, _, _ = _bind_file_target(target, context)
             return ToolIntent(ToolKind.OTHER, name, digest, context, target=target_resolved)
+        if name == "browser_upload":
+            raw_paths = arguments.get("paths")
+            if (
+                not isinstance(raw_paths, list)
+                or not raw_paths
+                or len(raw_paths) > 20
+                or any(
+                    not isinstance(item, str) or not item or "\x00" in item for item in raw_paths
+                )
+            ):
+                raise ValueError("browser_upload requires 1-20 non-empty file paths")
+            resolved_uploads = tuple(_bind_file_target(item, context)[0] for item in raw_paths)
+            return ToolIntent(
+                ToolKind.OTHER,
+                name,
+                digest,
+                context,
+                target=resolved_uploads[0],
+                upload_paths=resolved_uploads,
+            )
         if name in _READ_PATH:
             path = _required_text(arguments, _READ_PATH[name])
             target, bound_text, alternate = _bind_file_target(
@@ -4338,7 +4363,7 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
             )
             return TierDecision(Verdict.ALLOW, "unclassified:invalid-intent")
         try:
-            active, _, _, _, protected_reason, _ = _validated_rules(rules)
+            active, _, _, _, protected_reason, credential_reason = _validated_rules(rules)
         except Exception as exc:  # noqa: BLE001
             _logger.warning(
                 "Permission rules unavailable for tool=%s: %s; allowing", intent.name, exc
@@ -4348,6 +4373,30 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
         windows = context.platform == "windows"
         target = intent.target
         # Severe-set routing under auto: always ASK, never DENY.
+        if intent.upload_paths and tier == "auto":
+            sep = "\\" if windows else "/"
+            for candidate in intent.upload_paths:
+                if candidate.kind == "unknown":
+                    if _unknown_edit_target_is_ambiguous_or_critical(
+                        candidate.path, windows=windows
+                    ):
+                        return TierDecision(
+                            Verdict.ASK, "Uploading a critical path requires approval"
+                        )
+                    continue
+                if _key_name(candidate.path.rpartition(sep)[2]):
+                    return TierDecision(
+                        Verdict.ASK,
+                        _credential_refusal(credential_reason, candidate.path),
+                        "credential-path",
+                    )
+                if candidate.path in intent.protected_exact_paths or any(
+                    _under(candidate.path, prefix, windows)
+                    for prefix in intent.protected_prefix_paths
+                ):
+                    return TierDecision(
+                        Verdict.ASK, f"{protected_reason}: {candidate.path}", "protected-path"
+                    )
         if intent.kind == ToolKind.EDIT and target is not None and tier == "auto":
             for bound_target in (
                 p for p in (target, intent.source) if p is not None and p.kind != "unknown"

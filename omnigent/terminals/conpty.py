@@ -31,6 +31,8 @@ from omnigent.terminals.conpty_process import PseudoConsoleProcess, registered_u
 
 _RING_BYTES = 4 * 1024 * 1024
 _SUBSCRIBER_BYTES = 8 * 1024 * 1024
+_EXIT_FLUSH_IDLE_S = 0.1
+_EXIT_FLUSH_MAX_S = 0.5
 _MODE_SEQUENCE = re.compile(rb"\x1b\[\?([0-9;]+)([hl])")
 _MODES = (1, 25, 1004, 1049, 2004, 1003, 1006)
 _KEYS = {
@@ -257,6 +259,7 @@ class ConPtyTerminalInstance(TerminalInstance):
     _reader_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _exit_done: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _reader: threading.Thread | None = field(default=None, init=False, repr=False)
+    _exit_waiter: threading.Thread | None = field(default=None, init=False, repr=False)
     _on_activity: Callable[[], None] | None = field(default=None, init=False, repr=False)
     _on_exit: Callable[[], None] | None = field(default=None, init=False, repr=False)
     _cleanup_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -287,7 +290,10 @@ class ConPtyTerminalInstance(TerminalInstance):
             target=self._read_output, name="conpty-output", daemon=True
         )
         self._reader.start()
-        threading.Thread(target=self._wait_exit, name="conpty-exit", daemon=True).start()
+        self._exit_waiter = threading.Thread(
+            target=self._wait_exit, name="conpty-exit", daemon=True
+        )
+        self._exit_waiter.start()
 
     def _read_output(self) -> None:
         assert self._process is not None
@@ -307,12 +313,27 @@ class ConPtyTerminalInstance(TerminalInstance):
         finally:
             self._reader_done.set()
 
+    def _wait_for_exit_flush(self) -> None:
+        """Wait for trailing ConPTY output with a bounded sliding quiet window."""
+        started = time.monotonic()
+        max_deadline = started + _EXIT_FLUSH_MAX_S
+        while not self._reader_done.is_set():
+            with self._output_lock:
+                last_output = self._screen_changed_at
+                quiet_anchor = max(started, last_output) if last_output is not None else started
+                deadline = min(max_deadline, quiet_anchor + _EXIT_FLUSH_IDLE_S)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+            if self._reader_done.wait(remaining):
+                return
+
     def _wait_exit(self) -> None:
         assert self._process is not None
         try:
             self._last_exit_status = self._process.wait()
             self.running = False
-            self._reader_done.wait(0.05)
+            self._wait_for_exit_flush()
             self._process.close(output_drained=self._reader_done)
             if not self._reader_done.wait(5):
                 raise TimeoutError("terminal output reader did not finish")
@@ -517,6 +538,15 @@ class ConPtyTerminalInstance(TerminalInstance):
 
     def _close_owned(self) -> None:
         if self._process is not None:
+            exited = False
+            if self._exit_waiter is not None and not self._exit_done.is_set():
+                if not self.running:
+                    exited = True
+                else:
+                    with contextlib.suppress(OSError):
+                        exited = self._process.exit_code() is not None
+            if exited:
+                self._exit_done.wait(_EXIT_FLUSH_MAX_S + 5)
             self._process.close(output_drained=self._reader_done)
             if self._reader is not None and not self._reader_done.wait(5):
                 raise TimeoutError("terminal reader cleanup pending")

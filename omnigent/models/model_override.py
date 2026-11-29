@@ -99,10 +99,6 @@ _ANTIGRAVITY_FAMILY_HARNESSES: frozenset[str] = frozenset(
         "antigravity",
         "agy",
         "google-antigravity",
-        # The native agy TUI bridge is equally Gemini-native (it drives the
-        # same Gemini-backed ``agy`` runtime), so it shares the reject-list.
-        "antigravity-native",
-        "native-antigravity",
     }
 )
 # A ``databricks-`` gateway prefix marks an id bound to the Databricks gateway,
@@ -197,6 +193,8 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
             "or the claude_code / codex / pi worker for those families."
         )
+    if canon == "antigravity-native" and is_databricks_model_id(model):
+        return f"Native Antigravity has no Databricks gateway for model {model!r}."
     return None
 
 

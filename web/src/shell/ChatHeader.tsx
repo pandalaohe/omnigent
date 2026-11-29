@@ -33,7 +33,8 @@ import {
   SHOW_CANVAS_LABEL,
 } from "@/canvas/canvasHeaderActions";
 import { useCanvasHeaderPaletteCommands } from "@/canvas/useCanvasHeaderPaletteCommands";
-import { useShortcutHint } from "@/components/KeyboardShortcut";
+import { ARIA_MOD_KEY, MOD_KEY, useShortcutHint } from "@/components/KeyboardShortcut";
+import { requestChatFind } from "@/lib/hotkeys";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -428,6 +429,9 @@ export function ChatHeader({
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
   const terminalFirst = useTerminalFirst();
+  const showTerminal =
+    !!terminalFirst?.isTerminalFirst &&
+    (terminalFirst.isShellView || terminalFirst.view === "terminal");
   // Phone terminal and shell views have no composer bar, so their chips stay here.
   const phoneComposerHidden =
     isMobile && !!terminalFirst && (terminalFirst.isShellView || terminalFirst.view === "terminal");
@@ -889,6 +893,22 @@ export function ChatHeader({
           ) : (
             <ViewModeToggle />
           ))}
+        {/* Find in chat: keyboard-free trigger to the same bar Cmd/Ctrl+F opens. */}
+        {!pending && conversationId && !settingsMode && !showTerminal && (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Find in chat"
+            aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+            title={`Find in chat (${MOD_KEY}F)`}
+            onClick={requestChatFind}
+            componentId="chat.header.find"
+            className="shrink-0 border-none text-muted-foreground hover:text-foreground"
+          >
+            <SearchIcon className="size-4 max-md:size-5" />
+          </MobileHeaderButton>
+        )}
         {!pending && !actionConversation && canFork && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

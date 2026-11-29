@@ -17,6 +17,7 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.member_snapshot import MEMBER_LABEL_PREFIX
+from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
 from omnigent.runner.session_init_protocol import (
     ProjectCodeLocation,
     RunnerArchiveState,
@@ -25,6 +26,7 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.server.instruction_layers import session_instructions_text
 from omnigent.server.permission_tiers import (
+    LIVE_PERMISSION_SWITCH_PREFIX,
     PERMISSION_CAPABILITY_LABEL_KEY,
     PERMISSION_CAPABILITY_VALUE,
     PERMISSION_MIGRATION_LABEL_KEY,
@@ -103,7 +105,7 @@ def runner_inference_verified(conversation: Conversation, response: httpx.Respon
 def runner_permission_verified(conversation: Conversation, response: httpx.Response) -> bool:
     """A tiered session needs an exact revision ACK from this runner."""
     raw = conversation.labels.get(PERMISSION_STATE_LABEL_KEY)
-    if raw is None:
+    if raw is None or AGY_PERMISSION_TIER_LABEL_KEY in conversation.labels:
         return True
     if response.status_code >= 400:
         return False
@@ -759,6 +761,12 @@ class RunnerSessionInitializer:
         except ValueError:
             return response
         if not isinstance(state, dict):
+            return response
+        transaction_id = state.get("transaction_id")
+        if isinstance(transaction_id, str) and transaction_id.startswith(
+            LIVE_PERMISSION_SWITCH_PREFIX
+        ):
+            # A session-init ACK does not confirm a live tier change.
             return response
         try:
             body = response.json()

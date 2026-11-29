@@ -370,8 +370,14 @@ _POSIX_INTERACTIVE_SHELLS = frozenset({"bash", "zsh", "fish", "sh", "dash", "ksh
 #: Native Windows shells in offer order. Only these are discovered on Windows;
 #: bash/WSL and POSIX login-shell rules do not apply there.
 _WINDOWS_INTERACTIVE_SHELLS = ("pwsh", "powershell", "cmd")
-#: Windows PowerShell builds suppress their startup banner with ``-NoLogo``.
+#: Windows PowerShell builds suppress their startup banner and initialize UTF-8
+#: console/pipeline encodings without touching the user's ``$PROFILE``.
 _WINDOWS_POWERSHELL_SHELLS = frozenset({"pwsh", "powershell"})
+_WINDOWS_POWERSHELL_UTF8_INIT = (
+    "[Console]::InputEncoding = [Console]::OutputEncoding = "
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
+)
+_WINDOWS_POWERSHELL_ARGS = ("-NoLogo", "-NoExit", "-Command", _WINDOWS_POWERSHELL_UTF8_INIT)
 #: A real Windows shell is a native image; ``shutil.which`` also returns
 #: npm-style ``.cmd``/``.bat`` shims, which ConPTY cannot spawn as a shell.
 _WINDOWS_NATIVE_EXECUTABLE_SUFFIXES = (".exe", ".com")
@@ -393,16 +399,18 @@ def interactive_shell_args(name: str, *, standalone: bool) -> list[str]:
 
     POSIX keeps the historical argv: a standalone host shell is a login shell
     (``-l``), while a shell launched on a session's behalf takes no arguments
-    (TS36). Windows PowerShell suppresses its startup banner in both modes so
-    the pane never replays the logo per attach; ``cmd`` takes no arguments.
+    (TS36). Windows PowerShell suppresses its startup banner and initializes
+    UTF-8 console/pipeline encodings in both modes while preserving
+    ``$PROFILE``; ``-Command`` must remain the trailing option. ``cmd`` takes
+    no arguments.
 
     :param name: Shell basename from a normalized inventory.
     :param standalone: ``True`` for a user-facing host shell pane, ``False`` for
         a shell spawned on a session's behalf.
-    :returns: Extra argv entries, e.g. ``["-l"]`` or ``["-NoLogo"]``.
+    :returns: Extra argv entries, e.g. ``["-l"]`` or PowerShell UTF-8 startup args.
     """
     if IS_WINDOWS:
-        return ["-NoLogo"] if name in _WINDOWS_POWERSHELL_SHELLS else []
+        return list(_WINDOWS_POWERSHELL_ARGS) if name in _WINDOWS_POWERSHELL_SHELLS else []
     return ["-l"] if standalone else []
 
 

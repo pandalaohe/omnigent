@@ -211,6 +211,7 @@ export function SessionHarnessPicker({
   const pendingModelChange = useSessionField(sessionId, (state) => state.pendingModelChange);
   const sessionModelSeeded = useSessionField(sessionId, (state) => state.sessionModelSeeded);
   const selectedEffort = useSessionEffort(sessionId);
+  const piEffort = useSessionField(sessionId, (state) => state.piSettings?.effort ?? null);
   const costControlModeOverride = useSessionField(
     sessionId,
     (state) => state.costControlModeOverride,
@@ -266,7 +267,9 @@ export function SessionHarnessPicker({
       showEffort,
     });
   const effortLabel =
-    !membersMenu && showEffort && !routingOn ? formatStatusEffortLabel(selectedEffort) : null;
+    !membersMenu && showEffort && !routingOn
+      ? formatStatusEffortLabel(piEffort ?? selectedEffort)
+      : null;
   const label = membersMenu
     ? compactModelTriggerLabel(agentName ?? "Members")
     : routingOn
@@ -352,9 +355,13 @@ export function SessionHarnessPicker({
       expectConfirmation:
         (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
       ...(sessionId === undefined ? {} : { sessionId }),
+      ...(sessionHarness === "pi" && nextEffort !== undefined
+        ? { reasoningEffort: nextEffort }
+        : {}),
     });
     if (currentConversationId() !== sourceSessionId) return;
     if (
+      sessionHarness !== "pi" &&
       selectedEffort !== null &&
       (isFusionModelUid(modelId) ||
         ((modelPickerKind !== "codex" || nextEffort === undefined) &&
@@ -511,7 +518,8 @@ export function SessionHarnessPicker({
     model: string | null | undefined,
     onUnset?: () => void,
   ): ComposerConfigSection => {
-    const header = modelPickerKind === "pi" ? "Thinking level" : "Effort";
+    const header =
+      modelPickerKind === "pi" || sessionHarness === "pi" ? "Thinking level" : "Effort";
     const inherited = model
       ? (findNativeModelOption(codexModelOptions, model)?.defaultReasoningEffort ?? null)
       : (codexModelOptions.find((option) => option.isDefault)?.defaultReasoningEffort ?? null);
@@ -534,7 +542,7 @@ export function SessionHarnessPicker({
     ? availableEfforts.length > 0
       ? buildEffortSection(
           availableEfforts,
-          selectedEffort,
+          piEffort ?? selectedEffort,
           routingOn,
           selectEffort,
           pickerSelectedModel,
@@ -560,7 +568,7 @@ export function SessionHarnessPicker({
           }
         : undefined
     : undefined;
-  const currentEffort = selectedEffort ?? effortSection?.level?.inherited ?? null;
+  const currentEffort = piEffort ?? selectedEffort ?? effortSection?.level?.inherited ?? null;
   const effortLevel =
     effortSection && availableEfforts.length > 0 && !routingOn
       ? {
@@ -588,13 +596,15 @@ export function SessionHarnessPicker({
   const cycleModel = staged?.model ? staged.model.id : pickerSelectedModel;
   const cycleRoutingOn = routingOn && staged?.model === undefined;
   const cycleEffortHarness =
-    modelPickerKind === "codex"
-      ? "codex-native"
-      : modelPickerKind === "devin"
-        ? "devin-native"
-        : modelPickerKind === "sdk"
-          ? sessionHarness
-          : null;
+    sessionHarness === "pi"
+      ? "pi"
+      : modelPickerKind === "codex"
+        ? "codex-native"
+        : modelPickerKind === "devin"
+          ? "devin-native"
+          : modelPickerKind === "sdk"
+            ? sessionHarness
+            : null;
   const levelsForCycleModel = (model: string | null) =>
     effortLevelsFor(cycleEffortHarness, codexModelOptions, model) ?? availableEfforts;
   const cycleEffortLevels = levelsForCycleModel(cycleModel);
@@ -684,7 +694,8 @@ export function SessionHarnessPicker({
     void apply(async () => {
       if (modelChanged) await changeModel(draft.model!.id, effort);
       if (draft.sessionId !== currentConversationId()) return;
-      if (effortChanged) await useChatStore.getState().setEffort(effort, ...target);
+      if (effortChanged && !(modelChanged && sessionHarness === "pi"))
+        await useChatStore.getState().setEffort(effort, ...target);
     }, modelChanged && modelPickWakesSession);
   };
   const { preview, dismissPreview } = useComposerConfigCycleHotkeys(
@@ -881,6 +892,7 @@ function useSessionConfigSummary({
   costRoutingEligible: boolean;
 }): { label: string; value: string }[] {
   const selectedEffort = useSessionEffort(sessionId);
+  const piEffort = useSessionField(sessionId, (state) => state.piSettings?.effort ?? null);
   const costControlModeOverride = useSessionField(sessionId, (s) => s.costControlModeOverride);
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
 
@@ -895,7 +907,7 @@ function useSessionConfigSummary({
   // Suppress Effort while routing is on: the router picks the model and its
   // effort per turn, so a pinned effort doesn't apply and would mislead.
   if (showEffort && !routingOn) {
-    const effortValue = formatStatusEffortLabel(selectedEffort);
+    const effortValue = formatStatusEffortLabel(piEffort ?? selectedEffort);
     if (effortValue) rows.push({ label: "Effort", value: effortValue });
   }
   if (!routingOn) {
@@ -939,6 +951,7 @@ function useResolvedComposerModel(
   const sessionModelOverride = useSessionField(targetSessionId, (s) => s.sessionModelOverride);
   const sessionModelSeeded = useSessionField(targetSessionId, (s) => s.sessionModelSeeded);
   const llmModel = useSessionField(targetSessionId, (s) => s.llmModel);
+  const piSettings = useSessionField(targetSessionId, (s) => s.piSettings);
   const nativeVendorOwnsModel = useSessionField(targetSessionId, (s) => s.nativeVendorOwnsModel);
 
   // Session model pickers populate from the snapshot's runner-backed
@@ -973,27 +986,40 @@ function useResolvedComposerModel(
   // a request as if it were truth is exactly how a record/pane divergence hides.
   const isReportedModelPicker =
     modelPickerKind === "claude" || modelPickerKind === "codex" || modelPickerKind === "acp";
+  const piModel =
+    piSettings?.state === "deferred"
+      ? sessionModelOverride
+      : (codexModelOptions.find((row) => row.isActive)?.id ?? piSettings?.model);
   const pickerSelectedModel =
-    modelPickerKind === "sdk" || modelPickerKind === "antigravity"
-      ? (sessionModelOverride ?? llmModel)
-      : selectedModelForPicker(modelPickerKind, codexModelOptions, sessionModelOverride, llmModel);
-  const effectiveModel =
-    modelPickerKind === "acp"
-      ? (llmModel ?? sessionModelOverride)
-      : sessionModelSeeded
+    harness === "pi" && piModel
+      ? piModel
+      : modelPickerKind === "sdk" || modelPickerKind === "antigravity"
         ? (sessionModelOverride ?? llmModel)
-        : nativeVendorOwnsModel
-          ? modelPickerKind === "cursor" || modelPickerKind === "kiro"
-            ? sessionModelOverride
-            : modelPickerKind === "opencode" ||
-                modelPickerKind === "pi" ||
-                modelPickerKind === "devin" ||
-                modelPickerKind === "antigravity"
-              ? (sessionModelOverride ?? llmModel)
-              : null
-          : isReportedModelPicker
-            ? llmModel
-            : (sessionModelOverride ?? llmModel);
+        : selectedModelForPicker(
+            modelPickerKind,
+            codexModelOptions,
+            sessionModelOverride,
+            llmModel,
+          );
+  const effectiveModel =
+    harness === "pi" && piSettings?.model
+      ? piSettings.model
+      : modelPickerKind === "acp"
+        ? (llmModel ?? sessionModelOverride)
+        : sessionModelSeeded
+          ? (sessionModelOverride ?? llmModel)
+          : nativeVendorOwnsModel
+            ? modelPickerKind === "cursor" || modelPickerKind === "kiro"
+              ? sessionModelOverride
+              : modelPickerKind === "opencode" ||
+                  modelPickerKind === "pi" ||
+                  modelPickerKind === "devin" ||
+                  modelPickerKind === "antigravity"
+                ? (sessionModelOverride ?? llmModel)
+                : null
+            : isReportedModelPicker
+              ? llmModel
+              : (sessionModelOverride ?? llmModel);
   const {
     label: modelLabel,
     loading: modelLabelLoading,

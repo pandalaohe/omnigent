@@ -83,7 +83,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.datamodel import OSEnvSpec
@@ -98,6 +98,7 @@ from omnigent.inner.pi_executor import (
 from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.util.json_types import JsonValue
+from omnigent.util.reasoning_effort import PI_EFFORTS
 
 _logger = logging.getLogger(__name__)
 
@@ -201,6 +202,8 @@ def _build_pi_executor() -> Executor:
         cwd=os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE"),
         os_env=_resolve_os_env(),
         model=os.environ.get(_ENV_MODEL),
+        default_model=os.environ.get("HARNESS_PI_DEFAULT_MODEL"),
+        model_allowlist=json.loads(os.environ.get("HARNESS_PI_MODEL_ALLOWLIST", "null")),
         model_metadata=json.loads(os.environ.get("HARNESS_PI_MODEL_METADATA", "{}")),
         pi_path=resolve_harness_path("pi"),
         gateway=_parse_truthy(_ENV_GATEWAY, default=False),
@@ -345,6 +348,57 @@ def create_app() -> FastAPI:
     adapter = ExecutorAdapter(executor_factory=build_executor)
     app = adapter.build()
 
+    @app.get("/v1/model-options")
+    async def live_model_options(request: Request) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        async with adapter._lock:
+            executor = adapter._executor
+            if adapter._in_flight:
+                return JSONResponse({"models": []}, status_code=503)
+            if not isinstance(executor, PiExecutor):
+                return JSONResponse({"models": []})
+            try:
+                rows = await executor.live_pi_model_options(adapter._session_key)
+            except (ValueError, RuntimeError, OSError):
+                return JSONResponse({"models": []}, status_code=503)
+            return JSONResponse({"models": rows or []})
+
+    @app.post("/v1/sessions/{conversation_id}/pi-settings")
+    async def apply_live_settings(
+        conversation_id: str, body: PiLiveSettingsRequest, request: Request
+    ) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        adapter._check_conversation_id(request, conversation_id)
+        changes = body.model_dump(exclude_unset=True)
+        if (
+            not changes
+            or (body.model is not None and not body.model.strip())
+            or (body.effort is not None and body.effort not in PI_EFFORTS)
+            or (body.preserve_effort is not None and body.preserve_effort not in PI_EFFORTS)
+        ):
+            return JSONResponse({"detail": "Invalid Pi model or effort."}, status_code=400)
+        async with adapter._lock:
+            if adapter._in_flight:
+                return JSONResponse({"detail": "Pi is running a turn."}, status_code=409)
+            executor = adapter._executor
+            if not isinstance(executor, PiExecutor):
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            try:
+                result = await executor.apply_live_pi_settings(adapter._session_key, changes)
+            except ValueError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=400)
+            except TimeoutError:
+                return JSONResponse({"detail": "Pi settings readback timed out."}, status_code=504)
+            except (RuntimeError, OSError):
+                return JSONResponse(
+                    {"detail": "Pi settings could not be confirmed."}, status_code=503
+                )
+            if result is None:
+                return JSONResponse({"state": "deferred"}, status_code=202)
+            return JSONResponse(result)
+
     @app.post("/v1/sessions/{conversation_id}/settings")
     async def update_settings(
         conversation_id: str, body: PiSettingsRequest, request: Request
@@ -440,3 +494,12 @@ class PiSettingsRequest(BaseModel):
     """An idle-time effort update; active turns use the next request's value."""
 
     effort: str | None = None
+
+
+class PiLiveSettingsRequest(BaseModel):
+    """An idle RPC selection, distinguishing reset from omitted controls."""
+
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = None
+    effort: str | None = None
+    preserve_effort: str | None = None

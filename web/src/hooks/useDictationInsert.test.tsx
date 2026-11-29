@@ -377,6 +377,78 @@ describe("useDictationInsert", () => {
       });
       expect(composer.value).toBe("One. Two. TAIL");
     });
+
+    it("replaces previously dictated text in place while owned and ignores after user edits", () => {
+      const composer = renderComposer("prefix ");
+      composer.click(7);
+      composer.appendFinal("raw first");
+      composer.appendFinal("raw second");
+      expect(composer.value).toBe("prefix raw first raw second");
+
+      act(() => composer.rawApi.replaceTail("raw first", "First."));
+      expect(composer.value).toBe("prefix First. raw second");
+
+      act(() => composer.rawApi.replaceTail("First. raw second", "Cleaned."));
+      expect(composer.value).toBe("prefix Cleaned.");
+
+      // Never touches pre-existing draft text outside the current take's segments.
+      act(() => composer.rawApi.replaceTail("prefix", "HACKED"));
+      expect(composer.value).toBe("prefix Cleaned.");
+
+      // After a user edit, late replacement must not touch the draft.
+      composer.setRaw("prefix Cleaned. typed");
+      act(() => composer.rawApi.replaceTail("Cleaned.", "Stale."));
+      expect(composer.value).toBe("prefix Cleaned. typed");
+    });
+
+    it("targets exact repeated segment by range while keeping live interim replaceable", () => {
+      const composer = renderComposer("hello ");
+      composer.click(6);
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("hello");
+      composer.appendFinal("hello");
+      composer.replaceInterim("next");
+      expect(composer.value).toBe("hello hello hello next");
+
+      // Punctuating segment 0 must rewrite segment 0, not segment 1 or the pre-take prefix.
+      act(() => composer.rawApi.replaceTail("hello", "Hello,", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("hello Hello, hello next");
+
+      // The live interim region shifted with segment 0 and remains replaceable in place.
+      composer.replaceInterim("next words");
+      expect(composer.value).toBe("hello Hello, hello next words");
+
+      // Multi-segment cleanup replaces only this take's segments, leaving prefix & interim intact.
+      act(() =>
+        composer.rawApi.replaceTail("Hello, hello", "Hello again.", {
+          startIndex: 0,
+          endIndex: 1,
+        }),
+      );
+      expect(composer.value).toBe("hello Hello again. next words");
+    });
+
+    it("refuses multi-segment replacement when non-whitespace draft text sits between segments", () => {
+      const composer = renderComposer("left KEEP right");
+      composer.click(5); // right after "left "
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("first");
+      expect(composer.value).toBe("left first KEEP right");
+
+      // User moves caret past "KEEP" mid-take and dictates a second segment.
+      composer.click("left first KEEP ".length);
+      composer.appendFinal("second");
+      expect(composer.value).toBe("left first KEEP second right");
+
+      // Multi-segment cleanup across [0..1] must NOT swallow "KEEP".
+      act(() =>
+        composer.rawApi.replaceTail("first second", "First, second.", {
+          startIndex: 0,
+          endIndex: 1,
+        }),
+      );
+      expect(composer.value).toBe("left first KEEP second right");
+    });
   });
 });
 

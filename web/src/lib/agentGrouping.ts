@@ -5,6 +5,7 @@
  * two surfaces group and order agents identically.
  */
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
+import { isAcpHarness } from "@/lib/agentLabels";
 import { isNativeCodingAgent, nativeAgentSortRank } from "@/lib/nativeCodingAgents";
 
 // Built-in agents (by name slug) — the long-lived agents the server ships
@@ -75,12 +76,6 @@ export function sdkProductVendor(
   return null;
 }
 
-// Fallback only: builtin ACP CLI harness ids for servers whose harness catalog
-// doesn't report `capabilities.integration_mode`. NOT the source of truth — a
-// new builtin ACP row needs no entry here, because `useAvailableAgents` stamps
-// `acpHarness` from the server catalog (see {@link isAcpHarnessAgent}).
-const LEGACY_ACP_CLI_HARNESS_IDS = new Set<string>(["devin", "grok"]);
-
 /**
  * Whether an agent is backed by the generic ACP harness — a user-configured
  * `acp:<slug>` agent (e.g. Kilocode) or a builtin ACP CLI harness (e.g. Devin,
@@ -99,9 +94,7 @@ export function isAcpHarnessAgent(
 ): boolean {
   if (agent == null) return false;
   if (agent.acpHarness !== undefined) return agent.acpHarness;
-  const harness = agent.harness;
-  if (harness == null) return false;
-  return harness.startsWith("acp:") || LEGACY_ACP_CLI_HARNESS_IDS.has(harness);
+  return isAcpHarness(agent.harness);
 }
 
 // Preferred display order for the built-in group. The server returns

@@ -55,6 +55,52 @@ const kiro = agent({
   display_name: "Kiro",
   harness: "kiro-native",
 });
+const cursor = agent({
+  id: "agent-cursor",
+  name: "cursor-native-ui",
+  display_name: "Cursor",
+  harness: "cursor-native",
+});
+const goose = agent({
+  id: "agent-goose",
+  name: "goose-native-ui",
+  display_name: "Goose",
+  harness: "goose-native",
+});
+const qwen = agent({
+  id: "agent-qwen",
+  name: "qwen-native-ui",
+  display_name: "Qwen Code",
+  harness: "qwen-native",
+});
+const agAcp = agent({
+  id: "agent-ag-acp",
+  name: "ag-acp",
+  display_name: "AG ACP",
+  harness: "ag-acp",
+  acpHarness: true,
+});
+const agNative = agent({
+  id: "agent-ag-native",
+  name: "antigravity-native-ui",
+  display_name: "AG",
+  harness: "antigravity-native",
+});
+const agGeneric = agent({
+  id: "agent-acp-ag",
+  name: "acp:ag",
+  display_name: "AG",
+  harness: "acp:ag",
+  acpHarness: true,
+});
+const codexSdk = agent({
+  id: "agent-codex-sdk",
+  name: "codex-sdk",
+  display_name: "Codex SDK",
+  harness: "codex",
+  product_of: "codex",
+  integration_mode: "cli-subprocess",
+});
 const polly = agent({
   id: "agent-polly",
   name: "polly",
@@ -77,9 +123,16 @@ const readyHost: Host = {
     "claude-sdk": true,
     "claude-native": true,
     "codex-native": true,
+    codex: true,
+    "cursor-native": true,
     "pi-native": true,
     "opencode-native": true,
     "kiro-native": true,
+    "goose-native": true,
+    "qwen-native": true,
+    "ag-acp": true,
+    "antigravity-native": true,
+    "acp:ag": true,
   },
 };
 
@@ -93,6 +146,7 @@ function renderPicker(props: {
   harnessEntries: AvailableAgent[];
   agentEntries?: AvailableAgent[];
   effectiveAgentId?: string | null;
+  defaultAgentId?: string | null;
   agentLabel?: string;
   allowCreateCustomAgent?: boolean;
   sandboxSelected?: boolean;
@@ -100,7 +154,9 @@ function renderPicker(props: {
   curatedEntries?: AvailableAgent[];
   entriesFailed?: boolean;
   hasAgents?: boolean;
-  host?: Host;
+  host?: Host | null;
+  hosts?: readonly Host[];
+  onSelectHost?: (hostId: string) => void;
   onPrefetchEntries?: (ids: string[]) => void;
 }) {
   const picker = (open = props.open, openNonce = props.openNonce) => (
@@ -120,9 +176,12 @@ function renderPicker(props: {
             entriesFailed={props.entriesFailed}
             onPrefetchEntries={props.onPrefetchEntries}
             effectiveAgentId={props.effectiveAgentId ?? null}
+            defaultAgentId={props.defaultAgentId}
             agentLabel={props.agentLabel ?? "Picker"}
             hasAgents={props.hasAgents ?? true}
-            host={props.host ?? readyHost}
+            host={props.host === undefined ? readyHost : props.host}
+            hosts={props.hosts}
+            onSelectHost={props.onSelectHost}
             onSelectAgent={() => undefined}
             pendingAgent={null}
             pendingAgentId="pending-agent"
@@ -209,63 +268,232 @@ describe("AgentHarnessPicker inline harness list", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("keeps the preferred harnesses inline when they are seeded", async () => {
-    renderPicker({ harnessEntries: [claude, codex, openCode, pi], effectiveAgentId: claude.id });
+  it("shows up to 6 installed agents in the top list with no Harnesses or SDK split", async () => {
+    renderPicker({
+      harnessEntries: [claude, codex, openCode, pi, cursor, kiro, goose],
+      agentEntries: [codexSdk, polly, debby],
+      effectiveAgentId: claude.id,
+      defaultAgentId: pi.id,
+    });
     await openPicker();
 
-    // Ready rows fill three slots; Pi follows the higher-ranked OpenCode row.
-    expect(inlineHarnessIds([claude.id, codex.id, openCode.id])).toEqual([
+    expect(
+      screen.queryByText("Harnesses", { selector: "[data-harness-menu-section-label]" }),
+    ).toBeNull();
+    expect(screen.queryByText("SDK", { selector: "[data-harness-menu-section-label]" })).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-picker-host-header")).toHaveTextContent(
+      "Host · Dev Box",
+    );
+    // Default agent (Pi) leads, then up to 6 total installed entries inline.
+    const inline = inlineHarnessIds([
+      pi.id,
       claude.id,
       codex.id,
       openCode.id,
+      cursor.id,
+      kiro.id,
+      goose.id,
+      codexSdk.id,
     ]);
-    expect(screen.queryByTestId(`new-chat-landing-agent-${pi.id}`)).toBeNull();
-    expect(screen.getByTestId("new-chat-landing-harness-more")).toBeInTheDocument();
-    // With no curation handed down there is no flat curated list either.
+    expect(inline).toHaveLength(6);
+    expect(inline[0]).toBe(pi.id);
+    expect(screen.getByTestId("new-chat-landing-harness-more")).toHaveTextContent("More (2)");
+    // Multi-agent section appears last with Polly and Debby.
+    expect(screen.getByTestId("new-chat-landing-multi-agent-header")).toHaveTextContent(
+      "Multi-agent",
+    );
+    expect(row(polly.id)).toBeInTheDocument();
+    expect(row(debby.id)).toBeInTheDocument();
     expect(screen.queryByTestId("new-chat-landing-curated")).toBeNull();
   });
 
-  it("backfills the inline list when no preferred harness is seeded", async () => {
-    // A deployment trimmed to harnesses outside PRIMARY_HARNESS_ORDER. Without
-    // the backfill the "Harnesses" group renders empty and every choice hides
-    // inside "Other...".
-    renderPicker({ harnessEntries: [pi], effectiveAgentId: null });
+  it("shows fewer than 6 inline when fewer agents are installed and folds not-installed last with labels", async () => {
+    const partialHost: Host = {
+      ...readyHost,
+      configured_harnesses: {
+        "claude-native": true,
+        "codex-native": true,
+        "pi-native": false,
+        "kiro-native": "binary-missing",
+        "claude-sdk": true,
+      },
+    };
+    renderPicker({
+      harnessEntries: [claude, codex, pi, kiro],
+      agentEntries: [polly],
+      host: partialHost,
+    });
     await openPicker();
 
-    expect(screen.getByTestId(`new-chat-landing-agent-${pi.id}`)).toBeInTheDocument();
-    expect(screen.queryByTestId("new-chat-landing-harness-more")).toBeNull();
+    expect(inlineHarnessIds([claude.id, codex.id, pi.id, kiro.id])).toEqual([claude.id, codex.id]);
+    const foldToggle = screen.getByTestId("new-chat-landing-harness-more");
+    expect(foldToggle).toHaveAttribute("aria-expanded", "false");
+    expect(foldToggle).toHaveTextContent("Not installed (2)");
+
+    await userEvent.click(foldToggle);
+    expect(foldToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId(`new-chat-landing-agent-status-${pi.id}`)).toHaveTextContent(
+      "Not installed",
+    );
+    expect(screen.getByTestId(`new-chat-landing-agent-status-${kiro.id}`)).toHaveTextContent(
+      "Not installed",
+    );
   });
 
-  it("backfills at most the usual inline count, leaving the rest under Other", async () => {
-    renderPicker({ harnessEntries: [pi, openCode, kiro, polly], effectiveAgentId: null });
+  it("surfaces AG once via ag-acp and keeps native AG and acp:ag distinctly labelled in the folded section", async () => {
+    renderPicker({
+      harnessEntries: [claude, codex, agAcp, agNative, agGeneric],
+      agentEntries: [polly],
+    });
     await openPicker();
 
-    // Three promoted inline; the fourth harness stays in the submenu.
-    const inline = inlineHarnessIds([pi.id, openCode.id, kiro.id, polly.id]);
-    expect(inline).toHaveLength(3);
-    expect(screen.getByTestId("new-chat-landing-harness-more")).toBeInTheDocument();
+    expect(row(agAcp.id)).toBeInTheDocument();
+    expect(row(agNative.id)).toBeNull();
+    expect(row(agGeneric.id)).toBeNull();
+
+    await userEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+    expect(row(agNative.id)).toHaveTextContent("AG (Native)");
+    expect(row(agGeneric.id)).toHaveTextContent("AG (acp:ag)");
   });
 
-  it("renders no Harnesses group when there are no harnesses at all", async () => {
+  it("lets the user pick a host at the top of the picker when none is selected yet", async () => {
+    const hostA: Host = {
+      host_id: "host-a",
+      name: "Host A",
+      owner: "developer",
+      status: "online",
+      configured_harnesses: { "claude-native": true, "codex-native": false },
+    };
+    const hostB: Host = {
+      host_id: "host-b",
+      name: "Host B",
+      owner: "developer",
+      status: "online",
+      configured_harnesses: { "claude-native": false, "codex-native": true },
+    };
+    renderPicker({
+      harnessEntries: [claude, codex],
+      host: null,
+      hosts: [hostA, hostB],
+    });
+    await openPicker();
+
+    expect(screen.getByTestId("new-chat-landing-picker-host-bar")).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-picker-select-host")).toBeVisible();
+    expect(row(claude.id)).toBeNull();
+
+    await userEvent.click(screen.getByTestId("new-chat-landing-picker-host-host-b"));
+    expect(row(codex.id)).toBeVisible();
+    expect(row(claude.id)).toBeNull();
+
+    await userEvent.click(screen.getByTestId("new-chat-landing-picker-host-host-a"));
+    expect(row(claude.id)).toBeVisible();
+    expect(row(codex.id)).toBeNull();
+  });
+
+  it("switches host directly from the top bar as keyboard-navigable menu radio items", async () => {
+    const onSelectHost = vi.fn();
+    const hostB: Host = { ...readyHost, host_id: "host-b", name: "Host B" };
+    renderPicker({
+      harnessEntries: [claude, codex],
+      host: readyHost,
+      hosts: [readyHost, hostB],
+      onSelectHost,
+    });
+    await openPicker();
+
+    const hostARadio = screen.getByTestId("new-chat-landing-picker-host-host-test");
+    const hostBRadio = screen.getByTestId("new-chat-landing-picker-host-host-b");
+    expect(hostARadio).toHaveAttribute("role", "menuitemradio");
+    expect(hostARadio).toHaveAttribute("aria-checked", "true");
+    expect(hostBRadio).toHaveAttribute("role", "menuitemradio");
+    expect(hostBRadio).toHaveAttribute("aria-checked", "false");
+
+    await userEvent.click(hostBRadio);
+    expect(onSelectHost).toHaveBeenCalledTimes(1);
+    expect(onSelectHost).toHaveBeenCalledWith("host-b");
+    // Menu stays open after switching host so the user sees the new host's agents.
+    expect(screen.getByRole("menu")).toBeVisible();
+  });
+
+  it("disables offline hosts in the top host switcher so they cannot be selected", async () => {
+    const onSelectHost = vi.fn();
+    const offlineHost: Host = {
+      ...readyHost,
+      host_id: "host-off",
+      name: "Offline Box",
+      status: "offline",
+    };
+    renderPicker({
+      harnessEntries: [claude, codex],
+      host: readyHost,
+      hosts: [readyHost, offlineHost],
+      onSelectHost,
+    });
+    await openPicker();
+
+    const offlineRadio = screen.getByTestId("new-chat-landing-picker-host-host-off");
+    expect(offlineRadio).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(offlineRadio);
+    expect(onSelectHost).not.toHaveBeenCalled();
+  });
+
+  it("expands the fold on desktop model-picker shortcut when the selected agent is folded", async () => {
+    const onOpenChange = vi.fn();
+    const view = renderPicker({
+      harnessEntries: [claude, codex, openCode, pi, cursor, kiro, goose],
+      effectiveAgentId: goose.id,
+      open: false,
+      openNonce: 0,
+      onOpenChange,
+      selectedConfigContent: <button type="button">Goose model</button>,
+    });
+
+    view.rerenderNonce(1);
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+    view.rerenderOpen(true);
+
+    expect(screen.getByTestId("new-chat-landing-folded-section")).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Goose model" })).toBeVisible();
+  });
+
+  it("keeps multi-agent section last, after top agents and the folded toggle", async () => {
+    renderPicker({
+      harnessEntries: [claude, codex, openCode, pi, cursor, kiro, goose, qwen],
+      agentEntries: [polly, debby],
+    });
+    await openPicker();
+
+    const foldToggle = screen.getByTestId("new-chat-landing-harness-more");
+    const multiHeader = screen.getByTestId("new-chat-landing-multi-agent-header");
+    expect(
+      foldToggle.compareDocumentPosition(multiHeader) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      multiHeader.compareDocumentPosition(row(polly.id)!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("renders only the Multi-agent section when there are no single-agent harnesses", async () => {
     renderPicker({ harnessEntries: [], agentEntries: [polly] });
     await openPicker();
 
     expect(screen.queryByText("Harnesses")).toBeNull();
-    expect(screen.getByText("Agents")).toBeInTheDocument();
+    expect(screen.getByText("Multi-agent")).toBeInTheDocument();
   });
 });
 
-describe("AgentHarnessPicker Agents group header", () => {
+describe("AgentHarnessPicker Multi-agent group header", () => {
   it("renders the header when a bundle agent is present", async () => {
     renderPicker({ harnessEntries: [claude], agentEntries: [polly] });
     await openPicker();
 
-    expect(screen.getByText("Agents")).toBeInTheDocument();
+    expect(screen.getByText("Multi-agent")).toBeInTheDocument();
   });
 
   it("omits the header when there is nothing to put under it", async () => {
     // Trimmed deployment, no custom agents, and no create action (a managed
-    // sandbox has no upload path) — a bare "Agents" heading would sit above
+    // sandbox has no upload path) — a bare "Multi-agent" heading would sit above
     // an empty group.
     renderPicker({
       harnessEntries: [claude],
@@ -275,12 +503,12 @@ describe("AgentHarnessPicker Agents group header", () => {
     });
     await openPicker();
 
-    expect(screen.queryByText("Agents")).toBeNull();
-    expect(screen.getByText("Harnesses")).toBeInTheDocument();
+    expect(screen.queryByText("Multi-agent")).toBeNull();
+    expect(row(claude.id)).toBeInTheDocument();
   });
 });
 
-it("omits the rule above an Agents group that will not render", async () => {
+it("omits the rule above a Multi-agent group that will not render", async () => {
   // Same leftover as the header: a trimmed deployment with no bundle agents
   // and no custom group would otherwise close the menu with a divider and
   // nothing under it.
@@ -292,7 +520,7 @@ it("omits the rule above an Agents group that will not render", async () => {
   });
   await openPicker();
 
-  expect(screen.queryByText("Agents")).toBeNull();
+  expect(screen.queryByText("Multi-agent")).toBeNull();
   const menu = screen.getByRole("menu");
   expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(0);
 });
@@ -359,12 +587,12 @@ describe("a curated New Chat picker", () => {
     expect(row(claude.id)).toBeNull();
   });
 
-  it("leaves the grouped menu alone when no curation is handed down", async () => {
+  it("leaves the host-first menu alone when no curation is handed down", async () => {
     // Also what every other embedder gets: curation is the landing's to pass.
     renderPicker({ harnessEntries: [claude, codex], agentEntries: [polly] });
     await openPicker();
 
-    expect(screen.getByText("Harnesses")).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-picker-host-header")).toBeVisible();
     // Creating stays reachable, in the submenu that groups custom agents.
     expect(screen.getByTestId("new-chat-landing-custom-agents")).toBeVisible();
   });

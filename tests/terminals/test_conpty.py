@@ -255,6 +255,179 @@ async def test_launch_read_send_exit_and_cleanup(instance, monkeypatch):
     assert not instance.private_dir.exists()
 
 
+def test_wait_for_exit_flush_sliding_cap_and_inflight_eof(instance, monkeypatch):
+    """Sliding flush extends on bytes, caps at max, wakes on EOF, and decides under lock."""
+    assert pytest.approx(0.1) == conpty._EXIT_FLUSH_IDLE_S
+    assert pytest.approx(0.5) == conpty._EXIT_FLUSH_MAX_S
+
+    now = 0.0
+    monkeypatch.setattr(conpty.time, "monotonic", lambda: now)
+
+    class _Waiter:
+        def __init__(self, on_wait):
+            self.done = False
+            self.waits: list[float] = []
+            self._on_wait = on_wait
+
+        def is_set(self) -> bool:
+            return self.done
+
+        def wait(self, timeout: float) -> bool:
+            self.waits.append(timeout)
+            if not self.done:
+                self._on_wait(timeout)
+            return self.done
+
+    # 1. Sliding window extends for chunks arriving at 0.06s and 0.14s, then ends at 0.24s.
+    arrivals = [0.06, 0.14]
+
+    def slide_wait(timeout: float) -> None:
+        nonlocal now
+        now += timeout
+        if arrivals and arrivals[0] <= now:
+            instance._screen_changed_at = arrivals.pop(0)
+
+    now = 0.0
+    instance._screen_changed_at = None
+    waiter = _Waiter(slide_wait)
+    instance._reader_done = waiter
+    instance._wait_for_exit_flush()
+    assert waiter.waits == pytest.approx([0.1, 0.06, 0.08])
+    assert now == pytest.approx(0.24)
+
+    # 2. Continuous output hits the exact 0.5s cap and does not close early.
+    def continuous_wait(timeout: float) -> None:
+        nonlocal now
+        now += timeout
+        instance._screen_changed_at = now - 0.01
+
+    now = 0.0
+    instance._screen_changed_at = None
+    waiter = _Waiter(continuous_wait)
+    instance._reader_done = waiter
+    instance._wait_for_exit_flush()
+    assert now == pytest.approx(0.5)
+    assert len(waiter.waits) > 1
+
+    # 3. In-flight EOF wakes the waiter immediately without waiting out the idle window.
+    def inflight_eof(timeout: float) -> None:
+        nonlocal now
+        assert timeout == pytest.approx(0.1)
+        now += 0.02
+        waiter.done = True
+
+    now = 0.0
+    instance._screen_changed_at = None
+    waiter = _Waiter(inflight_eof)
+    instance._reader_done = waiter
+    instance._wait_for_exit_flush()
+    assert now == pytest.approx(0.02)
+    assert len(waiter.waits) == 1
+
+    # 4. Every expiry check calls time.monotonic() while holding _output_lock.
+    class _LockProbe:
+        def __init__(self) -> None:
+            self.held = False
+
+        def __enter__(self) -> None:
+            self.held = True
+
+        def __exit__(self, *exc: object) -> None:
+            self.held = False
+
+    lock_probe = _LockProbe()
+    monotonic_under_lock: list[bool] = []
+
+    def probe_monotonic() -> float:
+        monotonic_under_lock.append(lock_probe.held)
+        return now
+
+    monkeypatch.setattr(conpty.time, "monotonic", probe_monotonic)
+    now = 0.0
+    instance._screen_changed_at = None
+    instance._output_lock = lock_probe
+
+    def advance(timeout: float) -> None:
+        nonlocal now
+        now += timeout
+
+    waiter = _Waiter(advance)
+    instance._reader_done = waiter
+    instance._wait_for_exit_flush()
+    assert monotonic_under_lock == [False, True, True]
+    assert now == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_close_after_natural_exit_waits_for_flush_and_delivers_before_eof(
+    instance, monkeypatch
+):
+    """Concurrent reaper close after natural exit waits for flush and preserves tail bytes."""
+    flush_started = threading.Event()
+    allow_flush_finish = threading.Event()
+    close_entered_wait = threading.Event()
+    orig_flush = instance._wait_for_exit_flush
+    orig_exit_wait = instance._exit_done.wait
+
+    def controlled_flush() -> None:
+        flush_started.set()
+        assert allow_flush_finish.wait(5)
+        orig_flush()
+
+    def tracked_exit_wait(timeout: float | None = None) -> bool:
+        close_entered_wait.set()
+        return orig_exit_wait(timeout)
+
+    monkeypatch.setattr(conpty, "_EXIT_FLUSH_IDLE_S", 0.05)
+    monkeypatch.setattr(conpty, "_EXIT_FLUSH_MAX_S", 0.5)
+    monkeypatch.setattr(instance, "_wait_for_exit_flush", controlled_flush)
+    monkeypatch.setattr(instance._exit_done, "wait", tracked_exit_wait)
+    process = _Process()
+    monkeypatch.setattr(conpty.PseudoConsoleProcess, "spawn", Mock(return_value=process))
+    monkeypatch.setattr(conpty, "registered_user_environment", dict)
+    await instance.launch(cwd=instance.private_dir)
+    seed = instance.attach_snapshot()
+    try:
+        process.code = 0
+        process.exited.set()
+        await poll_until_async(flush_started.is_set)
+        # Simulate host_terminals.reap_exited() calling close() mid-flush.
+        close_task = asyncio.create_task(instance.close())
+        await poll_until_async(close_entered_wait.is_set)
+        assert not process.closed and not close_task.done()
+        process.output.put(b"late-tail\r\n")
+        await poll_until_async(lambda: b"late-tail\r\n" in instance._output.snapshot())
+        assert not process.closed
+        allow_flush_finish.set()
+        await asyncio.wait_for(close_task, timeout=3.0)
+        assert process.closed
+        delivered: list[bytes | None] = []
+        while True:
+            item = await asyncio.wait_for(seed.queue.get(), timeout=1.0)
+            delivered.append(item)
+            if item is None:
+                break
+        assert b"late-tail\r\n" in delivered[:-1]
+        assert delivered[-1] is None
+    finally:
+        allow_flush_finish.set()
+        instance.unsubscribe(seed.queue)
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_close_on_live_terminal_tears_down_immediately(instance, monkeypatch):
+    """Explicit close on a still-live terminal must not wait out the exit flush window."""
+    monkeypatch.setattr(conpty, "_EXIT_FLUSH_IDLE_S", 5.0)
+    monkeypatch.setattr(conpty, "_EXIT_FLUSH_MAX_S", 10.0)
+    process = _Process()
+    monkeypatch.setattr(conpty.PseudoConsoleProcess, "spawn", Mock(return_value=process))
+    monkeypatch.setattr(conpty, "registered_user_environment", dict)
+    await instance.launch(cwd=instance.private_dir)
+    await asyncio.wait_for(instance.close(), timeout=1.5)
+    assert process.closed and not instance.running
+
+
 @pytest.mark.asyncio
 async def test_atomic_attach_snapshot_and_alt_screen(instance):
     instance._output.append(b"history")

@@ -4367,19 +4367,162 @@ def test_invalid_tier_never_falls_back_to_bypass(args):
         ("ask", []),
         ("plan", ["--mode", "plan"]),
         ("accept-edits", ["--mode", "accept-edits"]),
-        ("auto", ["--mode", "accept-edits"]),
+        ("auto", ["--mode", "auto"]),
         ("full", ["--dangerously-skip-permissions"]),
     ],
 )
-def test_tier_launch_args(tier: str, expected: list[str]) -> None:
+def test_tier_launch_args(tier: str, expected: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
     assert _mod.agy_tier_launch_args(tier) == expected
+
+
+def test_tier_launch_args_auto_fallback_when_unsupported() -> None:
+    assert _mod.agy_tier_launch_args("auto", supports_auto=False) == ["--mode", "accept-edits"]
+    assert _mod.agy_tier_launch_args("auto", supports_auto=True) == ["--mode", "auto"]
+    assert _mod.agy_tier_launch_args("plan", supports_auto=False) == ["--mode", "plan"]
+    assert _mod.agy_tier_launch_args("full", supports_auto=False) == [
+        "--dangerously-skip-permissions"
+    ]
+
+
+@pytest.mark.parametrize(
+    "is_win,is_darwin,is_linux,win_build,expected",
+    [
+        (False, True, False, None, True),
+        (False, False, True, None, True),
+        (True, False, False, 19045, False),
+        (True, False, False, 22631, False),
+        (True, False, False, 26100, True),
+        (True, False, False, 26300, True),
+        (False, False, False, None, False),
+    ],
+)
+def test_agy_supports_auto_mode_by_platform(
+    monkeypatch: pytest.MonkeyPatch,
+    is_win: bool,
+    is_darwin: bool,
+    is_linux: bool,
+    win_build: int | None,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(_mod, "IS_WINDOWS", is_win)
+    monkeypatch.setattr(_mod, "IS_DARWIN", is_darwin)
+    monkeypatch.setattr(_mod, "IS_LINUX", is_linux)
+    if win_build is not None:
+        monkeypatch.setattr(
+            _mod.sys,
+            "getwindowsversion",
+            lambda: SimpleNamespace(build=win_build),
+            raising=False,
+        )
+    assert _mod.agy_supports_auto_mode() is expected
+
+
+@pytest.mark.parametrize(
+    "returncode,help_text,expected",
+    [
+        (0, "  --mode   Set mode (accept-edits, auto, plan)\n", True),
+        (0, "  --mode   Set mode (accept-edits, plan)\n", False),
+        (0, "Usage of agy: no mode line\n", False),
+        (1, "  --mode   Set mode (accept-edits, auto, plan)\n", False),
+    ],
+)
+def test_agy_supports_auto_mode_probes_cli_help(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    returncode: int,
+    help_text: str,
+    expected: bool,
+) -> None:
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(_mod, "_platform_supports_agy_auto_mode", lambda: True)
+    monkeypatch.setattr(_mod, "_AGY_AUTO_MODE_CLI_CACHE", {})
+    monkeypatch.setattr(
+        _mod.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=returncode, stdout=help_text, stderr=""),
+    )
+    assert _mod.agy_supports_auto_mode(str(fake_agy)) is expected
+
+
+def test_agy_supports_auto_mode_timeout_falls_back_and_does_not_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(_mod, "_platform_supports_agy_auto_mode", lambda: True)
+    cache: dict[tuple[str, int, int], bool] = {}
+    monkeypatch.setattr(_mod, "_AGY_AUTO_MODE_CLI_CACHE", cache)
+
+    def _timeout(*a: object, **kw: object) -> object:
+        raise _mod.subprocess.TimeoutExpired(cmd="agy", timeout=5.0)
+
+    monkeypatch.setattr(_mod.subprocess, "run", _timeout)
+    assert _mod.agy_supports_auto_mode(str(fake_agy)) is False
+    assert _mod.agy_supports_auto_mode("") is False
+    assert cache == {}
+
+
+def test_agy_supports_auto_mode_handles_non_utf8_help_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = tmp_path / "agy-non-utf8"
+    fake_agy.write_text("placeholder\n", encoding="utf-8")
+    monkeypatch.setattr(_mod, "_platform_supports_agy_auto_mode", lambda: True)
+    monkeypatch.setattr(_mod, "_AGY_AUTO_MODE_CLI_CACHE", {})
+    payload = (
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe  --mode (accept-edits, auto, plan)\\n')"
+    )
+    monkeypatch.setattr(
+        _mod,
+        "windows_launch_spec",
+        lambda command, **kw: ([_mod.sys.executable, "-c", payload], None),
+    )
+    assert _mod.agy_supports_auto_mode(str(fake_agy)) is True
+
+
+def test_replace_agy_tier_launch_args_respect_option_boundaries() -> None:
+    from omnigent.server.permission_tiers import legacy_permission_tier
+
+    assert _mod.replace_agy_tier_launch_args(
+        (
+            "--dangerously-skip-permissions",
+            "--mode",
+            "auto",
+            "--mode",
+            "--add-dir",
+            "/opt/work/extra",
+            "--mode=plan",
+            "--log-file",
+            "--mode",
+            "--",
+            "--mode",
+            "keep",
+        ),
+        (),
+    ) == ("--add-dir", "/opt/work/extra", "--log-file", "--mode", "--", "--mode", "keep")
+    assert _mod.replace_agy_tier_launch_args(
+        ("--mode", "auto", "--add-dir", "/opt/work/extra", "--", "positional"),
+        ("--mode", "plan"),
+    ) == ("--add-dir", "/opt/work/extra", "--mode", "plan", "--", "positional")
+    for args in (
+        ("--", "--dangerously-skip-permissions"),
+        ("--log-file", "--dangerously-skip-permissions"),
+    ):
+        assert _mod.resolve_agy_permission_tier({}, args) == "ask"
+        assert (
+            legacy_permission_tier(harness="antigravity-native", labels={}, launch_args=args)
+            == "ask"
+        )
 
 
 @pytest.mark.parametrize("original", [None, False, True])
 def test_permission_settings_snapshot_restore_and_hooks_merge(
-    bridge_dir: Path, original: bool | None
+    bridge_dir: Path, original: bool | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Session permission selector configures AG's own settings and never installs a guard hook."""
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
     settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True)
     user = {
@@ -4434,11 +4577,38 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
     _mod.apply_agy_permission_tier(bridge_dir, "full")
     assert [path.read_bytes() for path in files] == contents
 
-    # Non-full tiers configure AG's own asking mode (request-review) and restore user setting.
-    for tier in ["auto", "ask", "plan", "accept-edits"]:
+    # Official auto removes toolPermission overrides (strict/always-proceed), sets
+    # agentMode="auto", restores allowNonWorkspaceAccess, and keeps user ask/deny rules.
+    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    merged = json.loads(settings.read_text())
+    assert "toolPermission" not in merged
+    assert merged["agentMode"] == "auto"
+    assert ("allowNonWorkspaceAccess" in merged) == (original is not None)
+    if original is not None:
+        assert merged["allowNonWorkspaceAccess"] is original
+    assert merged["permissions"] == {
+        "allow": ["command(echo safe)", "mcp(omnigent/*)"],
+        "ask": ["mcp(omnigent/sys_os_shell)"],
+        "deny": ["mcp(omnigent/sys_os_write)"],
+        "custom": True,
+    }
+    auto_contents = [path.read_bytes() for path in files]
+    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    assert [path.read_bytes() for path in files] == auto_contents
+
+    # Fallback auto on platforms without Auto matches today's review mapping.
+    _mod.apply_agy_permission_tier(bridge_dir, "auto", supports_auto=False)
+    merged = json.loads(settings.read_text())
+    assert merged["toolPermission"] == "request-review"
+    assert "agentMode" not in merged
+    assert ("allowNonWorkspaceAccess" in merged) == (original is not None)
+
+    # ask, plan, and accept-edits keep AG's request-review mode and pop agentMode.
+    for tier in ["ask", "plan", "accept-edits"]:
         _mod.apply_agy_permission_tier(bridge_dir, tier)
         merged = json.loads(settings.read_text())
         assert merged["toolPermission"] == "request-review"
+        assert "agentMode" not in merged
         assert ("allowNonWorkspaceAccess" in merged) == (original is not None)
         if original is not None:
             assert merged["allowNonWorkspaceAccess"] is original
@@ -4521,6 +4691,15 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
         "plan",
         "default",
     ]
+    assert _mod.parse_agy_agent_mode("? for shortcuts    auto · Gemini 4 Neon · high") == "auto"
+    assert _mod.parse_agy_agent_mode("? for shortcuts    auto") == "auto"
+    assert _mod.parse_agy_agent_mode("? for shortcuts    accept-edits") == "accept-edits"
+    assert _mod.parse_agy_agent_mode("? for shortcuts    plan") == "plan"
+    assert (
+        _mod.parse_agy_footer_model("? for shortcuts    auto · Gemini 4 Neon · high")
+        == "Gemini 4 Neon"
+    )
+    assert _mod.parse_agy_footer_model("? for shortcuts    auto") is None
     assert _mod.parse_agy_agent_mode("") is None
 
 
@@ -4533,6 +4712,7 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
             [
                 ("Tool Permission", "always-proceed"),
                 ("Non-Workspace Access", "on"),
+                ("mode", "accept-edits"),
             ],
         ),
         (
@@ -4541,6 +4721,21 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
             [
                 ("Tool Permission", "request-review"),
                 ("Non-Workspace Access", "off"),
+                ("mode", "auto"),
+            ],
+        ),
+        (
+            "auto",
+            "accept-edits",
+            [
+                ("mode", "accept-edits"),
+            ],
+        ),
+        (
+            "accept-edits",
+            "auto",
+            [
+                ("mode", "auto"),
             ],
         ),
         (
@@ -4556,7 +4751,7 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
             "ask",
             "auto",
             [
-                ("mode", "accept-edits"),
+                ("mode", "auto"),
             ],
         ),
         (
@@ -4566,7 +4761,7 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
                 ("mode", "plan"),
             ],
         ),
-        ("auto", "auto", [("mode", "accept-edits")]),
+        ("auto", "auto", [("mode", "auto")]),
         ("ask", "plan", [("mode", "plan")]),
     ],
 )
@@ -4575,6 +4770,7 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
     (tmp_path / "agy_user_settings.json").write_text(
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
     )
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
     monkeypatch.setattr(
         _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
@@ -4583,7 +4779,7 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
         _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
     )
     monkeypatch.setattr(
-        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+        _mod, "apply_agy_permission_tier", lambda _, value, **kw: calls.append(("settings", value))
     )
     assert (
         _mod.switch_agy_permission_tier(tmp_path, tier=tier, previous=previous, timeout_s=0.1)
@@ -4610,7 +4806,7 @@ def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
 
     monkeypatch.setattr(_mod, "_set_agy_config_row", config)
     monkeypatch.setattr(
-        _mod, "apply_agy_permission_tier", lambda _, tier: calls.append(("settings", tier))
+        _mod, "apply_agy_permission_tier", lambda _, tier, **kw: calls.append(("settings", tier))
     )
     with pytest.raises(_mod.AgyPermissionRollbackError if undo_fails else RuntimeError):
         _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
@@ -4625,6 +4821,7 @@ def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
 
 
 def test_agy_busy_refuses_before_mutation_while_full_to_auto_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
     monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: "esc to cancel")
     with pytest.raises(RuntimeError, match="busy"):
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
@@ -4637,7 +4834,7 @@ def test_agy_busy_refuses_before_mutation_while_full_to_auto_succeeds(tmp_path, 
         _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
     )
     monkeypatch.setattr(
-        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+        _mod, "apply_agy_permission_tier", lambda _, value, **kw: calls.append(("settings", value))
     )
     assert (
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="full", timeout_s=0.1)
@@ -4646,12 +4843,14 @@ def test_agy_busy_refuses_before_mutation_while_full_to_auto_succeeds(tmp_path, 
     assert calls == [
         ("Tool Permission", "request-review"),
         ("Non-Workspace Access", "off"),
+        ("mode", "auto"),
         ("settings", "auto"),
     ]
 
 
 def test_agy_live_switch_succeeds_without_user_settings_snapshot(tmp_path, monkeypatch):
     calls = []
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
     monkeypatch.setattr(
         _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
@@ -4660,13 +4859,212 @@ def test_agy_live_switch_succeeds_without_user_settings_snapshot(tmp_path, monke
         _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
     )
     monkeypatch.setattr(
-        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+        _mod, "apply_agy_permission_tier", lambda _, value, **kw: calls.append(("settings", value))
     )
     assert (
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
         == "auto"
     )
-    assert calls == [("mode", "accept-edits"), ("settings", "auto")]
+    assert calls == [("mode", "auto"), ("settings", "auto")]
+
+
+def test_agy_live_switch_falls_back_when_auto_absent_from_cycle(tmp_path, monkeypatch):
+    panes = [
+        "? for shortcuts    Gemini 4 Neon · high",
+        "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+        "? for shortcuts    plan · Gemini 4 Neon · high",
+    ]
+    state = {"index": 0}
+    applied: list[tuple[str, bool | None]] = []
+
+    def keys(_, *sent):
+        assert sent == ("BTab",)
+        state["index"] = (state["index"] + 1) % len(panes)
+
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: panes[state["index"]])
+    monkeypatch.setattr(_mod, "send_interaction_keys_via_tui", keys)
+    monkeypatch.setattr(
+        _mod,
+        "apply_agy_permission_tier",
+        lambda _, value, **kw: applied.append((value, kw.get("supports_auto"))),
+    )
+    assert (
+        _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
+        == "auto"
+    )
+    assert _mod.parse_agy_agent_mode(panes[state["index"]]) == "accept-edits"
+    assert applied == [("auto", False)]
+
+
+def test_agy_agent_mode_cycles_four_modes_including_auto(tmp_path, monkeypatch):
+    panes = [
+        "? for shortcuts    Gemini 4 Neon · high",
+        "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+        "? for shortcuts    auto · Gemini 4 Neon · high",
+        "? for shortcuts    plan · Gemini 4 Neon · high",
+    ]
+    state = {"index": 2}
+    calls = []
+
+    def keys(_, *sent):
+        assert sent == ("BTab",)
+        calls.append(sent)
+        state["index"] = (state["index"] + 1) % len(panes)
+
+    monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: panes[state["index"]])
+    monkeypatch.setattr(_mod, "send_interaction_keys_via_tui", keys)
+    _mod._set_agy_agent_mode(tmp_path, "accept-edits", timeout_s=0.1)
+    assert state["index"] == 1
+    assert len(calls) == 3
+    _mod._set_agy_agent_mode(tmp_path, "auto", timeout_s=0.1)
+    assert state["index"] == 2
+    assert len(calls) == 4
+
+
+def test_agy_live_switch_rollback_preserves_pre_upgrade_accept_edits_state(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed tightening from a pre-upgrade auto session restores exact bytes and pane mode."""
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    prior_bytes = (
+        b'{"permissions": {"allow": ["mcp(omnigent/*)"]}, "toolPermission": "request-review"}\r\n'
+    )
+    settings_path.write_bytes(prior_bytes)
+
+    panes = [
+        "? for shortcuts    Gemini 4 Neon · high",
+        "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+        "? for shortcuts    auto · Gemini 4 Neon · high",
+        "? for shortcuts    plan · Gemini 4 Neon · high",
+    ]
+    state = {"index": 1}  # Pre-upgrade session: label is auto, pane runs accept-edits.
+
+    def keys(_, *sent: str) -> None:
+        assert sent == ("BTab",)
+        state["index"] = (state["index"] + 1) % len(panes)
+
+    def mutate_then_fail(*a: object, **kw: object) -> None:
+        settings_path.write_bytes(b'{"agentMode": "plan"}\n')
+        raise OSError("disk full")
+
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: panes[state["index"]])
+    monkeypatch.setattr(_mod, "send_interaction_keys_via_tui", keys)
+    monkeypatch.setattr(_mod, "apply_agy_permission_tier", mutate_then_fail)
+
+    with pytest.raises(RuntimeError, match="restored auto"):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
+
+    assert _mod.parse_agy_agent_mode(panes[state["index"]]) == "accept-edits"
+    assert settings_path.read_bytes() == prior_bytes
+
+
+def test_agy_live_switch_refuses_symlink_settings_and_absent_settings_rollback_never_escalates(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlinked settings fail before pane mutation; absent rollback stays accept-edits."""
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"secret": true}\n', encoding="utf-8")
+    settings_path.symlink_to(outside)
+
+    key_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(
+        _mod,
+        "_agy_control_pane",
+        lambda _: "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+    )
+    monkeypatch.setattr(
+        _mod, "send_interaction_keys_via_tui", lambda _, *sent: key_calls.append(sent)
+    )
+
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
+    assert key_calls == []
+
+    # With settings.json absent, failed tightening must not pass supports_auto=True.
+    settings_path.unlink()
+    applied: list[tuple[str, bool | None]] = []
+
+    def fail_plan(_, tier: str, *, supports_auto: bool | None = None) -> None:
+        applied.append((tier, supports_auto))
+        if tier == "plan":
+            raise OSError("write failed")
+
+    monkeypatch.setattr(_mod, "_set_agy_agent_mode", lambda *a, **kw: None)
+    monkeypatch.setattr(_mod, "apply_agy_permission_tier", fail_plan)
+    with pytest.raises(RuntimeError, match="restored auto"):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
+    assert applied == [("plan", True), ("auto", False)]
+
+
+def test_agy_live_switch_rollback_completes_remaining_steps_when_mode_undo_fails(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable mode during rollback still undoes config rows and restores settings bytes."""
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    prior_bytes = b'{"agentMode": "auto"}\r\n'
+    settings_path.write_bytes(prior_bytes)
+    (bridge_dir / "agy_user_settings.json").write_text(
+        '{"allowNonWorkspaceAccess": {"present": false, "value": null}}', encoding="utf-8"
+    )
+    calls: list[tuple[str, str]] = []
+
+    def set_mode(_, target: str, **kw: object) -> None:
+        calls.append(("mode", target))
+        if target == "auto":
+            raise _mod._AgyAgentModeUnavailableError("auto absent")
+
+    def mutate_then_fail(*a: object, **kw: object) -> None:
+        settings_path.write_bytes(b'{"toolPermission": "always-proceed"}\n')
+        raise OSError("settings write failed")
+
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(
+        _mod, "_agy_control_pane", lambda _: "? for shortcuts    auto · Gemini 4 Neon · high"
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(_mod, "_set_agy_agent_mode", set_mode)
+    monkeypatch.setattr(_mod, "apply_agy_permission_tier", mutate_then_fail)
+
+    with pytest.raises(_mod.AgyPermissionRollbackError, match="auto absent"):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="full", previous="auto", timeout_s=0.5)
+
+    assert calls == [
+        ("Tool Permission", "always-proceed"),
+        ("Non-Workspace Access", "on"),
+        ("mode", "accept-edits"),
+        ("mode", "auto"),
+        ("Non-Workspace Access", "off"),
+        ("Tool Permission", "request-review"),
+    ]
+    assert settings_path.read_bytes() == prior_bytes
+
+
+def test_agy_live_switch_refuses_invalid_utf8_settings_before_pane_mutation(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_bytes(b"\xff\xfe")
+    key_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(
+        _mod, "_agy_control_pane", lambda _: "? for shortcuts    auto · Gemini 4 Neon · high"
+    )
+    monkeypatch.setattr(
+        _mod, "send_interaction_keys_via_tui", lambda _, *sent: key_calls.append(sent)
+    )
+    with pytest.raises(UnicodeDecodeError):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
+    assert key_calls == []
 
 
 def test_agy_config_driver_verifies_reopen(tmp_path, monkeypatch, agy_controls_captures):

@@ -1,4 +1,5 @@
 import type { PendingUploadProgress } from "@/store/chatStore";
+import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { TerminalAccessRequest } from "./terminalAccess";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
@@ -126,6 +127,7 @@ export type RenderItem =
        */
       turnElapsedS?: number;
     }
+  | { kind: "mcp_app"; itemId: string | null; app: McpAppResource }
   | {
       kind: "slash_command";
       itemId: string | null;
@@ -1871,6 +1873,12 @@ function buildAssistantItems(
         label: b.label,
         data: b.data,
       });
+      i += 1;
+      continue;
+    }
+
+    if (b.type === "mcp_app") {
+      items.push({ kind: "mcp_app", itemId: b.ctx.itemId, app: b.app });
       i += 1;
       continue;
     }
