@@ -1276,7 +1276,12 @@ def running_pools(
         )
         slot_holders = [session for session in page.data if holds_slot(session, now)]
         owners = (
-            collab_owners_for(slot_holders, store, app.state.permission_store)
+            collab_owners_for(
+                slot_holders,
+                store,
+                app.state.permission_store,
+                known_rows=page.data,
+            )
             if slot_holders
             else {}
         )

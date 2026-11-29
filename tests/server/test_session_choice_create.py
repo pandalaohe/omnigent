@@ -2918,8 +2918,7 @@ async def test_running_snapshot_resolves_owner_inheritance_and_skips_other_owner
         workspace="/opt/work/project",
     )
     permissions.grant("other@example.test", foreign_parent.id, 4)
-    foreign = occupied(env, parent_id=foreign_parent.id)
-    permissions.grant("other@example.test", foreign.id, 4)
+    occupied(env, parent_id=foreign_parent.id)
     env.app.state.permission_store = permissions
     snapshot = running_pools(
         env.app, "owner@example.test", parse_session_choice(env.settings), {}, time.time()
@@ -4440,7 +4439,8 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
     agent = env.agents[0]["id"]
     now = int(time.time())
     env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
-    env.settings["limits"] = {"pool-0": {"maxRunning": 2}}
+    # Clear legacy pool caps so v2 scoped and multi-member rules alone decide admission/hold.
+    env.settings["limits"] = {}
     env.settings["schemaVersion"] = 2
     env.settings["limitRules"] = [
         {"id": "agent-cap", "agent": agent, "model": "test-model", "maxRunning": 2},
@@ -4464,26 +4464,28 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
         env.store.set_session_live_status(conv_id, "running")
 
     # Mother calling sys_session_create plus three additional running top-level mothers
-    # (including one carrying an active admitted@ slot label) must never consume child slots.
+    # (including one carrying a persisted active admitted@ slot label) must never consume slots.
     mark_running(env.parent.id, "a" * 32)
     mothers = [env.parent.id]
     for index in range(3):
-        labels = (
-            {
-                CHOICE_LABEL: json.dumps({"pool": "pool-0", "model": "test-model"}),
-                SLOT_LABEL: f"admitted@{HOST}@pool-0@{now}",
-            }
-            if index == 0
-            else None
-        )
         mother = env.store.create_conversation(
             agent_id=agent,
             host_id=HOST,
             workspace="/opt/work/project",
             model_override="test-model",
-            labels=labels,
+            labels=(
+                {CHOICE_LABEL: json.dumps({"pool": "pool-0", "model": "test-model"})}
+                if index == 0
+                else None
+            ),
         )
         mark_running(mother.id, f"{index + 1}" * 32)
+        if index == 0:
+            # Stamp admitted@ after set_session_live_status (which clears prior markers).
+            assert env.store.compare_and_set_label(
+                mother.id, SLOT_LABEL, None, f"admitted@{HOST}@pool-0@{now}"
+            )
+            assert env.store.get_conversation(mother.id).labels[SLOT_LABEL].startswith("admitted@")
         mothers.append(mother.id)
 
     for mother_id in mothers:
@@ -4503,14 +4505,16 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
     assert second_body["session_choice"]["effectiveLimits"]["maxRunning"]["runningCount"] == 1
     mark_running(second_body["id"], "c" * 32)
 
-    # Third child hits maxRunning=2 and queues, reporting only the two running children.
+    # Third child hits v2 maxRunning=2 and queues, reporting only the two running children.
     third = await create(env)
     assert third.status_code == 201, third.text
     third_body = third.json()
     assert third_body["session_choice"]["outcome"] == "hold"
     assert third_body["startup"]["reason"] == "pool_full"
     expected_children = {first_body["id"], second_body["id"]}
-    assert set(third_body["session_choice"]["skipped"][0]["running"]) == expected_children
+    skipped_first = third_body["session_choice"]["skipped"][0]
+    assert skipped_first["ruleId"] in {"agent-cap", "group-cap"}
+    assert set(skipped_first["running"]) == expected_children
 
     # Preview (candidate and selection) and meters all agree on the exact child-only count.
     candidate = await choice_settings_client.post(
@@ -4526,6 +4530,7 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
     cap = candidate.json()["effectiveLimits"]["maxRunning"]
     assert cap["runningCount"] == 2
     assert set(cap["runningSessionIds"]) == expected_children
+    assert {rule["ruleId"] for rule in cap["bindingRules"]} == {"agent-cap", "group-cap"}
     assert all(
         rule["runningCount"] == 2 and set(rule["runningSessionIds"]) == expected_children
         for rule in cap["bindingRules"]
@@ -4538,6 +4543,7 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
     )
     assert selection.status_code == 200, selection.text
     assert selection.json()["outcome"] == "hold"
+    assert selection.json()["skipped"][0]["ruleId"] in {"agent-cap", "group-cap"}
     assert set(selection.json()["skipped"][0]["running"]) == expected_children
 
     meters = await choice_settings_client.get(f"{CHOICE_URL}/meters", params={"host_id": HOST})
@@ -4575,8 +4581,53 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
     assert set(after_preview.json()["effectiveLimits"]["maxRunning"]["runningSessionIds"]) == (
         after_children
     )
+    after_meters = await choice_settings_client.get(
+        f"{CHOICE_URL}/meters", params={"host_id": HOST}
+    )
+    assert after_meters.status_code == 200, after_meters.text
+    assert set(after_meters.json()["running"]["pool-0"]) == after_children
     for mother_id in mothers:
         assert env.store.get_conversation(mother_id).live_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_running_pools_uses_loaded_page_ancestors_when_parent_lookup_fails(
+    choice_env, monkeypatch
+):
+    from omnigent.server.session_choice import LimitScope, parse_session_choice
+    from omnigent.server.session_choice_runtime import running_pools
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = choice_env
+    permissions = SqlAlchemyPermissionStore(env.store.storage_location)
+    permissions.ensure_user("owner@example.test")
+    permissions.grant("owner@example.test", env.parent.id, 4)
+    child = occupied(env)
+    # A second child whose parent is archived (absent from the non-archived page) must still
+    # fail closed when ancestor store reads fail.
+    archived_parent = env.store.create_conversation(
+        agent_id=env.agents[1]["id"], host_id=HOST, workspace="/opt/work/project"
+    )
+    permissions.grant("owner@example.test", archived_parent.id, 4)
+    env.store.set_archived(archived_parent.id, True)
+    orphan_child = occupied(env, agent=env.agents[1]["id"], parent_id=archived_parent.id)
+    env.app.state.permission_store = permissions
+
+    def fail_ancestor_read(*args, **kwargs):
+        raise RuntimeError("ancestor lookup unavailable")
+
+    monkeypatch.setattr(env.store, "get_conversations", fail_ancestor_read)
+    monkeypatch.setattr(env.store, "get_conversation", fail_ancestor_read)
+
+    snapshot = running_pools(
+        env.app, "owner@example.test", parse_session_choice(env.settings), {}, time.time()
+    )
+    assert snapshot.scoped(LimitScope(agent=env.agents[0]["id"], host=HOST)) == (child.id,)
+    assert snapshot.get("pool-0") == (child.id,)
+    assert snapshot.scoped(LimitScope(agent=env.agents[1]["id"], host=HOST)) is None
+    assert any(
+        row.session_id == orphan_child.id and not row.owner_known for row in snapshot.identities
+    )
 
 
 @pytest.mark.asyncio
