@@ -4194,6 +4194,7 @@ def test_pi_own_login_options_apply_scope_or_keep_catalog(
             "id": "anthropic/claude-sonnet-4-5",
             "model": "anthropic/claude-sonnet-4-5",
             "displayName": "Sonnet",
+            **({"isDefault": True} if selected else {}),
         }
     ]
     if not selected:

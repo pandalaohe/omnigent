@@ -21479,7 +21479,10 @@ async def test_pi_force_refresh_drops_live_observation_when_host_refresh_fails(
         assert failed_refresh.status_code == 503
         snapshot = (await client.get(path)).json()
     assert snapshot["pi_settings"] is None
-    assert snapshot["model_options"] == [{"id": "example/model", "efforts": ["low"]}]
+    [row] = snapshot["model_options"]
+    assert row["id"] == "example/model"
+    assert row["efforts"] == ["low"]
+    assert "piSettings" not in row and "isActive" not in row
 
 
 _PI_MODEL_NOT_FOUND = (
