@@ -70,6 +70,7 @@ const SERVER_INFO: ServerInfo = {
   session_title_instructions: true,
   agent_install: true,
   agent_detail: true,
+  attachment_limits: { file_bytes: 500 * 1024 * 1024, upload_bytes: 2 * 1024 ** 3 },
   features: { custom_agents_settings_ui: true },
 } as ServerInfo;
 
@@ -158,6 +159,8 @@ const SHARING_BODY = {
   sibling_session_destinations: "any_host",
   sibling_session_destinations_editable: true,
   sibling_session_destinations_options: ["current_host", "current_host_or_new_sandbox", "any_host"],
+  attachment_max_file_bytes: 500 * 1024 * 1024,
+  attachment_max_file_bytes_editable: true,
 };
 
 const ROUTES: readonly SettingsRoute[] = [
@@ -1312,7 +1315,7 @@ async function auditScenario(
     await waitUntilSettled({ client, routes });
     const agentOverview = sectionId === "agents" && path === `/settings/${section}`;
     const fold = agentOverview
-      ? screen.getByRole("button", { name: /^Not configured \(\d+\)$/ })
+      ? screen.getByRole("button", { name: /^Not installed \(\d+\)$/ })
       : null;
     for (const [id, reason] of Object.entries(hides)) {
       if (document.querySelector(rowSelector(id))) {
@@ -1336,7 +1339,7 @@ async function auditScenario(
       Object.entries(states).map(([id, driven]) => [id, new Set(driven)]),
     );
     if (agentOverview) {
-      drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["unconfigured rows"]));
+      drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["uninstalled rows"]));
     }
     let pageFindings = auditSettingsDomFindings({
       roots: [document.body],

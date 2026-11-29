@@ -128,8 +128,7 @@ async def test_successor_is_stable_and_copies_only_configuration(
         "revision": 0,
     }
     assert (
-        ConfirmedPermissionState(tier, 1, "blocked").labels(harness).items()
-        <= target.labels.items()
+        ConfirmedPermissionState(tier, 1, "ready").labels(harness).items() <= target.labels.items()
     )
     assert PERMISSION_CAPABILITY_LABEL_KEY not in target.labels
 
@@ -138,8 +137,16 @@ async def test_successor_is_stable_and_copies_only_configuration(
 async def test_agy_successor_carries_tier_and_bridge_without_runtime_authority(
     app: FastAPI, store: SqlAlchemyConversationStore, tier: PermissionTier
 ) -> None:
+    from omnigent.harnesses.antigravity_native.bridge import AGY_PERMISSION_TIER_LABEL_KEY
+
     source = _source(store, harness="antigravity-native", tier=tier)
-    store.set_labels(source, {"omnigent.antigravity_native.bridge_id": "agy-bridge"})
+    store.set_labels(
+        source,
+        {
+            "omnigent.antigravity_native.bridge_id": "agy-bridge",
+            AGY_PERMISSION_TIER_LABEL_KEY: tier,
+        },
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -150,10 +157,7 @@ async def test_agy_successor_carries_tier_and_bridge_without_runtime_authority(
     target = store.get_conversation(first.json()["id"])
     assert target is not None
     assert target.labels["omnigent.antigravity_native.bridge_id"] == "agy-bridge"
-    assert (
-        ConfirmedPermissionState(tier, 1, "blocked").labels("antigravity-native").items()
-        <= target.labels.items()
-    )
+    assert target.labels[AGY_PERMISSION_TIER_LABEL_KEY] == tier
     assert PERMISSION_CAPABILITY_LABEL_KEY not in target.labels
     assert HANDOVER_ITEM_LABEL_KEY not in target.labels
 
@@ -234,7 +238,7 @@ async def test_metadata_failure_resumes_same_successor(
 
 
 @pytest.mark.parametrize("status", ["switching", "blocked"])
-async def test_nonready_source_refused_without_successor(
+async def test_nonready_source_creates_ready_successor(
     app: FastAPI, store: SqlAlchemyConversationStore, status: str
 ) -> None:
     source_id = _source(store, status="ready")
@@ -248,7 +252,12 @@ async def test_nonready_source_refused_without_successor(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.post(f"/v1/sessions/{source_id}/successor")
-    assert response.status_code == 409
+    assert response.status_code == 200, response.text
+    target = store.get_conversation(response.json()["id"])
+    assert target is not None
+    assert (
+        ConfirmedPermissionState("ask", 1, "ready").labels("pi").items() <= target.labels.items()
+    )
 
 
 async def test_child_and_archived_sources_refused(

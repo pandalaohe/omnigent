@@ -12,6 +12,7 @@
 // server (like agentPins.ts).
 
 import { useEffect, useState } from "react";
+import { isAcpHarness } from "./agentLabels";
 import type { ProjectConfig } from "./projectsApi";
 import { normalizeAgyPermissionTier, permissionModeConcept } from "./nativeHarnessModes";
 import {
@@ -21,6 +22,7 @@ import {
   type LayeredOptions,
 } from "./layeredValues";
 import {
+  ACP_HOST_TIER_OPTIONS,
   sessionDefaultModeOptions,
   sessionModeHandler,
   type HarnessCapabilityMap,
@@ -80,7 +82,7 @@ export function callingDefaultHasModels(
     return capability.calling_defaults?.model_options ?? false;
   return (
     LEGACY_CALLING_DEFAULT_HARNESSES.some((entry) => entry === harness) ||
-    harness.startsWith("acp:")
+    isAcpHarness(harness, capabilities)
   );
 }
 
@@ -109,9 +111,7 @@ function isClearValue(value: string): boolean {
 }
 
 function isClearEffort(value: string, harness: string): boolean {
-  return harness === "acp" || harness.startsWith("acp:")
-    ? ["__none__", "__default__"].includes(value)
-    : isClearValue(value);
+  return isAcpHarness(harness) ? ["__none__", "__default__"].includes(value) : isClearValue(value);
 }
 
 function readStoredObject(storageKey: string): Record<string, unknown> {
@@ -172,12 +172,7 @@ export function callingPermissionOptions(
   capabilities?: HarnessCapabilityMap,
   acpOptions?: readonly PermissionOption[],
 ): PermissionOption[] {
-  if (
-    harness === "acp" ||
-    harness.startsWith("acp:") ||
-    capabilities?.[harness]?.integration_mode === "acp-subprocess"
-  )
-    return [...(acpOptions ?? [])];
+  if (isAcpHarness(harness, capabilities)) return [...(acpOptions ?? []), ...ACP_HOST_TIER_OPTIONS];
   const declared = capabilities?.[harness]?.session_modes?.permission?.options;
   if (declared && declared !== "per-model")
     return declared.filter((row) => row.contexts.includes("default"));
@@ -371,7 +366,6 @@ export function resolveProjectInheritedField(
   agentId: string | null,
   capabilities?: HarnessCapabilityMap,
 ): { value: string | null; source: ProjectDefaultSource } {
-  const projectHost = config.calling_defaults?.[hostId]?.harnesses;
   const parent = callingDefaultParent(harness, capabilities);
   const candidates: [string | undefined, ProjectDefaultSource][] = [];
   if (field === "model" && agentId && agentId === config.agent_id) {
@@ -383,7 +377,6 @@ export function resolveProjectInheritedField(
     "master",
   ]);
   if (parent) {
-    candidates.push([projectHost?.[parent]?.[field], "project_host_native"]);
     candidates.push([
       resolveCallingMasterField(master, hostId, parent, field, capabilities).value as
         string | undefined,

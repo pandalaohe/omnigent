@@ -1574,8 +1574,9 @@ if TYPE_CHECKING:
 # Inputs that can start a turn: each counts as in flight until its request
 # ends, and is refused while ``/clear`` moves the session.
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
+_MCP_APP_MESSAGE_TYPE = "mcp_app_message"
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
-_IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+_IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE, _MCP_APP_MESSAGE_TYPE}
 
 
 def _legacy_side_chat_attachment(
@@ -1866,7 +1867,9 @@ def register_events_routes(
             event.data.pop("_input_approval_wait_seconds", None)
         if events and (
             request.headers.get("X-Omnigent-Permission-Tiers") != "1"
-            or any(event.type in {"message", "approval"} for event in events)
+            or any(
+                event.type in {"message", "approval", _MCP_APP_MESSAGE_TYPE} for event in events
+            )
         ):
             from omnigent.server.permission_tiers import require_permission_protocol
 
@@ -2412,8 +2415,25 @@ def register_events_routes(
                     }
         answer_id = None
         receipt = None
+        if body.type in ("message", _SLASH_COMMAND_TYPE):
+            from omnigent.server.permission_tiers import (
+                PERMISSION_STATE_LABEL_KEY,
+                pending_permission_switch,
+            )
+
+            if pending_permission_switch(conv.labels.get(PERMISSION_STATE_LABEL_KEY)):
+                raise OmnigentError(
+                    "Wait for permission switching or stop and reopen the session to recover.",
+                    code=ErrorCode.CONFLICT,
+                )
         if body.type == "message":
             answer_id = body.data.pop("workflow_answer", None)
+            # Only the server's own notices and a bound runner may mark a runtime notice.
+            claimed_notice = body.data.pop("runtime_notice", None) is True
+            if (claimed_notice and _has_bound_runner_authority(request, conv)) or (
+                isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
+            ):
+                body.data["runtime_notice"] = True
             for key in (
                 "auto_retry",
                 "retry_guard",
@@ -2456,10 +2476,32 @@ def register_events_routes(
                 or workflow_answer
             ):
                 body.data["_input_admission_required"] = True
-                if isinstance(request, Request) and getattr(
-                    request.state, "runtime_notice", False
-                ):
-                    body.data["_runtime_notice"] = True
+            raw_content = body.data.get("content")
+            notice_text = (
+                raw_content
+                if isinstance(raw_content, str)
+                else (_message_text(raw_content) if isinstance(raw_content, list) else None)
+            )
+            runner_runtime_notice = (
+                _has_runner_created_by_authority(request, conv)
+                and not workflow_answer
+                and retry_guard is None
+                and AGENT_SESSION_HEADER not in request.headers
+                and ORCHESTRATION_SOURCE_HEADER not in request.headers
+                and (
+                    body.data.get("is_meta") is True
+                    or (
+                        isinstance(notice_text, str)
+                        and notice_text.lstrip().startswith("[System: ")
+                    )
+                )
+            )
+            if not body.data.get("peer_message_id") and (
+                (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+                or active_final_dispatch() is not None
+                or runner_runtime_notice
+            ):
+                body.data["_runtime_notice"] = True
         opens_codex_side_chat = body.type == "message" and await _opens_codex_side_chat(conv, body)
         if (
             body.type == "message"
@@ -2567,6 +2609,24 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+            )
+        if body.type == _MCP_APP_MESSAGE_TYPE:
+            if conv.archived or conv.labels.get(SUCCEEDED_BY_LABEL_KEY):
+                raise OmnigentError("The MCP App's session has ended", code=ErrorCode.CONFLICT)
+            text = body.data.get("text")
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text) > 2000
+                or any(not char.isprintable() and char not in "\n\t" for char in text)
+                or any(line.lstrip().startswith(("!", "/", "<")) for line in text.splitlines())
+            ):
+                raise OmnigentError(
+                    "MCP Apps accept plain chat text", code=ErrorCode.INVALID_INPUT
+                )
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": text}]},
             )
         if conv.labels.get(SUCCEEDED_BY_LABEL_KEY):
             target_id = await asyncio.to_thread(
@@ -3641,6 +3701,12 @@ def register_events_routes(
                 )
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
+            from omnigent.server.permission_tiers import (
+                PERMISSION_STATE_LABEL_KEY,
+                pending_permission_switch,
+            )
+
+            stopped_runtime = False
             control_runner = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
@@ -3741,30 +3807,51 @@ def register_events_routes(
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
-            if (
-                stop_delivered
-                and not owns_runner
-                and (
-                    (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
-                    or (
-                        conv.parent_conversation_id is not None
-                        and await asyncio.to_thread(routing_host_id, conv, conversation_store)
-                        is not None
+            stops_host_runner = (
+                stop_conv is not None
+                and bool(stop_conv.host_id and stop_conv.runner_id)
+                and owns_runner
+            )
+            pending_switch = (
+                pending_permission_switch(stop_conv.labels.get(PERMISSION_STATE_LABEL_KEY))
+                if stop_conv is not None
+                else None
+            )
+            if stop_delivered and (
+                (pending_switch is not None and not stops_host_runner)
+                or (
+                    not owns_runner
+                    and (
+                        (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
+                        or (
+                            conv.parent_conversation_id is not None
+                            and await asyncio.to_thread(routing_host_id, conv, conversation_store)
+                            is not None
+                        )
                     )
                 )
             ):
-                # A shared-runner chat owns its harness resources, while the
-                # parent owns the runner. Keep the persisted transcript.
+                # Release session-scoped resources and preserve the transcript.
                 try:
                     cleanup_client = await _get_runner_client(
                         session_id, runner_router, for_control=True
                     )
+                    if (
+                        cleanup_client is None
+                        and stop_conv is not None
+                        and not stop_conv.host_id
+                        and not stop_conv.runner_id
+                    ):
+                        from omnigent.runtime import get_runner_client
+
+                        cleanup_client = get_runner_client()
                     if cleanup_client is None:
                         raise ConnectionError("Shared session runner is unavailable")
                     cleanup_resp = await cleanup_client.delete(
                         f"/v1/sessions/{session_id}", timeout=60.0
                     )
                     cleanup_resp.raise_for_status()
+                    stopped_runtime = True
                 except (httpx.HTTPError, ConnectionError) as exc:
                     raise OmnigentError(
                         "Couldn't release the session's resources. Please try again.",
@@ -3784,6 +3871,7 @@ def register_events_routes(
                         request.app.state, "host_session_recoverer", None
                     ),
                 )
+                stopped_runtime = host_stopped
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)
@@ -3802,6 +3890,7 @@ def register_events_routes(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
                         )
+                    stopped_runtime = runner_status == "dead"
             if not stop_delivered:
                 # False-success backstop. The stop reached NO live runner
                 # (``_stop_session_via_runner`` returned False, so there was
@@ -3864,6 +3953,26 @@ def register_events_routes(
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
                         host_session_recoverer=getattr(
                             request.app.state, "host_session_recoverer", None
+                        ),
+                    )
+            if stopped_runtime and stop_conv is not None:
+                raw = stop_conv.labels.get(PERMISSION_STATE_LABEL_KEY)
+                if raw is not None and pending_switch is not None:
+                    revision = pending_switch["revision"]
+                    assert type(revision) is int
+                    await asyncio.to_thread(
+                        conversation_store.compare_and_set_label,
+                        session_id,
+                        PERMISSION_STATE_LABEL_KEY,
+                        raw,
+                        json.dumps(
+                            {
+                                "revision": revision + 1,
+                                "status": "ready",
+                                "transaction_id": None,
+                            },
+                            separators=(",", ":"),
+                            sort_keys=True,
                         ),
                     )
             # Stop is non-sticky: no persistent marker is written. The
@@ -5501,6 +5610,7 @@ def register_events_routes(
                 conv,
                 body,
                 conversation_store,
+                runner_router,
             )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_TODOS_TYPE:
@@ -6466,7 +6576,7 @@ def register_events_routes(
         if not dispatch.forwarded and (
             comment_ids
             or any(
-                isinstance(block, dict) and block.get("type") == "input_image"
+                isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
                 for block in (body.data.get("content") or [])
             )
         ):
@@ -7135,6 +7245,25 @@ def register_events_routes(
         if not marked:
             pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
         return {"claimed": marked}
+
+    @event_router.delete(
+        "/sessions/{session_id}/pending-inputs/{pending_id}",
+        include_in_schema=False,
+        status_code=204,
+    )
+    async def dismiss_pending_native_input(
+        request: Request, session_id: str, pending_id: str
+    ) -> Response:
+        _, conv = await _authorized_conversation(request, session_id)
+        await _raise_if_runner_on_another_replica(conv, request.app.state, conversation_store)
+        outcome = pending_inputs.dismiss_from_chat(session_id, pending_id)
+        if outcome == "waiting":
+            raise HTTPException(409, "The native input has not been handed off")
+        if outcome == "dismissed":
+            session_stream.publish(
+                session_id, {"type": "session.input.dismissed", "pending_id": pending_id}
+            )
+        return Response(status_code=204)
 
     @event_router.get("/sessions/{session_id}/input-controls", include_in_schema=False)
     async def pending_input_controls(request: Request, session_id: str):

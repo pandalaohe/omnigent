@@ -1552,6 +1552,8 @@ class CreateResponseRequest(BaseModel):
     permission_mode: str | None = None
     session_mode: SkipJsonSchema[str | None] = None
     session_mode_selection: SkipJsonSchema[str | None] = None
+    permission_tier: SkipJsonSchema[str | None] = None
+    host_permission_full: SkipJsonSchema[bool] = False
     approval_mode: str | None = None
     service_tier: str | None = None
     # Per-request LLM model override (distinct from ``model``, which
@@ -2698,6 +2700,23 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class AcpSessionSettingsReadback(BaseModel):
+    """ACP selections observed on the session, or deferred until it starts."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+    permission_mode: str | None = None
+
+
+class PiSessionSettingsReadback(BaseModel):
+    """Pi RPC's effective controls, or a selection deferred to startup."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2821,9 +2840,9 @@ class SessionResponse(BaseModel):
     :param permission_mode: The permission mode the session is in, in its
         harness's vocabulary, e.g. ``"auto"`` or ``"approve-for-me"`` (the
         names ``sys_session_create`` takes). Follows a switch made while it
-        runs to a mode that keeps approval; a mode that skips approval shows
-        only when the session's launch settings select it. ``None`` when the
-        harness has no permission modes or the mode cannot be told.
+        runs. Codex native readback reports ``"custom"`` for non-preset
+        settings or ``"unknown"`` while a mode is unconfirmed. ``None`` when
+        the harness has no permission modes or there is no mode to report.
     :param model_override: Per-session LLM model override,
         e.g. ``"claude-opus-4-7"``. ``None`` means no override is
         active (the agent's ``llm_model`` applies). Set via
@@ -3074,6 +3093,8 @@ class SessionResponse(BaseModel):
     effective_cwd: str | None = None
     effective_git_branch: str | None = None
     reasoning_effort: str | None = None
+    acp_settings: AcpSessionSettingsReadback | None = None
+    pi_settings: PiSessionSettingsReadback | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
@@ -3312,7 +3333,7 @@ class UpdateSessionRequest(BaseModel):
     model_override: str | None = None
     collaboration_mode: str | None = None
     permission_mode: str | None = None
-    expected_permission_tier_revision: int | None = Field(default=None, ge=1)
+    expected_permission_tier_revision: int | None = Field(default=None, ge=1, strict=True)
     approval_mode: str | None = None
     speed_tier: str | None = None
     cost_control_mode_override: str | None = None
@@ -4760,6 +4781,8 @@ class SessionMessageItem(_SessionItemCommon):
     :param is_handover_note: ``True`` for a server-authored session handover.
     :param user_authored: ``True`` for confirmed or conservatively
         preserved user input; omitted when ``False``.
+    :param runtime_notice: ``True`` for a notice the runtime posted on its
+        own, rendered as a compact row; omitted when ``False``.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
@@ -4779,6 +4802,7 @@ class SessionMessageItem(_SessionItemCommon):
     is_meta: bool = False
     is_handover_note: bool = False
     user_authored: bool = False
+    runtime_notice: bool = False
     subagent_return_id: str | None = None
     peer_message_id: str | None = None
     auto_retry: AutoRetryMetadata | None = None
@@ -5677,6 +5701,14 @@ class SessionInputSendingEvent(_SSEEventBase):
     since_ms: int | None
     received: bool = False
     stable_id: str | None = None
+    can_dismiss: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class SessionInputDismissedEvent(_SSEEventBase):
+    """A handed-off pending input was removed from chat display."""
+
+    type: Literal["session.input.dismissed"]
+    pending_id: str
 
 
 class SessionInputConsumedPayload(BaseModel):
@@ -6396,6 +6428,14 @@ class ArtifactOpenRequestEvent(_SSEEventBase):
     base: Literal["workspace", "host"]
 
 
+class ElicitationAnswerer(BaseModel):
+    """Parent session that answered an approval, with its rationale."""
+
+    session_id: str
+    title: str
+    reason: str
+
+
 class ElicitationResolvedEvent(_SSEEventBase):
     """
     Signal that a previously-published elicitation is no longer
@@ -6420,7 +6460,7 @@ class ElicitationResolvedEvent(_SSEEventBase):
         being cleared, e.g. ``"elicit_abc123"``. Must match the
         id of a prior :class:`ElicitationRequestEvent`.
     :param action: Optional MCP verdict recorded when the
-        resolution carried a human decision (``"accept"`` /
+        resolution carried a decision (``"accept"`` /
         ``"decline"`` / ``"cancel"``). ``None`` for resolutions
         without a verdict — timeout, severed wait, or a runner
         that predates verdict carriage — so consumers can say "no
@@ -6434,12 +6474,15 @@ class ElicitationResolvedEvent(_SSEEventBase):
         stop-turn enabled and the server ended the turn, so the card
         disappears in favour of the persisted timeout notice.
         ``None`` when a verdict is present or the reason is unknown.
+    :param answered_by: Parent session attribution when it supplied the
+        verdict, including its free-text rationale.
     """
 
     type: Literal["response.elicitation_resolved"]
     elicitation_id: str
     action: Literal["accept", "decline", "cancel"] | None = None
     reason: Literal["unanswered", "timed_out"] | None = None
+    answered_by: ElicitationAnswerer | None = None
 
 
 class PolicyDeniedEvent(_SSEEventBase):
@@ -6532,8 +6575,8 @@ class CompletedEvent(_SSEEventBase):
     :param type: Always ``"response.completed"``.
     :param response: The final response object with
         ``status="completed"``.
-    :param input_received: ``True`` when a native terminal holds the claimed
-        input this turn delivered, with evidence of its submit; omitted otherwise.
+    :param input_received: ``True`` when the native harness confirmed handoff
+        of this turn's input; omitted otherwise.
     """
 
     type: Literal["response.completed"]
@@ -7001,6 +7044,7 @@ ServerStreamEvent = Annotated[
     | SessionModelOptionsEvent
     | SessionInputConsumedEvent
     | SessionInputSendingEvent
+    | SessionInputDismissedEvent
     | SessionInterruptedEvent
     | SessionCreatedEvent
     | SessionSupersededEvent

@@ -27,6 +27,7 @@ from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
+    Phase,
     PolicyAction,
     PolicySpec,
     StateUpdate,
@@ -378,6 +379,17 @@ class PolicyEngine:
         ctx = self._inject_session_state(ctx)
         ctx = self._inject_usage(ctx)
         ctx = self._inject_subtree_usage(ctx)
+        if ctx.phase == Phase.TOOL_CALL and ctx.tool_name == "sys_session_choice_update":
+            from omnigent.server.session_choice import session_choice_update_error
+
+            args = ctx.content.get("arguments") if isinstance(ctx.content, dict) else None
+            error = session_choice_update_error(args)
+            if error is not None:
+                return PolicyResult(
+                    action=PolicyAction.DENY,
+                    reason=f"Invalid session choice update: {error}",
+                    deciding_policies=["__validate_tool_call"],
+                )
         ctx = self._inject_user_daily_cost(ctx)
         ctx = self._inject_model(ctx)
         ctx = self._inject_labels(ctx)

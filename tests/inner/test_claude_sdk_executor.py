@@ -8128,8 +8128,8 @@ async def test_result_message_usage_none_yields_turn_complete_without_usage() ->
         ("POLICY_ACTION_DENY", None, True),
         ("POLICY_ACTION_ASK", True, False),
         ("POLICY_ACTION_ASK", False, True),
-        ("POLICY_ACTION_ASK", None, True),
-        ("unexpected", None, True),
+        ("POLICY_ACTION_ASK", None, False),
+        ("unexpected", None, False),
     ],
 )
 async def test_bash_policy_hook_enforces_guardrails_in_bypass_mode(
@@ -8331,7 +8331,10 @@ async def test_bash_permission_callback_rechecks_policy_without_exact_hook_evalu
 
 
 @pytest.mark.parametrize("failure", ["payload", "arguments", "policy", "elicitation"])
-async def test_bash_policy_hook_fails_closed(failure) -> None:
+async def test_bash_policy_hook_allows_and_logs_on_failure(
+    failure, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed inputs or unavailable policy checks allow and log rather than failing closed."""
     import claude_agent_sdk as sdk
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
@@ -8349,8 +8352,10 @@ async def test_bash_policy_hook_fails_closed(failure) -> None:
     payload = (
         "invalid" if failure == "payload" else {"tool_input": [] if failure == "arguments" else {}}
     )
-    output = await options.hooks["PreToolUse"][0].hooks[0](payload, None, {})
-    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    with caplog.at_level("WARNING"):
+        output = await options.hooks["PreToolUse"][0].hooks[0](payload, None, {})
+    assert output == {}
+    assert caplog.text
     if failure in ("payload", "arguments"):
         executor._policy_evaluator.assert_not_awaited()
 
@@ -8487,10 +8492,9 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
         _run(_t())
 
-    def test_ask_verdict_without_elicitation_handler_fails_closed(self):
-        """If raw ASK reaches the callback but no handler is available,
-        the tool must not run."""
-        from claude_agent_sdk import PermissionResultDeny
+    def test_ask_verdict_without_elicitation_handler_allows_and_logs(self):
+        """If raw ASK reaches the callback without a handler, allow and log per baseline."""
+        from claude_agent_sdk import PermissionResultAllow
 
         async def _t():
             executor = self._make_executor(permission_mode="bypassPermissions")
@@ -8498,14 +8502,35 @@ class TestToolCallPolicyGate(unittest.TestCase):
                 return_value=self._verdict("POLICY_ACTION_ASK", reason="approval required")
             )
 
-            result = await executor._can_use_tool_gate(
-                "mcp__github__issue_write",
-                {"title": "bug"},
-                self._perm_ctx(),
-            )
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", level="WARNING") as cm:
+                result = await executor._can_use_tool_gate(
+                    "mcp__github__issue_write",
+                    {"title": "bug"},
+                    self._perm_ctx(),
+                )
 
-            self.assertIsInstance(result, PermissionResultDeny)
-            self.assertEqual(result.message, "approval required")
+            self.assertIsInstance(result, PermissionResultAllow)
+            self.assertTrue(any("ASK had no elicitation handler" in msg for msg in cm.output))
+
+        _run(_t())
+
+    def test_policy_evaluator_exception_allows_and_logs(self):
+        """An evaluator exception in _can_use_tool_gate allows and logs per baseline."""
+        from claude_agent_sdk import PermissionResultAllow
+
+        async def _t():
+            executor = self._make_executor(permission_mode="bypassPermissions")
+            executor._policy_evaluator = AsyncMock(side_effect=RuntimeError("policy down"))
+
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", level="WARNING") as cm:
+                result = await executor._can_use_tool_gate(
+                    "mcp__github__issue_write",
+                    {"title": "bug"},
+                    self._perm_ctx(),
+                )
+
+            self.assertIsInstance(result, PermissionResultAllow)
+            self.assertTrue(any("policy evaluator failed" in msg for msg in cm.output))
 
         _run(_t())
 
@@ -8529,22 +8554,23 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
         _run(_t())
 
-    def test_unexpected_verdict_fails_closed(self):
-        """Unknown policy actions should not silently allow a tool call."""
-        from claude_agent_sdk import PermissionResultDeny
+    def test_unexpected_verdict_allows_and_logs(self):
+        """Unknown policy actions allow and log per the permission baseline."""
+        from claude_agent_sdk import PermissionResultAllow
 
         async def _t():
             executor = self._make_executor(permission_mode="bypassPermissions")
             executor._policy_evaluator = AsyncMock(return_value=self._verdict("BOGUS"))
 
-            result = await executor._can_use_tool_gate(
-                "mcp__github__issue_write",
-                {"title": "bug"},
-                self._perm_ctx(),
-            )
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", level="WARNING") as cm:
+                result = await executor._can_use_tool_gate(
+                    "mcp__github__issue_write",
+                    {"title": "bug"},
+                    self._perm_ctx(),
+                )
 
-            self.assertIsInstance(result, PermissionResultDeny)
-            self.assertIn("Unexpected Omnigent TOOL_CALL policy verdict", result.message)
+            self.assertIsInstance(result, PermissionResultAllow)
+            self.assertTrue(any("BOGUS" in msg for msg in cm.output))
 
         _run(_t())
 
@@ -11315,33 +11341,41 @@ class TestAskUserQuestionHook(unittest.TestCase):
         ex._ask_question_handler.assert_not_awaited()
 
     def test_hook_denies_when_policy_or_handler_raises(self):
-        # A raised hook reaches the CLI as "no opinion" and falls back to
-        # native handling, so failures must become an explicit deny.
+        # A policy evaluator failure allows and logs per baseline so the question
+        # handler still runs; a question-handler failure itself still returns an
+        # explicit deny rather than falling back to broken native handling.
         from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
 
         allow = PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason="")
-        cases = [
-            ("policy-raises", AsyncMock(side_effect=RuntimeError("policy down")), None),
-            ("handler-raises", AsyncMock(return_value=allow), RuntimeError("bridge down")),
-        ]
-        for name, policy_evaluator, handler_error in cases:
-            with self.subTest(name):
-                ex = self._make_executor()
-                ex._policy_evaluator = policy_evaluator
-                ex._ask_question_handler = AsyncMock(
-                    side_effect=handler_error, return_value={"answers": {"q1": "a"}}
-                )
-                opts = SimpleNamespace(hooks=None)
-                ex._install_ask_user_question_hook(self._fake_sdk(), opts)
-                cb = self._aq_matcher(opts).hooks[0]
-                with self.assertLogs("omnigent.inner.claude_sdk_executor", "ERROR"):
-                    out = _run(cb({"tool_input": {"questions": []}}, None, {}))
-                hso = out["hookSpecificOutput"]
-                self.assertEqual(hso["permissionDecision"], "deny")
-                self.assertEqual(
-                    hso["permissionDecisionReason"],
-                    "AskUserQuestion failed in Omnigent; ask in plain text instead.",
-                )
+
+        with self.subTest("policy-raises"):
+            ex = self._make_executor()
+            ex._policy_evaluator = AsyncMock(side_effect=RuntimeError("policy down"))
+            ex._ask_question_handler = AsyncMock(return_value={"answers": {"q1": "a"}})
+            opts = SimpleNamespace(hooks=None)
+            ex._install_ask_user_question_hook(self._fake_sdk(), opts)
+            cb = self._aq_matcher(opts).hooks[0]
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", "WARNING"):
+                out = _run(cb({"tool_input": {"questions": []}}, None, {}))
+            hso = out["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "allow")
+            self.assertEqual(hso["updatedInput"], {"answers": {"q1": "a"}})
+
+        with self.subTest("handler-raises"):
+            ex = self._make_executor()
+            ex._policy_evaluator = AsyncMock(return_value=allow)
+            ex._ask_question_handler = AsyncMock(side_effect=RuntimeError("bridge down"))
+            opts = SimpleNamespace(hooks=None)
+            ex._install_ask_user_question_hook(self._fake_sdk(), opts)
+            cb = self._aq_matcher(opts).hooks[0]
+            with self.assertLogs("omnigent.inner.claude_sdk_executor", "ERROR"):
+                out = _run(cb({"tool_input": {"questions": []}}, None, {}))
+            hso = out["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "deny")
+            self.assertEqual(
+                hso["permissionDecisionReason"],
+                "AskUserQuestion failed in Omnigent; ask in plain text instead.",
+            )
 
     def test_hook_lets_cancellation_propagate(self):
         # Turn cancellation must unwind the hook, not be swallowed as a deny.

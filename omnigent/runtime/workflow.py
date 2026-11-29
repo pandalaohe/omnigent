@@ -1830,8 +1830,11 @@ def _build_pi_spawn_env(
     model = _resolve_bound_launch_model(spec, "pi")
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
 
-    if binding_for_harness(load_runtime_inference_config(), "pi") is not None:
+    binding = binding_for_harness(load_runtime_inference_config(), "pi")
+    if binding is not None:
         env["HARNESS_PI_PRESERVE_MODEL_IDS"] = "true"
+        if binding.model_allowlist is not None:
+            env["HARNESS_PI_MODEL_ALLOWLIST"] = json.dumps(binding.model_allowlist)
     if model is not None:
         env["HARNESS_PI_MODEL"] = model
 

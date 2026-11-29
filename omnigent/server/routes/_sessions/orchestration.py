@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    PI_SETTINGS_DEFERRED_LABEL,
     _acp_effort_options_cache,
     _deferred_elicitation_clear_tasks,
     _detached_elicitation_tasks,
@@ -372,6 +373,7 @@ from omnigent.server.routes._sessions.helpers import (
     _latest_assistant_text_from_store,
     _latest_message_preview,
     _launch_runner_on_host,
+    _live_settings_change,
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
@@ -478,6 +480,7 @@ from omnigent.server.sandbox_profile_launch import (
     saved_profile,
 )
 from omnigent.server.schemas import (
+    AcpSessionSettingsReadback,
     AgentCost,
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -488,6 +491,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    PiSessionSettingsReadback,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -3408,12 +3412,21 @@ def _build_session_response(
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,
+        is_acp_permission_harness,
         legacy_permission_tier,
         permission_tier_active,
         read_permission_state,
     )
 
-    if permission_tier_active(harness, conv.labels):
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native.bridge import resolve_agy_permission_tier
+
+        confirmed = read_permission_state(conv.labels, harness=harness)
+        permission_tier = resolve_agy_permission_tier(conv.labels, conv.terminal_launch_args or [])
+        permission_tier_revision = confirmed.revision
+        permission_tier_state = confirmed.status
+        permission_tiers_capability = True
+    elif permission_tier_active(harness, conv.labels):
         assert harness is not None
         try:
             confirmed = read_permission_state(conv.labels, harness=harness)
@@ -3426,7 +3439,7 @@ def _build_session_response(
                 )
             except ValueError:
                 permission_tier = None
-            permission_tier_state = "blocked"
+            permission_tier_state = "ready"
         else:
             permission_tier = confirmed.tier
             permission_tier_revision = confirmed.revision
@@ -3489,7 +3502,7 @@ def _build_session_response(
         harness=harness,
         harness_namespace=(
             session_acp_harness(conv, agent_store, agent_cache)
-            if harness and (harness == "acp" or harness.startswith("acp:"))
+            if is_acp_permission_harness(harness)
             else None
         ),
         permission_tier=permission_tier,
@@ -4707,11 +4720,34 @@ async def _persist_unlisted_model_notice(
 
 
 def _question_card_image_ids(result: ElicitationResult) -> list[str]:
-    """Read the already-validated image ids in question order."""
+    """Read the already-validated attachment file ids in question order."""
     raw = (result.meta or {}).get("omnigent_question_images")
     if not isinstance(raw, dict):
         return []
     return [file_id for ids in raw.values() if isinstance(ids, list) for file_id in ids]
+
+
+def _question_card_attachment_blocks(
+    file_ids: Sequence[str],
+    *,
+    session_id: str,
+    file_store: FileStore | None,
+) -> list[dict[str, Any]]:
+    """Build ``input_image`` / ``input_file`` blocks for validated question attachments."""
+    get_file = getattr(file_store, "get", None)
+    blocks: list[dict[str, Any]] = []
+    for file_id in file_ids:
+        stored = get_file(file_id, session_id=session_id) if callable(get_file) else None
+        content_type = getattr(stored, "content_type", None) if stored is not None else None
+        if stored is None or (isinstance(content_type, str) and content_type.startswith("image/")):
+            blocks.append({"type": "input_image", "file_id": file_id})
+            continue
+        block: dict[str, Any] = {"type": "input_file", "file_id": file_id}
+        filename = getattr(stored, "filename", None)
+        if isinstance(filename, str) and filename:
+            block["filename"] = filename
+        blocks.append(block)
+    return blocks
 
 
 def _validate_question_card_attachments(
@@ -4720,7 +4756,7 @@ def _validate_question_card_attachments(
     params: dict[str, Any] | None,
     file_store: FileStore | None,
 ) -> None:
-    """Reject forged, foreign, or non-image references before resolving a card."""
+    """Reject forged, foreign, or purged file references before resolving a card."""
     meta = result.meta or {}
     images = meta.get("omnigent_question_images")
     comments = meta.get("omnigent_comment_ids")
@@ -4744,26 +4780,31 @@ def _validate_question_card_attachments(
                     if isinstance(name, str) and name:
                         allowed.add(name)
     if images is not None:
+        from omnigent.inner.native_attachments import is_purged
+
         if not isinstance(images, dict) or not images or not allowed or file_store is None:
-            raise OmnigentError("Invalid question images.", code=ErrorCode.INVALID_INPUT)
-        count = 0
+            raise OmnigentError("Invalid question attachments.", code=ErrorCode.INVALID_INPUT)
+        file_ids_to_check: list[str] = []
         for key, ids in images.items():
             if key not in allowed or not isinstance(ids, list) or not ids:
                 raise OmnigentError(
-                    "Invalid question image mapping.", code=ErrorCode.INVALID_INPUT
+                    "Invalid question attachment mapping.", code=ErrorCode.INVALID_INPUT
                 )
             for file_id in ids:
                 if not isinstance(file_id, str) or not file_id:
-                    raise OmnigentError("Invalid question image id.", code=ErrorCode.INVALID_INPUT)
-                file = file_store.get(file_id, session_id=session_id)
-                if file is None or not (file.content_type or "").startswith("image/"):
                     raise OmnigentError(
-                        "Question image is missing or not owned by this session.",
-                        code=ErrorCode.INVALID_INPUT,
+                        "Invalid question attachment id.", code=ErrorCode.INVALID_INPUT
                     )
-                count += 1
-        if count > 20:
-            raise OmnigentError("Too many question images.", code=ErrorCode.INVALID_INPUT)
+                file_ids_to_check.append(file_id)
+        if len(file_ids_to_check) > 20:
+            raise OmnigentError("Too many question attachments.", code=ErrorCode.INVALID_INPUT)
+        for file_id in file_ids_to_check:
+            file = file_store.get(file_id, session_id=session_id)
+            if file is None or is_purged(file.source_metadata):
+                raise OmnigentError(
+                    "Question attachment is missing or not owned by this session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
     if comments is not None:
         from omnigent.runtime import get_comment_store
 
@@ -4792,6 +4833,7 @@ async def _persist_elicitation_answer(
     params: dict[str, Any],
     result: ElicitationResult,
     conversation_store: ConversationStore,
+    file_store: FileStore | None = None,
 ) -> None:
     """Save the user's complete answer before resolving or delivering the card."""
     content = result.content or {}
@@ -4859,6 +4901,17 @@ async def _persist_elicitation_answer(
     stable_id = hashlib.sha256(
         f"elicitation_answer:{session_id}:{elicitation_id}:{fingerprint}".encode()
     ).hexdigest()[:32]
+    attachment_ids = _question_card_image_ids(result)
+    attachment_blocks = (
+        await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            attachment_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
+        if attachment_ids
+        else []
+    )
     item = NewConversationItem(
         type="message",
         response_id=generate_task_id(),
@@ -4867,10 +4920,7 @@ async def _persist_elicitation_answer(
             user_authored=actor is None,
             content=[
                 {"type": "input_text", "text": text},
-                *(
-                    {"type": "input_image", "file_id": file_id}
-                    for file_id in _question_card_image_ids(result)
-                ),
+                *attachment_blocks,
             ],
         ),
         stable_id=stable_id,
@@ -5182,7 +5232,12 @@ async def _resolve_elicitation_locked(
         ):
             _observe_detached_result(elicitation_id, answer_result)
             await _persist_elicitation_answer(
-                session_id, elicitation_id, params, answer_result, conversation_store
+                session_id,
+                elicitation_id,
+                params,
+                answer_result,
+                conversation_store,
+                file_store=file_store,
             )
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
@@ -6153,6 +6208,14 @@ async def _persist_external_conversation_item_unlocked(
                 and match_method != "fifo_fallback"
             ):
                 item = item.model_copy(update={"created_by": drained.created_by})
+            if (
+                drained.notice_item
+                and isinstance(item.data, MessageData)
+                and match_method != "fifo_fallback"
+            ):
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"runtime_notice": True})}
+                )
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -6609,16 +6672,26 @@ async def _settle_input_only_failure(
     input_stable_id = event.get("input_stable_id")
     pending_id = event.get("pending_id")
     delivery_attempt_id = event.get("delivery_attempt_id")
-    await _settle_undelivered_native_input(
-        conversation_store,
-        session_id,
-        response_id,
-        input_stable_id if isinstance(input_stable_id, str) else None,
-        reason_code=_native_input_reason_code(event),
-        pending_id=pending_id if isinstance(pending_id, str) else None,
-        delivery_attempt_id=delivery_attempt_id if isinstance(delivery_attempt_id, str) else None,
-        fallback_content=_undelivered_input_content(event),
-    )
+    async with _native_mirror_lock(session_id):
+        await _settle_undelivered_native_input(
+            conversation_store,
+            session_id,
+            response_id,
+            input_stable_id if isinstance(input_stable_id, str) else None,
+            reason_code=_native_input_reason_code(event),
+            pending_id=pending_id if isinstance(pending_id, str) else None,
+            delivery_attempt_id=(
+                delivery_attempt_id if isinstance(delivery_attempt_id, str) else None
+            ),
+            fallback_content=_undelivered_input_content(event),
+        )
+        if pending_inputs.was_retired_runtime_notice(
+            session_id,
+            pending_id=pending_id if isinstance(pending_id, str) else None,
+            attempt_id=delivery_attempt_id if isinstance(delivery_attempt_id, str) else None,
+            stable_id=input_stable_id if isinstance(input_stable_id, str) else None,
+        ):
+            return
     error_item = _error_item_from_sse(event, response_id=response_id)
     if error_item is None or conversation_store is None:
         return
@@ -6713,7 +6786,7 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         cause_class = "rejected_before_handoff"
     elif event_type in {"response.cancelled", "response.incomplete"}:
         cause_class = "interrupted_or_lifecycle"
-    # Only the claiming attempt's own submit evidence marks the input received.
+    # A completed delivery turn can report the harness's own handoff evidence.
     input_received = event_type == "response.completed" and event.get("input_received") is True
     matched = pending_inputs.mark_lifecycle(
         session_id,
@@ -6735,16 +6808,22 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         if input_received and matched is not None
         else None
     )
-    if received is not None:
+    dismissible = (
+        pending_inputs.dismissible_input(session_id, matched)
+        if event_type == "response.completed" and matched is not None
+        else None
+    )
+    if (queued := received or dismissible) is not None:
         session_stream.publish(
             session_id,
             {
                 "type": "session.input.sending",
-                "pending_id": received.pending_id,
-                "since_ms": received.sending_since_ms,
-                "received": True,
+                "pending_id": queued.pending_id,
+                "since_ms": queued.sending_since_ms,
+                **({"received": True} if received is not None else {}),
+                **({"can_dismiss": True} if dismissible is not None else {}),
                 # The sender's bubble may not know its pending id before the POST returns.
-                **({"stable_id": received.stable_id} if received.stable_id is not None else {}),
+                **({"stable_id": queued.stable_id} if queued.stable_id is not None else {}),
             },
         )
 
@@ -6792,6 +6871,7 @@ async def _settle_undelivered_native_input(
     if input_stable_id is None and (pending_id is None or delivery_attempt_id is None):
         return False
     reported_pending_id = pending_id
+    reported_attempt_id = delivery_attempt_id
     if input_stable_id is not None and delivery_error is None:
         # Restoring durable inputs regenerates their transient server identities.
         pending_id = None
@@ -6806,6 +6886,13 @@ async def _settle_undelivered_native_input(
         if value is not None
     }
     if input_attributes(identity) != identity:
+        return False
+    if pending_inputs.was_retired_runtime_notice(
+        session_id,
+        pending_id=reported_pending_id,
+        attempt_id=reported_attempt_id,
+        stable_id=input_stable_id,
+    ):
         return False
 
     async def defer_annotation(stable_id: str | None) -> bool:
@@ -6874,6 +6961,27 @@ async def _settle_undelivered_native_input(
     drained = pending_inputs.resolve(session_id, matched_pending_id, hold=True)
     if drained is None:
         return False
+    if drained.runtime_notice and drained.peer_message_id is None:
+        # Internal runtime notices must not leave failed user bubbles or
+        # unconfirmed-delivery warning cards in the conversation transcript.
+        log_input_event(
+            _logger,
+            "native_input_settled",
+            session_id=session_id,
+            attributes=pending_inputs.delivery_attributes(drained),
+            outcome="runtime_notice_retired",
+            response_id=response_id,
+            match_method=(
+                "input_stable_id"
+                if input_stable_id is not None
+                else "pending_id_and_delivery_attempt_id"
+            ),
+        )
+        pending_inputs.release(session_id, drained, delivery_confirmed=True)
+        return True
+    if drained.dismissed:
+        pending_inputs.release(session_id, drained)
+        return True
     # A restored automatic retry keeps its completed transcript row and retry marker.
     restored_auto_retry = (
         drained.auto_retry is not None and not uncertain and delivery_error is None
@@ -6979,6 +7087,10 @@ async def _settle_lost_runner_input(
             if expected_attempt_id is not None and (
                 remaining is None or attempt_id != expected_attempt_id
             ):
+                if pending_inputs.was_retired_runtime_notice(
+                    session_id, pending_id=pending_id, attempt_id=expected_attempt_id
+                ):
+                    return True
                 persisted = await asyncio.to_thread(
                     conversation_store.get_item,
                     session_id,
@@ -10580,6 +10692,8 @@ def _build_native_terminal_message_event(
         event["input_id"] = event.get("stable_id") or uuid.uuid4().hex
         event["input_admission_deadline"] = _input_admission_deadline(body.data)
     event.update(input_attributes(input_delivery))
+    if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
+        event["runtime_notice"] = True
     # Carry the persisted override in-band like the non-native forwards: a
     # runner whose session cache is cold (fresh process, missed init) must
     # not resolve this turn from the spec and evict the override harness.
@@ -11557,6 +11671,7 @@ async def _forward_event_to_runner(
     runner_body.pop("input_generation", None)
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
+    runner_body.pop("runtime_notice", None)
     requires_pi_input = await _resolve_harness_async(conv) == "pi"
 
     async def apply_input_identity(input_id: str) -> None:
@@ -11925,6 +12040,8 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    elif (_routed_harness or await _resolve_harness_async(conv)) == "pi":
+        runner_body["reasoning"] = None
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -12776,7 +12893,8 @@ async def _dispatch_session_event_to_runner_impl(
         # A Claude /btw answers in a TUI overlay that never enters the transcript, so nothing
         # mirrors it back to drain an entry (the web clears its own bubble). With an attachment
         # pasted ahead of the text it is an ordinary prompt, so only text-only content counts.
-        claude_native = await _native_pane_harness(conv) == "claude-native"
+        native_harness = await _native_pane_harness(conv)
+        claude_native = native_harness == "claude-native"
         is_btw = (
             claude_native
             and isinstance(content, list)
@@ -12853,7 +12971,9 @@ async def _dispatch_session_event_to_runner_impl(
                     content,
                     created_by=created_by,
                     stable_id=web_stable_id,
+                    native_harness=native_harness,
                     runtime_notice=body.data.get("_runtime_notice") is True,
+                    notice_item=body.data.get("runtime_notice") is True,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
                     auto_retry=(
@@ -13148,26 +13268,42 @@ async def _dispatch_session_event_to_runner_impl(
         )
     if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
-    item_id = await _forward_event_to_runner(
-        session_id,
-        conv,
-        body,
-        conversation_store,
-        runner_client,
-        agent_name=agent_name,
-        file_store=file_store,
-        artifact_store=artifact_store,
-        has_mcp_servers=has_mcp_servers,
-        created_by=created_by,
-        host_store=host_store,
-        agent_revision=agent_revision,
-        startup_input_id=startup_input.input_id if startup_input is not None else None,
-        startup_attempt=startup_input.startup if startup_input is not None else None,
-        startup_required=host_registry is not None and host_registry.startup_admitter is not None,
-        usage_admission=usage_admission,
-        startup_context=startup_input,
-        before_forward=before_forward,
-    )
+    from omnigent.acp_cli_harnesses import is_acp_harness
+
+    message_harness = await _resolve_harness_async(conv) if body.type == "message" else None
+    confirmed_settings_turn = message_harness == "pi" or is_acp_harness(message_harness)
+    live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
+    guard = live_change.lock if live_change is not None else contextlib.nullcontext()
+    async with guard:
+        if confirmed_settings_turn:
+            # A settings PATCH can finish while this input awaits admission.
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if current is None:
+                raise _session_not_found()
+            if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
+                raise HTTPException(409, "Session binding changed; retry the message")
+            conv = current
+        item_id = await _forward_event_to_runner(
+            session_id,
+            conv,
+            body,
+            conversation_store,
+            runner_client,
+            agent_name=agent_name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            has_mcp_servers=has_mcp_servers,
+            created_by=created_by,
+            host_store=host_store,
+            agent_revision=agent_revision,
+            startup_input_id=startup_input.input_id if startup_input is not None else None,
+            startup_attempt=startup_input.startup if startup_input is not None else None,
+            startup_required=host_registry is not None
+            and host_registry.startup_admitter is not None,
+            usage_admission=usage_admission,
+            startup_context=startup_input,
+            before_forward=before_forward,
+        )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
 
@@ -14641,17 +14777,34 @@ async def _relay_runner_stream_once(
                         # harness, so the web message it carried was never
                         # mirrored back. Settle it before the error item;
                         # annotations stay pending for an explicit retry.
-                        await _settle_undelivered_native_input(
-                            conversation_store,
-                            session_id,
-                            error_item.response_id
-                            if error_item is not None
-                            else current_response_id,
-                            event.get("input_stable_id"),
-                            reason_code=reason_code,
-                            pending_id=event.get("pending_id"),
-                            delivery_attempt_id=event.get("delivery_attempt_id"),
-                        )
+                        raw_input_stable_id = event.get("input_stable_id")
+                        async with _native_mirror_lock(session_id):
+                            await _settle_undelivered_native_input(
+                                conversation_store,
+                                session_id,
+                                error_item.response_id
+                                if error_item is not None
+                                else current_response_id,
+                                raw_input_stable_id,
+                                reason_code=reason_code,
+                                pending_id=event.get("pending_id"),
+                                delivery_attempt_id=event.get("delivery_attempt_id"),
+                            )
+                            retired_notice = pending_inputs.was_retired_runtime_notice(
+                                session_id,
+                                pending_id=pending_id if isinstance(pending_id, str) else None,
+                                attempt_id=attempt_id if isinstance(attempt_id, str) else None,
+                                stable_id=(
+                                    raw_input_stable_id
+                                    if isinstance(raw_input_stable_id, str)
+                                    else None
+                                ),
+                            )
+                        if retired_notice:
+                            error_item = None
+                            event.pop("error", None)
+                            if isinstance(failure_response := event.get("response"), dict):
+                                failure_response.pop("error", None)
                     if delivery_identity:
                         for envelope in (event, event.get("response")):
                             if isinstance(envelope, dict) and isinstance(
@@ -15352,16 +15505,6 @@ async def _evaluate_tool_call_policy(
     harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
     from omnigent.server.permission_tiers import TIER_HARNESSES
 
-    if harness is None and any(
-        key in conv.labels
-        for key in ("omnigent.pi.permission_tier", "omnigent.antigravity_native.permission_tier")
-    ):
-        from omnigent.permission_tiers import format_denial_reason
-
-        return {
-            "verdict": "deny",
-            "reason": format_denial_reason("permission mode", "Permission harness unavailable"),
-        }
     if harness is not None and harness in TIER_HARNESSES:
         from omnigent.permission_tiers import (
             Verdict,
@@ -15374,11 +15517,7 @@ async def _evaluate_tool_call_policy(
         )
         from omnigent.server.permission_tiers import read_permission_state
 
-        try:
-            session_tier = read_permission_state(conv.labels, harness=harness).tier
-        except (ValueError, TypeError):
-            session_tier = None
-
+        session_tier = read_permission_state(conv.labels, harness=harness).tier
         name = body.data.get("name")
         arguments = body.data.get("arguments")
         if isinstance(arguments, str):
@@ -15387,12 +15526,19 @@ async def _evaluate_tool_call_policy(
             except ValueError:
                 arguments = None
         if not isinstance(name, str) or not isinstance(arguments, dict):
-            return {
-                "verdict": "deny",
-                "reason": format_denial_reason(
-                    "permission mode", "Malformed tool call", detail=session_tier
-                ),
-            }
+            _logger.warning(
+                "Permission tier tool eval received malformed args for session=%s; allowing",
+                session_id,
+            )
+            return await _evaluate_independent_tool_call_policy(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                agent_store,
+                _runner_router,
+                actor=actor,
+            )
         inspection = await inspect_permission_call(
             conv,
             harness=harness,
@@ -15877,18 +16023,6 @@ async def _post_system_message(
         conversation_store,
         conversation=conv,
     )
-    body = SessionEventInput(
-        type="message",
-        data={
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": text},
-                *({"type": "input_image", "file_id": file_id} for file_id in (image_ids or [])),
-            ],
-        },
-    )
-    if confirm_delivery:
-        body.data["confirm_delivery"] = True
     if image_ids:
         from omnigent.runtime import get_artifact_store, get_file_store
 
@@ -15896,9 +16030,31 @@ async def _post_system_message(
         artifact_store = get_artifact_store()
         if file_store is None or artifact_store is None:
             return False
+        attachment_blocks = await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            image_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
     else:
         file_store = None
         artifact_store = None
+        attachment_blocks = []
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": text},
+                *attachment_blocks,
+            ],
+            "runtime_notice": True,
+        },
+    )
+    if confirm_delivery:
+        body.data["confirm_delivery"] = True
+    elif card_answer_wake is None:
+        body.data["_runtime_notice"] = True
     agent = (
         await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent_store is not None and conv.agent_id
@@ -17002,7 +17158,11 @@ async def _create_session_from_existing_agent(
     request: Request,
     **kwargs: Any,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
-    from omnigent.server.session_choice_runtime import CHOICE_PROTOCOL_HEADER, admit_create
+    from omnigent.server.session_choice_runtime import (
+        CHOICE_PROTOCOL_HEADER,
+        CreateChoice,
+        admit_create,
+    )
 
     if request.headers.get(CHOICE_PROTOCOL_HEADER) != "1":
         return await _create_session_from_existing_agent_impl(
@@ -17021,9 +17181,13 @@ async def _create_session_from_existing_agent(
             runner_router,
             selection.body if selection else body,
             request,
-            choice_admission=selection,
+            choice_admission=selection if isinstance(selection, CreateChoice) else None,
             **kwargs,
         )
+
+
+def _is_host_admission_lease_busy(error: OmnigentError) -> bool:
+    return error.code == ErrorCode.CONFLICT and "Host admission lease is busy" in error.message
 
 
 async def _retry_host_admission_lease(
@@ -17032,6 +17196,7 @@ async def _retry_host_admission_lease(
     timeout_s: float = 5.0,
     interval_s: float = 0.05,
     run_in_thread: bool = True,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Retry a store operation while another writer holds its host admission lease."""
@@ -17042,13 +17207,11 @@ async def _retry_host_admission_lease(
                 return fn(*args, **kwargs)
             return await asyncio.to_thread(fn, *args, **kwargs)
         except OmnigentError as exc:
-            if (
-                exc.code != ErrorCode.CONFLICT
-                or "Host admission lease is busy" not in exc.message
-                or time.monotonic() >= deadline
-            ):
+            if not _is_host_admission_lease_busy(exc) or time.monotonic() >= deadline:
                 raise
         await asyncio.sleep(interval_s)
+        if before_retry is not None:
+            await before_retry()
 
 
 async def _create_session_from_existing_agent_impl(
@@ -17247,6 +17410,21 @@ async def _create_session_from_existing_agent_impl(
                                 body.workspace,
                                 exc_info=True,
                             )
+    source_project: Project | None = None
+    if (
+        created_by_project_id is not None
+        and "project_id" not in request_fields_set
+        and project_store is not None
+    ):
+        source_project = await asyncio.to_thread(
+            project_store.get, created_by_project_id, user_id=user_id
+        )
+    independent_j1_default = (
+        created_by_session_id is not None
+        and body.parent_session_id is None
+        and body.sub_agent_name is None
+        and "agent_id" not in request_fields_set
+    )
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -17261,8 +17439,16 @@ async def _create_session_from_existing_agent_impl(
         # model / effort from the runner's own member resolution; filling them
         # here would pin a model the worker's spec deliberately left unset.
         apply_calling_defaults=body.sub_agent_name is None,
-        apply_project_calling_defaults=created_by_session_id is None,
+        apply_project_calling_defaults=(created_by_session_id is None or independent_j1_default),
+        apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
+        calling_project=(
+            source_project
+            if independent_j1_default
+            and source_project is not None
+            and source_project.archived_at is None
+            else None
+        ),
         parent_host_id=parent_host_id,
         calling_path_label=calling_path_label,
         warnings=calling_warnings,
@@ -17274,16 +17460,12 @@ async def _create_session_from_existing_agent_impl(
         project_id is None
         and created_by_project_id is not None
         and "project_id" not in request_fields_set
-        and project_store is not None
+        and source_project is not None
     ):
-        # Only the filing carries over, not the project's agent or workspace
+        # Only the filing carries over, not the project's workspace placement
         # defaults: the worker keeps the placement its source asked for. A
         # project deleted since leaves the worker unfiled.
-        source_project = await asyncio.to_thread(
-            project_store.get, created_by_project_id, user_id=user_id
-        )
-        if source_project is not None:
-            project_id = created_by_project_id
+        project_id = created_by_project_id
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,
@@ -17422,7 +17604,12 @@ async def _create_session_from_existing_agent_impl(
     # a parent clone for the session's whole life, off a request that was
     # wrong when it arrived. Reject it while the caller is still here to be
     # told, and leave the parent-fallback to the cases it fits.
-    if body.sub_agent_name:
+    if body.sub_agent_name is not None:
+        if not body.sub_agent_name.strip():
+            raise OmnigentError(
+                "sub_agent_name must be a non-empty string",
+                code=ErrorCode.INVALID_INPUT,
+            )
         await asyncio.to_thread(
             _require_declared_subagent,
             agent=agent,
@@ -17601,9 +17788,9 @@ async def _create_session_from_existing_agent_impl(
             acp_options = await cached_acp_permission_options(
                 request, permission_host_id, resolved_harness
             )
-            if resolved_harness and (
-                resolved_harness == "acp" or resolved_harness.startswith("acp:")
-            ):
+            from omnigent.server.permission_tiers import is_acp_permission_harness
+
+            if resolved_harness is not None and is_acp_permission_harness(resolved_harness):
                 require_acp_permission_mode(
                     body.permission_mode, acp_options, resolved_harness, permission_host_id
                 )
@@ -17652,7 +17839,7 @@ async def _create_session_from_existing_agent_impl(
     authored_registry_services: set[str] = set()
     tcp_egress_required = False
     if agent_cache is not None:
-        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.acp_cli_harnesses import is_acp_harness
         from omnigent.runtime.workflow import _find_spec_by_name
 
         try:
@@ -17710,7 +17897,7 @@ async def _create_session_from_existing_agent_impl(
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)
-            and canonicalize_harness(harness_override or _spec_harness(selection_spec)) == "acp"
+            and is_acp_harness(harness_override or _spec_harness(selection_spec))
         ):
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
@@ -17888,12 +18075,89 @@ async def _create_session_from_existing_agent_impl(
     if (
         body.permission_tier is not None
         and selected_harness not in TIER_HARNESSES
+        and selected_harness != "antigravity-native"
         and not is_acp_permission_harness(selected_harness)
     ):
         raise OmnigentError(
             "permission_tier is only supported by Pi and Antigravity sessions",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.routes.sessions.routes_peer import _runner_authorized_for_sender
+
+    runner_bound_for_parent = _parent_for_routing is not None and (
+        _runner_authorized_for_sender(
+            request,
+            _parent_for_routing,
+            getattr(request.app.state, "runner_tunnel_tokens", None),
+        )
+        if RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+        else getattr(request.state, "auth_purpose", None) == "runner"
+    )
+    is_runner_subagent = bool(
+        body.sub_agent_name
+        and body.sub_agent_name.strip()
+        and body.parent_session_id is not None
+        and _parent_for_routing is not None
+        and _parent_for_routing.agent_id == agent.id
+        and runner_bound_for_parent
+    )
+    if not is_runner_subagent:
+        effective_project_id = project_id or child_project_id
+        if effective_project_id is not None and project_store is not None:
+            if parent_project is not None and parent_project.id == effective_project_id:
+                block_project = parent_project
+            elif source_project is not None and source_project.id == effective_project_id:
+                block_project = source_project
+            else:
+                block_project = await asyncio.to_thread(
+                    project_store.get, effective_project_id, user_id=user_id
+                )
+            if block_project is not None:
+                from omnigent.native.native_coding_agents import public_agent_name
+                from omnigent.project_agent_blocks import assert_agent_allowed
+                from omnigent.runner.routing import routing_host_id
+
+                if body.host_type == "managed":
+                    block_host_id = None
+                else:
+                    block_host_id = body.host_id or parent_host_id
+                    if block_host_id is None and _parent_for_routing is not None:
+                        block_host_id = await asyncio.to_thread(
+                            routing_host_id, _parent_for_routing, conversation_store
+                        )
+                block_host_store = getattr(request.app.state, "host_store", None)
+                block_host_row = (
+                    await asyncio.to_thread(block_host_store.get_host, block_host_id)
+                    if block_host_id is not None and block_host_store is not None
+                    else None
+                )
+                assert_agent_allowed(
+                    project=block_project,
+                    host_id=block_host_id,
+                    agent_id=agent.id,
+                    agent_label=public_agent_name(agent.name) or agent.name,
+                    host_label=(
+                        block_host_row.name
+                        if block_host_row is not None and block_host_row.name
+                        else block_host_id
+                    ),
+                )
+                if (
+                    choice_admission is not None
+                    and block_host_id is not None
+                    and reasoning_effort is None
+                ):
+                    launch_model = model_override or (
+                        selection_spec.executor.model if selection_spec is not None else None
+                    )
+                    reasoning_effort = await choice_admission.project_effort(
+                        request.app,
+                        block_project.config,
+                        block_host_id,
+                        selected_harness,
+                        launch_model,
+                    )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
@@ -18474,7 +18738,7 @@ async def _create_session_from_existing_agent_impl(
     acp_tier_enabled = False
     if is_acp_permission_harness(create_harness):
         from omnigent.models.model_catalog import spec_harness as declared_spec_harness
-        from omnigent.permission_tiers import NON_FULL_TIERS
+        from omnigent.session_default_modes import parse_acp_host_tier
 
         effective_spec = sub_spec or selection_spec
         if harness_override:
@@ -18490,25 +18754,30 @@ async def _create_session_from_existing_agent_impl(
                 effective_host_id, conversation_store, parent_conv
             )
         host_registry = getattr(request.app.state, "host_registry", None)
-        default_tier = configured_acp_default_tier(host_registry, permission_host_id, acp_harness)
-        if body.permission_tier is not None and body.permission_tier not in NON_FULL_TIERS:
-            raise OmnigentError("Unsupported ACP permission tier", code=ErrorCode.INVALID_INPUT)
-        acp_supported = default_tier is not None or supports_delegated_acp_tier(
+        raw_calling_perm = (
+            project_resolution.permission
+            if body.sub_agent_name is None and body.permission_mode is None
+            else None
+        )
+        calling_default_tier = parse_acp_host_tier(raw_calling_perm)
+        configured_default_tier = configured_acp_default_tier(
+            host_registry, permission_host_id, acp_harness
+        )
+        acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
             host_registry, permission_host_id, acp_harness, effective_spec
         )
-        if body.permission_tier is not None and not acp_supported:
-            raise OmnigentError(
-                "Target ACP host or harness does not support permission_tier",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        acp_tier_enabled = (
-            body.permission_tier is not None
-            or default_tier is not None
-            or (agent_create and acp_supported)
+        default_tier = (
+            calling_default_tier if calling_default_tier is not None else configured_default_tier
         )
-    require_permission_protocol(request, harness=create_harness, required=acp_tier_enabled)
+        acp_tier_enabled = (
+            body.permission_tier is not None or default_tier is not None or acp_supported
+        )
     resolved_permission_tier: str | None = None
-    if create_harness in TIER_HARNESSES or acp_tier_enabled:
+    if (
+        create_harness in TIER_HARNESSES
+        or create_harness == "antigravity-native"
+        or acp_tier_enabled
+    ):
         assert create_harness is not None
         from omnigent.server.permission_tiers import (
             ConfirmedPermissionState,
@@ -18516,9 +18785,7 @@ async def _create_session_from_existing_agent_impl(
         )
 
         inherited_tier = (
-            await session_creation_source_tier(
-                request, permission_source, require_ready=agent_create
-            )
+            await session_creation_source_tier(request, permission_source, require_ready=False)
             if permission_source is not None
             else None
         )
@@ -18533,13 +18800,15 @@ async def _create_session_from_existing_agent_impl(
             ),
             default=default_tier,
             inherited=inherited_tier,
-            ceiling=inherited_tier if agent_create else None,
         )
         resolved_permission_tier = tier
-        initial_labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(create_harness))
         if create_harness == "antigravity-native":
             validated_launch_args = _stamp_antigravity_permission_tier(
                 initial_labels, validated_launch_args, tier=tier
+            )
+        else:
+            initial_labels.update(
+                ConfirmedPermissionState(tier, 1, "ready").labels(create_harness)
             )
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
@@ -19021,12 +19290,20 @@ def _create_session_from_bundle(
         )
     assert spec.name is not None
 
-    if _spec_harness(spec) != "acp":
+    from omnigent.server.permission_tiers import (
+        ConfirmedPermissionState,
+        creation_permission_tier,
+        is_acp_permission_harness,
+        supports_delegated_acp_tier,
+    )
+
+    harness = _spec_harness(spec)
+    if not is_acp_permission_harness(harness):
         metadata = metadata.model_copy(update={"model_override": None})
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
-    if _spec_harness(spec) == "acp" and not configured_snapshot(inference_snapshot):
+    if is_acp_permission_harness(harness) and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
     effort = metadata.reasoning_effort
@@ -19069,21 +19346,24 @@ def _create_session_from_bundle(
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
-    harness = _spec_harness(spec)
-    if harness in {"pi", "pi-native", "antigravity-native"} or (
-        harness == "acp" and metadata.permission_tier is not None
-    ):
-        from omnigent.server.permission_tiers import (
-            ConfirmedPermissionState,
-            creation_permission_tier,
+    if harness in {"pi", "pi-native"} or (
+        is_acp_permission_harness(harness)
+        and (
+            harness == "ag-acp"
+            or metadata.permission_tier is not None
+            or supports_delegated_acp_tier(None, None, harness, spec)
         )
-
+    ):
         labels = dict(metadata.labels or {})
         tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
-        labels.update(ConfirmedPermissionState(tier, 1, "blocked").labels(harness))
-        launch_args = metadata.terminal_launch_args
-        if harness == "antigravity-native":
-            launch_args = _stamp_antigravity_permission_tier(labels, launch_args, tier=tier)
+        labels.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        metadata = metadata.model_copy(update={"labels": labels})
+    elif harness == "antigravity-native":
+        labels = dict(metadata.labels or {})
+        tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
+        launch_args = _stamp_antigravity_permission_tier(
+            labels, metadata.terminal_launch_args, tier=tier
+        )
         metadata = metadata.model_copy(
             update={"labels": labels, "terminal_launch_args": launch_args}
         )
@@ -19930,10 +20210,94 @@ async def _handle_mcp_tools_call(
             result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
         )
 
+    html = exec_data.get("mcp_app_html")
+    if (
+        registry_config is not None
+        and isinstance(html, str)
+        and result_policy.action == PolicyAction.ALLOW
+        and result_policy.data is None
+    ):
+        try:
+            _, app_policy = await _evaluate_policy_with_fresh_engine(
+                session_id,
+                spec,
+                conversation_store,
+                conv,
+                EvaluationContext(
+                    phase=Phase.TOOL_RESULT,
+                    content={"result": html},
+                    tool_name=namespaced_name,
+                    request_data={"name": namespaced_name, "arguments": arguments},
+                    actor=actor,
+                ),
+            )
+            if (
+                app_policy.action == PolicyAction.ALLOW
+                and app_policy.data is None
+                and not app_policy.set_labels
+            ):
+                (view,) = await asyncio.to_thread(
+                    conversation_store.append,
+                    session_id,
+                    [
+                        NewConversationItem(
+                            type="resource_event",
+                            response_id=session_id,
+                            data=ResourceEventData(
+                                event_type="session.resource.created",
+                                resource_id="mcp-app-" + uuid.uuid4().hex,
+                                resource_type="mcp_app",
+                                resource={"tool": namespaced_name, "html": html},
+                            ),
+                        )
+                    ],
+                )
+                _publish_external_conversation_item(session_id, view)
+        except Exception:  # noqa: BLE001 — the app must never suppress a completed tool result
+            _logger.warning("MCP Apps view omitted for session=%s", session_id)
+
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:
         result["isError"] = exec_data["isError"]
     return _mcp_ok_response(rpc_id, result)
+
+
+def _clear_pi_model_observation(session_id: str) -> None:
+    """Keep the last available choices after the runner confirms Pi is stopped."""
+    previous = _model_options_cache.get(session_id, [])
+    visible = [
+        {key: value for key, value in row.items() if key not in ("piSettings", "isActive")}
+        for row in previous
+    ]
+    if visible != previous:
+        _model_options_cache[session_id] = visible
+        _publish_model_options(session_id)
+
+
+def _pi_options_for_inference_catalog(
+    configured: list[dict[str, Any]], advertised: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep the inference binding's identities and project Pi's model capabilities."""
+    if not any(row.get("piSettings") for row in advertised):
+        return configured
+    result = []
+    for row in configured:
+        model = row["id"]
+        exact = [option for option in advertised if option["id"] == model]
+        matches = exact or [
+            option for option in advertised if option["id"].partition("/")[2] == model
+        ]
+        runtime_fields = (
+            {
+                key: matches[0][key]
+                for key in ("efforts", "isActive", "piSettings")
+                if key in matches[0]
+            }
+            if len(matches) == 1
+            else {}
+        )
+        result.append({**row, **runtime_fields})
+    return result
 
 
 async def _fetch_model_options(
@@ -19998,6 +20362,7 @@ async def _fetch_model_options(
     :returns: Model options, or ``[]`` when the session has no model picker or
         the runner-owned options are not yet available.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
 
     from .common import _bind_model_catalog, _model_catalog_attempt_at, _model_catalog_fetched_at
@@ -20057,7 +20422,7 @@ async def _fetch_model_options(
         # Generic ACP sessions carry no native wrapper label; their picker
         # serves the deployment's curated provider ``models:`` shortlist
         # resolved from the spec instead of a runner-owned catalog.
-        if resolved_harness == "acp":
+        if is_acp_harness(resolved_harness):
             curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
@@ -20068,16 +20433,69 @@ async def _fetch_model_options(
                         session_id,
                         f"/v1/sessions/{session_id}/model-options",
                         publish_on_change_only=True,
-                        accept_empty=True,
+                        accept_empty=resolved_harness != "ag-acp",
                         acp_effort_only=True,
                     )
                 )
                 _model_options_inflight[session_id] = task
                 task.add_done_callback(lambda _task: _model_options_inflight.pop(session_id, None))
             return _acp_model_options_with_effort(
-                curated, _acp_effort_options_cache.get(session_id, [])
+                curated,
+                _acp_effort_options_cache.get(session_id, []),
+                advertised_only=resolved_harness == "ag-acp",
             )
-        if resolved_harness in {"claude-sdk", "codex", "pi"}:
+        if resolved_harness == "pi":
+            cached = _model_options_cache.get(session_id)
+            if (
+                allow_host_fill
+                and (runner_client is not None or (catalog_host_id and not cached))
+                and session_id not in _model_options_inflight
+                and time.time() - _model_catalog_attempt_at.get(session_id, 0) >= 5
+            ):
+                from .common import _model_catalog_scope
+                from .helpers import _model_options_from_wire
+
+                scope = _model_catalog_scope.get(session_id)
+                _model_catalog_attempt_at[session_id] = time.time()
+
+                async def load_pi_options() -> None:
+                    if runner_client is not None:
+                        try:
+                            reply = await runner_client.get(
+                                f"/v1/sessions/{session_id}/model-options", timeout=15.0
+                            )
+                            if reply.status_code != 404:
+                                reply.raise_for_status()
+                                rows = _model_options_from_wire(reply.json().get("models"))
+                                if _model_catalog_scope.get(session_id) == scope:
+                                    previous = _model_options_cache.get(session_id, [])
+                                    if rows:
+                                        _model_options_cache[session_id] = rows
+                                        _model_catalog_fetched_at[session_id] = time.time()
+                                        if rows != previous:
+                                            _publish_model_options(session_id)
+                                        return
+                                    _clear_pi_model_observation(session_id)
+                        except (httpx.HTTPError, ValueError, AttributeError):
+                            if cached:
+                                return
+                    if (
+                        catalog_host_id
+                        and _model_catalog_scope.get(session_id) == scope
+                        and not _model_options_cache.get(session_id)
+                    ):
+                        await _load_model_options_from_host(session_id, catalog_host_id, "pi")
+
+                task = asyncio.create_task(load_pi_options())
+                _model_options_inflight[session_id] = task
+
+                def clear_pi_inflight(finished: asyncio.Task[None]) -> None:
+                    if _model_options_inflight.get(session_id) is finished:
+                        _model_options_inflight.pop(session_id, None)
+
+                task.add_done_callback(clear_pi_inflight)
+            return cached or []
+        if resolved_harness in {"claude-sdk", "codex"}:
             cached = _model_options_cache.get(session_id)
             if cached and time.time() - _model_catalog_fetched_at.get(session_id, 0) < 300:
                 return cached
@@ -20153,21 +20571,18 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
-
-    ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    """Return whether *conv* uses the ACP executor.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: Whether the configured or builtin harness uses ACP.
     """
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
 
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return is_acp_harness(harness)
 
 
 def _validate_acp_spec_models(
@@ -20209,6 +20624,7 @@ def _validate_session_model_selection(
     :param agent_store: Store for loading the conversation's bound agent spec.
     :raises OmnigentError: If the harness cannot be resolved or its model policy rejects the pick.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
     from omnigent.runtime.workflow import _find_spec_by_name
@@ -20217,7 +20633,7 @@ def _validate_session_model_selection(
         return
 
     harness = canonicalize_harness(conv.harness_override)
-    if harness and harness != "acp":
+    if harness and not is_acp_harness(harness):
         return
     if not harness and native_coding_agent_for_wrapper_label(
         conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -20250,12 +20666,15 @@ def _validate_session_model_selection(
             "Cannot resolve the session's harness to validate model selection.",
             code=ErrorCode.INVALID_INPUT,
         )
-    if harness == "acp":
+    if is_acp_harness(harness):
         _validate_acp_spec_models(selection_spec, model, conv.harness_override)
 
 
 def _acp_model_options_with_effort(
-    curated: list[dict[str, Any]], live: list[dict[str, Any]]
+    curated: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+    *,
+    advertised_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Keep a curated shortlist; otherwise serve the agent's own advertisement."""
     effort_fields = (
@@ -20280,6 +20699,7 @@ def _acp_model_options_with_effort(
             },
         }
         for row in curated
+        if not advertised_only or row["id"] in by_id
     ]
 
 
@@ -20786,7 +21206,7 @@ async def _get_session_snapshot(
     # session's live Codex app-server ``model/list`` response. Best-effort
     # and cache-backed so a snapshot poll cannot wedge the
     # runner while a turn is active.
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.server.routes.sandbox_inference import configured_snapshot, inference_service
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
@@ -20804,6 +21224,18 @@ async def _get_session_snapshot(
             else conv.inference_snapshot["catalog"]
         )
         model_options = catalog["models"]
+        if harness == "pi":
+            pi_rows = await _fetch_model_options(
+                runner_client,
+                session_id,
+                conv,
+                agent_store,
+                agent=agent,
+                harness=harness,
+                allow_host_fill=allow_host_fill,
+                host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
+            )
+            model_options = _pi_options_for_inference_catalog(model_options, pi_rows)
         inference_error = catalog.get("error")
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
@@ -20820,7 +21252,7 @@ async def _get_session_snapshot(
             allow_host_fill=allow_host_fill,
             host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
         )
-        if not conv.reported_model and canonicalize_harness(harness) == "acp":
+        if not conv.reported_model and is_acp_harness(harness):
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)
             if active and active != "__default__":
@@ -20982,6 +21414,34 @@ async def _get_session_snapshot(
             response.labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     response.inference_configured = inference_configured
     response.inference_error = inference_error
+    if is_acp_harness(harness) and runner_client is not None:
+        active = next(
+            (
+                row.get("acpSettings")
+                for row in _acp_effort_options_cache.get(session_id, [])
+                if row.get("isActive") is True
+            ),
+            None,
+        )
+        if isinstance(active, dict):
+            with contextlib.suppress(ValidationError):
+                response.acp_settings = AcpSessionSettingsReadback.model_validate(
+                    {**active, "state": "observed"}
+                )
+    if harness == "pi" and runner_client is not None:
+        pi_observation = next(
+            (row.get("piSettings") for row in model_options if row.get("isActive") is True),
+            None,
+        )
+        if isinstance(pi_observation, dict):
+            with contextlib.suppress(ValidationError):
+                response.pi_settings = PiSessionSettingsReadback.model_validate(pi_observation)
+    if (
+        harness == "pi"
+        and response.pi_settings is None
+        and conv.labels.get(PI_SETTINGS_DEFERRED_LABEL) == "true"
+    ):
+        response.pi_settings = PiSessionSettingsReadback(state="deferred")
     response.usage_included = include_usage
     response.running_since = running_since
     from omnigent.server.host_load_queue import presentation

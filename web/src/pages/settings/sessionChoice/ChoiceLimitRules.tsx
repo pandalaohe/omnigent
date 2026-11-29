@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { ChoiceDragContext, ChoiceDraggable } from "./ChoiceDrag";
 import { insertAtAnchor } from "./choiceDrop";
@@ -295,7 +296,7 @@ function GroupRuleFields({
             onChange(next);
           }}
         />
-        sessions
+        child sessions
       </label>
     </div>
   );
@@ -353,7 +354,7 @@ function NumberPatch({
               onChange(event.target.value === "" ? undefined : Number(event.target.value))
             }
           />
-          {max ? "%" : "sessions"}
+          {max ? "%" : "child sessions"}
         </label>
       )}
     </div>
@@ -480,7 +481,7 @@ function RuleFields({
           </div>
         )}
         <p className="text-xs text-muted-foreground">
-          Exemptions apply to warnings only. Stop thresholds and session caps still apply.
+          Exemptions apply to warnings only. Stop thresholds and child session caps still apply.
         </p>
       </div>
     </div>
@@ -507,7 +508,7 @@ export function ChoiceLimitRules({
   const agents = useAvailableAgents();
   const hosts = useHosts();
   const catalogs = useQuery({
-    queryKey: ["calling-defaults-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     staleTime: 60_000,
     retry: false,
@@ -522,7 +523,8 @@ export function ChoiceLimitRules({
       <div className="mt-3 space-y-3">
         <p className="text-sm text-muted-foreground">
           Single-scope rules: more specific wins per field. Group caps sum across their members;
-          every matching cap applies and the tightest decides.
+          every matching cap applies and the tightest decides. Max running counts running child
+          sessions only.
         </p>
         {!canEdit && (
           <p className="text-sm text-muted-foreground">

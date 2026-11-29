@@ -1434,6 +1434,15 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   border: 1px solid var(--menu-surface-border);
 }
 
+/* Async questions can sit under the working animation in the masked transcript.
+ * Keep the card tint and border without resampling its backdrop during repaints. */
+.dark
+  .session-chat-transcript
+  .bg-card[data-slot="alert"][data-state="pending"][data-async-kind="question"] {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
 /* Side panels (FileViewer, TerminalsPanel, FilesPanelDrawer) manage their own
  * left border; suppress the full border that the glass rule applies. */
 .dark aside[data-testid="file-viewer"],
@@ -2179,6 +2188,11 @@ html[data-electron-mac] .breadcrumb-folder {
   [data-ios-native] .main-terminal-view,
   [data-android-native] .main-terminal-view {
     padding-top: calc(3.25rem + var(--omnigent-inset-top));
+  }
+
+  [data-ios-native] .main-terminal-view[data-phone-shell-header],
+  [data-android-native] .main-terminal-view[data-phone-shell-header] {
+    padding-top: calc(var(--omnigent-header-height) + var(--omnigent-inset-top));
   }
 
   [data-ios-native] .chat-scroll-fade {
@@ -3098,6 +3112,19 @@ body {
 }
 ::highlight(md-preview-search-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
+}
+
+/* Find-in-chat matches on screen (painted by useChatFindHighlight). */
+::highlight(chat-find) {
+  background-color: color-mix(in oklch, var(--warning) 35%, transparent);
+}
+::highlight(chat-find-current) {
+  background-color: color-mix(in oklch, var(--warning) 75%, transparent);
+}
+[data-chat-find-active] {
+  outline: 2px solid color-mix(in oklch, var(--warning) 60%, transparent);
+  outline-offset: 2px;
+  border-radius: 0.75rem;
 }
 
 /* TipTap editor prose styling */

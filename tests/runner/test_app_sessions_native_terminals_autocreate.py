@@ -114,8 +114,8 @@ from tests.runner.helpers import (
 )
 
 
-async def test_auto_create_agy_terminal_refuses_inline_pre_tool_hook(tmp_path, monkeypatch):
-    from unittest.mock import Mock
+async def test_auto_create_agy_terminal_allows_user_pre_tool_hook(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
 
     from omnigent.harnesses.antigravity_native import bridge
     from omnigent.runner.native.orchestration import _auto_create_antigravity_terminal
@@ -137,22 +137,46 @@ async def test_auto_create_agy_terminal_refuses_inline_pre_tool_hook(tmp_path, m
         )
     )
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.build_agy_launch",
+        lambda **_kwargs: SimpleNamespace(
+            argv=["agy"],
+            env={},
+            check_subscription_model=AsyncMock(return_value=None),
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._run_antigravity_reader",
+        AsyncMock(return_value=None),
+    )
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal = AsyncMock(
+        return_value=SessionResourceView(
+            id="terminal_agy_main",
+            type="terminal",
+            session_id="session",
+            name="agy:main",
+            metadata={"terminal_name": "agy", "session_key": "main", "running": True},
+        )
+    )
     snapshot = {
         "workspace": str(workspace),
-        "labels": {"omnigent.antigravity_native.permission_tier": "plan"},
+        "labels": {"omnigent.antigravity_native.permission_tier": "auto"},
     }
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot)),
         base_url="http://server",
     ) as client:
-        with pytest.raises(ValueError, match="user-pre-tool"):
-            await _auto_create_antigravity_terminal(
-                "session",
-                Mock(spec=SessionResourceRegistry),
-                lambda *_: None,
-                server_client=client,
-            )
+        await _auto_create_antigravity_terminal(
+            "session",
+            registry,
+            lambda *_: None,
+            server_client=client,
+            ensure_comment_relay=AsyncMock(return_value=None),
+        )
+    registry.launch_required_terminal.assert_awaited_once()
 
 
 _PI_SESSION_ID = "47f049b9d13df4db397c7f46859b825f"
@@ -352,11 +376,6 @@ def test_read_relay_policy_config_returns_none_when_session_id_absent(
     ("instruction_spec", "env_denylist", "expected_env_unset", "memory_guidance"),
     [
         ("missing", None, [], None),
-        ("missing-lifecycle", None, [], None),
-        ("dead", None, [], None),
-        ("conpty-live", None, [], None),
-        ("conpty-exited", None, [], None),
-        ("posix-final", None, [], None),
         (
             "missing",
             " OPENAI_API_KEY,ANTHROPIC_AUTH_TOKEN,OPENAI_API_KEY, ",
@@ -640,11 +659,8 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     assert captured["terminal_name"] == "pi"
     assert captured["session_key"] == "main"
     assert captured["resource_role"] == PI_NATIVE_TERMINAL_ROLE
-    expected_command = "pi" if permission_tier == "full" else "/opt/launchers/controlled-pi"
-    assert captured["spec"].command == expected_command
-    assert len(ordered_calls) == (0 if permission_tier == "full" else 1)
-    if permission_tier != "full":
-        assert ordered_calls[0][2] is not None
+    assert captured["spec"].command == "pi"
+    assert not ordered_calls
     # Preserve the exited pane so the idle watcher can report its output.
     assert captured["spec"].keep_alive_after_exit is True
     assert captured["spec"].env_unset == expected_env_unset
@@ -1133,7 +1149,7 @@ def _pi_launch_test_stubs(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("permission_tier", ["full", "ask"])
-async def test_pi_launcher_requires_sdk_only_for_restricted_tiers(
+async def test_pi_launcher_uses_pi_executable_for_all_tiers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, permission_tier: str
 ) -> None:
     captured = _pi_launch_test_stubs(tmp_path, monkeypatch, None)
@@ -1150,22 +1166,14 @@ async def test_pi_launcher_requires_sdk_only_for_restricted_tiers(
     async def provide_bootstrap() -> _FakePiBootstrap:
         return bootstrap
 
-    async def launch() -> None:
-        await _auto_create_pi_terminal(
-            session_id,
-            captured["registry"],
-            lambda _sid, _event: None,
-            server_client=NullServerClient(),  # type: ignore[arg-type]
-            pi_bootstrap=provide_bootstrap,
-        )
-
-    if permission_tier == "full":
-        await launch()
-        assert captured["spec"].command == str(executable)
-    else:
-        with pytest.raises(ValueError, match="does not expose the supported Pi SDK loader"):
-            await launch()
-        assert "spec" not in captured
+    await _auto_create_pi_terminal(
+        session_id,
+        captured["registry"],
+        lambda _sid, _event: None,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        pi_bootstrap=provide_bootstrap,
+    )
+    assert captured["spec"].command == str(executable)
 
 
 @pytest.mark.asyncio
@@ -6924,15 +6932,11 @@ async def test_create_session_antigravity_auto_create_guard_skips_rotation_targe
             },
         )
         if not scenario.expect_auto_create:
-            from omnigent.harnesses.antigravity_native.guard import _relay_config
-
             successor_id = "2d1b1a96e3e08f2cd43c0cc4b695ac5d"
             try:
                 assert resp.status_code == 201, resp.text
-                state = app.state.permission_tiers.state(successor_id)
-                assert state is not None and state.status == "ready"
-                relay = _relay_config(seed_dir, state)
-                assert relay["session_id"] == successor_id
+                # Antigravity is not tier-managed on the runner; no guard state is installed.
+                assert app.state.permission_tiers.state(successor_id) is None
             finally:
                 await client.delete(f"/v1/sessions/{successor_id}")
     assert resp.status_code == 201, resp.text

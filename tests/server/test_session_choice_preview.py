@@ -1,5 +1,6 @@
 """Exact draft previews share validation and never grant admission or mutate policy."""
 
+import json
 import time
 from copy import deepcopy
 from types import SimpleNamespace
@@ -676,7 +677,23 @@ async def test_conversion_proves_exact_pool_and_undo_preserves_later_rules(
             URL, json={"settings": legacy, "expected_revision": env.saved["revision"]}
         )
     ).json()
+    from omnigent.server.session_choice import CHOICE_LABEL
+
     store = env.app.state.conversation_store
+    now = int(time.time())
+    # A running top-level session with a different pool label must not enter running_pools
+    # or break conversion equivalence between scoped and legacy running sets.
+    top_level = store.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/project",
+        model_override=model,
+        labels={CHOICE_LABEL: json.dumps({"pool": "unrelated"})},
+    )
+    env.app.state.permission_store.grant(OWNER, top_level.id, 4)
+    store.set_runner_id(top_level.id, "d" * 32)
+    store.touch_runner_liveness(["d" * 32], now)
+    store.set_session_live_status(top_level.id, "running")
     running = store.create_conversation(
         agent_id=env.agent,
         parent_conversation_id=env.parent,

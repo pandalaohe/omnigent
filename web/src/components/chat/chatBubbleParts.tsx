@@ -70,6 +70,7 @@ import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
+  runtimeNoticeMessage,
   stripAutomationContext,
 } from "@/lib/systemMessage";
 import { parsePeerMessage } from "@/lib/peerMessage";
@@ -109,10 +110,13 @@ import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
+import { interfaceText } from "@/lib/interfaceText";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
-import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
+import { ApiError, continueFailedTurn, postEvent, retrySession } from "@/lib/sessionsApi";
+import { McpAppSendContext } from "@/components/blocks/McpAppCard";
 import {
+  dismissNativePendingInput,
   retryFailedAttachmentSend,
   useChatStore,
   withoutFailedInputs,
@@ -125,6 +129,7 @@ import {
   ConversationScopeContext,
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
+import { ChatFindRevealContext, bubbleKey, useRevealedOpen } from "@/components/chat/threadFind";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   CONVERSATION_RESUME_SCROLL_EVENT,
@@ -396,6 +401,7 @@ export function buildPendingBubbles(
       // No server item id yet; tempId keeps React keys stable until promotion.
       itemId: p.tempId,
       pending: true,
+      ...(p.canDismiss ? { dismissiblePendingId: p.pendingId ?? p.tempId } : {}),
       ...((p.sentMidTurn && p.posted === true && sendingSinceMs === undefined) || p.received
         ? { awaitingAgent: true }
         : {}),
@@ -610,20 +616,7 @@ export function computeIsWorking(sessionStatus: SessionStatus): boolean {
   return sessionStatus === "running" || sessionStatus === "waiting";
 }
 
-/** Stable React key per bubble. */
-export function bubbleKey(bubble: Bubble): string {
-  // Prefer stableKey (the optimistic temp id) for promoted user bubbles
-  // so the key holds steady across the optimistic→committed swap on
-  // `session.input.consumed` — a changing key remounts the node (flink).
-  if (bubble.kind === "user") return `user:${bubble.stableKey ?? bubble.itemId}`;
-  if (bubble.kind === "compaction_loading") return `compaction_loading:${bubble.itemId}`;
-  if (bubble.kind === "compaction") return `compaction:${bubble.itemId}`;
-  if (bubble.kind === "handover_note") return `handover_note:${bubble.itemId}`;
-  if (bubble.kind === "rotation_notice") return `rotation_notice:${bubble.itemId}`;
-  if (bubble.kind === "routing_decision") return `routing_decision:${bubble.itemId}`;
-  if (bubble.kind === "subagent_activity") return `subagent_activity:${bubble.itemId}`;
-  return `assistant:${bubble.stableId}`;
-}
+export { bubbleKey };
 
 /**
  * Playful labels the idle-but-busy indicator rotates through (one per
@@ -913,7 +906,7 @@ export function shouldShowWorkingIndicator(showsWorking: boolean, bubbles: Bubbl
  */
 export function isSystemBubble(bubble: Bubble): boolean {
   if (bubble.kind !== "user") return false;
-  return isSystemUserContent(bubble.content);
+  return isSystemUserContent(bubble.content, bubble.runtimeNotice);
 }
 
 function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
@@ -1249,6 +1242,8 @@ function UserBubble({
   // Author labels only matter once the session is shared with someone else.
   const isSessionShared = useContext(SessionSharedContext);
   const editSentMessage = useContext(EditSentMessageContext);
+  const [dismissing, setDismissing] = useState(false);
+  const dismissibleId = bubble.pending && editSentMessage !== null && bubble.dismissiblePendingId;
   // - input_image: `imagePreview` picks the variant — an uploaded file, an
   //   imported inline data URI, an in-flight upload chip, or a placeholder
   //   for a block carrying neither.
@@ -1302,7 +1297,19 @@ function UserBubble({
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
   const [isCollapsed, setIsCollapsed] = useState(isLong);
-  const visibleText = isCollapsed
+  const findReveal = useContext(ChatFindRevealContext);
+  const bubbleFindMatch = findReveal?.bubbleKey === bubbleKey(bubble);
+  const findRevealed = isLong && bubbleFindMatch;
+  const [shownExpanded, setShownExpanded] = useRevealedOpen(findRevealed, !isCollapsed, (next) =>
+    setIsCollapsed(!next),
+  );
+  const [shownOriginExpanded, setShownOriginExpanded] = useRevealedOpen(
+    collapsesOrigin && bubbleFindMatch,
+    originExpanded,
+    setOriginExpanded,
+  );
+  const effectiveCollapsed = isLong && !shownExpanded;
+  const visibleText = effectiveCollapsed
     ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
     : renderedText;
   // Another session's message reaches the agent as plain input, and attachments or a reply
@@ -1318,25 +1325,27 @@ function UserBubble({
       : null;
   // Parsed from the rendered text, so its words keep their mention pills.
   const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
-  if (origin && collapsesOrigin && !originExpanded) {
+  if (origin && collapsesOrigin && !shownOriginExpanded) {
     return (
       <CollapsedSessionMessage
         bubble={bubble}
         origin={origin}
         text={text.startsWith("[Peer message from session ") ? origin.body : text}
         currentSessionId={sessionId ?? null}
-        onExpand={() => setOriginExpanded(true)}
+        onExpand={() => setShownOriginExpanded(true)}
       />
     );
   }
   // Render intact peer envelopes and pure runtime notifications in their existing rows.
   if (annotation === null && images.length === 0 && fileChips.length === 0) {
+    // The server's runtime-notice mark wins over text shape.
+    if (bubble.runtimeNotice) return <SystemMessageView message={runtimeNoticeMessage(text)} />;
     const peerMessage = parsePeerMessage(text);
     if (peerMessage) {
       return (
         <PeerMessageView
           message={peerMessage}
-          onCollapse={collapsesOrigin ? () => setOriginExpanded(false) : undefined}
+          onCollapse={collapsesOrigin ? () => setShownOriginExpanded(false) : undefined}
         />
       );
     }
@@ -1408,7 +1417,7 @@ function UserBubble({
                 {collapsesOrigin && (
                   <button
                     type="button"
-                    onClick={() => setOriginExpanded(false)}
+                    onClick={() => setShownOriginExpanded(false)}
                     aria-expanded
                     aria-label="Collapse message"
                     data-testid="collapse-session-message"
@@ -1433,7 +1442,7 @@ function UserBubble({
                     remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
                   />
                 );
-              let budget = isCollapsed ? COLLAPSE_THRESHOLD : Number.POSITIVE_INFINITY;
+              let budget = effectiveCollapsed ? COLLAPSE_THRESHOLD : Number.POSITIVE_INFINITY;
               let renderedTextBlock = false;
               const blocks = keyedContent.map(({ block, key }) => {
                 if (isTextBlock(block)) {
@@ -1459,7 +1468,7 @@ function UserBubble({
                       <DesignRequestCard
                         key={key}
                         request={
-                          isCollapsed
+                          effectiveCollapsed
                             ? clipDesignRequest(designRequest, COLLAPSE_THRESHOLD)
                             : designRequest
                         }
@@ -1516,21 +1525,21 @@ function UserBubble({
               });
               return (
                 <>
-                  <div className={cn("relative", isCollapsed && "max-h-64 overflow-hidden")}>
+                  <div className={cn("relative", effectiveCollapsed && "max-h-64 overflow-hidden")}>
                     {blocks}
                     {/* Gradient fade at the bottom of collapsed prompts to signal
                         there is more content below. */}
-                    {isCollapsed && isLong && (
+                    {effectiveCollapsed && isLong && (
                       <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-muted to-transparent" />
                     )}
                   </div>
                   {isLong && (
                     <button
                       type="button"
-                      onClick={() => setIsCollapsed((c) => !c)}
+                      onClick={() => setShownExpanded(effectiveCollapsed)}
                       className="mt-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
                     >
-                      {isCollapsed
+                      {effectiveCollapsed
                         ? `Show full prompt (${text.length.toLocaleString()} chars)`
                         : "Collapse prompt"}
                     </button>
@@ -1561,6 +1570,29 @@ function UserBubble({
             >
               The agent will read this after its current step
             </span>
+          )}
+          {dismissibleId && sessionId && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="shrink-0 text-muted-foreground"
+              title={interfaceText("dismissPendingInputHint")}
+              disabled={dismissing}
+              onClick={async (event) => {
+                event.stopPropagation();
+                setDismissing(true);
+                try {
+                  await dismissNativePendingInput(sessionId, dismissibleId);
+                } catch {
+                  showToast(interfaceText("dismissPendingInputFailed"));
+                } finally {
+                  setDismissing(false);
+                }
+              }}
+            >
+              {interfaceText("dismissPendingInput")}
+            </Button>
           )}
           <div
             id={actionsId}
@@ -1650,6 +1682,19 @@ function AssistantBubble({
   const scopedState = useConversationEntryState(scopedConversationId);
   const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationId = sessionId ?? scopedConversationId ?? activeConversationId;
+  const sendAppMessage = useCallback(
+    async (text: string) => {
+      if (!conversationId || readOnly) throw new Error("Session is unavailable");
+      const result = await postEvent(conversationId, {
+        type: "mcp_app_message",
+        data: { text },
+      });
+      if (result.denied || (result.queued && result.forwarded === false)) {
+        throw new Error("Message was not delivered");
+      }
+    },
+    [conversationId, readOnly],
+  );
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
   const rootHasPendingElicitation = useChatStore((s) => hasPendingElicitationBlock(s.blocks));
   // Archive/library viewers (readOnly) never show a live status regardless of
@@ -1731,10 +1776,13 @@ function AssistantBubble({
     [conversationId, scopedConversationId, isLastAssistant, queryClient],
   );
 
+  const findReveal = useContext(ChatFindRevealContext);
   if (bubble.items.length === 0) return null;
 
   const markdownText = collectBubbleMarkdown(bubble.items);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
+  const findRevealActive = findReveal?.bubbleKey === bubbleKey(bubble);
+  const findRevealItemId = findRevealActive ? (findReveal?.itemId ?? null) : null;
 
   // The bubble collapses to nothing but the "Worked for" row — its text all
   // sits inside the fold, and its answer lands in a later bubble.
@@ -1810,20 +1858,24 @@ function AssistantBubble({
             flashing && "animate-message-highlight rounded-lg",
           )}
         >
-          <BlockRenderer
-            items={mainItems}
-            sessionStatus={sessionStatus}
-            turnLifecycle={bubble.lifecycle}
-            workedForS={bubble.workedForS}
-            continued={bubble.continued}
-            isLastAssistant={isLastAssistant}
-            hasPendingElicitation={hasPendingElicitation}
-            lastActivityAtS={bubble.lastActivityAtS}
-            showsWorking={showsWorking}
-            defaultExpanded={bubble.defaultExpanded}
-            foldNarration={foldNarration}
-            onRetryError={readOnly || recoveryDisabled ? undefined : handleRetryError}
-          />
+          <McpAppSendContext.Provider value={conversationId && !readOnly ? sendAppMessage : null}>
+            <BlockRenderer
+              items={mainItems}
+              sessionStatus={sessionStatus}
+              turnLifecycle={bubble.lifecycle}
+              workedForS={bubble.workedForS}
+              continued={bubble.continued}
+              isLastAssistant={isLastAssistant}
+              hasPendingElicitation={hasPendingElicitation}
+              lastActivityAtS={bubble.lastActivityAtS}
+              showsWorking={showsWorking}
+              defaultExpanded={bubble.defaultExpanded}
+              foldNarration={foldNarration}
+              findRevealActive={findRevealActive}
+              findRevealItemId={findRevealItemId}
+              onRetryError={readOnly || recoveryDisabled ? undefined : handleRetryError}
+            />
+          </McpAppSendContext.Provider>
         </MessageContent>
         {bubble.lifecycle === "cancelled" && (
           <p

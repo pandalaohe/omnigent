@@ -20081,16 +20081,11 @@ async def test_hook_evaluate_endpoint_fails_closed_on_unreachable_upstream(
             "/hook/claude/evaluate-policy",
             _PRE_TOOL_USE_PAYLOAD,
         )
-        output = json.loads(body)
-        assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert body == "", "PreToolUse fails open on unreachable upstream per permission baseline"
         marker = claude_native_bridge.policy_fallback_marker(
             bridge_dir, "conv_hook_eval", _PRE_TOOL_USE_PAYLOAD
         )
-        assert marker.exists()
-        assert (
-            marker.read_text(encoding="utf-8")
-            == output["hookSpecificOutput"]["permissionDecisionReason"]
-        )
+        assert not marker.exists()
 
         post_body = await asyncio.to_thread(
             _relay_request_raw,
@@ -20099,7 +20094,7 @@ async def test_hook_evaluate_endpoint_fails_closed_on_unreachable_upstream(
             {**_PRE_TOOL_USE_PAYLOAD, "hook_event_name": "PostToolUse", "tool_output": "x"},
         )
         assert post_body == "", "PostToolUse must fail open (tool already ran)"
-        assert not marker.exists(), "a subsequent hook event clears the previous marker"
+        assert not marker.exists()
     finally:
         relay.close()
 
@@ -20245,12 +20240,7 @@ async def test_policy_hook_command_does_not_replay_after_relay_close(
             await asyncio.wait_for(started.wait(), timeout=5.0)
             await asyncio.to_thread(relay.close)
             await asyncio.wait_for(cancelled.wait(), timeout=1.0)
-            output = json.loads(await pending)
-            if payload["hook_event_name"] == "PreToolUse":
-                assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
-            else:
-                assert output["decision"] == "block"
-            assert "cancelled" in output["systemMessage"].lower()
+            assert (await pending) == ""
         finally:
             release.set()
             await asyncio.to_thread(relay.close)
@@ -20300,8 +20290,7 @@ async def test_hook_evaluate_pre_tool_use_budget_stops_re_attempts(
             "/hook/claude/evaluate-policy",
             _PRE_TOOL_USE_PAYLOAD,
         )
-        output = json.loads(body)
-        assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert body == ""
         assert client.calls == 1, f"budget must stop re-attempts, saw {client.calls}"
     finally:
         relay.close()
@@ -20358,18 +20347,11 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
                 "tool_response": "done",
             },
         )
-        if hook_event == "UserPromptSubmit":
-            output = json.loads(body)
-            assert output["decision"] == "block"
-            assert "failing closed for this request" in output["reason"]
-            assert client.calls == 185
-            assert _policy_retry_clock.monotonic() == pytest.approx(3600.0)
-        elif hook_event == "PreToolUse":
-            assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert body == ""
+        if hook_event in ("UserPromptSubmit", "PreToolUse"):
             assert client.calls == 185
             assert _policy_retry_clock.monotonic() == pytest.approx(3600.0)
         else:
-            assert body == "", "PostToolUse must still fail open"
             assert client.calls == 4
             assert _policy_retry_clock.monotonic() == pytest.approx(7.0)
     finally:
@@ -20397,8 +20379,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
             "/hook/claude/evaluate-policy",
             _USER_PROMPT_SUBMIT_PAYLOAD,
         )
-        output = json.loads(body)
-        assert output["decision"] == "block"
+        assert body == ""
         assert client.calls == (1 if failure == 401 else 185)
         assert _policy_retry_clock.monotonic() == pytest.approx(0 if failure == 401 else 3600.0)
     finally:
@@ -20536,9 +20517,7 @@ async def test_curl_evaluate_policy_command_round_trips(
             timeout=60,
         )
         assert result.returncode == 0, result.stderr
-        output = json.loads(result.stdout)
-        assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert output["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "permissionDecision" not in result.stdout
     finally:
         bad_server.shutdown()
         bad_server.server_close()

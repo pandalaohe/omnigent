@@ -262,8 +262,8 @@ export function VoiceInputSettings() {
           value={draft.speech_source}
           disabled={disabled}
           options={[
-            { value: "browser", label: "Built-in · browser first" },
             { value: "server", label: "Built-in · server first" },
+            { value: "browser", label: "Built-in · browser first" },
             { value: "third", label: "Third-party provider" },
           ]}
           onChange={(value) =>

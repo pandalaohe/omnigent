@@ -69,7 +69,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -247,12 +247,18 @@ def parse_agy_models_output(text: str) -> list[dict[str, object]]:
     return list(families.values())
 
 
-def list_agy_model_options(*, timeout_s: float = 15.0) -> list[dict[str, object]]:
+def list_agy_model_options(
+    *,
+    timeout_s: float = 15.0,
+    executable: str | None = None,
+    env: Mapping[str, str] | None = None,
+    deny_exact: Sequence[str] = (),
+) -> list[dict[str, object]]:
     """Read the account's catalog from its real Gemini directory."""
     from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 
-    cmd_argv, shim_env = windows_launch_spec(agy_binary_path())
-    probe_env = merge_shim_env(None, shim_env)
+    cmd_argv, shim_env = windows_launch_spec(executable or agy_binary_path(), env=env)
+    probe_env = merge_shim_env(env, shim_env, deny_exact=deny_exact)
     completed = subprocess.run(
         [
             *cmd_argv,
@@ -1065,8 +1071,10 @@ async def _launch_and_record(
     :raises click.ClickException: If the terminal launch fails.
     """
     from omnigent.harnesses.antigravity_native.bridge import (
+        agy_supports_auto_mode,
         agy_tier_launch_args,
         apply_agy_permission_tier,
+        replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
     )
 
@@ -1078,38 +1086,9 @@ async def _launch_and_record(
     ):
         raise click.ClickException("Invalid Antigravity terminal_launch_args in session snapshot.")
     launch_args = tuple(raw_launch_args) if isinstance(raw_launch_args, list) else antigravity_args
+    # The resolved tier is the single source for skip-permissions and --mode flags;
+    # persisted snapshot args only resolve the tier and never reach agy.
     tier = resolve_agy_permission_tier(labels if isinstance(labels, dict) else None, launch_args)
-    from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        HostPermissionState,
-        evaluate_host_tool,
-        write_host_permission_state,
-    )
-
-    revision, host_id = snapshot.get("permission_tier_revision"), snapshot.get("host_id")
-    if (
-        snapshot.get("permission_tiers_capability") is not True
-        or snapshot.get("permission_tier_state") != "ready"
-        or snapshot.get("permission_tier") != tier
-        or not isinstance(labels, dict)
-        or labels.get(AGY_PERMISSION_TIER_LABEL_KEY) != tier
-        or type(revision) is not int
-        or revision < 1
-        or not isinstance(host_id, str)
-        or not host_id
-        or not isinstance(snapshot.get("workspace"), str)
-        or Path(snapshot["workspace"]).resolve() != Path.cwd().resolve()
-    ):
-        raise click.ClickException(
-            "Permission state requires controlled recovery with a permission-tiers-v1 runner."
-        )
-    # The resolved tier is the single source for the skip-permissions flag: a
-    # copy in the passthrough args must not survive a later non-full tier; the
-    # persisted snapshot args only resolve the tier, never reach agy.
-    passthrough_args = tuple(
-        arg for arg in antigravity_args if arg != "--dangerously-skip-permissions"
-    )
     bridge_dir = prepare_bridge_dir(bridge_id)
     from omnigent.runtime.prompt import native_startup_instructions, session_instruction_parts
     from omnigent.spec import load as load_agent_spec
@@ -1181,23 +1160,11 @@ async def _launch_and_record(
     # marker, so a web turn injected into this CLI-launched session while the survey
     # is up would be silently lost (#1494). Disable it in the isolated dir agy reads
     # under --gemini_dir, never the user's real ~/.gemini.
-    await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, tier)
-    state = HostPermissionState(
-        session_id, host_id, str(Path.cwd().resolve()), tier, revision, "ready"
+    supports_auto = (
+        await asyncio.to_thread(agy_supports_auto_mode, command) if tier == "auto" else None
     )
-    if tier != "full":
-        from omnigent import permission_tiers
-
-        probe = evaluate_host_tool(
-            state,
-            "report_result",
-            {},
-            control_paths=(str(bridge_dir), str(Path(permission_tiers.__file__).parent)),
-        )
-        if probe.action != permission_tiers.Verdict.ALLOW:
-            raise click.ClickException("Permission guard or fixed rules are unavailable.")
     await asyncio.to_thread(
-        write_host_permission_state, bridge_dir / HOST_PERMISSION_STATE_FILE, state
+        apply_agy_permission_tier, bridge_dir, tier, supports_auto=supports_auto
     )
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
@@ -1207,7 +1174,9 @@ async def _launch_and_record(
         conversation_id=conversation_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=passthrough_args + tuple(agy_tier_launch_args(tier)),
+        extra_args=replace_agy_tier_launch_args(
+            antigravity_args, agy_tier_launch_args(tier, supports_auto=supports_auto)
+        ),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         command=command,

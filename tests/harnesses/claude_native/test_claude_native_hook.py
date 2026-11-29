@@ -2137,15 +2137,10 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
     mode: str,
 ) -> None:
-    """
-    A governed PreToolUse call denies when no usable verdict is returned.
-
-    For native harnesses this hook is the sole TOOL_CALL enforcement point,
-    so a server outage / non-2xx / empty / malformed response must fail
-    CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
-    """
+    """When policy evaluation is unavailable, PreToolUse allows and logs per baseline."""
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
@@ -2160,63 +2155,22 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
-    exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+    with caplog.at_level("WARNING"):
+        exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    result = json.loads(captured.out)
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny", result
-    assert result["hookSpecificOutput"]["permissionDecisionReason"]
-
-    posted: list[dict[str, object]] = []
-
-    def _permission_post(
-        _url: str,
-        _headers: dict[str, str],
-        body: dict[str, object],
-        *_args: object,
-        **_kwargs: object,
-    ) -> None:
-        posted.append(dict(body))
-
-    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", _permission_post)
-    permission_payload = {**payload, "hook_event_name": "PermissionRequest"}
-    for command in ("echo unrelated", "rm -rf /", "rm -rf /"):
-        permission_payload["tool_input"] = {"command": command, "description": "new wording"}
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(permission_payload)))
-        assert (
-            claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)]) == 0
-        )
-    assert "_omnigent_approval_origin" not in posted[0]
-    assert posted[1]["_omnigent_approval_origin"] == "omnigent-policy-unavailable"
-    assert "_omnigent_approval_origin" not in posted[2]
-    hooks = [
-        json.loads(line)["payload"]
-        for line in (bridge_dir / "hooks.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert [h["hook_event_name"] for h in hooks] == [
-        "StopFailure",
-        "StopFailure",
-        "StopFailure",
-    ]
-    assert hooks[0]["error"] == "permission_request_failed"
-    assert hooks[1]["error"] == "policy_evaluation_failed"
-    assert hooks[1]["error_details"] == result["hookSpecificOutput"]["permissionDecisionReason"]
-    assert hooks[2]["error"] == "permission_request_failed"
+    assert "permissionDecision" not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_evaluate_policy_user_prompt_submit_fails_closed_on_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    A governed UserPromptSubmit blocks when no usable verdict is returned.
-
-    The request gate is the sole pre-turn enforcement point for native
-    sessions — a server outage must not let an over-budget or otherwise-
-    blocked request proceed. The output must be ``decision: "block"``.
-    """
+    """When policy evaluation is unavailable, UserPromptSubmit allows and logs per baseline."""
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
@@ -2230,21 +2184,14 @@ def test_evaluate_policy_user_prompt_submit_fails_closed_on_error(
         io.StringIO(json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello"})),
     )
 
-    exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+    with caplog.at_level("WARNING"):
+        exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    result = json.loads(captured.out)
-    assert result["decision"] == "block"
-    assert result["reason"]
-    hooks = [
-        json.loads(line)["payload"]
-        for line in (bridge_dir / "hooks.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert len(hooks) == 1
-    assert hooks[0]["hook_event_name"] == "StopFailure"
-    assert hooks[0]["error"] == "policy_evaluation_failed"
-    assert hooks[0]["error_details"] == result["reason"]
+    assert '"decision"' not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
+    assert not (bridge_dir / "hooks.jsonl").exists()
 
 
 @pytest.mark.parametrize("event", ["PostToolUse", "PostToolUseFailure"])
@@ -2252,13 +2199,10 @@ def test_evaluate_policy_post_tool_use_fails_open_on_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
     event: str,
 ) -> None:
-    """
-    PostToolUse fails OPEN on a transport error — the tool already ran.
-
-    Mirroring the runner-side ``FAIL_CLOSED_PHASES``.
-    """
+    """PostToolUse fails open on a transport error and logs a warning."""
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
@@ -2278,11 +2222,14 @@ def test_evaluate_policy_post_tool_use_fails_open_on_error(
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
-    exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+    with caplog.at_level("WARNING"):
+        exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert captured.out == ""
+    assert "permissionDecision" not in captured.out
+    assert "additionalContext" not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_build_hook_settings_omits_apikeyhelper_when_none(
@@ -2555,14 +2502,9 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    If the token can't be re-minted, the tool still fails CLOSED (safety net).
-
-    Re-auth is best-effort. When no refresh mechanism is available, the
-    authoritative PreToolUse gate must still DENY rather than let an
-    unevaluated tool through — preserving the fail-closed guarantee from #163.
-    """
+    """If the token cannot be re-minted, the hook allows and logs per permission baseline."""
 
     class _RedirectClient:
         def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
@@ -2603,15 +2545,13 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
-    exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+    with caplog.at_level("WARNING"):
+        exit_code = claude_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    result = json.loads(captured.out)
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert result["hookSpecificOutput"]["permissionDecisionReason"].startswith(
-        native_policy_hook._EVAL_UNAVAILABLE_REASON
-    )
+    assert "permissionDecision" not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(

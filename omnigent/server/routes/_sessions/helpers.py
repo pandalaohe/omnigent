@@ -31,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
 
@@ -48,6 +49,7 @@ from omnigent.calling_defaults import resolve_calling
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
     CodexPermissionObservation,
+    codex_permission_application_receipt,
     codex_permission_observation_from_payload,
     codex_permission_observation_with_metadata,
     decode_codex_permission_observation,
@@ -364,6 +366,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.session_default_modes import CODEX_NATIVE_PERMISSION_DEFAULT_ARGS
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -976,13 +979,9 @@ def _if_none_match_matches(header: str | None, etag: str) -> bool:
     :param etag: The current entity tag, quoted.
     :returns: ``True`` when the client's cached copy is still current.
     """
-    if not header:
-        return False
-    candidates = [candidate.strip() for candidate in header.split(",")]
-    if "*" in candidates:
-        return True
-    # Comparison is weak per RFC 9110: strip the ``W/`` prefix before matching.
-    return any(candidate.removeprefix("W/") == etag for candidate in candidates)
+    from omnigent.util.http_etag import if_none_match_matches
+
+    return if_none_match_matches(header, etag)
 
 
 def _stored_file_to_resource(
@@ -2890,11 +2889,11 @@ def _resolve_harness_impl(
         from omnigent.harness_aliases import canonicalize_harness
         from omnigent.runtime import get_agent_cache
 
-        if agent is not None:
+        if agent is not None and agent.id == conv.agent_id:
             pass
         elif agents_by_id is not None:
             agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
+        else:
             if agent_store is None:
                 from omnigent.runtime._globals import _agent_store
 
@@ -4302,11 +4301,149 @@ def _codex_permission_observation_labels(
     }, decode_codex_permission_observation(encoded)
 
 
+_CODEX_PERMISSION_RECONCILE_TIMEOUT_S = 5.0
+
+
+async def _read_current_codex_permission_observation(
+    current: Conversation, runner_router: RunnerRouter | None
+) -> CodexPermissionObservation | None:
+    """Read the bound native thread after competing reports have reached the server."""
+    try:
+        client = await _get_runner_client(
+            current.id, runner_router, conversation=current, for_control=True
+        )
+        if client is None:
+            return None
+    except OmnigentError:
+        return None
+    for _ in range(2):
+        try:
+            async with asyncio.timeout(_CODEX_PERMISSION_RECONCILE_TIMEOUT_S):
+                result = await client.post(
+                    f"/v1/sessions/{current.id}/events", json={"type": "codex_permission_readback"}
+                )
+            if result.status_code == 200:
+                observed = codex_permission_observation_from_payload(
+                    result.json()["permission_observation"]
+                )
+                return observed if observed.origin == "resume" else None
+            if result.status_code != 204 and result.status_code < 500:
+                return None
+        except (ConnectionError, TimeoutError, httpx.TransportError):
+            continue
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
+async def _save_codex_permission_observation(
+    current: Conversation,
+    observed: CodexPermissionObservation,
+    fallback: CodexPermissionObservation,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    *,
+    update_launch_args: Callable[[list[str] | None], list[str]] | None = None,
+) -> bool:
+    for attempt in range(2):
+        try:
+            labels, observed = _codex_permission_observation_labels(observed, current)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        result = await asyncio.to_thread(
+            conversation_store.save_runner_permission_readback,
+            current,
+            labels,
+            update_launch_args=update_launch_args,
+        )
+        if result == "saved":
+            # A prior attempt may have persisted before its publish failed.
+            return await asyncio.to_thread(
+                conversation_store.publish_runner_permission_readback,
+                current,
+                labels[CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY],
+                partial(_publish_codex_approval_mode, current.id, observed.mode, observed),
+            )
+        if result == "binding-changed":
+            return False
+        if attempt == 0:
+            latest = await asyncio.to_thread(conversation_store.get_conversation, current.id)
+            if latest is None or (latest.host_id, latest.runner_id) != (
+                current.host_id,
+                current.runner_id,
+            ):
+                return False
+            current = latest
+            observed = (
+                await _read_current_codex_permission_observation(current, runner_router)
+                or fallback
+            )
+    raise OmnigentError("Concurrent Codex permission updates; try again", code=ErrorCode.CONFLICT)
+
+
+async def _persist_web_codex_permission_observation(
+    session_id: str,
+    before: Conversation,
+    requested_mode: str,
+    observed: CodexPermissionObservation,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+    *,
+    save_launch_args: bool = False,
+) -> bool:
+    """Reconcile a runner response with reports received during the web switch."""
+    change = _live_settings_change(session_id)
+    async with change.write_lock:
+        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if current is None or (current.host_id, current.runner_id) != (
+            before.host_id,
+            before.runner_id,
+        ):
+            return False
+        key = CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY
+        previous = current.labels.get(key)
+        if previous and previous != before.labels.get(key):
+            try:
+                competing = decode_codex_permission_observation(previous)
+            except ValueError:
+                observed = codex_permission_application_receipt(requested_mode)
+            else:
+                if (
+                    competing.runner_id == current.runner_id
+                    and competing.source == "native-settings"
+                ):
+                    if competing.mode != requested_mode:
+                        observed = await _read_current_codex_permission_observation(
+                            current, runner_router
+                        ) or codex_permission_application_receipt(requested_mode)
+                    elif observed.source == "application-receipt":
+                        if not save_launch_args:
+                            return True
+                        observed = competing
+        update_launch_args = (
+            partial(
+                _merge_codex_permission_launch_args,
+                permission_args=CODEX_NATIVE_PERMISSION_DEFAULT_ARGS[requested_mode],
+            )
+            if save_launch_args
+            else None
+        )
+        return await _save_codex_permission_observation(
+            current,
+            observed,
+            codex_permission_application_receipt(requested_mode),
+            conversation_store,
+            runner_router,
+            update_launch_args=update_launch_args,
+        )
+
+
 async def _persist_external_codex_approval_mode_change(
     session_id: str,
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
 ) -> None:
     """Keep producer readback separate from legacy explicit control fields."""
     if "permission_observation" in body.data:
@@ -4318,13 +4455,28 @@ async def _persist_external_codex_approval_mode_change(
             )
             if body.data["approval_mode"] != observed.mode:
                 raise ValueError("approval_mode disagrees with the observation")
-            labels, observed = _codex_permission_observation_labels(observed, conv)
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if any(conv.labels.get(key) != value for key, value in labels.items()):
-            await asyncio.to_thread(conversation_store.set_labels, session_id, labels)
-        # A prior attempt may have persisted before its publish failed.
-        _publish_codex_approval_mode(session_id, observed.mode, observed)
+        change = _live_settings_change(session_id)
+        async with change.write_lock:
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if current is None or (current.host_id, current.runner_id) != (
+                conv.host_id,
+                conv.runner_id,
+            ):
+                return
+            key = CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY
+            fallback = CodexPermissionObservation()
+            if conv.labels.get(key) != current.labels.get(key):
+                # The two Codex signals carry no common sequence. Re-read the
+                # thread before acknowledging a report that crossed a web write.
+                observed = (
+                    await _read_current_codex_permission_observation(current, runner_router)
+                    or fallback
+                )
+            await _save_codex_permission_observation(
+                current, observed, fallback, conversation_store, runner_router
+            )
         return
     raw_args = body.data.get("terminal_launch_args")
     raw_mode = body.data.get("approval_mode")
@@ -4905,6 +5057,7 @@ def _publish_elicitation_resolved(
         it. Omitted when unknown, not a recognised reason, or when a
         verdict is present — a verdict and a no-verdict reason are
         mutually exclusive on the wire.
+    :param answered_by: Parent session attribution and rationale for a verdict.
     """
     from omnigent.server.terminal_agent_access import release_terminal_access_request
 
@@ -4917,11 +5070,12 @@ def _publish_elicitation_resolved(
     }
     if action in _VALID_ELICITATION_ACTIONS:
         payload["action"] = action
+        if answered_by is not None:
+            payload["answered_by"] = {
+                key: answered_by[key] for key in ("session_id", "title", "reason")
+            }
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
-    if answered_by is not None:
-        payload["answered_by"] = {key: answered_by[key] for key in ("session_id", "title")}
-        payload["reason"] = answered_by["reason"]
     session_stream.publish(session_id, payload)
 
 
@@ -5100,11 +5254,11 @@ def _parse_external_conversation_item(
             code=ErrorCode.INVALID_INPUT,
         )
     if item_type == "message":
-        # Admission receipts and the handover route own these markers.
+        # Admission receipts, the handover route and pending notices own these markers.
         item_data = {
             key: value
             for key, value in item_data.items()
-            if key not in {"auto_retry", "is_handover_note"}
+            if key not in {"auto_retry", "is_handover_note", "runtime_notice"}
         }
     response_id = body.data.get("response_id")
     if response_id is None:
@@ -5741,15 +5895,40 @@ async def _create_and_publish_antigravity_child(
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type or _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK,
         )
-    except NameAlreadyExistsError:
-        # The (parent, title) unique index fired: a concurrent start, or a
-        # redelivery that arrived before ``set_labels`` ran. Adopt the row and
-        # upsert labels rather than 500ing the sub-agent out of the rail.
-        existing = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+    except NameAlreadyExistsError as exc:
+        # The title embeds the cascade id. Recovery must search archived
+        # children too, since they can still own that title.
+        matches = await asyncio.to_thread(
+            conversation_store.list_conversations,
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            title=title,
+            include_archived=True,
+            limit=1,
         )
-        if existing is None:
-            raise
+        if not matches.data:
+            # The colliding row may have disappeared since the create check.
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        existing = matches.data[0]
+        # The database's collation may equate distinct native cascade IDs.
+        if existing.title != title:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": ErrorCode.ALREADY_EXISTS,
+                    "message": (
+                        "The conflicting Antigravity sub-agent title has no exact cascade match."
+                    ),
+                },
+            ) from exc
+        if existing.archived:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": ErrorCode.ALREADY_EXISTS,
+                    "message": "The Antigravity sub-agent session is archived.",
+                },
+            ) from exc
         await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
         # An orphaned row's creator died before publishing, so live clients have
         # never heard about this child; a duplicate publish in the race case is a
@@ -6690,8 +6869,8 @@ def _require_codex_approval_mode_forward(
     """
     Require the existing runner response for a live Codex control request.
 
-    The popup echo matcher is not bound to this request. A successful response
-    therefore supports an application receipt, not fresh native confirmation.
+    A successful popup response supports an application receipt. The runner's
+    separate app-server readback supplies native settings when available.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param mode: Requested approval mode, e.g. ``"read-only"``.
@@ -9941,6 +10120,8 @@ async def _forward_session_change_to_runner_impl(
     runner_router: Any,
     event: dict[str, Any],
     timeout_s: float = 5.0,
+    *,
+    conversation: Conversation | None = None,
 ) -> _RunnerForwardResult | None:
     """
     Best-effort POST a control event to the bound runner.
@@ -9983,10 +10164,10 @@ async def _forward_session_change_to_runner_impl(
     :param timeout_s: Request budget, e.g. ``5.0``. Callers whose event the
         runner answers by driving the TUI pass
         :data:`_TUI_INJECT_FORWARD_TIMEOUT_S`.
-    :returns: The runner's HTTP status/body, or ``None`` when no
-        runner client could be resolved or the POST failed at the
-        transport layer (in both cases the AP-side persisted value /
-        operation is the authoritative fallback).
+    :param conversation: Pin routing to the already-read session binding when supplied.
+    :returns: The runner's HTTP status/body, or ``None`` when no runner
+        client could be resolved. A transport failure returns 503 for an idle
+        runtime settings change and ``None`` for other controls.
     """
     from omnigent.runtime import get_runner_client
     from omnigent.server.runtime_compatibility import RuntimeSupportError
@@ -9995,8 +10176,12 @@ async def _forward_session_change_to_runner_impl(
     try:
         if event_type in ("interrupt", "cost_approval_popup", "policy_blocked_notice"):
             runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
-        else:
+        elif conversation is None:
             runner_client = await _get_runner_client(session_id, runner_router)
+        else:
+            runner_client = await _get_runner_client(
+                session_id, runner_router, conversation=conversation
+            )
     except OmnigentError as exc:
         if event_type not in ("effort_change", "model_change") or not (
             isinstance(exc, RuntimeSupportError)
@@ -10015,6 +10200,10 @@ async def _forward_session_change_to_runner_impl(
     if runner_client is None:
         from omnigent.server.subagent_retry_admission import control_not_sent
 
+        if event_type in {"permission_tier_prepare", "permission_mode_change"} and event.get(
+            "transaction_id"
+        ):
+            return _RunnerForwardResult(409, '{"error":"session_cold"}')
         if event.get("type") in {"interrupt", "stop_session"}:
             control_not_sent()
         return None
@@ -10027,6 +10216,11 @@ async def _forward_session_change_to_runner_impl(
             timeout=timeout_s,
         )
     except (httpx.HTTPError, ConnectionError):
+        if event_type in {"acp_settings_change", "pi_settings_change"}:
+            runtime = "Pi" if event_type == "pi_settings_change" else "ACP"
+            return _RunnerForwardResult(
+                503, json.dumps({"detail": f"{runtime} settings could not be confirmed."})
+            )
         # Transport-level miss (runner asleep, tunnel still reconnecting). The
         # persisted AP-side value stays authoritative and the runner re-reads it,
         # so this is a recovered condition — WARNING, matching the non-2xx branch
@@ -10447,8 +10641,11 @@ def _stable_id_reuse_is_exact_retry(
             f"stable_id {item.stable_id!r} already names another author's item in this session",
             code=ErrorCode.CONFLICT,
         )
+    # The display-only notice mark does not change a retry's identity.
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    persisted_payload.pop("runtime_notice", None)
+    request_payload.pop("runtime_notice", None)
     return persisted.type == item.type and persisted_payload == request_payload
 
 
@@ -13724,13 +13921,13 @@ def _spec_config_flag_explicitly_enabled(spec: AgentSpec, key: str) -> bool:
 def _stamp_antigravity_permission_tier(
     labels: dict[str, str], launch_args: list[str] | None, *, tier: str
 ) -> list[str]:
+    from omnigent.harnesses.antigravity_native.bridge import replace_agy_tier_launch_args
     from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
 
     tier = normalize_permission_tier(tier, harness="antigravity-native", legacy=False)
-    args = [arg for arg in (launch_args or []) if arg != "--dangerously-skip-permissions"]
+    tier_args = ("--dangerously-skip-permissions",) if tier == "full" else ()
+    args = list(replace_agy_tier_launch_args(launch_args or (), tier_args))
     labels[AGY_PERMISSION_TIER_LABEL_KEY] = tier
-    if tier == "full":
-        args.append("--dangerously-skip-permissions")
     return args
 
 
@@ -14199,10 +14396,12 @@ def _reject_server_reserved_label_seed(
             "MCP selection must be changed through the session MCP endpoint",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.project_agent_blocks import FORK_SAME_AGENT_LABEL_KEY
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        FORK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -14231,6 +14430,8 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
+        FORK_SAME_AGENT_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(

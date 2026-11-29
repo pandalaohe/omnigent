@@ -35,6 +35,7 @@ from omnigent._platform import (
     windows_os_env_shell_path,
 )
 from omnigent.git_commands import run_git
+from omnigent.permission_tiers import PERMISSION_TIERS, PermissionTier
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     strip_runner_auth_secrets,
@@ -349,6 +350,8 @@ class OSEnvironment(ABC):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        include_etag: bool = False,
+        if_none_match: str | None = None,
     ) -> OpResult:
         raise NotImplementedError
 
@@ -431,12 +434,14 @@ class _HelperProcessClient:
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
         relaunch_when_stale: bool = False,
+        permission_tier: PermissionTier | None = None,
     ) -> None:
         self._copy_on_write_environment = copy_on_write_environment
         self._relaunch_when_stale = relaunch_when_stale
         self.cwd = cwd
         self.shell_path = shell_path
         self.sandbox = sandbox
+        self.permission_tier = permission_tier
         self.start_in_scratch = start_in_scratch
         self._egress_rules = egress_rules
         self._egress_allow_private_destinations = egress_allow_private_destinations
@@ -721,6 +726,8 @@ class _HelperProcessClient:
             "shell_path": self.shell_path,
             "sandbox": sandbox.to_jsonable(),
         }
+        if self.permission_tier is not None:
+            config["permission_tier"] = self.permission_tier
         # S4 (security): include the per-helper Proxy-Authorization
         # token IF egress is active. Delivered ONLY via the pipe FD,
         # not via the policy (which serialises to logs/dumps) and not
@@ -1096,6 +1103,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
     _owns_copy_on_write: bool = False
     _relaunch_when_stale: bool = False
+    _permission_tier: PermissionTier | None = None
 
     def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
         self.sandbox = self._helper.isolate_model_credentials(access)
@@ -1133,6 +1141,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
             egress_allow_private_destinations=self._egress_allow_private_destinations,
             copy_on_write_environment=self._copy_on_write_environment,
             relaunch_when_stale=self._relaunch_when_stale,
+            permission_tier=self._permission_tier,
         )
 
     async def read(
@@ -1143,22 +1152,26 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        include_etag: bool = False,
+        if_none_match: str | None = None,
     ) -> OpResult:
         if offset < 1:
             return {"error": "offset must be >= 1"}
         if limit is not None and limit < 1:
             return {"error": "limit must be >= 1"}
-        result = await run_sync_on_thread(
-            self._helper.request,
-            {
-                "op": "read",
-                "path": path,
-                "offset": offset,
-                "limit": limit,
-                "max_bytes": max_bytes,
-                "regular_only": regular_only,
-            },
-        )
+        req: dict[str, JsonValue] = {
+            "op": "read",
+            "path": path,
+            "offset": offset,
+            "limit": limit,
+            "max_bytes": max_bytes,
+            "regular_only": regular_only,
+        }
+        if include_etag:
+            req["include_etag"] = True
+        if if_none_match is not None:
+            req["if_none_match"] = if_none_match
+        result = await run_sync_on_thread(self._helper.request, req)
         return cast(OpResult, result)
 
     async def write(self, path: str, content: str) -> OpResult:
@@ -1274,6 +1287,7 @@ def create_os_environment(
     additional_read_roots: Sequence[Path] = (),
     relaunch_when_stale: bool = False,
     model_access: ClaudeModelAccess | None = None,
+    permission_tier: PermissionTier | None = None,
 ) -> OSEnvironment | None:
     """Instantiate the configured OS environment.
 
@@ -1281,9 +1295,14 @@ def create_os_environment(
         fresh launch would have different mounts or inherited environment
         values. Credential-proxy helpers relaunch for every request to resolve
         their sources again. A relaunch discards the helper's scratch dir.
+    :param permission_tier: Resolved session permission tier when known by the
+        caller. Tier ``"full"`` skips the cwd/grant reach check in the helper
+        while keeping any active OS sandbox boundary intact.
     """
     if spec is None:
         return None
+    if permission_tier is not None and permission_tier not in PERMISSION_TIERS:
+        raise ValueError(f"Unsupported permission_tier: {permission_tier!r}")
     if spec.type != "caller_process":
         raise NotImplementedError(f"os_env type '{spec.type}' is not implemented")
 
@@ -1322,6 +1341,7 @@ def create_os_environment(
         _egress_rules=egress_rules,
         _egress_allow_private_destinations=egress_allow_private,
         _relaunch_when_stale=relaunch_when_stale,
+        _permission_tier=permission_tier,
     )
     if model_access is not None:
         environment.isolate_model_credentials(model_access)
@@ -1347,6 +1367,7 @@ def _handle_helper_request(
     cwd: Path,
     shell_path: str,
     sandbox: SandboxPolicy,
+    permission_tier: PermissionTier | None = None,
 ) -> OpResult:
     op = request.get("op")
     if op == "git":
@@ -1372,7 +1393,9 @@ def _handle_helper_request(
             return {"error": "Invalid Git read request"}
         try:
             git_cwd = _resolve_path(cwd, target)
-            _assert_within_reach(cwd, sandbox, git_cwd, need_write=False)
+            _assert_within_reach(
+                cwd, sandbox, git_cwd, need_write=False, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, git_cwd, cwd)
             options = ["--no-ext-diff", "--no-textconv"] if args[0] == "diff" else []
             argv = [
@@ -1421,7 +1444,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=False)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=False, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, path, cwd)
         except PermissionError as exc:
             return {"error": str(exc)}
@@ -1443,6 +1468,16 @@ def _handle_helper_request(
                 return {"content": content.decode("utf-8"), "encoding": "utf-8"}
             except (OSError, UnicodeError) as exc:
                 return {"error": str(exc)}
+        include_etag = bool(request.get("include_etag"))
+        if_none_match_raw = request.get("if_none_match")
+        if_none_match = if_none_match_raw if isinstance(if_none_match_raw, str) else None
+        if (
+            (include_etag or if_none_match is not None)
+            and offset == 1
+            and request.get("limit") is None
+            and max_bytes is not None
+        ):
+            return _read_conditional_impl(path, max_bytes, if_none_match)
         return _read_impl(
             path,
             offset,
@@ -1456,7 +1491,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=True)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=True, permission_tier=permission_tier
+            )
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
             return {"error": str(exc)}
@@ -1477,7 +1514,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=True)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=True, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, path, cwd)
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
@@ -1496,7 +1535,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string", "code": "invalid_path"}
         if not isinstance(recursive, bool):
             return {"error": "recursive must be a boolean", "code": "invalid_path"}
-        return _delete_impl(cwd, sandbox, raw_path, recursive=recursive)
+        return _delete_impl(
+            cwd, sandbox, raw_path, recursive=recursive, permission_tier=permission_tier
+        )
 
     if op == "shell":
         command = request.get("command")
@@ -1576,6 +1617,7 @@ def _assert_within_reach(
     resolved: Path,
     *,
     need_write: bool,
+    permission_tier: PermissionTier | None = None,
 ) -> None:
     """Confine a file-tool op to *cwd*, extended by declared sandbox grants.
 
@@ -1591,6 +1633,9 @@ def _assert_within_reach(
 
     Precedence and grant semantics:
 
+    - When *permission_tier* is ``"full"``, this reach check is skipped for
+      the session; active OS sandboxes keep their own allow-list checks and
+      backend masks unchanged.
     - A path inside *cwd* is always permitted here (the active-sandbox
       allow-list narrowing in :func:`_assert_read_allowed` /
       :func:`_assert_write_allowed` still runs afterwards, unchanged).
@@ -1626,9 +1671,13 @@ def _assert_within_reach(
     :param need_write: ``True`` for write / edit ops (only write grants admit
         an out-of-cwd path); ``False`` for read ops (read OR write grants
         admit).
+    :param permission_tier: Resolved session permission tier when known; only
+        ``"full"`` bypasses this reach check.
     :raises PermissionError: If *resolved* is outside *cwd* and no grant of
         the required kind covers it.
     """
+    if permission_tier is not None and not policy.active:
+        return
     for root in reachable_roots(cwd, policy):
         # Read grants admit reads only; write grants admit both.
         if need_write and root.access != "write":
@@ -1681,7 +1730,14 @@ _DIR_TRAVERSE_FLAGS = (
 )
 
 
-def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive: bool) -> OpResult:
+def _delete_impl(
+    cwd: Path,
+    sandbox: SandboxPolicy,
+    raw_path: str,
+    *,
+    recursive: bool,
+    permission_tier: PermissionTier | None = None,
+) -> OpResult:
     """Remove the entry *raw_path* names, confined like a write and never followed.
 
     The parent is resolved and the entry must be within write reach, exactly as
@@ -1713,7 +1769,7 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
     parent = _resolve_path(cwd, parent_raw or ".")
     entry = parent / name
     try:
-        _assert_within_reach(cwd, sandbox, entry, need_write=True)
+        _assert_within_reach(cwd, sandbox, entry, need_write=True, permission_tier=permission_tier)
     except PermissionError:
         # Not str(exc): that names where an outward symlink points.
         return {"error": f"Path {raw_path!r} escapes the environment root", "code": "invalid_path"}
@@ -1730,7 +1786,7 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
             "error": f"Write access to {raw_path!r} is blocked by sandbox",
             "code": "permission_denied",
         }
-    anchor = _delete_anchor(cwd, sandbox, parent, entry)
+    anchor = _delete_anchor(cwd, sandbox, parent, entry, permission_tier=permission_tier)
     if anchor is None:
         return {"error": f"Cannot delete the reachable root {raw_path!r}", "code": "invalid_path"}
     try:
@@ -1748,7 +1804,12 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
 
 
 def _delete_anchor(
-    cwd: Path, sandbox: SandboxPolicy, parent: Path, entry: Path
+    cwd: Path,
+    sandbox: SandboxPolicy,
+    parent: Path,
+    entry: Path,
+    *,
+    permission_tier: PermissionTier | None = None,
 ) -> tuple[Path, tuple[str, ...]] | None:
     """Pick the trusted directory a delete walks from.
 
@@ -1756,17 +1817,23 @@ def _delete_anchor(
     :param sandbox: Resolved sandbox policy carrying the declared grants.
     :param parent: Resolved parent of the entry.
     :param entry: The entry, parent resolved and leaf not.
+    :param permission_tier: Resolved session permission tier when known.
     :returns: ``(base, parts)``: a write grant to open by path and the
         components from it down to *parent*, or ``None`` when *entry* is a
         grant root whose parent no grant covers.
     """
-    for root in reachable_roots(cwd, sandbox):
+    roots = reachable_roots(cwd, sandbox)
+    for root in roots:
         if root.access != "write":
             continue
         if root.kind == "tree" and root.contains(parent):
             return root.path, parent.relative_to(root.path).parts
         if root.kind == "file" and root.path == entry:
             return parent, ()
+    if any(root.kind == "tree" and root.path.is_relative_to(entry) for root in roots):
+        return None
+    if permission_tier is not None and not sandbox.active and parent.anchor:
+        return Path(parent.anchor), parent.parts[1:]
     return None
 
 
@@ -1914,6 +1981,78 @@ def _read_binary_impl(path: Path, max_bytes: int | None) -> OpResult:
         "returned_bytes": len(payload),
         "truncated": len(payload) < total,
     }
+
+
+def _read_conditional_impl(
+    path: Path,
+    max_bytes: int,
+    if_none_match: str | None = None,
+) -> OpResult:
+    """Single-descriptor conditional read: fstat, ETag match, and bounded read on one fd.
+
+    Derives the weak ETag and reads bytes from the same open descriptor so a
+    concurrent path replacement cannot pair one inode's validator with another
+    file's bytes.
+    """
+    from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
+
+    if max_bytes < 1:
+        return {"error": "max_bytes must be >= 1"}
+    try:
+        with path.open("rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return {"error": f"Path {path} is not a regular file"}
+            etag = workspace_file_etag(fst)
+            if if_none_match_matches(if_none_match, etag):
+                return {"path": str(path), "not_modified": True, "etag": etag}
+            raw = fh.read(max(max_bytes + 1, _BINARY_SNIFF_BYTES))
+    except OSError as exc:
+        return {"error": str(exc)}
+
+    truncated = len(raw) > max_bytes
+    capped = raw[:max_bytes]
+    prefix = raw[:_BINARY_SNIFF_BYTES]
+    is_binary = b"\x00" in prefix
+    if not is_binary:
+        try:
+            codecs.getincrementaldecoder("utf-8")("strict").decode(prefix, final=False)
+        except UnicodeDecodeError:
+            is_binary = True
+    text: str | None = None
+    if not is_binary:
+        try:
+            text = codecs.getincrementaldecoder("utf-8")("strict").decode(
+                capped, final=not truncated
+            )
+        except UnicodeDecodeError:
+            is_binary = True
+
+    if is_binary:
+        result: OpResult = {
+            "path": str(path),
+            "content": base64.b64encode(capped).decode("ascii"),
+            "encoding": "base64",
+            "total_bytes": fst.st_size,
+            "returned_bytes": len(capped),
+            "truncated": truncated,
+        }
+    else:
+        assert text is not None
+        lines = text.splitlines(keepends=True)
+        result = {
+            "path": str(path),
+            "content": text,
+            "encoding": "utf-8",
+            "offset": 1,
+            "limit": len(lines),
+            "returned_lines": len(lines),
+            "total_lines": None if truncated else len(lines),
+            "truncated": truncated,
+        }
+    if etag is not None:
+        result["etag"] = etag
+    return result
 
 
 def _read_impl(
@@ -2313,10 +2452,16 @@ def _run_helper(config: JsonValue) -> int:
     cwd_value = config.get("cwd")
     shell_path_value = config.get("shell_path")
     sandbox_value = config.get("sandbox")
+    raw_permission_tier = config.get("permission_tier")
     if not isinstance(cwd_value, str) or not isinstance(shell_path_value, str):
         raise ValueError("Invalid os_env helper config payload")
     if not isinstance(sandbox_value, dict):
         raise ValueError("Invalid os_env helper sandbox payload")
+    permission_tier: PermissionTier | None = None
+    if raw_permission_tier is not None:
+        if not isinstance(raw_permission_tier, str) or raw_permission_tier not in PERMISSION_TIERS:
+            raise ValueError("Invalid os_env helper permission_tier payload")
+        permission_tier = cast(PermissionTier, raw_permission_tier)
 
     # S4 (security): if the parent shipped a Proxy-Authorization
     # token via the config FD, splice it into HTTP_PROXY / HTTPS_PROXY
@@ -2364,6 +2509,7 @@ def _run_helper(config: JsonValue) -> int:
                 cwd=cwd,
                 shell_path=shell_path_value,
                 sandbox=sandbox,
+                permission_tier=permission_tier,
             )
         except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
             response = {"error": f"os_env helper exception: {exc}"}

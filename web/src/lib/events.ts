@@ -1,4 +1,5 @@
 import type { AssistantMessagePhase } from "./conversationItems";
+import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { TerminalAccessRequest } from "./terminalAccess";
 import type { JournalEntry } from "./sessionJournal";
@@ -367,6 +368,13 @@ export interface NativeToolCall {
   /** e.g. "web_search_call". */
   toolType: string;
   data: Record<string, unknown>;
+  itemId: string;
+  responseId: string;
+}
+
+export interface McpAppEvent {
+  type: "mcp_app";
+  app: McpAppResource;
   itemId: string;
   responseId: string;
 }
@@ -1160,6 +1168,7 @@ export type StreamEvent =
   | ToolResult
   | ToolOutputDelta
   | NativeToolCall
+  | McpAppEvent
   | SlashCommand
   | RoutingDecision
   | TerminalCommandEvent
@@ -1199,9 +1208,11 @@ export type StreamEvent =
       sinceMs: number | null;
       /** The native agent accepted the input; it may wait for the turn's next step. */
       received?: boolean;
+      canDismiss?: boolean;
       /** The client's id for the input, for a sender whose POST has not returned yet. */
       stableId?: string;
     }
+  | { type: "session_input_dismissed"; pendingId: string }
   | SessionInterruptedEvent
   | SessionCreatedEvent
   | SessionSupersededEvent

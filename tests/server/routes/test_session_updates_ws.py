@@ -343,9 +343,8 @@ def test_tiered_updates_close_old_watch_before_snapshot(app, stores):
             "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
         ) as ws:
             ws.send_json({"type": "watch", "session_ids": [session_id]})
-            with pytest.raises(WebSocketDisconnect) as error:
-                ws.receive_json()
-            assert error.value.code == 4406
+            snapshot = _recv_until(ws, {"snapshot"})
+            assert any(item["id"] == session_id for item in snapshot["items"])
 
 
 def _recv_until(ws: object, wanted: set[str], *, max_frames: int = 50) -> dict[str, object]:

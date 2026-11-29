@@ -3,6 +3,7 @@
  * plus the newest page of items.
  */
 import type { QueryClient } from "@tanstack/react-query";
+import { inspectSessionQuery, trackRefreshedSessionRead } from "@/hooks/useSession";
 import {
   fetchSessionItemsPage,
   getSessionSlim,
@@ -23,8 +24,6 @@ export interface SnapshotReadPolicy {
   withRetries: <T>(read: (attempt: number) => Promise<T>) => Promise<T>;
   /** Bounds one attempt, aborting its signal and rejecting with a `TimeoutError`. */
   withDeadline: <T>(read: (signal: AbortSignal) => Promise<T>, attempt: number) => Promise<T>;
-  /** Reads session metadata outside the query cache when the caller owns its freshness. */
-  readSessionIndependently?: (signal: AbortSignal) => Promise<Session>;
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -39,7 +38,7 @@ function isTimeoutError(error: unknown): boolean {
 export async function fetchConversationSnapshot(
   client: QueryClient,
   id: string,
-  { withRetries, withDeadline, readSessionIndependently }: SnapshotReadPolicy,
+  { withRetries, withDeadline }: SnapshotReadPolicy,
 ): Promise<ConversationSnapshot> {
   const queryKey = ["session", id];
   // Set once a session read times out, and kept set through later failures: the shared
@@ -47,32 +46,76 @@ export async function fetchConversationSnapshot(
   let sessionReadTimedOut = false;
   const readSession = (attempt: number): Promise<Session> =>
     withDeadline((signal) => {
-      if (readSessionIndependently) return readSessionIndependently(signal);
-      const joinsSharedRead = client.isFetching({ queryKey, exact: true }) > 0;
-      // A retry after a timeout reads directly rather than rejoin a shared read that
-      // may never answer, and its result seeds the shared cache.
-      if (sessionReadTimedOut && joinsSharedRead) {
+      const {
+        active: hasExistingRead,
+        refreshed: joinsRefreshedRead,
+        promise: existingPromise,
+      } = inspectSessionQuery(client, id);
+      // Only join an in-flight ["session", id] read that carries equivalent
+      // refreshState=true freshness and has not timed out; metadata-only, paused,
+      // or untracked reads are bypassed directly without cancelling their caller.
+      if (hasExistingRead && (!joinsRefreshedRead || sessionReadTimedOut)) {
         return getSessionSlim(id, { refreshState: true, signal }).then((fresh) => {
+          const existingQuery = client.getQueryCache().find({ queryKey, exact: true });
           client.setQueryData(queryKey, fresh);
+          // Keep a late-settling metadata-only fetch from overwriting this newer refreshed snapshot.
+          if (
+            !joinsRefreshedRead &&
+            existingPromise &&
+            existingQuery &&
+            existingQuery.promise === existingPromise
+          ) {
+            const unsubscribe = client.getQueryCache().subscribe((event) => {
+              if (event.query !== existingQuery) return;
+              if (event.type === "removed") {
+                unsubscribe();
+                return;
+              }
+              if (event.type !== "updated") return;
+              if (event.action.type === "success" && event.action.manual !== true) {
+                unsubscribe();
+                client.setQueryData(queryKey, fresh);
+              } else if (
+                event.action.type === "success" ||
+                event.action.type === "fetch" ||
+                event.action.type === "error" ||
+                event.action.type === "setState"
+              ) {
+                unsubscribe();
+              }
+            });
+          }
           return fresh;
         });
       }
-      // An attempt that starts the request drops it on timeout, so the retry reads
-      // afresh. One that joins another caller's read leaves that read to its caller.
-      if (!joinsSharedRead) {
-        signal.addEventListener(
-          "abort",
-          () => void client.cancelQueries({ queryKey, exact: true }),
-          { once: true },
-        );
-      }
-      return client.fetchQuery({
+      const fetchPromise = client.fetchQuery({
         queryKey,
         queryFn: ({ signal: querySignal }) =>
-          getSessionSlim(id, { refreshState: true, signal: querySignal }),
+          trackRefreshedSessionRead(
+            client,
+            id,
+            () => getSessionSlim(id, { refreshState: true, signal: querySignal }),
+            querySignal,
+          ),
         staleTime: 0,
         retry: false,
       });
+      // An attempt that starts the request drops only that fetch on timeout, so the
+      // retry reads afresh. One that joins another caller's read leaves it alone.
+      if (!hasExistingRead) {
+        const ownQueryPromise = client.getQueryCache().find({ queryKey, exact: true })?.promise;
+        signal.addEventListener(
+          "abort",
+          () => {
+            const currentPromise = client.getQueryCache().find({ queryKey, exact: true })?.promise;
+            if (ownQueryPromise && currentPromise === ownQueryPromise) {
+              void client.cancelQueries({ queryKey, exact: true });
+            }
+          },
+          { once: true },
+        );
+      }
+      return fetchPromise;
     }, attempt).catch((error: unknown) => {
       if (isTimeoutError(error)) sessionReadTimedOut = true;
       throw error;

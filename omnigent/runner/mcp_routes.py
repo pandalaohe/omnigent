@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 from collections.abc import Callable, Coroutine, Mapping
@@ -49,7 +48,6 @@ from omnigent.runner.native import (
 from omnigent.runner.permission_tiers import PermissionTierRuntime
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
-from omnigent.server.permission_tiers import TIER_HARNESSES
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -129,33 +127,6 @@ def register_mcp_routes(
         params: _JsonObject = body.get("params") or {}
 
         raw_operation = body.get("_omnigent_operation")
-        permission = body.get("_omnigent_permission")
-        if (
-            method == "tools/call"
-            and raw_operation is None
-            and "_omnigent_retained_operation" not in body
-            and permission is not None
-        ):
-            tool_name = params.get("name") if isinstance(params, dict) else None
-            arguments = params.get("arguments") if isinstance(params, dict) else None
-            if not isinstance(permission, dict) or not permission_tiers.matches_authorized_call(
-                session_id,
-                call_id=permission.get("call_id"),
-                revision=permission.get("revision"),
-                arguments_digest=permission.get("arguments_digest"),
-                name=tool_name,
-                arguments=arguments,
-                origin_receipt=permission.get("pi_origin_receipt"),
-            ):
-                return JSONResponse(
-                    status_code=200,
-                    content={"error": {"code": -32000, "message": "Permission lease rejected"}},
-                )
-            call_id = permission["call_id"]
-            raw_operation = {
-                "id": "permission-" + hashlib.sha256(call_id.encode()).hexdigest(),
-                "step": "initial",
-            }
         if method == "tools/call" and raw_operation is not None:
             operation = raw_operation if isinstance(raw_operation, dict) else {}
             operation_id = operation.get("id")
@@ -176,51 +147,22 @@ def register_mcp_routes(
                     },
                 )
 
-            try:
-                operation_id = permission_tiers.pi_operation_id(
-                    session_id,
-                    operation_id,
-                    permission,
-                    name=params.get("name"),
-                    arguments=params.get("arguments"),
-                )
-            except (TypeError, ValueError):
-                return JSONResponse(
-                    status_code=200,
-                    content={"error": {"code": -32000, "message": "Permission lease rejected"}},
-                )
-
             nested_body = cast("_JsonObject", {**body, "_omnigent_operation": None})
             nested_body.pop("_omnigent_operation")
             nested_body["_omnigent_retained_operation"] = operation
-            execution_started: dict[str, bool] = {"value": False}
-            nested_body["_omnigent_execution_started"] = execution_started
 
             async def _run_retained_mcp_execution() -> McpExecutionResult:
-                try:
-                    nested_response = await mcp_execute(
-                        session_id,
-                        cast("Request", _BodyRequest(nested_body)),
-                    )
-                    nested_content = json.loads(bytes(nested_response.body))
-                    if not isinstance(nested_content, dict):
-                        raise RuntimeError("Runner MCP execution returned a non-object response")
-                    return McpExecutionResult(
-                        status_code=nested_response.status_code,
-                        content=cast("_JsonObject", nested_content),
-                    )
-                finally:
-                    if execution_started["value"]:
-                        permission = nested_body.get("_omnigent_permission")
-                        if isinstance(permission, dict) and not operation_step.startswith(
-                            "pi-mcp:"
-                        ):
-                            permission_tiers.finish(
-                                session_id,
-                                call_id=permission.get("call_id"),
-                                revision=permission.get("revision"),
-                                origin_receipt=permission.get("pi_origin_receipt"),
-                            )
+                nested_response = await mcp_execute(
+                    session_id,
+                    cast("Request", _BodyRequest(nested_body)),
+                )
+                nested_content = json.loads(bytes(nested_response.body))
+                if not isinstance(nested_content, dict):
+                    raise RuntimeError("Runner MCP execution returned a non-object response")
+                return McpExecutionResult(
+                    status_code=nested_response.status_code,
+                    content=cast("_JsonObject", nested_content),
+                )
 
             try:
                 retained = await mcp_execution_registry.execute(
@@ -298,46 +240,6 @@ def register_mcp_routes(
                     status_code=200,
                     content={"error": {"code": -32000, "message": "Missing tool name"}},
                 )
-
-            if _session_harness_name(session_id) in TIER_HARNESSES:
-                state = permission_tiers.state(session_id)
-                if state is None or state.status != "ready":
-                    return JSONResponse(
-                        status_code=200,
-                        content={
-                            "error": {"code": -32000, "message": "Permission tier unavailable"}
-                        },
-                    )
-                if state.tier != "full":
-                    permission = body.get("_omnigent_permission")
-                    operation = body.get("_omnigent_retained_operation")
-                    if not isinstance(permission, dict) or not isinstance(operation, dict):
-                        return JSONResponse(
-                            status_code=200,
-                            content={
-                                "error": {"code": -32000, "message": "Permission lease required"}
-                            },
-                        )
-                    if not permission_tiers.verify_execute(
-                        session_id,
-                        call_id=permission.get("call_id"),
-                        revision=permission.get("revision"),
-                        arguments_digest=permission.get("arguments_digest"),
-                        name=tool_name,
-                        arguments=arguments,
-                        operation_id=operation.get("id"),
-                        step=operation.get("step"),
-                        origin_receipt=permission.get("pi_origin_receipt"),
-                    ):
-                        return JSONResponse(
-                            status_code=200,
-                            content={
-                                "error": {"code": -32000, "message": "Permission lease rejected"}
-                            },
-                        )
-                    started = body.get("_omnigent_execution_started")
-                    if isinstance(started, dict):
-                        started["value"] = True
 
             if tool_name == "sys_read_inbox":
                 # A scan that failed at initialization must not leave the
@@ -464,6 +366,7 @@ def register_mcp_routes(
                         skill_bundle_dir=_resolved_spec_workdir(spec_bundle_entry),
                         wake_on_async_result=wake_on_async_result,
                         session_workspace=await _session_explicit_workspace(session_id),
+                        permission_tiers=permission_tiers,
                     )
                 except Exception as exc:
                     _logger.exception(

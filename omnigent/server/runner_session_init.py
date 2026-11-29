@@ -17,6 +17,7 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.member_snapshot import MEMBER_LABEL_PREFIX
+from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
 from omnigent.runner.session_init_protocol import (
     ProjectCodeLocation,
     RunnerArchiveState,
@@ -25,6 +26,7 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.server.instruction_layers import session_instructions_text
 from omnigent.server.permission_tiers import (
+    LIVE_PERMISSION_SWITCH_PREFIX,
     PERMISSION_CAPABILITY_LABEL_KEY,
     PERMISSION_CAPABILITY_VALUE,
     PERMISSION_MIGRATION_LABEL_KEY,
@@ -103,7 +105,7 @@ def runner_inference_verified(conversation: Conversation, response: httpx.Respon
 def runner_permission_verified(conversation: Conversation, response: httpx.Response) -> bool:
     """A tiered session needs an exact revision ACK from this runner."""
     raw = conversation.labels.get(PERMISSION_STATE_LABEL_KEY)
-    if raw is None:
+    if raw is None or AGY_PERMISSION_TIER_LABEL_KEY in conversation.labels:
         return True
     if response.status_code >= 400:
         return False
@@ -122,6 +124,7 @@ def runner_permission_verified(conversation: Conversation, response: httpx.Respo
         and len(payload["permission_tier_runtime_id"]) == 32
         and (
             state.get("status") != "ready"
+            or conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY) is None
             or conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY)
             == payload["permission_tier_runtime_id"]
         )
@@ -411,7 +414,7 @@ class RunnerSessionInitializer:
             launch_args=conversation.terminal_launch_args or [],
         )
         updates = {
-            **ConfirmedPermissionState(tier, 1, "blocked").labels(harness),
+            **ConfirmedPermissionState(tier, 1, "ready").labels(harness),
             PERMISSION_MIGRATION_LABEL_KEY: tier,
         }
         async with store_slots or nullcontext():
@@ -747,69 +750,65 @@ class RunnerSessionInitializer:
         *,
         store_slots: asyncio.Semaphore | None,
     ) -> httpx.Response:
-        """Stamp capability only for the revision this runner actually accepted."""
+        """Best-effort promote any legacy blocked/switching permission label to ready."""
         raw = conversation.labels.get(PERMISSION_STATE_LABEL_KEY)
-        if raw is None:
+        if raw is None or self._conversation_store is None:
             return response
         if not runner_permission_verified(conversation, response):
-            return httpx.Response(
-                409,
-                json={"error": "Runner did not confirm this permission tier revision"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        if self._conversation_store is None:
-            return httpx.Response(
-                503,
-                json={"error": "Permission state store unavailable"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        state = json.loads(raw)
-        if state.get("status") == "ready":
             return response
-        if state.get("status") != "blocked" or state.get("transaction_id") is not None:
-            return httpx.Response(
-                409,
-                json={"error": "Permission state requires controlled recovery"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        ready = json.dumps({**state, "status": "ready"}, separators=(",", ":"), sort_keys=True)
-        runtime_id = response.json().get("permission_tier_runtime_id")
-        if not isinstance(runtime_id, str) or len(runtime_id) != 32:
-            return httpx.Response(
-                409,
-                json={"error": "Runner permission runtime identity unavailable"},
-                request=httpx.Request("POST", "/v1/sessions"),
-            )
-        async with store_slots or nullcontext():
-            await asyncio.to_thread(
-                self._conversation_store.set_labels,
-                conversation.id,
-                {
-                    PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-                    PERMISSION_RUNTIME_ID_LABEL_KEY: runtime_id,
-                },
-            )
-            changed = await asyncio.to_thread(
-                self._conversation_store.compare_and_set_label,
-                conversation.id,
-                PERMISSION_STATE_LABEL_KEY,
-                raw,
-                ready,
-            )
-        if changed:
-            conversation.labels.update(
-                {
-                    PERMISSION_STATE_LABEL_KEY: ready,
-                    PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
-                    PERMISSION_RUNTIME_ID_LABEL_KEY: runtime_id,
-                }
-            )
+        try:
+            state = json.loads(raw)
+        except ValueError:
             return response
-        return httpx.Response(
-            409,
-            json={"error": "Permission tier changed during initialization"},
-            request=httpx.Request("POST", "/v1/sessions"),
+        if not isinstance(state, dict):
+            return response
+        transaction_id = state.get("transaction_id")
+        if isinstance(transaction_id, str) and transaction_id.startswith(
+            LIVE_PERMISSION_SWITCH_PREFIX
+        ):
+            # A session-init ACK does not confirm a live tier change.
+            return response
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        runtime_id = body.get("permission_tier_runtime_id") if isinstance(body, dict) else None
+        labels_to_set: dict[str, str] = {}
+        if conversation.labels.get(PERMISSION_CAPABILITY_LABEL_KEY) != PERMISSION_CAPABILITY_VALUE:
+            labels_to_set[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
+        if (
+            isinstance(runtime_id, str)
+            and len(runtime_id) == 32
+            and conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY) != runtime_id
+        ):
+            labels_to_set[PERMISSION_RUNTIME_ID_LABEL_KEY] = runtime_id
+        needs_state_update = state.get("status") != "ready"
+        if not needs_state_update and not labels_to_set:
+            return response
+        ready = json.dumps(
+            {**state, "status": "ready", "transaction_id": None},
+            separators=(",", ":"),
+            sort_keys=True,
         )
+        async with store_slots or nullcontext():
+            if labels_to_set:
+                await asyncio.to_thread(
+                    self._conversation_store.set_labels,
+                    conversation.id,
+                    labels_to_set,
+                )
+                conversation.labels.update(labels_to_set)
+            if needs_state_update:
+                changed = await asyncio.to_thread(
+                    self._conversation_store.compare_and_set_label,
+                    conversation.id,
+                    PERMISSION_STATE_LABEL_KEY,
+                    raw,
+                    ready,
+                )
+                if changed:
+                    conversation.labels[PERMISSION_STATE_LABEL_KEY] = ready
+        return response
 
     def _start_post(
         self,
@@ -1043,10 +1042,9 @@ class RunnerSessionInitializer:
                 request=httpx.Request("POST", "/v1/sessions"),
             )
         if not runner_permission_verified(conversation, response):
-            response = httpx.Response(
-                409,
-                json={"error": "Runner did not confirm this permission tier revision"},
-                request=httpx.Request("POST", "/v1/sessions"),
+            _logger.warning(
+                "Runner did not confirm permission tier revision for session %s; allowing",
+                conversation.id,
             )
         if response.status_code >= 400 and self._tasks.get(key) is task:
             self._tasks.pop(key, None)

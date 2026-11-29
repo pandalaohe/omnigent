@@ -896,6 +896,24 @@ async def test_attach_terminal_proxy_forwards_await_launch(app: FastAPI) -> None
     ]
 
 
+async def test_attach_terminal_proxy_carries_conpty_cursor_and_output_ack(app: FastAPI) -> None:
+    epoch = "0123456789abcdef" * 2
+    conn = _FakeRunnerWSConn(wait_close_after=1)
+    factory = _FakeRunnerWSFactory(conn)
+    set_runner_ws_factory(factory)
+    attach = "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    replay = f"conpty_replay=2&replay_epoch={epoch}&since_offset=42"
+
+    with TestClient(app).websocket_connect(f"{attach}?{replay}&unrelated=omit") as ws:
+        ack = '{"type":"output_ack","offset":49}'
+        ws.send_text(ack)
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert factory.calls == [f"{attach}?read_only=false&{replay}"]
+    assert conn.received == [ack]
+
+
 async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     app: FastAPI,
 ) -> None:
@@ -930,6 +948,32 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
         f"Expected runner to receive b'ls\\n', got {conn.received!r}. "
         f"If text appears, the binary-direction translation is wrong."
     )
+
+
+async def test_attach_terminal_proxy_answers_ping_without_forwarding_to_runner(
+    app: FastAPI,
+) -> None:
+    """Liveness pings are answered by the proxy and never forwarded to the runner."""
+    conn = _FakeRunnerWSConn(wait_close_after=3)
+    factory = _FakeRunnerWSFactory(conn)
+    set_runner_ws_factory(factory)
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        ws.send_text('{"type":"ping","id":"init"}')
+        assert ws.receive_text() == '{"type":"pong","id":"init"}'
+        ws.send_text('{"type":"ping","id":"probe-7"}')
+        assert ws.receive_text() == '{"type":"pong","id":"probe-7"}'
+        # Invalid ping IDs (empty, non-ASCII, over 64 chars) never produce a pong.
+        ws.send_text('{"type":"ping","id":""}')
+        ws.send_text('{"type":"ping","id":"' + "a" * 65 + '"}')
+        ws.send_bytes(b"ok\n")
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert b"ok\n" in conn.received
+    assert not any(isinstance(frame, str) and '"probe-7"' in frame for frame in conn.received)
 
 
 async def test_attach_terminal_runner_close_propagates_close_code(

@@ -249,37 +249,61 @@ describe("ComposerMicButton", () => {
     expect(stopSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("delivers the trimmed final transcript via onTranscript after stop", async () => {
+  it("delivers trimmed final and live interim transcripts immediately", async () => {
     const onTranscript = vi.fn();
-    render(<ComposerMicButton onTranscript={onTranscript} />);
+    const onInterim = vi.fn();
+    render(<ComposerMicButton onTranscript={onTranscript} onInterim={onInterim} />);
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
 
+    act(() =>
+      handlers.result?.({
+        resultIndex: 0,
+        results: { length: 1, 0: { length: 1, isFinal: false, 0: { transcript: "hello" } } },
+      }),
+    );
+    expect(onInterim).toHaveBeenCalledWith("hello");
+
     act(() => handlers.result?.(resultEvent("  hello world  ")));
-    expect(onTranscript).not.toHaveBeenCalled();
-    await finishBrowserTake();
     expect(onTranscript).toHaveBeenCalledWith("hello world");
+    await finishBrowserTake();
+    expect(onTranscript).toHaveBeenCalledTimes(1);
   });
 
-  it("restores punctuation before inserting a Web Speech transcript", async () => {
+  it("delivers Web Speech text immediately and applies punctuation asynchronously in place", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     punctuationMock = vi.fn(async () => "你好，世界！今天怎么样？");
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} />
+        <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
 
     await act(async () => handlers.result?.(resultEvent("你好世界今天怎么样")));
 
+    expect(onTranscript).toHaveBeenCalledWith("你好世界今天怎么样");
     expect(punctuationMock).toHaveBeenCalledWith("你好世界今天怎么样");
+    expect(onReplaceTranscript).toHaveBeenCalledWith(
+      "你好世界今天怎么样",
+      "你好，世界！今天怎么样？",
+      { startIndex: 0, endIndex: 0 },
+    );
     await finishBrowserTake();
-    expect(onTranscript).toHaveBeenCalledWith("你好，世界！今天怎么样？");
   });
 
-  it("keeps finalized phrases in recognition order while punctuation is pending", async () => {
+  it("keeps async punctuation in recognition order without blocking immediate delivery", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     let resolveFirst: ((value: string) => void) | undefined;
     punctuationMock = vi.fn((text: string) => {
       if (text === "第一句") {
@@ -290,11 +314,13 @@ describe("ComposerMicButton", () => {
       return Promise.resolve("第二句。");
     });
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} />
+        <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
 
@@ -302,27 +328,36 @@ describe("ComposerMicButton", () => {
       handlers.result?.(resultEvent("第一句"));
       handlers.result?.(resultEvent("第二句"));
     });
+    expect(onTranscript.mock.calls).toEqual([["第一句"], ["第二句"]]);
     await act(async () => Promise.resolve());
     expect(punctuationMock).toHaveBeenCalledTimes(1);
 
     await act(async () => resolveFirst?.("第一句。"));
 
     expect(punctuationMock).toHaveBeenNthCalledWith(2, "第二句");
-    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onReplaceTranscript.mock.calls).toEqual([
+      ["第一句", "第一句。", { startIndex: 0, endIndex: 0 }],
+      ["第二句", "第二句。", { startIndex: 1, endIndex: 1 }],
+    ]);
     await finishBrowserTake();
-    expect(onTranscript.mock.calls).toEqual([["第一句。 第二句。"]]);
   });
 
   it("inserts the recognized words when punctuation restoration fails", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     punctuationMock = vi.fn(async () => {
       throw new Error("model unavailable");
     });
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} />
+        <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
 
@@ -330,9 +365,14 @@ describe("ComposerMicButton", () => {
     await finishBrowserTake();
 
     expect(onTranscript).toHaveBeenCalledWith("保留原文");
+    expect(onReplaceTranscript).not.toHaveBeenCalled();
   });
 
   it("drops pending punctuation as soon as a new take is requested", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     let resolvePending: ((value: string) => void) | undefined;
     punctuationMock = vi.fn(
       () =>
@@ -341,11 +381,13 @@ describe("ComposerMicButton", () => {
         }),
     );
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} />
+        <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     const button = screen.getByRole("button", { name: "Voice dictation" });
     fireEvent.click(button);
     act(() => handlers.start?.({}));
@@ -358,10 +400,14 @@ describe("ComposerMicButton", () => {
     fireEvent.click(button);
     await act(async () => resolvePending?.("旧录音。"));
 
-    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onReplaceTranscript).not.toHaveBeenCalled();
   });
 
   it("drops pending punctuation when a stopped composer becomes disabled", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     let resolvePending: ((value: string) => void) | undefined;
     punctuationMock = vi.fn(
       () =>
@@ -370,11 +416,13 @@ describe("ComposerMicButton", () => {
         }),
     );
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     const { rerender } = render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} />
+        <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
     act(() => handlers.result?.(resultEvent("即将失效")));
@@ -383,12 +431,16 @@ describe("ComposerMicButton", () => {
 
     rerender(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} disabled />
+        <ComposerMicButton
+          onTranscript={onTranscript}
+          onReplaceTranscript={onReplaceTranscript}
+          disabled
+        />
       </CapabilitiesContext.Provider>,
     );
     await act(async () => resolvePending?.("即将失效。"));
 
-    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onReplaceTranscript).not.toHaveBeenCalled();
   });
 
   it("does not emit a transcript while the composer is disabled", () => {
@@ -602,7 +654,11 @@ describe("ComposerMicButton", () => {
     },
   );
 
-  it("delivers the completed take only after queued punctuation", async () => {
+  it("does not block onVoiceEnd behind queued punctuation and applies punctuation after", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     let resolve!: (text: string) => void;
     punctuationMock.mockReturnValue(
       new Promise((done) => {
@@ -611,20 +667,26 @@ describe("ComposerMicButton", () => {
     );
     const onVoiceEnd = vi.fn();
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     render(
       <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
-        <ComposerMicButton onTranscript={onTranscript} onVoiceEnd={onVoiceEnd} />
+        <ComposerMicButton
+          onTranscript={onTranscript}
+          onReplaceTranscript={onReplaceTranscript}
+          onVoiceEnd={onVoiceEnd}
+        />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
     await act(async () => handlers.result?.(resultEvent("raw")));
+    expect(onTranscript).toHaveBeenCalledWith("raw");
     fireEvent.keyDown(document.body, { key: "Enter" });
     act(() => handlers.end?.({}));
-    expect(onVoiceEnd).not.toHaveBeenCalled();
-    await act(async () => resolve("raw."));
-    expect(onTranscript).toHaveBeenCalledWith("raw.");
     expect(onVoiceEnd).toHaveBeenCalledTimes(1);
+    await act(async () => resolve("raw."));
+    expect(onReplaceTranscript).toHaveBeenCalledWith("raw", "raw.", { startIndex: 0, endIndex: 0 });
   });
 
   it("cancels the prior mic before another one starts", () => {
@@ -677,12 +739,12 @@ describe("ComposerMicButton", () => {
       now += 2_000;
       act(() => handlers.result?.(resultEvent("second phrase")));
 
-      expect(onTranscript).not.toHaveBeenCalled();
+      expect(onTranscript.mock.calls).toEqual([["first phrase"], ["second phrase"]]);
       // A restart continues the take, so the Esc snapshot is taken only once.
       expect(onVoiceStart).toHaveBeenCalledTimes(1);
       expect(button).toHaveAttribute("aria-pressed", "true");
       await finishBrowserTake();
-      expect(onTranscript.mock.calls).toEqual([["first phrase second phrase"]]);
+      expect(onTranscript.mock.calls).toEqual([["first phrase"], ["second phrase"]]);
     });
 
     it("restarts through a no-speech timeout without surfacing an error", async () => {
@@ -965,9 +1027,19 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(screen.getByRole("button", { name: "Voice dictation" })).toBeInTheDocument();
   });
 
-  it("renders nothing when neither Web Speech nor the server can help", () => {
-    const { container } = renderServerMode({}, NO_DICTATION_INFO);
-    expect(container).toBeEmptyDOMElement();
+  it("keeps the button visible and explains what is missing when neither Web Speech nor the server can help", async () => {
+    renderServerMode({}, NO_DICTATION_INFO);
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    const message =
+      "Server dictation is unavailable and this browser doesn't support speech recognition. Switch to a third-party provider in Settings › Voice input.";
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(await hoverMicTooltip(button)).toHaveTextContent(message);
+
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledWith(message);
+    expect(sessionStartMock).not.toHaveBeenCalled();
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(button).toHaveAttribute("aria-pressed", "false");
   });
 
   it("starts a session on click and reflects the recording state", async () => {
@@ -1009,20 +1081,50 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(button).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("buffers partials and finals until the whole take ends", async () => {
+  it("streams partials via onInterim and finals immediately via onTranscript while speaking", async () => {
     const onTranscript = vi.fn();
     const onInterim = vi.fn();
     renderServerMode({ onTranscript, onInterim });
     await clickMic();
 
     act(() => sessionEvents?.onPartial("hello wor"));
-    expect(onInterim).not.toHaveBeenCalled();
+    expect(onInterim).toHaveBeenCalledWith("hello wor");
     expect(onTranscript).not.toHaveBeenCalled();
 
     act(() => sessionEvents?.onFinal("Hello, world."));
-    expect(onTranscript).not.toHaveBeenCalled();
-    await clickMic();
     expect(onTranscript).toHaveBeenCalledWith("Hello, world.");
+    await clickMic();
+    expect(onTranscript).toHaveBeenCalledTimes(1);
+  });
+
+  it("defaults to server streaming even when Web Speech exists and server advertises dictation", async () => {
+    const onInterim = vi.fn();
+    render(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} onInterim={onInterim} />
+      </CapabilitiesContext.Provider>,
+    );
+    await act(async () => {});
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(startSpy).not.toHaveBeenCalled();
+    act(() => sessionEvents?.onPartial("你好 world"));
+    expect(onInterim).toHaveBeenCalledWith("你好 world");
+  });
+
+  it("does not call cleanupDictation by default even when a cleanup model is configured", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      model: "cleanup-model",
+    });
+    const onTranscript = vi.fn();
+    renderServerMode({ onTranscript });
+    await act(async () => {});
+    await clickMic();
+    act(() => sessionEvents?.onFinal("中文 mixed English"));
+    await clickMic();
+    expect(onTranscript).toHaveBeenCalledWith("中文 mixed English");
+    expect(voiceApi.cleanupDictation).not.toHaveBeenCalled();
   });
 
   it("stop click flushes the tail into onTranscript", async () => {
@@ -1096,6 +1198,10 @@ describe("ComposerMicButton (server dictation)", () => {
   });
 
   it.each(["network", "service-not-allowed"])("falls back on %s", async (error) => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     // The browser exposes Web Speech but its service rejects the request.
     // Server transcription can still use the client's microphone.
     const onInterim = vi.fn();
@@ -1104,6 +1210,7 @@ describe("ComposerMicButton (server dictation)", () => {
         <ComposerMicButton onTranscript={vi.fn()} onInterim={onInterim} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     const button = screen.getByRole("button", { name: "Voice dictation" });
 
     fireEvent.click(button);
@@ -1111,12 +1218,12 @@ describe("ComposerMicButton (server dictation)", () => {
     await act(async () => handlers.error?.({ error }));
 
     // The take restarted on the server path, with no error tooltip for
-    // the silent switch, and partials flow.
+    // the silent switch, and partials flow immediately.
     expect(sessionStartMock).toHaveBeenCalledTimes(1);
     expect(button).toHaveAttribute("aria-pressed", "true");
     expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
     act(() => sessionEvents?.onPartial("via server"));
-    expect(onInterim).not.toHaveBeenCalled();
+    expect(onInterim).toHaveBeenCalledWith("via server");
 
     // Stale events from the dead recognizer must not clobber the live
     // server take's state (Chrome fires "end" after a failed start).
@@ -1135,6 +1242,10 @@ describe("ComposerMicButton (server dictation)", () => {
   it.each(["network", "service-not-allowed"])(
     "ends only after the final segment across a delayed %s fallback",
     async (error) => {
+      vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+        ...voiceApi.defaultVoiceInputSettings,
+        speech_source: "browser",
+      });
       let resolveHandshake!: (session: SessionStub) => void;
       sessionStartMock = vi.fn((events: DictationSessionEvents) => {
         sessionEvents = events;
@@ -1151,49 +1262,63 @@ describe("ComposerMicButton (server dictation)", () => {
           }),
       );
       const onTranscript = vi.fn();
+      const onReplaceTranscript = vi.fn();
       const onVoiceStart = vi.fn();
       const onVoiceEnd = vi.fn(() => onTranscript.mock.calls.map(([text]) => text));
       render(
         <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
           <ComposerMicButton
             onTranscript={onTranscript}
+            onReplaceTranscript={onReplaceTranscript}
             onVoiceStart={onVoiceStart}
             onVoiceEnd={onVoiceEnd}
           />
         </CapabilitiesContext.Provider>,
       );
+      await act(async () => {});
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
       act(() => handlers.start?.({}));
       act(() => handlers.result?.(resultEvent("浏览器前半句")));
       await act(async () => Promise.resolve());
 
       await act(async () => handlers.error?.({ error }));
-      expect(onTranscript).not.toHaveBeenCalled();
+      expect(onTranscript).toHaveBeenCalledWith("浏览器前半句");
 
       await act(async () => resolvePending?.("浏览器前半句。"));
+      expect(onReplaceTranscript).toHaveBeenCalledWith("浏览器前半句", "浏览器前半句。", {
+        startIndex: 0,
+        endIndex: 0,
+      });
       expect(onVoiceEnd).not.toHaveBeenCalled();
       act(() => handlers.end?.({}));
       expect(onVoiceEnd).not.toHaveBeenCalled();
       await act(async () => resolveHandshake({ stop: sessionStopMock, cancel: sessionCancelMock }));
       await act(async () => sessionEvents?.onFinal("服务器后半句。"));
 
-      expect(onTranscript).not.toHaveBeenCalled();
+      expect(onTranscript).toHaveBeenCalledWith("服务器后半句。");
       expect(onVoiceStart).toHaveBeenCalledTimes(1);
       expect(onVoiceEnd).not.toHaveBeenCalled();
       await clickMic();
       expect(onVoiceEnd).toHaveBeenCalledTimes(1);
       expect(onVoiceEnd.mock.results[0]?.value).toEqual([
-        "浏览器前半句。 服务器后半句。 最后片段。",
+        "浏览器前半句",
+        "服务器后半句。",
+        "最后片段。",
       ]);
     },
   );
 
   it("does not restart on the server after Esc discards a Web Speech take", async () => {
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
     render(
       <CapabilitiesContext.Provider value={DICTATION_INFO}>
         <ComposerMicButton onTranscript={vi.fn()} />
       </CapabilitiesContext.Provider>,
     );
+    await act(async () => {});
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
     fireEvent.keyDown(window, { key: "Escape" });
@@ -1273,16 +1398,23 @@ describe("ComposerMicButton (server dictation)", () => {
     });
   });
 
-  it("in Electron without server dictation or macOS Dictation, offers no mic and an inert hotkey", async () => {
+  it("in Electron without server dictation or macOS Dictation, keeps the mic visible to explain while keeping the hotkey inert", async () => {
     // Electron's Web Speech has no backend, so without the server (or the macOS
-    // shell's Dictation) no path can work — a mic there could only fail.
+    // shell's Dictation) no built-in path can run — keep the mic visible so the
+    // user sees why and where to switch, while leaving ⌘⌥V unbound.
     await inElectronShell(async () => {
       render(
         <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
           <ComposerMicButton onTranscript={vi.fn()} enableHotkey />
         </CapabilitiesContext.Provider>,
       );
-      expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+      const button = await screen.findByRole("button", { name: "Voice dictation" });
+      const message =
+        "Server dictation is unavailable and this desktop app doesn't support local speech recognition. Switch to a third-party provider in Settings › Voice input.";
+      const tooltip = await hoverMicTooltip(button);
+      expect(tooltip).toHaveTextContent(message);
+      expect(tooltip.querySelector('[data-slot="kbd"]')).toBeNull();
+
       const chord = dictationChord();
       await act(async () => {
         window.dispatchEvent(chord);
@@ -1293,6 +1425,11 @@ describe("ComposerMicButton (server dictation)", () => {
       expect(startSpy).not.toHaveBeenCalled();
       expect(sessionStartMock).not.toHaveBeenCalled();
       expect(showToastMock).not.toHaveBeenCalled();
+
+      await clickMic();
+      expect(showToastMock).toHaveBeenCalledWith(message);
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(sessionStartMock).not.toHaveBeenCalled();
     });
   });
 
@@ -1476,13 +1613,22 @@ describe("ComposerMicButton (server dictation)", () => {
     );
   });
 
-  it("on macOS, offers no fallback without a message box to type into", async () => {
+  it("on macOS without a message box, keeps the mic visible and explains why system dictation cannot start", async () => {
+    const startSystemDictation = vi.fn(async () => true);
     await inElectronShell(
-      () => {
+      async () => {
         render(<MacDesktopComposer info={NO_DICTATION_INFO} withInput={false} />);
-        expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+        const button = await screen.findByRole("button", { name: "Voice dictation" });
+        const message =
+          "Server dictation is unavailable and system dictation requires a text input here. Switch to a third-party provider in Settings › Voice input.";
+        expect(await hoverMicTooltip(button)).toHaveTextContent(message);
+
+        await clickMic();
+        expect(showToastMock).toHaveBeenCalledWith(message);
+        expect(startSystemDictation).not.toHaveBeenCalled();
+        expect(sessionStartMock).not.toHaveBeenCalled();
       },
-      { startSystemDictation: vi.fn(async () => true) },
+      { startSystemDictation },
     );
   });
 
@@ -1533,10 +1679,11 @@ describe("ComposerMicButton (server dictation)", () => {
   });
 });
 
-it("shows processing from server stop through cleanup and clears it when the text lands", async () => {
+it("shows processing during third-party stop, delivers text immediately, and applies cleanup after", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,
     speech_source: "third",
+    mode: "automatic",
     model: "cleanup-model",
   });
   let finishStop!: (value: string) => void;
@@ -1552,7 +1699,10 @@ it("shows processing from server stop through cleanup and clears it when the tex
     }),
   );
   const onTranscript = vi.fn();
-  render(<ComposerMicButton onTranscript={onTranscript} />);
+  const onReplaceTranscript = vi.fn();
+  render(
+    <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />,
+  );
   await act(async () => {});
   const button = screen.getByRole("button", { name: "Voice dictation" });
   await act(async () => fireEvent.click(button));
@@ -1560,16 +1710,20 @@ it("shows processing from server stop through cleanup and clears it when the tex
   expect(button).toHaveAttribute("aria-busy", "true");
   expect(button.querySelector(".animate-spin")).not.toBeNull();
   await act(async () => finishStop("raw words"));
-  expect(button).toHaveAttribute("aria-busy", "true");
-  expect(onTranscript).not.toHaveBeenCalled();
-  await act(async () => finishCleanup({ text: "Clean words." }));
   expect(button).toHaveAttribute("aria-busy", "false");
-  expect(onTranscript).toHaveBeenCalledWith("Clean words.", expect.any(Object));
+  expect(onTranscript).toHaveBeenCalledWith("raw words", expect.any(Object));
+  await act(async () => finishCleanup({ text: "Clean words." }));
+  expect(onReplaceTranscript).toHaveBeenCalledWith("raw words", "Clean words.", {
+    startIndex: 0,
+    endIndex: 0,
+  });
 });
 
-it("waits for cleanup before writing a composer answer without an undo-to-raw entry", async () => {
+it("streams text immediately and applies cleanup after without blocking the composer", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+    mode: "automatic",
     model: "cleanup-model",
   });
   let finish!: (value: { text: string }) => void;
@@ -1583,8 +1737,9 @@ it("waits for cleanup before writing a composer answer without an undo-to-raw en
   fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
   act(() => handlers.start?.({}));
   act(() => handlers.result?.(resultEvent("unprocessed words")));
+  expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue("unprocessed words");
   await finishBrowserTake();
-  expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue("");
+  expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue("unprocessed words");
   await act(async () => finish({ text: "Final words." }));
   expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue("Final words.");
 });
@@ -1605,9 +1760,11 @@ it("ends processing and reports the error when stopping the server take throws",
   expect(showToastMock).toHaveBeenCalledWith("Voice input failed. Please try again.");
 });
 
-it("finishes a real question-card take before inserting, focusing and submitting its text", async () => {
+it("delivers question-card text immediately without blocking behind cleanup, then applies cleanup after", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+    mode: "automatic",
     model: "cleanup-model",
   });
   let finish!: (value: { text: string }) => void;
@@ -1638,12 +1795,11 @@ it("finishes a real question-card take before inserting, focusing and submitting
   act(() => handlers.result?.(resultEvent("spoken answer")));
   await finishBrowserTake();
   const field = screen.getByRole("textbox", { name: "Custom answer" });
-  expect(button).toHaveAttribute("aria-busy", "true");
-  expect(field).toHaveValue("");
-  await act(async () => finish({ text: "Final answer." }));
   expect(button).toHaveAttribute("aria-busy", "false");
-  expect(field).toHaveValue("Final answer.");
+  expect(field).toHaveValue("spoken answer");
   expect(field).toHaveFocus();
+  await act(async () => finish({ text: "Final answer." }));
+  expect(field).toHaveValue("Final answer.");
   expect(screen.getByRole("radio", { name: "Select custom answer" })).toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   expect(onSubmit).toHaveBeenCalledWith({ answer: "Final answer." });
@@ -1666,29 +1822,33 @@ it("starts a third-party take with built-in recognition unavailable and keeps fi
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Voice dictation" })));
   expect(sessionStartMock).toHaveBeenCalledOnce();
   act(() => sessionEvents?.onFinal("A.", { raw: "a", cleaned: true }));
-  expect(onTranscript).not.toHaveBeenCalled();
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Voice dictation" })));
   expect(onTranscript).toHaveBeenCalledWith("A.", {
     raw: "a",
     cleaned: true,
     cleanupHandled: true,
   });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Voice dictation" })));
+  expect(onTranscript).toHaveBeenCalledTimes(1);
 });
 
 it.each([false, true])(
-  "cleans the entire take on the shared mic path (question card: %s)",
+  "cleans the entire take asynchronously on the shared mic path when enabled (question card: %s)",
   async (questionCard) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+      mode: "automatic",
       model: "cleanup-model",
     });
     vi.mocked(voiceApi.cleanupDictation).mockResolvedValue({ text: "Whole take, including tail." });
     const onTranscript = vi.fn();
+    const onReplaceTranscript = vi.fn();
     const onVoiceEnd = vi.fn();
     render(
       <ComposerMicButton
         questionCard={questionCard}
         onTranscript={onTranscript}
+        onReplaceTranscript={onReplaceTranscript}
         onVoiceEnd={onVoiceEnd}
       />,
     );
@@ -1696,7 +1856,11 @@ it.each([false, true])(
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     act(() => handlers.start?.({}));
     act(() => handlers.result?.(resultEvent("whole take")));
-    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onTranscript).toHaveBeenCalledWith("whole take", {
+      raw: "whole take",
+      cleaned: false,
+      cleanupHandled: true,
+    });
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
     // Web Speech may return its last words after stop(), before end.
     act(() => handlers.result?.(resultEvent("including tail")));
@@ -1705,11 +1869,11 @@ it.each([false, true])(
       "whole take including tail",
       expect.any(AbortSignal),
     );
-    expect(onTranscript).toHaveBeenCalledExactlyOnceWith("Whole take, including tail.", {
-      raw: "whole take including tail",
-      cleaned: true,
-      cleanupHandled: true,
-    });
+    expect(onReplaceTranscript).toHaveBeenCalledWith(
+      "whole take including tail",
+      "Whole take, including tail.",
+      { startIndex: 0, endIndex: 1 },
+    );
     expect(onVoiceEnd).toHaveBeenCalledOnce();
   },
 );
@@ -1717,11 +1881,16 @@ it.each([false, true])(
 it("keeps the complete original on cleanup failure without asking insertion adapters to retry", async () => {
   vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
     ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+    mode: "automatic",
     model: "cleanup-model",
   });
   vi.mocked(voiceApi.cleanupDictation).mockRejectedValue(new Error("unavailable"));
   const onTranscript = vi.fn();
-  render(<ComposerMicButton onTranscript={onTranscript} />);
+  const onReplaceTranscript = vi.fn();
+  render(
+    <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />,
+  );
   await act(async () => {});
   fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
   act(() => handlers.start?.({}));
@@ -1732,6 +1901,7 @@ it("keeps the complete original on cleanup failure without asking insertion adap
     cleaned: false,
     cleanupHandled: true,
   });
+  expect(onReplaceTranscript).not.toHaveBeenCalled();
   expect(showToastMock).toHaveBeenCalledWith("Cleanup unavailable; original kept.");
   expect(screen.getByRole("button", { name: "Voice dictation" })).toHaveAttribute(
     "aria-busy",
@@ -1744,6 +1914,8 @@ it.each(["unmount", "discard", "new take"])(
   async (change) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+      mode: "automatic",
       model: "cleanup-model",
     });
     let resolve!: (value: { text: string }) => void;
@@ -1753,7 +1925,10 @@ it.each(["unmount", "discard", "new take"])(
       }),
     );
     const onTranscript = vi.fn();
-    const view = render(<ComposerMicButton onTranscript={onTranscript} />);
+    const onReplaceTranscript = vi.fn();
+    const view = render(
+      <ComposerMicButton onTranscript={onTranscript} onReplaceTranscript={onReplaceTranscript} />,
+    );
     await act(async () => {});
     const button = screen.getByRole("button", { name: "Voice dictation" });
     fireEvent.click(button);
@@ -1770,7 +1945,7 @@ it.each(["unmount", "discard", "new take"])(
     if (change === "unmount") view.unmount();
     else fireEvent.click(button);
     await act(async () => resolve({ text: "late cleanup" }));
-    expect(onTranscript).not.toHaveBeenCalled();
+    expect(onReplaceTranscript).not.toHaveBeenCalled();
   },
 );
 
@@ -1789,6 +1964,79 @@ it("keeps a third-party take active after recognition failure without switching 
   expect(sessionCancelMock).not.toHaveBeenCalled();
   await act(async () => fireEvent.click(button));
   expect(button).toHaveAttribute("aria-pressed", "false");
+});
+
+it("streams live partials and finals for third-party streaming on desktop Electron and pins partial on error", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "third",
+  });
+  sessionStartMock = vi.fn(async (events: DictationSessionEvents) => {
+    sessionEvents = events;
+    return {
+      isWholeTake: false,
+      stop: sessionStopMock,
+      cancel: sessionCancelMock,
+      retry: sessionRetryMock,
+    } as unknown as SessionStub;
+  });
+  const onInterim = vi.fn();
+  const onTranscript = vi.fn();
+  await inElectronShell(async () => {
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onInterim={onInterim} onTranscript={onTranscript} />
+      </CapabilitiesContext.Provider>,
+    );
+    await act(async () => {});
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    await act(async () => fireEvent.click(button));
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    // Live partials and finals appear while still speaking (before stop).
+    act(() => sessionEvents?.onPartial("正在说"));
+    expect(onInterim).toHaveBeenCalledWith("正在说");
+    act(() => sessionEvents?.onFinal("正在说话。"));
+    expect(onTranscript).toHaveBeenCalledWith("正在说话。");
+
+    // A mid-take failure on a true streaming session pins any visible partial and ends cleanly.
+    act(() => sessionEvents?.onPartial("未完待续"));
+    await act(async () =>
+      sessionEvents?.onError("Third-party recognition failed", {
+        code: "third_party_failed",
+        undelivered: { segments: 1, seconds: 0.5 },
+      }),
+    );
+    expect(onTranscript).toHaveBeenCalledWith("未完待续");
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(showToastMock).toHaveBeenCalledWith(
+      "Third-party recognition failed. 1 phrase(s) (~0.5 s) were not transcribed.",
+    );
+  });
+});
+
+it("does not offer a Retry button when a streaming third-party take reports undelivered audio", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "third",
+  });
+  sessionStopMock.mockResolvedValue({ text: "", undelivered: { segments: 1, seconds: 1.2 } });
+  sessionStartMock = vi.fn(async (events: DictationSessionEvents) => {
+    sessionEvents = events;
+    return {
+      isWholeTake: false,
+      hasRetainedAudio: false,
+      stop: sessionStopMock,
+      cancel: sessionCancelMock,
+      retry: sessionRetryMock,
+    } as unknown as SessionStub;
+  });
+  render(<ComposerMicButton onTranscript={vi.fn()} />);
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  await act(async () => fireEvent.click(button));
+  await act(async () => fireEvent.click(button));
+  expect(showToastMock).toHaveBeenCalledWith("1 phrase(s) (~1.2 s) were not transcribed.");
 });
 
 it("cancels pending hosted transcription through the microphone control", async () => {
@@ -1815,6 +2063,7 @@ it.each([false, true])(
       ...voiceApi.defaultVoiceInputSettings,
       speech_source: "third",
       speech_method: "chat_audio",
+      mode: "automatic",
       model: "cleanup-model",
     });
     const onTranscript = vi.fn();
@@ -1874,6 +2123,8 @@ it.each(["edit", "failure", "success"])(
   async (scenario) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+      mode: "automatic",
       model: "cleanup-model",
     });
     let resolve!: (value: { text: string }) => void;
@@ -1891,6 +2142,7 @@ it.each(["edit", "failure", "success"])(
     act(() => handlers.result?.(resultEvent("spoken original")));
     await finishBrowserTake();
     const answer = screen.getByRole("textbox", { name: "Answer" });
+    expect(answer).toHaveValue("spoken original");
     if (scenario !== "success")
       fireEvent.change(answer, {
         target: { value: (answer as HTMLTextAreaElement).value + " typed" },
@@ -1899,7 +2151,7 @@ it.each(["edit", "failure", "success"])(
       if (scenario === "failure") reject(new Error("unavailable"));
       else resolve({ text: "Edited voice." });
     });
-    expect(answer).toHaveValue(scenario === "success" ? "Edited voice." : " typed");
+    expect(answer).toHaveValue(scenario === "success" ? "Edited voice." : "spoken original typed");
     expect(voiceApi.cleanupDictation).toHaveBeenCalledOnce();
   },
 );
@@ -1931,9 +2183,21 @@ function RegionVoiceComposer() {
       ))}
       <ComposerMicButton
         inputRef={inputRef}
-        onVoiceStart={voice.begin}
+        onVoiceStart={() => {
+          voice.begin();
+          dictation.beginTake();
+        }}
+        onInterim={(text) => {
+          if (!voice.canInsert()) return;
+          dictation.replaceInterim(text);
+        }}
         onTranscript={(text) => {
+          if (!voice.canInsert()) return;
           dictation.appendFinal(text);
+        }}
+        onReplaceTranscript={(original, next, range) => {
+          if (!voice.canInsert()) return;
+          dictation.replaceTail(original, next, range);
         }}
       />
     </>
@@ -1945,6 +2209,8 @@ it.each([false, true])(
   async (switchRegion) => {
     vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
       ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+      mode: "automatic",
       model: "cleanup-model",
     });
     let resolve!: (value: { text: string }) => void;
@@ -1959,10 +2225,11 @@ it.each([false, true])(
     act(() => handlers.start?.({}));
     act(() => handlers.result?.(resultEvent("region original")));
     await finishBrowserTake();
+    expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue("region original");
     if (switchRegion) fireEvent.focus(screen.getByRole("textbox", { name: "Region 1" }));
     await act(async () => resolve({ text: "Cleaned region." }));
     expect(screen.getByRole("textbox", { name: "Region 0" })).toHaveValue(
-      switchRegion ? "" : "Cleaned region.",
+      switchRegion ? "region original" : "Cleaned region.",
     );
     expect(screen.getByRole("textbox", { name: "Region 1" })).toHaveValue("");
   },
@@ -2025,4 +2292,463 @@ it("Escape during Retry clears processing, releases keys and discards late text"
   await act(async () => finishRetry({ text: "late words" }));
   expect(onTranscript).not.toHaveBeenCalled();
   expect(button).toHaveAttribute("aria-busy", "false");
+});
+
+it("preserves selected answer text on a silent server stop in QuestionDictationControls", async () => {
+  sessionStopMock.mockResolvedValue({ text: "" });
+  const onChange = vi.fn();
+  function SelectedQuestionAnswer() {
+    const [text, setText] = useState("keep this answer");
+    const inputRef = useRef<HTMLTextAreaElement>(null);
+    const revision = useRef(0);
+    return (
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <textarea
+          aria-label="Answer"
+          ref={inputRef}
+          value={text}
+          onChange={(e) => {
+            revision.current++;
+            setText(e.target.value);
+          }}
+        />
+        <QuestionDictationControls
+          inputRef={inputRef}
+          getText={() => text}
+          getRevision={() => revision.current}
+          getSelection={() => ({ start: 0, end: text.length })}
+          onChange={(value) => {
+            revision.current++;
+            onChange(value);
+            setText(value);
+          }}
+        />
+      </CapabilitiesContext.Provider>
+    );
+  }
+  render(<SelectedQuestionAnswer />);
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  await act(async () => fireEvent.click(button));
+  // Stop immediately without speaking (no partial, empty tail).
+  await act(async () => fireEvent.click(button));
+  expect(onChange).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox", { name: "Answer" })).toHaveValue("keep this answer");
+});
+
+it("pins visible partial when server stop fails instead of erasing it", async () => {
+  sessionStopMock.mockResolvedValue({ text: "", failed: true });
+  const onInterim = vi.fn();
+  const onTranscript = vi.fn();
+  render(
+    <CapabilitiesContext.Provider value={DICTATION_INFO}>
+      <ComposerMicButton onInterim={onInterim} onTranscript={onTranscript} />
+    </CapabilitiesContext.Provider>,
+  );
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  await act(async () => fireEvent.click(button));
+  act(() => sessionEvents?.onPartial("spoken before disconnect"));
+  onInterim.mockClear();
+  await act(async () => fireEvent.click(button));
+  expect(onTranscript).toHaveBeenCalledWith("spoken before disconnect");
+  expect(onInterim).not.toHaveBeenCalledWith("");
+});
+
+it("targets the exact repeated segment during async punctuation while keeping live interim", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+  });
+  let resolveFirst!: (value: string) => void;
+  let resolveSecond!: (value: string) => void;
+  punctuationMock = vi
+    .fn<(text: string) => Promise<string>>()
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+
+  function StreamingComposer() {
+    const [value, setValue] = useState("");
+    const ref = useRef<HTMLTextAreaElement>(null);
+    const voice = useComposerVoiceCleanup(value, setValue, ref, "repeat-scope");
+    const dictation = useDictationInsert(value, voice.produce, ref);
+    return (
+      <CapabilitiesContext.Provider value={PUNCTUATION_INFO}>
+        <textarea
+          aria-label="Draft"
+          ref={ref}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <ComposerMicButton
+          inputRef={ref}
+          onVoiceStart={() => {
+            voice.begin();
+            dictation.beginTake();
+          }}
+          onInterim={(text) => {
+            if (voice.canInsert()) dictation.replaceInterim(text);
+          }}
+          onTranscript={(text) => {
+            if (voice.canInsert()) dictation.appendFinal(text);
+          }}
+          onReplaceTranscript={(original, next, range) => {
+            if (voice.canInsert()) dictation.replaceTail(original, next, range);
+          }}
+        />
+      </CapabilitiesContext.Provider>
+    );
+  }
+
+  render(<StreamingComposer />);
+  await act(async () => {});
+  fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+  act(() => handlers.start?.({}));
+  // Speak the same word twice, then hold a live interim while first punctuation resolves.
+  act(() => handlers.result?.(resultEvent("hello")));
+  act(() => handlers.result?.(resultEvent("hello")));
+  act(() =>
+    handlers.result?.({
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: false, length: 1, 0: { transcript: "live" } },
+      },
+    }),
+  );
+  const draft = screen.getByRole("textbox", { name: "Draft" });
+  expect(draft).toHaveValue("hello hello live");
+
+  await act(async () => Promise.resolve());
+  await act(async () => resolveFirst("Hello,"));
+  expect(draft).toHaveValue("Hello, hello live");
+
+  // Live interim must still revise in place (not strand "live").
+  act(() =>
+    handlers.result?.({
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: false, length: 1, 0: { transcript: "live more" } },
+      },
+    }),
+  );
+  expect(draft).toHaveValue("Hello, hello live more");
+
+  await act(async () => Promise.resolve());
+  await act(async () => resolveSecond("hello."));
+  expect(draft).toHaveValue("Hello, hello. live more");
+});
+
+it("pins visible browser partial before server fallback and ignores late browser results", async () => {
+  vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+    ...voiceApi.defaultVoiceInputSettings,
+    speech_source: "browser",
+  });
+  sessionStopMock.mockResolvedValue({ text: "" });
+  const onTranscript = vi.fn();
+  const onInterim = vi.fn();
+  render(
+    <CapabilitiesContext.Provider value={DICTATION_INFO}>
+      <ComposerMicButton onTranscript={onTranscript} onInterim={onInterim} />
+    </CapabilitiesContext.Provider>,
+  );
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  fireEvent.click(button);
+  act(() => handlers.start?.({}));
+  act(() =>
+    handlers.result?.({
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: false, length: 1, 0: { transcript: "browser partial" } },
+      },
+    }),
+  );
+  expect(onInterim).toHaveBeenCalledWith("browser partial");
+
+  await act(async () => handlers.error?.({ error: "network" }));
+  expect(onTranscript).toHaveBeenCalledWith("browser partial");
+
+  // Late browser result after handoff to server must be ignored.
+  act(() => handlers.result?.(resultEvent("stale browser result")));
+  expect(onTranscript).toHaveBeenCalledTimes(1);
+
+  // Stopping the silent fallback server session must not erase the pinned partial.
+  await act(async () => fireEvent.click(button));
+  expect(onTranscript).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a transient question partial out of the selected answer until finalized", async () => {
+  sessionStopMock.mockResolvedValue({ text: "" });
+  const onChange = vi.fn();
+  function PreselectedQuestionAnswer() {
+    const [text, setText] = useState("");
+    const inputRef = useRef<HTMLTextAreaElement>(null);
+    const revision = useRef(0);
+    return (
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <textarea aria-label="Answer" ref={inputRef} value={text} readOnly />
+        <QuestionDictationControls
+          inputRef={inputRef}
+          getText={() => text}
+          getRevision={() => revision.current}
+          getSelection={() => ({ start: 0, end: 0 })}
+          onChange={(value) => {
+            revision.current++;
+            onChange(value);
+            setText(value);
+          }}
+        />
+      </CapabilitiesContext.Provider>
+    );
+  }
+  render(<PreselectedQuestionAnswer />);
+  await act(async () => {});
+  const button = screen.getByRole("button", { name: "Voice dictation" });
+  await act(async () => fireEvent.click(button));
+  act(() => sessionEvents?.onPartial("live preview words"));
+  expect(screen.getByRole("status")).toHaveTextContent("live preview words");
+  expect(onChange).not.toHaveBeenCalled();
+
+  await act(async () => fireEvent.click(button));
+  expect(screen.getByRole("status")).toHaveTextContent("");
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+describe("speech engine availability matrix", () => {
+  type SpeechSource = voiceApi.VoiceInputSettings["speech_source"];
+  type ClientEnv = "browser" | "electron-bridge" | "electron-no-bridge";
+  type ExpectedEngine = "web-speech" | "server" | "system" | "none";
+
+  const MATRIX_CASES: {
+    speechSource: SpeechSource;
+    client: ClientEnv;
+    webSpeech: boolean;
+    serverDictation: boolean;
+    expected: ExpectedEngine;
+  }[] = (["browser", "server", "third"] as const).flatMap((speechSource) =>
+    (["browser", "electron-bridge", "electron-no-bridge"] as const).flatMap((client) =>
+      ([true, false] as const).flatMap((webSpeech) =>
+        ([true, false] as const).map((serverDictation) => {
+          let expected: ExpectedEngine;
+          if (speechSource === "third") {
+            expected = "server";
+          } else if (client === "electron-bridge") {
+            expected = speechSource === "browser" || !serverDictation ? "system" : "server";
+          } else if (client === "electron-no-bridge") {
+            expected = serverDictation ? "server" : "none";
+          } else if (speechSource === "server" && serverDictation) {
+            expected = "server";
+          } else if (webSpeech) {
+            expected = "web-speech";
+          } else if (serverDictation) {
+            expected = "server";
+          } else {
+            expected = "none";
+          }
+          return { speechSource, client, webSpeech, serverDictation, expected };
+        }),
+      ),
+    ),
+  );
+
+  it.each(MATRIX_CASES)(
+    "source=$speechSource client=$client webSpeech=$webSpeech server=$serverDictation -> $expected",
+    async ({ speechSource, client, webSpeech, serverDictation, expected }) => {
+      vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+        ...voiceApi.defaultVoiceInputSettings,
+        speech_source: speechSource,
+      });
+      if (!webSpeech) {
+        vi.stubGlobal("SpeechRecognition", undefined);
+        vi.stubGlobal("webkitSpeechRecognition", undefined);
+      }
+      const startSystemDictation = vi.fn(async () => true);
+      const info = serverDictation ? DICTATION_INFO : NO_DICTATION_INFO;
+
+      const run = async () => {
+        await act(async () => {
+          render(<MacDesktopComposer info={info} />);
+        });
+        const button = screen.getByRole("button", { name: "Voice dictation" });
+
+        if (expected === "none") {
+          const tooltip = await hoverMicTooltip(button);
+          expect(tooltip).toHaveTextContent("Settings › Voice input");
+          expect(tooltip).toHaveTextContent(/server dictation is unavailable/i);
+          if (client === "browser") {
+            expect(tooltip).toHaveTextContent(/this browser doesn't support speech recognition/i);
+          } else {
+            expect(tooltip).toHaveTextContent(/this desktop app doesn't support/i);
+          }
+        } else {
+          expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+        }
+
+        await clickMic();
+
+        if (expected === "web-speech") {
+          expect(startSpy).toHaveBeenCalledTimes(1);
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else if (expected === "server") {
+          expect(sessionStartMock).toHaveBeenCalledTimes(1);
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else if (expected === "system") {
+          expect(startSystemDictation).toHaveBeenCalledTimes(1);
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else {
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(button).toHaveAttribute("aria-pressed", "false");
+          expect(showToastMock).toHaveBeenCalledTimes(1);
+          expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+        }
+      };
+
+      if (client === "browser") {
+        await run();
+      } else {
+        await inElectronShell(run, client === "electron-bridge" ? { startSystemDictation } : {});
+      }
+    },
+  );
+
+  it("waits for saved voice settings before showing unavailable guidance for a third-party user", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    let resolveSettings!: (settings: voiceApi.VoiceInputSettings) => void;
+    vi.mocked(voiceApi.getVoiceInputSettings).mockReturnValue(
+      new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+
+    // While voice settings are still loading, do not flash unavailable guidance.
+    expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+
+    await act(async () => {
+      resolveSettings({
+        ...voiceApi.defaultVoiceInputSettings,
+        speech_source: "third",
+      });
+    });
+
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+
+  it("still shows the unavailable explanation if loading voice settings fails", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    vi.mocked(voiceApi.getVoiceInputSettings).mockRejectedValue(new Error("offline"));
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Settings › Voice input");
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+  });
+
+  it("clears the unavailable state and starts dictating once the user switches to a third-party provider", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(sessionStartMock).not.toHaveBeenCalled();
+
+    showToastMock.mockClear();
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "third",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event(voiceApi.VOICE_INPUT_CHANGED_EVENT));
+    });
+
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+
+  it("lets an active third-party take finish cleanly if settings switch to an unavailable source mid-take", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "third",
+    });
+    sessionStopMock = vi.fn(async () => "final third-party words");
+    const onTranscript = vi.fn();
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={onTranscript} />
+      </CapabilitiesContext.Provider>,
+    );
+    await act(async () => {});
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event(voiceApi.VOICE_INPUT_CHANGED_EVENT));
+    });
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    // Clicking stops the active take and delivers its transcript rather than showing unavailable.
+    await clickMic();
+    expect(sessionStopMock).toHaveBeenCalledTimes(1);
+    expect(onTranscript).toHaveBeenCalledWith("final third-party words");
+    expect(showToastMock).not.toHaveBeenCalled();
+    expect(button).toHaveAttribute("aria-pressed", "false");
+
+    // Now that the take has ended, clicking explains the missing engine.
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Settings › Voice input");
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+  });
 });

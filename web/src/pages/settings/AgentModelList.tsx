@@ -26,6 +26,7 @@ function ModelListCard({ host, harness }: { host: Host; harness: string }) {
   const catalog = useHostModelOptions(host.host_id, harness, online, {
     poll: false,
     timeoutMs: 35_000,
+    includePreview: true,
   });
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [copyNotice, setCopyNotice] = useState("");

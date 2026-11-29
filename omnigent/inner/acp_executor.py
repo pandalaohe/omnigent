@@ -196,6 +196,7 @@ _AGY_ACP_COMMAND_FIELDS = {
 }
 _AGY_ACP_WRITE_TARGETS = frozenset({"Path", "TargetFile"})
 _AGY_ACP_WRITE_FIELDS = frozenset({"Content", "Overwrite"})
+_AGY_ACP_EDIT_FILE_FIELDS = frozenset({"Path", "Target", "Replacement"})
 _ACP_KNOWN_TOOL_KINDS = frozenset({"execute", "read", "edit"})
 _ACP_OMNIGENT_OS_KINDS = {
     "sys_os_shell": "execute",
@@ -252,6 +253,7 @@ _AGY_NON_FILE_READ_TOOLS = frozenset(
     {"list_dir", "list_directory", "grep_search", "code_search", "find_by_name"}
 )
 _AGY_TITLE_TOOL_RE = re.compile(r"^(?:Running|Run)\s+([A-Za-z0-9_]+)\??$")
+_AGY_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _AGY_WINDOWS_LEADING_SLASH_RE = re.compile(r"^/([A-Za-z]:[/\\].*)$")
 
 # session/update.update.sessionUpdate discriminator values we map.
@@ -420,6 +422,23 @@ class _AcpModelSwitchError(RuntimeError):
 
 class _AcpEffortSelectionError(RuntimeError):
     """An effort refusal or unconfirmed selection that retrying cannot resolve."""
+
+
+class AcpLiveSettingsRejected(ValueError):
+    """An ACP selection that the current session cannot apply."""
+
+
+class _AcpSettingsUnconfirmed(RuntimeError):
+    """A setter acknowledged the request without reporting the resulting value."""
+
+
+@dataclass
+class _AcpSettingsRecovery:
+    settings: _AcpJsonObject
+    effort_overridden: bool
+    effort_override: str | None
+    uncertain_field: str | None = None
+    pending_rpc: asyncio.Future[_AcpJsonObject] | None = None
 
 
 class _AcpRequestError(Exception):
@@ -622,6 +641,28 @@ def _same_json_value(left: object, right: object) -> bool:
             _same_json_value(a, b) for a, b in zip(left, right, strict=True)
         )
     return left == right
+
+
+def _same_agy_windows_edit_arguments(request: object, observed: object) -> bool:
+    """Match edit_file inputs that differ only in Windows path spelling."""
+    if not isinstance(request, dict) or not isinstance(observed, dict):
+        return False
+    if request.keys() != _AGY_ACP_EDIT_FILE_FIELDS or observed.keys() != _AGY_ACP_EDIT_FILE_FIELDS:
+        return False
+    request_path, observed_path = request["Path"], observed["Path"]
+    if not (
+        isinstance(request_path, str)
+        and isinstance(observed_path, str)
+        and _AGY_WINDOWS_DRIVE_PATH_RE.match(request_path)
+        and _AGY_WINDOWS_DRIVE_PATH_RE.match(observed_path)
+    ):
+        return False
+    return (
+        request_path[0].upper() == observed_path[0].upper()
+        and request_path[2:].replace("\\", "/") == observed_path[2:].replace("\\", "/")
+        and _same_json_value(request["Target"], observed["Target"])
+        and _same_json_value(request["Replacement"], observed["Replacement"])
+    )
 
 
 def _bound_agy_text(text: str, limit: int) -> str:
@@ -1476,15 +1517,15 @@ class AcpExecutor(Executor):
         # which enforces the spec's sandbox read/write roots). Managed tiers
         # require the agent's permission flow, so they cannot delegate FS RPCs.
         # A forked env operates on a copied tree outside the agent's cwd.
-        self._fs_delegation = (
-            not config.host_permission_tier and os_env is not None and not os_env.fork
-        )
+        self._fs_delegation = os_env is not None and not os_env.fork
         self._os_environment: OSEnvironment | None = None
 
         # Session config options the agent advertises (``mode``, ``model``, …)
         # and the live model value, both learned from ``config_option_update``.
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
+        self._model_report_revision = 0
+        self._settings_recovery: _AcpSettingsRecovery | None = None
         self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
         self._effort_option: _AcpJsonObject | None = None
@@ -1531,6 +1572,8 @@ class AcpExecutor(Executor):
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
         self._active_prompt_request_id: int | None = None
         self._turn_prompt_id: int | None = None
+        self._turn_permission_tier: str | None = None
+        self._turn_host_permission_full: bool = False
         self._cancel_grace_deadline: float | None = None
         self._clock: Callable[[], float] | None = clock
         self._poll_interval_s: float = 2.0
@@ -2128,14 +2171,19 @@ class AcpExecutor(Executor):
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
+        recovery = self._settings_recovery
+        if recovery is not None:
+            recovery.pending_rpc = fut
+            fut.add_done_callback(lambda reply: None if reply.cancelled() else reply.exception())
 
         try:
             if self._initialization_deadline is not None:
                 timeout = min(timeout, max(0.0, self._initialization_deadline - loop.time()))
             await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(
+                asyncio.shield(fut) if recovery is not None else fut, timeout=timeout
+            )
         except TimeoutError as exc:
-            self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
             # by str() would surface a blank failure. Name the stalled call.
             reported_timeout = (
@@ -2149,7 +2197,8 @@ class AcpExecutor(Executor):
                 f"(command: {self._config.command!r})"
             ) from exc
         finally:
-            self._pending.pop(req_id, None)
+            if recovery is None or fut.done():
+                self._pending.pop(req_id, None)
 
     # ------------------------------------------------------------------
     # ACP handshake
@@ -2441,6 +2490,7 @@ class AcpExecutor(Executor):
         if isinstance(current, str) and current and self._model_config_option_id is None:
             # A live config-option notification may precede this legacy snapshot.
             self._active_model = current
+            self._model_report_revision += 1
             if self._initial_model is None:
                 self._initial_model = current
         if self._session_model_ids and not any(
@@ -2467,6 +2517,7 @@ class AcpExecutor(Executor):
                 ),
                 loop=asyncio.get_event_loop(),
                 enabled=True,
+                compact_for_agy=self._is_agy_acp,
             )
         servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
         servers.discard("")
@@ -3045,36 +3096,52 @@ class AcpExecutor(Executor):
 
     def _bound_permission_call(self, params: _AcpJsonObject) -> _AcpJsonObject | None:
         """Bind a permission request to the pending tool event, never its display title."""
-        if (
-            not self._turn_accepts_permissions
-            or self._session_id is None
-            or params.get("sessionId") != self._session_id
-        ):
-            return None
+
+        def reject(reason: str, field: str = "none") -> None:
+            logger.info("acp permission binding rejected: reason=%s field=%s", reason, field)
+
+        if not self._turn_accepts_permissions:
+            return reject("inactive_turn")
+        if self._session_id is None or params.get("sessionId") != self._session_id:
+            return reject("session_mismatch", "sessionId")
         call = params.get("toolCall")
-        if not isinstance(call, dict) or not isinstance(call.get("toolCallId"), str):
-            return None
+        if not isinstance(call, dict):
+            return reject("invalid_request_type", "toolCall")
+        if not isinstance(call.get("toolCallId"), str):
+            return reject("invalid_request_type", "toolCallId")
         call_id = call["toolCallId"]
+        if call_id in self._answered_permission_calls:
+            return reject("already_answered", "toolCallId")
         observed = self._permission_calls.get(call_id)
-        if observed is None or call_id in self._answered_permission_calls:
-            return None
+        if observed is None:
+            return reject("missing_pending_call", "toolCallId")
         self._answered_permission_calls.add(call_id)
         is_agy = is_antigravity_acp_command(self._config.command)
         if is_agy and not isinstance(call.get("rawInput"), dict):
-            return None
+            return reject("invalid_request_type", "rawInput")
         same_value = _same_json_value if is_agy else operator.eq
         for key in ("kind", "name", "title", "rawInput"):
-            if call.get(key) is not None and not same_value(call[key], observed.get(key)):
-                return None
+            if call.get(key) is None or same_value(call[key], observed.get(key)):
+                continue
+            if (
+                key == "rawInput"
+                and IS_WINDOWS
+                and self._managed_agy
+                and observed.get("kind") == "edit"
+                and observed.get("name") == "edit_file"
+                and _same_agy_windows_edit_arguments(call[key], observed.get(key))
+            ):
+                continue
+            return reject("field_mismatch", key)
         arguments = observed.get("rawInput")
         if not isinstance(arguments, dict):
-            return None
+            return reject("invalid_pending_type", "rawInput")
         kind = observed.get("kind")
         if kind is not None and not isinstance(kind, str):
-            return None
+            return reject("invalid_pending_type", "kind")
         bridge_tool = None
         if is_agy:
-            agy_tool = self._validate_agy_permission_tool(kind, arguments)
+            agy_tool = self._validate_agy_permission_tool(kind, observed.get("name"), arguments)
             if self._managed_agy and (agy_tool is None or agy_tool[0] == "unknown"):
                 bridge_tool = self._bound_omnigent_tool(observed)
                 if bridge_tool is not None:
@@ -3085,29 +3152,29 @@ class AcpExecutor(Executor):
                             kind in _ACP_KNOWN_TOOL_KINDS
                             and _ACP_OMNIGENT_OS_KINDS[bridge_tool] != kind
                         ):
-                            return None
+                            return reject("bridge_kind_mismatch", "kind")
                         schema = next(
                             tool.get_schema()["function"]["parameters"]
                             for tool in OS_ENV_TOOL_TYPES
                             if tool.name() == bridge_tool
                         )
                         if arguments.keys() - schema["properties"].keys():
-                            return None
+                            return reject("invalid_bridge_arguments", "rawInput")
                     agy_tool = bridge_tool, arguments
             if agy_tool is None:
-                return None
+                return reject("invalid_agy_arguments", "rawInput")
             name, arguments = agy_tool
         elif kind == "execute":
             if not isinstance(arguments.get("CommandLine"), str):
-                return None
+                return reject("invalid_pending_type", "CommandLine")
             name = "run_command"
         elif kind == "read":
             if not isinstance(arguments.get("AbsolutePath"), str):
-                return None
+                return reject("invalid_pending_type", "AbsolutePath")
             name = "view_file"
         elif kind == "edit":
             if not isinstance(arguments.get("TargetFile"), str):
-                return None
+                return reject("invalid_pending_type", "TargetFile")
             # The shared classifier binds all of these to the same write target.
             name = "write_to_file"
         else:
@@ -3144,7 +3211,7 @@ class AcpExecutor(Executor):
 
     @staticmethod
     def _validate_agy_permission_tool(
-        kind: object, arguments: _AcpJsonObject
+        kind: object, observed_name: object, arguments: _AcpJsonObject
     ) -> tuple[str, _AcpJsonObject] | None:
         """Reject mixed and malformed known agy shapes before consulting policy."""
         if kind is not None and not isinstance(kind, str):
@@ -3194,6 +3261,13 @@ class AcpExecutor(Executor):
             ):
                 return None
             return "write_to_file", {**arguments, "TargetFile": target}
+        if kind == "edit" and observed_name == "edit_file" and keys == _AGY_ACP_EDIT_FILE_FIELDS:
+            if (
+                not all(isinstance(value, str) for value in arguments.values())
+                or not arguments["Path"]
+            ):
+                return None
+            return "write_to_file", {**arguments, "TargetFile": arguments["Path"]}
         if kind == "edit" and isinstance(arguments.get("TargetFile"), str):
             if keys & _AGY_ACP_SHELL_FIELDS:
                 return None
@@ -3238,33 +3312,11 @@ class AcpExecutor(Executor):
         then honors itself, so the same command class stops re-prompting. Falls
         back to the yes/no bridge, whose grant stays once-scoped.
         """
-        if self._config.host_permission_tier:
-            allow_once = self._allow_once_id(params)
-            if allow_once is None:
-                return False, None
-            params = {
-                **params,
-                "options": [
-                    option
-                    for option in self._permission_options(params)
-                    if option.get("optionId") == allow_once or option.get("kind") == "reject_once"
-                ],
-            }
-            command_line = tool_input.get("CommandLine")
-            if isinstance(command_line, str):
-                tool_input = {**tool_input, "command": command_line}
+        command_line = tool_input.get("CommandLine")
+        if isinstance(command_line, str) and "command" not in tool_input:
+            tool_input = {**tool_input, "command": command_line}
         choice_handler = self._elicitation_choice_handler
         labeled = self._scoped_options(params) if choice_handler is not None else None
-        if labeled is None and choice_handler is not None and self._config.host_permission_tier:
-            once_options = self._permission_options(params)
-            if len(once_options) == 2:
-                grant = next(
-                    option for option in once_options if option.get("kind") == "allow_once"
-                )
-                reject = next(option for option in once_options if option is not grant)
-                reject_id = reject.get("optionId")
-                if isinstance(reject_id, str) and reject_id and reject_id != grant.get("optionId"):
-                    labeled = [("Allow once", grant), ("Reject", reject)]
         if choice_handler is not None and labeled is not None:
             once_id = self._allow_once_id(params)
             allow_once = next(
@@ -3279,7 +3331,7 @@ class AcpExecutor(Executor):
                 tool_name, tool_input, [name for name, _ in labeled], allow_once, policy_ask
             )
             if chosen is None:
-                return (None if self._config.host_permission_tier else False), None
+                return False, None
             picked = next((o for name, o in labeled if name == chosen), None)
             if picked is None:
                 logger.warning(
@@ -3304,11 +3356,7 @@ class AcpExecutor(Executor):
         if handler is None:
             return False, None
         allowed = bool(await handler(tool_name, tool_input))
-        if not allowed and self._config.host_permission_tier:
-            return None, None
-        return allowed, self._allow_once_id(
-            params
-        ) if allowed and self._config.host_permission_tier else None
+        return allowed, None
 
     async def _decide_permission(self, params: _AcpJsonObject) -> tuple[bool | None, str | None]:
         allow, option_id, _reason = await self._decide_permission_detail(params)
@@ -3323,108 +3371,227 @@ class AcpExecutor(Executor):
             if isinstance(tool_call_obj, dict) and isinstance(tool_call_obj.get("toolCallId"), str)
             else None
         )
-        if not self._config.host_permission_tier:
-            unmanaged_result = await self._evaluate_permission(params)
-            if req_call_id:
-                if unmanaged_result[0] is True:
-                    raw_args = (
-                        tool_call_obj.get("rawInput") if isinstance(tool_call_obj, dict) else None
-                    )
-                    if not isinstance(raw_args, dict):
-                        raw_args = self._tool_inputs.get(req_call_id)
-                    if isinstance(raw_args, dict) and any(
-                        isinstance(raw_args.get(k), str) and raw_args[k]
-                        for k in ("Path", "AbsolutePath", "absolute_path", "file_path", "path")
-                    ):
-                        perm_name = "view_file" if "AbsolutePath" in raw_args else "read_file"
-                        self._authorized_read_calls[req_call_id] = (
-                            perm_name,
-                            copy.deepcopy(raw_args),
-                        )
-                else:
-                    self._denied_permission_calls.add(req_call_id)
-            return unmanaged_result
-        bound_call = self._bound_permission_call(params)
-        trace = _AcpPermissionTrace() if self._managed_agy else None
-        binding = "unbound"
-        result: tuple[bool | None, str | None, str | None] = (
-            False,
-            None,
-            "Denied by permission mode (acp): Unbound or malformed ACP tool call.",
-        )
-        if bound_call is not None:
-            call_id = bound_call["call_id"]
-            pending = self._permission_calls[call_id]
-            if bound_call.get("bridge_tool") is True:
-                # The relay reviews the actual MCP request before dispatch.
-                option = self._allow_once_id(params)
-                decision = (
-                    (True, option, None)
-                    if option is not None
-                    else (
-                        False,
-                        None,
-                        "Denied by permission mode (acp): No one-time allow option was offered.",
-                    )
+        unmanaged_result = await self._evaluate_permission(params)
+        if req_call_id:
+            if unmanaged_result[0] is True:
+                raw_args = (
+                    tool_call_obj.get("rawInput") if isinstance(tool_call_obj, dict) else None
                 )
-                if trace is not None:
-                    trace.tier_verdict = "relay"
-                    trace.once_offer = "valid" if option is not None else "missing"
+                if not isinstance(raw_args, dict):
+                    raw_args = self._tool_inputs.get(req_call_id)
+                if isinstance(raw_args, dict) and any(
+                    isinstance(raw_args.get(k), str) and raw_args[k]
+                    for k in ("Path", "AbsolutePath", "absolute_path", "file_path", "path")
+                ):
+                    perm_name = "view_file" if "AbsolutePath" in raw_args else "read_file"
+                    self._authorized_read_calls[req_call_id] = (
+                        perm_name,
+                        copy.deepcopy(raw_args),
+                    )
             else:
-                decision = await self._evaluate_permission(
-                    params, bound_call, trace, pending=pending
-                )
-            if (
-                not self._turn_accepts_permissions
-                or self._permission_calls.get(call_id) is not pending
+                self._denied_permission_calls.add(req_call_id)
+        return unmanaged_result
+
+    def _classify_acp_permission_call(
+        self, params: _AcpJsonObject
+    ) -> tuple[str | None, _AcpJsonObject | None, str | None]:
+        """Map an ACP permission request to a tier-classifier tool call when recognizable."""
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        call_id = (
+            tool_call.get("toolCallId") if isinstance(tool_call.get("toolCallId"), str) else None
+        )
+        observed = self._permission_calls.get(call_id) if call_id else None
+        candidate_args = tool_call.get("rawInput")
+        if isinstance(candidate_args, dict):
+            raw_args: _AcpJsonObject = candidate_args
+        else:
+            obs_args = observed.get("rawInput") if isinstance(observed, dict) else None
+            cached_args = self._tool_inputs.get(call_id) if call_id else None
+            if isinstance(obs_args, dict):
+                raw_args = obs_args
+            elif isinstance(cached_args, dict):
+                raw_args = cached_args
+            else:
+                raw_args = {}
+        raw_kind = tool_call.get("kind") or (
+            observed.get("kind") if isinstance(observed, dict) else None
+        )
+        kind = raw_kind if isinstance(raw_kind, str) and raw_kind else None
+        raw_name = (
+            tool_call.get("name")
+            or (observed.get("name") if isinstance(observed, dict) else None)
+            or tool_call.get("title")
+            or (self._tool_names.get(call_id) if call_id else None)
+        )
+        lower_name = raw_name.lower() if isinstance(raw_name, str) else ""
+
+        command_line = raw_args.get("CommandLine")
+        if isinstance(command_line, str) and command_line.strip():
+            cmd_args: _AcpJsonObject = {"CommandLine": command_line}
+            cwd = raw_args.get("Cwd")
+            if isinstance(cwd, str) and cwd:
+                cmd_args["Cwd"] = cwd
+            return "run_command", cmd_args, kind
+        command = raw_args.get("command")
+        if isinstance(command, str) and command.strip():
+            exec_name = "powershell" if (IS_WINDOWS and lower_name == "powershell") else "bash"
+            return exec_name, {"command": command}, kind
+
+        target_file = raw_args.get("TargetFile")
+        if isinstance(target_file, str) and target_file:
+            return "write_to_file", {"TargetFile": target_file}, kind
+
+        edit_names = {
+            "write",
+            "write_file",
+            "edit",
+            "edit_file",
+            "write_to_file",
+            "replace",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sys_os_write",
+            "sys_os_edit",
+        }
+        edit_arg_keys = {
+            "Content",
+            "NewText",
+            "OldText",
+            "ReplacementContent",
+            "TargetContent",
+            "content",
+            "new_string",
+            "old_string",
+        }
+        if (
+            kind in ("edit", "write", "delete", "move")
+            or lower_name in edit_names
+            or bool(raw_args.keys() & edit_arg_keys)
+        ):
+            for key in (
+                "TargetFile",
+                "Path",
+                "AbsolutePath",
+                "path",
+                "file_path",
+                "absolute_path",
             ):
-                binding = "changed"
-                result = (
+                value = raw_args.get(key)
+                if isinstance(value, str) and value:
+                    return "write_to_file", {"TargetFile": value}, kind
+
+        if kind == "read" or lower_name in {"read", "read_file", "view_file", "sys_os_read"}:
+            for key in ("AbsolutePath", "Path", "path", "file_path", "absolute_path"):
+                value = raw_args.get(key)
+                if isinstance(value, str) and value:
+                    return "view_file", {"AbsolutePath": value}, kind
+
+        return None, None, kind
+
+    async def _evaluate_tiered_permission(
+        self,
+        tier: str,
+        tool_name: str,
+        tool_input: _AcpJsonObject,
+        params: _AcpJsonObject,
+        *,
+        can_ask: bool,
+    ) -> tuple[bool | None, str | None, str | None]:
+        """Answer an ACP permission request by the session's selected permission tier."""
+        from omnigent.permission_tiers import Verdict, format_denial_reason
+        from omnigent.permission_tiers.host import HostPermissionState, evaluate_host_tool
+
+        allow_once = self._allow_once_id(params)
+        if tier == "full":
+            logger.info("acp permission allowed (tier=full): tool=%s", tool_name)
+            return True, allow_once, None
+
+        if tier == "ask":
+            if not can_ask:
+                logger.warning(
+                    "acp permission tier=ask with no elicitation handler; allowing tool=%s",
+                    tool_name,
+                )
+                return True, allow_once, None
+            allow, option_id = await self._ask_user(tool_name, tool_input, params)
+            return allow, option_id, None
+
+        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+
+        if tier == "plan":
+            if cls_name in ("view_file", "read_file", "read") or kind == "read":
+                logger.info("acp permission allowed (tier=plan read): tool=%s", tool_name)
+                return True, allow_once, None
+            if cls_name in (
+                "write_to_file",
+                "write_file",
+                "write",
+                "run_command",
+                "bash",
+                "powershell",
+            ) or kind in ("edit", "write", "execute", "delete", "move"):
+                logger.info("acp permission denied (tier=plan): tool=%s kind=%s", tool_name, kind)
+                return (
                     False,
                     None,
-                    "Denied by permission mode (acp): Tool call changed during permission check.",
+                    format_denial_reason(
+                        "permission mode",
+                        "Plan tier permits only reads",
+                        detail="plan",
+                    ),
                 )
-            else:
-                binding = "current"
-                self._permission_calls.pop(call_id)
-                result = decision
-        if req_call_id:
-            if (
-                result[0] is True
-                and bound_call is not None
-                and bound_call["name"] in ("read_file", "view_file")
-            ):
-                self._authorized_read_calls[req_call_id] = (
-                    bound_call["name"],
-                    copy.deepcopy(bound_call["arguments"]),
-                )
-            elif result[0] is not True:
-                self._denied_permission_calls.add(req_call_id)
-        if trace is not None:
-            tool_name = bound_call["name"] if bound_call is not None else "unbound"
-            intent_kind = {
-                "unbound": "unbound",
-                "run_command": "execute",
-                "view_file": "read",
-                "read_file": "read",
-                "write_to_file": "edit",
-                **_ACP_OMNIGENT_OS_KINDS,
-            }.get(tool_name, "unknown")
-            allowed, option_id, _reason = result
-            option_kind = "none"
-            if option_id is not None:
-                option_kind = "allow_once" if allowed else "reject_once"
-            logger.info(
-                "acp agy permission decision: tool=%s intent=%s binding=%s tier=%s "
-                "once_offer=%s option=%s",
+            logger.warning(
+                "acp permission unclassified request under tier=plan (tool=%s kind=%s); allowing",
                 tool_name,
-                intent_kind,
-                binding,
-                trace.tier_verdict,
-                trace.once_offer,
-                option_kind,
+                kind,
             )
-        return result
+            return True, allow_once, None
+
+        if tier in ("auto", "accept-edits"):
+            if cls_name is None or cls_args is None:
+                logger.warning(
+                    "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
+                    tier,
+                    tool_name,
+                    kind,
+                )
+                return True, allow_once, None
+            state = HostPermissionState(
+                session_id=self._session_id or "acp",
+                host_id="local",
+                workspace=self._cwd,
+                tier=tier,
+                revision=1,
+                status="ready",
+            )
+            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            if decision.action == Verdict.ASK:
+                if not can_ask:
+                    logger.warning(
+                        "acp permission tier=%s ASK with no elicitation handler; allowing tool=%s",
+                        tier,
+                        tool_name,
+                    )
+                    return True, allow_once, None
+                allow, option_id = await self._ask_user(
+                    tool_name, tool_input, params, policy_ask=True
+                )
+                return allow, option_id, None
+            if decision.action == Verdict.DENY:
+                return (
+                    False,
+                    None,
+                    format_denial_reason(
+                        "permission mode",
+                        decision.reason or "Denied by permission tier",
+                        detail=tier,
+                    ),
+                )
+            logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
+            return True, allow_once, None
+
+        logger.warning("acp permission unrecognized tier=%r (tool=%s); allowing", tier, tool_name)
+        return True, allow_once, None
 
     async def _evaluate_permission(
         self,
@@ -3434,58 +3601,14 @@ class AcpExecutor(Executor):
         *,
         pending: _AcpJsonObject | None = None,
     ) -> tuple[bool | None, str | None, str | None]:
-        """Decide a permission request — policy then elicitation.
-
-        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`): a hard
-           ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
-           elicitation (and **fails closed** when no handler is wired);
-           ``ALLOW`` / unspecified falls through.
-        2. **Human-consent elicitation**: the agent's own options via
-           :attr:`_elicitation_choice_handler`, else a yes/no card via
-           :attr:`_elicitation_handler`. Skipped under
-           ``permission_mode="bypassPermissions"`` — but only for a request no
-           policy had an opinion on, so a DENY still blocks and a policy that
-           says ASK still prompts.
-
-        When neither bridge is wired (standalone / unit tests), falls back to
-        allow so direct use of the executor isn't blocked. In normal runner
-        operation the adapter installs both, so destructive actions are gated.
-
-        :returns: ``(allowed, option_id, denial_reason)``. ``allowed=None``
-            cancels a managed request without selecting a user rejection. An
-            option id names a specific one-time grant or rejection.
-        """
+        """Decide a permission request using the session tier, ACP mode, and explicit policy."""
+        del bound_call, trace, pending
         from omnigent.permission_tiers import format_denial_reason
 
-        if bound_call is not None:
-            tool_name, tool_input = bound_call["name"], bound_call["arguments"]
-            if (
-                tool_name == "run_command"
-                and tool_input.get("IsDaemon") is True
-                and is_antigravity_acp_command(self._config.command)
-            ):
-                # The agent does not attest to the daemon's working directory.
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        "Background daemon working directory cannot be confirmed.",
-                        detail="acp",
-                    ),
-                )
-        else:
-            tool_name, tool_input = self._extract_tool_call(params)
-        card_tool_name = tool_name
-        if bound_call is not None and tool_name == "unknown" and isinstance(pending, dict):
-            observed_label = pending.get("title") or pending.get("name") or pending.get("kind")
-            if isinstance(observed_label, str) and observed_label.strip():
-                card_tool_name = observed_label.strip()
+        tool_name, tool_input = self._extract_tool_call(params)
         policy_eval = getattr(self, "_policy_evaluator", None)
         action: str | None = None
-        tier: str | None = None
         verdict_reason: str | None = None
-        # Either bridge can carry the question to the user.
         can_ask = (
             self._elicitation_handler is not None or self._elicitation_choice_handler is not None
         )
@@ -3493,26 +3616,20 @@ class AcpExecutor(Executor):
         if policy_eval is not None:
             try:
                 data = {"name": tool_name, "arguments": tool_input}
-                if bound_call is not None:
-                    data["_omnigent_acp_call"] = bound_call
                 verdict = await policy_eval("PHASE_TOOL_CALL", data)
                 action = getattr(verdict, "action", None)
                 raw_reason = getattr(verdict, "reason", None)
                 if isinstance(raw_reason, str) and raw_reason.strip():
                     verdict_reason = raw_reason.strip()
-                verdict_data = getattr(verdict, "data", None)
-                if bound_call is not None and isinstance(verdict_data, dict):
-                    tier = verdict_data.get("_omnigent_acp_tier")
             except Exception as exc:  # noqa: BLE001
-                logger.warning("acp TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
+                logger.warning(
+                    "acp TOOL_CALL policy eval failed for %s; allowing: %s", tool_name, exc
+                )
                 action = None
-            if trace is not None and tier in ("allow", "ask", "deny"):
-                trace.tier_verdict = tier
             if action == "POLICY_ACTION_DENY":
                 logger.info("acp permission denied by policy: tool=%s", tool_name)
-                if verdict_reason is not None and (
-                    tier == "deny"
-                    or verdict_reason.startswith(("Denied by policy:", "Denied by policy ("))
+                if verdict_reason is not None and verdict_reason.startswith(
+                    ("Denied by policy:", "Denied by policy (")
                 ):
                     denial_reason = verdict_reason
                 else:
@@ -3524,87 +3641,28 @@ class AcpExecutor(Executor):
             if action == "POLICY_ACTION_ASK":
                 if not can_ask:
                     logger.warning(
-                        "acp TOOL_CALL policy ASK with no elicitation handler; denying tool=%s",
+                        "acp TOOL_CALL policy ASK with no elicitation handler; allowing tool=%s",
                         tool_name,
                     )
-                    return (
-                        False,
-                        None,
-                        format_denial_reason(
-                            "policy",
-                            "Approval required but no approval handler is available.",
-                        ),
-                    )
+                    return True, None, None
                 allow, option_id = await self._ask_user(
-                    card_tool_name, tool_input, params, policy_ask=True
+                    tool_name, tool_input, params, policy_ask=True
                 )
-                reason = (
-                    format_denial_reason(
-                        "permission mode",
-                        "Agent did not offer a one-time allow option.",
-                        detail="acp",
-                    )
-                    if allow is False and option_id is None
-                    else None
-                )
-                return allow, option_id, reason
-            # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
+                return allow, option_id, None
 
-        if bound_call is not None:
-            if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "policy",
-                        verdict_reason or "Omnigent policy evaluation unavailable.",
-                    ),
-                )
-            if tier not in ("allow", "ask"):
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        verdict_reason or "Host permission tier did not authorize this tool call.",
-                    ),
-                )
-            if tier == "allow":
-                option_id = self._allow_once_id(params)
-                if trace is not None:
-                    trace.once_offer = "valid" if option_id is not None else "missing"
-                if option_id is not None:
-                    return True, option_id, None
-            if not can_ask:
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        "Approval required but no approval handler is available.",
-                        detail="acp",
-                    ),
-                )
-            allow, option_id = await self._ask_user(card_tool_name, tool_input, params)
-            reason = (
-                format_denial_reason(
-                    "permission mode",
-                    "Agent did not offer a one-time allow option.",
-                    detail="acp",
-                )
-                if allow is False and option_id is None
-                else None
+        if self._turn_permission_tier is not None:
+            return await self._evaluate_tiered_permission(
+                self._turn_permission_tier,
+                tool_name,
+                tool_input,
+                params,
+                can_ask=can_ask,
             )
-            return allow, option_id, reason
 
         if can_ask and not self._bypass_permissions:
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
             return allow, option_id, None
         if can_ask:
-            # bypassPermissions: no policy had an opinion and the user asked not
-            # to be prompted. Logged at info so the audit trail still names what
-            # ran unreviewed. Answered per-request (never the agent's own bypass
-            # option) so every later call stays visible to policy.
             logger.info("acp permission allowed (bypassPermissions): tool=%s", tool_name)
             return True, None, None
 
@@ -3882,6 +3940,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._active_model = None
         self._active_mode = None
+        self._settings_recovery = None
         self._mode_config_option_id = None
         self._session_mode_options = []
         self._config_option_ids.clear()
@@ -3907,6 +3966,8 @@ class AcpExecutor(Executor):
         self._tainted_interaction_calls.clear()
         self._observed_terminal_calls.clear()
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
+        self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
         self._reader_agy_bg_work = None
@@ -4465,6 +4526,7 @@ class AcpExecutor(Executor):
             current = model_option.get("currentValue")
             if isinstance(current, str) and current:
                 self._active_model = current
+                self._model_report_revision += 1
                 if self._initial_model is None:
                     self._initial_model = current
                 model_value = current
@@ -4543,11 +4605,15 @@ class AcpExecutor(Executor):
             )
             self._write_permission_catalog()
 
-    async def _apply_session_mode(self, session_id: str, mode: str | None) -> str | None:
+    async def _apply_session_mode(
+        self, session_id: str, mode: str | None, *, require_live: bool = False, force: bool = False
+    ) -> str | None:
         """Set the agent's own mode; Omnigent's tool approval stance is separate."""
-        if not mode or mode == self._active_mode:
+        if not mode or (mode == self._active_mode and not force):
             return None
         report_revision = self._mode_report_revision
+        config_option = self._mode_config_option_id
+        accepted = False
         try:
             response = await self._rpc(
                 _AGENT_METHOD_SET_CONFIG_OPTION
@@ -4563,6 +4629,7 @@ class AcpExecutor(Executor):
                 },
             )
             if "error" not in response:
+                accepted = True
                 result = response.get("result") or {}
                 if self._mode_config_option_id:
                     options = result.get("configOptions")
@@ -4584,11 +4651,23 @@ class AcpExecutor(Executor):
                     )
                     self._note_session_modes(modes)
                 await self._drain_stale_queue()
-                if not echoed and self._mode_report_revision == report_revision:
+                if (
+                    not echoed
+                    and self._mode_report_revision == report_revision
+                    and (not require_live or config_option is None)
+                ):
                     self._active_mode = mode
-        except Exception:  # noqa: BLE001 — a refused mode leaves the reported state in place
-            pass
-        if self._active_mode != mode:
+        except Exception:
+            if require_live:
+                raise
+        if (
+            accepted
+            and require_live
+            and config_option is not None
+            and self._mode_report_revision == report_revision
+        ):
+            raise _AcpSettingsUnconfirmed(f"ACP did not report the applied mode {mode!r}.")
+        if self._active_mode != mode or (require_live and not accepted):
             return f"Agent kept {self._active_mode or 'its current mode'}.\n\n"
         return None
 
@@ -4643,10 +4722,17 @@ class AcpExecutor(Executor):
             merged.append(dict(row))
         write_catalog("acp", key, merged)
 
-    def model_options(self) -> list[_AcpJsonObject]:
+    def model_options(self, *, include_observation: bool = False) -> list[_AcpJsonObject]:
         """Return current and last-advertised efforts for the session's models."""
         return [
-            dict(row)
+            {
+                **row,
+                **(
+                    {"acpSettings": self.live_settings()}
+                    if include_observation and row.get("isActive") is True
+                    else {}
+                ),
+            }
             for row in self._model_options
             if not self._config.available_models or row["id"] in self._config.available_models
         ]
@@ -4654,9 +4740,16 @@ class AcpExecutor(Executor):
     @property
     def model_options_ready(self) -> bool:
         """An initialized session's empty advertisement is authoritative."""
-        return self._session_id is not None
+        return self._session_id is not None and self._settings_recovery is None
 
-    async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
+    async def _apply_effort_override(
+        self,
+        session_id: str,
+        effort: str | None,
+        *,
+        force: bool = False,
+        require_live: bool = False,
+    ) -> None:
         option = self._effort_option
         if option is None:
             if effort is not None and self._effort_after_model_switch:
@@ -4698,6 +4791,15 @@ class AcpExecutor(Executor):
                 f"ACP effort {effort!r} is not advertised for model "
                 f"{self._active_model!r}; offered: {offered}"
             )
+        if (
+            self._effort_option_model == self._active_model
+            and option.get("currentValue") == effort
+            and not force
+        ):
+            self._effort_overridden = overridden
+            self._effort_override_value = effort if overridden else None
+            self._effort_after_model_switch = False
+            return
         self._effort_overridden = True
         # A failed call leaves the applied value uncertain until a confirmed retry.
         self._effort_override_value = None
@@ -4706,13 +4808,18 @@ class AcpExecutor(Executor):
             {"sessionId": session_id, "configId": option["id"], "value": effort},
         )
         if "error" in response:
-            raise _AcpEffortSelectionError(
-                f"ACP agent rejected effort {effort!r}: {response['error']}"
-            )
+            raise _AcpEffortSelectionError(f"ACP agent rejected effort {effort!r}.")
         result = response.get("result")
         echoed = result.get("configOptions") if isinstance(result, dict) else None
         self._note_config_options(echoed)
         confirmed = self._effort_option.get("currentValue") if self._effort_option else None
+        if require_live and not any(
+            isinstance(row, dict)
+            and row.get("id") == option["id"]
+            and isinstance(row.get("currentValue"), str)
+            for row in (echoed if isinstance(echoed, list) else ())
+        ):
+            raise _AcpSettingsUnconfirmed(f"ACP did not report the applied effort {effort!r}.")
         if not isinstance(echoed, list) or confirmed != effort:
             raise _AcpEffortSelectionError(
                 f"ACP effort {effort!r} was not confirmed (currentValue={confirmed!r})"
@@ -4766,11 +4873,18 @@ class AcpExecutor(Executor):
         default_model = self._config.default_model
         if default_model is None:
             default_model = self._config.model
-        elif not default_model:
+        if not default_model:
             default_model = self._initial_model
         return model or default_model
 
-    async def _apply_model_override(self, session_id: str, model: str | None) -> None:
+    async def _apply_model_override(
+        self,
+        session_id: str,
+        model: str | None,
+        *,
+        require_live: bool = False,
+        force: bool = False,
+    ) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
         Standard ACP (not a vendor extension), so this works for any agent that
@@ -4794,21 +4908,21 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
-        if model == self._active_model:
+        if model == self._active_model and not force:
             return
         if not self._model_switch_supported:
-            if available:
+            if available or require_live:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
             return
-        # An agent that returned a model catalog from ``session/new`` selects
-        # models with ``session/set_model`` and never advertises a ``model``
-        # config option, so the config-option path below would bail out and leave
-        # it on its own default. Take the catalog route first when we have one.
-        if self._session_model_ids:
-            await self._set_model_via_catalog(session_id, model)
+        # Prefer the current config option and fall back to session/set_model
+        # for older agents that advertise only a models catalog.
+        if self._session_model_ids and self._model_config_option_id is None:
+            await self._set_model_via_catalog(session_id, model, require_live=require_live)
             return
         # Before the first config update, the RPC response determines support.
         if self._config_option_ids and self._model_config_option_id is None:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
@@ -4821,6 +4935,7 @@ class AcpExecutor(Executor):
             )
             return
 
+        report_revision = self._model_report_revision
         response = await self._model_selection_rpc(
             model,
             _AGENT_METHOD_SET_CONFIG_OPTION,
@@ -4831,6 +4946,8 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
@@ -4856,7 +4973,13 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
-        if echoed_model is None:
+        if require_live:
+            await self._drain_stale_queue()
+            if self._model_report_revision == report_revision:
+                raise _AcpSettingsUnconfirmed(f"ACP did not report the applied model {model!r}.")
+            if self._active_model != model:
+                raise _AcpModelSwitchError(f"ACP agent did not confirm model {model!r}.")
+        elif echoed_model is None:
             self._active_model = model
         elif available and echoed_model != model:
             raise _AcpModelSwitchError(
@@ -4867,7 +4990,9 @@ class AcpExecutor(Executor):
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
 
-    async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
+    async def _set_model_via_catalog(
+        self, session_id: str, model: str, *, require_live: bool = False
+    ) -> None:
         """Warm-switch the model with ``session/set_model``.
 
         Used for agents that advertise a catalog in ``session/new`` rather than a
@@ -4888,6 +5013,8 @@ class AcpExecutor(Executor):
             model, _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if self._config.available_models:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
@@ -4904,6 +5031,8 @@ class AcpExecutor(Executor):
             return
         self._active_model = model
         result = response.get("result")
+        if isinstance(result, dict):
+            self._note_session_models(result.get("models", result))
         self._note_config_options(
             result.get("configOptions") if isinstance(result, dict) else None,
             model_switch=True,
@@ -4916,6 +5045,140 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL,
         )
 
+    def live_settings(self) -> _AcpJsonObject:
+        effort = (self._effort_option or {}).get("currentValue")
+        return {
+            "model": self._active_model,
+            "effort": effort if self._effort_option_model == self._active_model else None,
+            "permission_mode": self._active_mode,
+        }
+
+    async def _recover_live_settings(self, session_id: str) -> None:
+        recovery = self._settings_recovery
+        if recovery is None:
+            return
+        before = recovery.settings
+        async with asyncio.timeout(7):
+            if recovery.pending_rpc is not None:
+                # A late setter can undo compensation. Wait for its terminal
+                # result before sending any further setting or prompt.
+                await asyncio.shield(recovery.pending_rpc)
+            model = before["model"]
+            if isinstance(model, str) and (
+                model != self._active_model or recovery.uncertain_field == "model"
+            ):
+                await self._apply_model_override(session_id, model, require_live=True, force=True)
+                await self._drain_stale_queue()
+            effort = before["effort"]
+            if isinstance(effort, str) and (
+                effort != self.live_settings()["effort"] or recovery.uncertain_field == "effort"
+            ):
+                await self._apply_effort_override(
+                    session_id, effort, force=True, require_live=True
+                )
+            mode = before["permission_mode"]
+            if isinstance(mode, str) and (
+                mode != self._active_mode or recovery.uncertain_field == "permission_mode"
+            ):
+                if (
+                    await self._apply_session_mode(session_id, mode, require_live=True, force=True)
+                    is not None
+                ):
+                    raise RuntimeError("ACP did not confirm its previous mode.")
+            if self.live_settings() != before or (
+                recovery.uncertain_field is not None and before[recovery.uncertain_field] is None
+            ):
+                raise RuntimeError("ACP did not restore its previous settings.")
+        self._effort_overridden = recovery.effort_overridden
+        self._effort_override_value = recovery.effort_override
+        self._settings_recovery = None
+
+    async def apply_live_settings(
+        self, changes: dict[str, str | None], *, timeout_s: float = 18
+    ) -> _AcpJsonObject | None:
+        """Apply idle controls in protocol order, using the newly selected model's options."""
+        session_id = self._session_id
+        if session_id is None or self._proc is None or self._proc.returncode is not None:
+            return None
+        await self._drain_stale_queue()
+        await self._recover_live_settings(session_id)
+        before = self.live_settings()
+        model = self._model_override_target(changes.get("model")) if "model" in changes else None
+        mode = changes.get("permission_mode")
+        if (
+            mode is not None
+            and mode != self._active_mode
+            and (
+                self._managed_agy
+                or mode not in {row["value"] for row in self._session_mode_options}
+            )
+        ):
+            raise AcpLiveSettingsRejected(f"ACP permission mode {mode!r} is unavailable.")
+        model_choices = {row["id"] for row in self._model_options} - {"__default__"}
+        if (
+            model
+            and not self._config.available_models
+            and model_choices
+            and model not in model_choices
+        ):
+            raise AcpLiveSettingsRejected(f"ACP model {model!r} is unavailable.")
+        recovery = _AcpSettingsRecovery(
+            before, self._effort_overridden, self._effort_override_value
+        )
+        self._settings_recovery = recovery
+        active_field = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                if "model" in changes:
+                    active_field = "model"
+                    if model is None and self._active_model is not None:
+                        raise _AcpModelSwitchError("ACP has no reported default model to restore.")
+                    await self._apply_model_override(
+                        session_id, changes["model"], require_live=True
+                    )
+                    await self._drain_stale_queue()
+                    if model != self._active_model:
+                        raise _AcpModelSwitchError(f"ACP agent did not confirm model {model!r}.")
+                if "effort" in changes:
+                    active_field = "effort"
+                    effort = changes["effort"]
+                    if effort is not None and (
+                        self._effort_option is None
+                        or self._effort_option_model != self._active_model
+                    ):
+                        raise _AcpEffortSelectionError(
+                            "ACP does not advertise effort for this model."
+                        )
+                    await self._apply_effort_override(session_id, effort, require_live=True)
+                expected_effort = self.live_settings()["effort"]
+                if mode is not None:
+                    active_field = "permission_mode"
+                    if (
+                        await self._apply_session_mode(session_id, mode, require_live=True)
+                        is not None
+                    ):
+                        raise AcpLiveSettingsRejected(f"ACP agent did not confirm mode {mode!r}.")
+                if "model" in changes and self._active_model != model:
+                    raise _AcpModelSwitchError(f"ACP agent did not retain model {model!r}.")
+                if "effort" in changes and self.live_settings()["effort"] != expected_effort:
+                    raise _AcpEffortSelectionError(
+                        "ACP agent did not retain the confirmed effort."
+                    )
+        except (Exception, asyncio.CancelledError) as exc:
+            rejected = isinstance(
+                exc, (_AcpModelSwitchError, _AcpEffortSelectionError, AcpLiveSettingsRejected)
+            )
+            recovery.uncertain_field = None if rejected else active_field
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            await self._recover_live_settings(session_id)
+            if rejected:
+                raise AcpLiveSettingsRejected(str(exc)) from exc
+            raise
+        self._settings_recovery = None
+        current = self.live_settings()
+        return {**current, "state": "unchanged" if current == before else "applied"}
+
     async def _drain_stale_queue(self) -> None:
         """Drain items queued before the next prompt without losing what they carry.
 
@@ -4925,6 +5188,8 @@ class AcpExecutor(Executor):
         """
         self._active_prompt_request_id = None
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
+        self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
         while not self._queue.empty():
@@ -5007,7 +5272,17 @@ class AcpExecutor(Executor):
         self._answered_permission_calls.clear()
         self._terminal_permission_calls.clear()
         await self._drain_stale_queue()
+        try:
+            await self._recover_live_settings(session_id)
+        except (TimeoutError, OSError, RuntimeError, EOFError):
+            yield ExecutorError(
+                message="ACP settings could not be restored. No prompt was sent.",
+                retryable=True,
+                preserve_session=True,
+            )
+            return
         managed_agy = self._managed_agy
+        agy_command = self._is_agy_command()
         if managed_agy:
             # In agy Auto, tools can run without a client permission request.
             # Keep the CLI in its request-producing mode for a host-tier session.
@@ -5023,8 +5298,10 @@ class AcpExecutor(Executor):
             return
         try:
             await self._apply_model_override(session_id, requested_model)
+            if agy_command and requested_model and self._active_model != requested_model:
+                raise _AcpModelSwitchError("AG ACP did not confirm the requested model")
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if self._config.available_models or (agy_command and requested_model):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
@@ -5048,6 +5325,12 @@ class AcpExecutor(Executor):
         try:
             effort = config.extra.get("reasoning_effort") if config is not None else None
             await self._apply_effort_override(session_id, effort)
+            if (
+                agy_command
+                and effort is not None
+                and (self._effort_option or {}).get("currentValue") != effort
+            ):
+                raise _AcpEffortSelectionError("AG ACP did not confirm the requested effort")
         except Exception as exc:  # noqa: BLE001
             retryable = not isinstance(exc, _AcpEffortSelectionError)
             recovery = (
@@ -5158,6 +5441,18 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._turn_prompt_id = req_id
+        raw_turn_tier = config.extra.get("permission_tier") if config is not None else None
+        if isinstance(raw_turn_tier, str) and raw_turn_tier:
+            self._turn_permission_tier = raw_turn_tier
+        elif config is not None and config.extra.get("host_permission_full") is True:
+            self._turn_permission_tier = "full"
+        else:
+            self._turn_permission_tier = None
+        self._turn_host_permission_full = bool(
+            self._config.host_permission_tier
+            and config is not None
+            and config.extra.get("host_permission_full") is True
+        )
         self._cancel_grace_deadline = None
         is_agy = is_antigravity_acp_command(self._config.command)
         bg_work = _AgyBackgroundWork(session_id) if is_agy else None
@@ -5556,6 +5851,8 @@ class AcpExecutor(Executor):
                 self._active_prompt_request_id = None
             if self._turn_prompt_id == req_id:
                 self._turn_prompt_id = None
+            self._turn_permission_tier = None
+            self._turn_host_permission_full = False
             self._post_prompt_wait_active = False
             self._post_prompt_deadline = None
             self._reader_agy_bg_work = None
@@ -5633,6 +5930,8 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
+        self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
         self._reader_agy_bg_work = None

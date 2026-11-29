@@ -6,7 +6,7 @@
 import { authenticatedFetch } from "./identity";
 import { apiErrorFromResponse } from "./sessionsApi";
 import type { NativeModelOption } from "./types";
-import type { ModelResolutionNote } from "./modelReference";
+import { selectableModelCatalog, type ModelResolutionNote } from "./modelReference";
 
 /** One cached `(host, harness)` model catalog plus its staleness. */
 export interface CallingDefaultsCatalogRow {
@@ -61,7 +61,10 @@ export interface CallingDefaultsResolveOptions {
 async function readCatalogRows(res: Response): Promise<CallingDefaultsCatalogRow[]> {
   if (!res.ok) throw await apiErrorFromResponse(res);
   const body = (await res.json()) as { rows?: CallingDefaultsCatalogRow[] };
-  return body.rows ?? [];
+  return (body.rows ?? []).map((row) => ({
+    ...row,
+    models: selectableModelCatalog(row.models),
+  }));
 }
 
 /** Refresh the caller's cached model catalogs; both filters narrow the sync. */

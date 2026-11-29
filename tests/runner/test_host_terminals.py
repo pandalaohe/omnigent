@@ -114,7 +114,14 @@ def test_standalone_windows_powershell_spec_suppresses_banner(
         response = client.post("/v1/host-terminals", json={"session_key": uuid.uuid4().hex})
         assert response.status_code == 201, response.text
     assert len(registry.specs) == 1
-    assert registry.specs[0].args == ["-NoLogo"]
+    assert registry.specs[0].args == [
+        "-NoLogo",
+        "-NoExit",
+        "-Command",
+        "[Console]::InputEncoding = [Console]::OutputEncoding = "
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    ]
+    assert "-NoProfile" not in registry.specs[0].args
     assert registry.specs[0].command.endswith("powershell.exe")
 
 

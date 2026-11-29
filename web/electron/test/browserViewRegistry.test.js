@@ -1899,4 +1899,44 @@ describe("browserViewRegistry — hidden-view layout via device emulation", () =
     one.fire("did-navigate");
     assert.equal(one.emulation.enables.length, 0);
   });
+
+  it("applies explicit viewport overrides across active/hidden swaps and restores default on reset", () => {
+    const { registry } = makeEmulationRegistry();
+    registry.openOrNavigate("conv_1", "https://example.com");
+    registry.openOrNavigate("conv_2", "https://example.com");
+    const one = registry.get("conv_1").view;
+    registry.setActive("conv_1");
+    one.fire("did-navigate");
+    registry.get("conv_1").boundsController.setRendererBounds({
+      x: 0,
+      y: 0,
+      width: 900,
+      height: 700,
+      devicePixelRatio: 1,
+    });
+
+    const setRes = registry.setViewportOverride("conv_1", {
+      width: 390,
+      height: 844,
+      mobile: true,
+      deviceScaleFactor: 2,
+    });
+    assert.equal(setRes.ok, true);
+    assert.equal(one.emulation.enables.length, 1);
+    assert.deepEqual(one.emulation.enables[0].viewSize, { width: 390, height: 844 });
+    assert.equal(one.emulation.enables[0].screenPosition, "mobile");
+
+    // Switching away and back preserves the agent's explicit viewport override.
+    registry.setActive("conv_2");
+    registry.setActive("conv_1");
+    assert.equal(one.emulation.disables, 0);
+    assert.deepEqual(one.emulation.enables.at(-1).viewSize, { width: 390, height: 844 });
+
+    // Resetting restores default behavior: disabled while active, pane size while hidden.
+    assert.equal(registry.setViewportOverride("conv_1", null).ok, true);
+    assert.equal(one.emulation.disables, 1);
+    registry.setActive("conv_2");
+    assert.deepEqual(one.emulation.enables.at(-1).viewSize, { width: 900, height: 700 });
+    assert.equal(one.emulation.enables.at(-1).screenPosition, "desktop");
+  });
 });

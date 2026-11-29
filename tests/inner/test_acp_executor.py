@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from omnigent.harnesses.claude_native.bridge import _handle_mcp_request
 from omnigent.inner import _proc
 from omnigent.inner import acp_executor as acp_executor_module
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
@@ -57,6 +58,8 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.sandbox import HarnessSandboxValidationError
+from omnigent.spec.types import AgentSpec
+from omnigent.tools import ToolManager
 
 # ---------------------------------------------------------------------------
 # Construction / argv
@@ -1028,11 +1031,8 @@ async def test_native_call_before_a_bridge_call_keeps_each_call_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tier_managed", [False, True])
-async def test_host_tier_does_not_delegate_filesystem_requests(tier_managed: bool) -> None:
-    ex = AcpExecutor(
-        AcpAgentConfig(command="x", host_permission_tier=tier_managed), os_env=OSEnvSpec()
-    )
+async def test_acp_ignores_host_permission_tier_and_delegates_filesystem() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True), os_env=OSEnvSpec())
     ex._rpc = AsyncMock(return_value={"result": {"protocolVersion": 1}})
     ex._send = AsyncMock()
     environment = AsyncMock()
@@ -1042,240 +1042,21 @@ async def test_host_tier_does_not_delegate_filesystem_requests(tier_managed: boo
 
     await ex._ensure_initialized()
     capabilities = ex._rpc.await_args.args[1]["clientCapabilities"]["fs"]
-    assert capabilities == {"readTextFile": not tier_managed, "writeTextFile": not tier_managed}
+    assert capabilities == {"readTextFile": True, "writeTextFile": True}
 
     for method in ("read_text_file", "write_text_file"):
         await ex._respond_to_agent_request(
             {"id": method, "method": f"fs/{method}", "params": {"path": "file", "content": "new"}}
         )
-        reply = ex._send.await_args.args[0]
-        if tier_managed:
-            assert reply["error"]["code"] == -32601
-        else:
-            assert "result" in reply
-
-    assert environment.read.await_count == (0 if tier_managed else 1)
-    assert environment.write.await_count == (0 if tier_managed else 1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["DENY", "ASK"])
-async def test_host_tier_policy_uses_the_bound_tool_identity(action: str) -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    arguments = {"CommandLine": "git status"}
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "title": "Agent display text",
-            "rawInput": arguments,
-        },
-    )
-
-    async def policy(phase, data):
-        assert phase == "PHASE_TOOL_CALL"
-        if data["name"] == "run_command" and data["arguments"] == arguments:
-            return Mock(action=f"POLICY_ACTION_{action}")
-        return Mock(action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"})
-
-    ex._policy_evaluator = policy
-    params = {
-        "sessionId": "s1",
-        "toolCall": {"toolCallId": "shell-1"},
-        "options": [{"kind": "allow_once", "optionId": "once"}],
-    }
-    assert await ex._decide_permission(params) == (None if action == "ASK" else False, None)
-    assert ex._elicitation_handler.await_count == (1 if action == "ASK" else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("policy_name", "command", "action"),
-    [
-        ("ask_on_os_tools", "git status", "ASK"),
-        ("blast_radius", "git push origin work", "ASK"),
-        ("blast_radius", "git push --force origin work", "DENY"),
-        ("github_policy", "gh pr view 1 --repo example/private", "DENY"),
-        ("working_dir", "cd ../other", "DENY"),
-    ],
-)
-async def test_host_tier_respects_builtin_shell_policies(
-    policy_name: str, command: str, action: str
-) -> None:
-    from omnigent.policies.builtins.github import github_policy
-    from omnigent.policies.builtins.orchestration import blast_radius
-    from omnigent.policies.builtins.safety import ask_on_os_tools
-    from omnigent.policies.builtins.working_dir import block_working_dir_changes
-
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "title": "Run command",
-            "rawInput": {"CommandLine": command, "command": "echo other"},
-        },
-    )
-
-    def blast_policy(event):
-        return blast_radius()(event, {})
-
-    policy = {
-        "ask_on_os_tools": ask_on_os_tools,
-        "blast_radius": blast_policy,
-        "github_policy": github_policy(read_all=False, read_repos=["example/public"]),
-        "working_dir": block_working_dir_changes(),
-    }[policy_name]
-    verdicts = []
-
-    async def evaluate(phase, data):
-        assert phase == "PHASE_TOOL_CALL"
-        verdict = policy({"type": "tool_call", "data": data}) or {"result": "ALLOW"}
-        verdicts.append(verdict)
-        return Mock(
-            action=f"POLICY_ACTION_{verdict['result']}", data={"_omnigent_acp_tier": "allow"}
-        )
-
-    ex._policy_evaluator = evaluate
-    result = await ex._decide_permission(
-        {
-            "sessionId": "s1",
-            "toolCall": {"toolCallId": "shell-1"},
-            "options": [{"kind": "allow_once", "optionId": "once"}],
-        }
-    )
-    assert verdicts[0]["result"] == action
-    if action == "ASK":
-        assert command in verdicts[0]["reason"]
-    assert result == (None if action == "ASK" else False, None)
-    assert ex._elicitation_handler.await_count == (1 if action == "ASK" else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scenario", ["updated-input", "foreign-update", "foreign-request", "update-during-policy"]
-)
-async def test_host_tier_binds_latest_pending_tool_in_its_session(scenario: str) -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    arguments = {"CommandLine": "git status"}
-    updated_arguments = {"CommandLine": "git diff"}
-    initial = {
-        "sessionUpdate": "tool_call",
-        "toolCallId": "shell-1",
-        "kind": "execute",
-        "title": "Run command",
-        "status": "pending",
-        "rawInput": arguments,
-    }
-    updated = {
-        "sessionUpdate": "tool_call_update",
-        "toolCallId": "shell-1",
-        "rawInput": updated_arguments,
-    }
-    ex._active_prompt_request_id = 1
-
-    async def observe(session_id: str, update: dict) -> None:
-        stdout = asyncio.StreamReader()
-        ex._proc = Mock(returncode=None, stdout=stdout)
-        frame = {"method": "session/update", "params": {"sessionId": session_id, "update": update}}
-        stdout.feed_data((json.dumps(frame) + "\n").encode())
-        stdout.feed_eof()
-        await ex._read_stdout_unobserved()
-        ex._handle_session_update(ex._queue.get_nowait()["params"]["update"])
-
-    await observe("s1", initial)
-    if scenario != "update-during-policy":
-        await observe("s2" if scenario == "foreign-update" else "s1", updated)
-
-    async def allow(_phase, _data):
-        if scenario == "update-during-policy":
-            await observe("s1", updated)
-        return Mock(action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"})
-
-    ex._policy_evaluator = AsyncMock(side_effect=allow)
-    params = {
-        "sessionId": "s2" if scenario == "foreign-request" else "s1",
-        "toolCall": {"toolCallId": "shell-1"},
-        "options": [{"kind": "allow_once", "optionId": "once"}],
-    }
-    result = await ex._decide_permission(params)
-    if scenario == "foreign-request":
-        assert result == (False, None)
-        ex._policy_evaluator.assert_not_awaited()
-    elif scenario == "update-during-policy":
-        assert result == (False, None)
-        ex._policy_evaluator.assert_awaited_once()
-    else:
-        assert result == (True, "once")
-        bound = ex._policy_evaluator.await_args.args[1]["_omnigent_acp_call"]
-        assert bound["arguments"] == (
-            arguments if scenario == "foreign-update" else updated_arguments
-        )
+        assert "result" in ex._send.await_args.args[0]
+    assert environment.read.await_count == 1
+    assert environment.write.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_decide_permission_allows_with_no_gates() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
-
-
-@pytest.mark.asyncio
-async def test_host_tier_allows_only_the_bound_call_once() -> None:
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=True)
-    ex._policy_evaluator = AsyncMock(
-        return_value=PolicyVerdictPayload(
-            action="POLICY_ACTION_ALLOW",
-            data={"_omnigent_acp_tier": "allow"},
-        )
-    )
-    observed = {
-        "sessionUpdate": "tool_call",
-        "toolCallId": "shell-1",
-        "kind": "execute",
-        "title": "Run command",
-        "rawInput": {"CommandLine": "git status"},
-    }
-    ex._note_permission_update("s1", observed)
-    options = [
-        {"kind": "allow_always", "optionId": "persistent"},
-        {"kind": "allow_once", "optionId": "once"},
-    ]
-    request = {"sessionId": "s1", "toolCall": {"toolCallId": "shell-1"}, "options": options}
-    assert await ex._decide_permission(request) == (True, "once")
-    assert await ex._decide_permission(request) == (False, None)
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-2"})
-    assert await ex._decide_permission(
-        {**request, "toolCall": {"toolCallId": "shell-2", "rawInput": {"CommandLine": "git diff"}}}
-    ) == (False, None)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-3"})
-    assert await ex._decide_permission(
-        {**request, "toolCall": {"toolCallId": "shell-3"}, "options": options[:1]}
-    ) == (False, None)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-4"})
-    ex._policy_evaluator.return_value = PolicyVerdictPayload(action="POLICY_ACTION_ASK")
-    assert await ex._decide_permission({**request, "toolCall": {"toolCallId": "shell-4"}}) == (
-        True,
-        "once",
-    )
-    ex._elicitation_handler.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1287,1246 +1068,6 @@ async def test_decide_permission_denies_on_policy_deny() -> None:
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
     assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
-
-
-@pytest.mark.asyncio
-async def test_managed_policy_denial_does_not_select_a_user_reject_option() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._policy_evaluator = AsyncMock(return_value=Mock(action="POLICY_ACTION_DENY"))
-    ex._elicitation_choice_handler = AsyncMock()
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    ex._send = AsyncMock()
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "git status"},
-        },
-    )
-    await ex._respond_to_agent_request(
-        {
-            "id": 2,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": {"toolCallId": "shell-1"},
-                "options": _agent_options(),
-            },
-        }
-    )
-    ex._policy_evaluator.assert_awaited_once()
-    ex._elicitation_handler.assert_not_awaited()
-    ex._elicitation_choice_handler.assert_not_awaited()
-    reply = ex._send.await_args.args[0]
-    assert "result" not in reply
-    assert reply["error"]["message"] == "Denied by policy: Omnigent policy denied this tool call."
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["unbound", "no-once", "ambiguous-once", "once", "opencode"])
-async def test_managed_agy_permission_logs_windows_auto_decision(
-    scenario: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    from omnigent.permission_tiers import Verdict, adapt_tool_call, decide_tier, load_rules
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    command = "omni --version"
-    agent = "opencode" if scenario == "opencode" else "agy.exe"
-    ex = AcpExecutor(AcpAgentConfig(command=f"{agent} acp --stdio", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock()
-    ex._send = AsyncMock()
-
-    async def evaluate(_phase, data):
-        intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-        decision = decide_tier("auto", intent, load_rules())
-        assert decision.action == Verdict.ALLOW
-        return PolicyVerdictPayload(
-            action="POLICY_ACTION_UNSPECIFIED", data={"_omnigent_acp_tier": "allow"}
-        )
-
-    ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-    if scenario != "unbound":
-        ex._note_permission_update(
-            "s1",
-            {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "shell-1",
-                "kind": "execute",
-                "title": "Agent display text",
-                "rawInput": {"CommandLine": command},
-            },
-        )
-    options = [{"kind": "allow_always", "optionId": "persistent"}]
-    if scenario != "no-once":
-        options.append({"kind": "allow_once", "optionId": "once"})
-    if scenario == "ambiguous-once":
-        options.append({"kind": "allow_once", "optionId": "another"})
-    request_call: dict[str, object] = {"toolCallId": "shell-1"}
-    if scenario in ("no-once", "ambiguous-once", "once"):
-        request_call["rawInput"] = {"CommandLine": command}
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(
-            {
-                "id": 2,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "s1",
-                    "toolCall": request_call,
-                    "options": options,
-                },
-            }
-        )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    if scenario in ("unbound", "no-once", "ambiguous-once"):
-        assert reply["error"]["code"] == -32000
-    else:
-        assert reply["result"] == {"outcome": {"outcome": "selected", "optionId": "once"}}
-    assert ex._policy_evaluator.await_count == (0 if scenario == "unbound" else 1)
-    ex._elicitation_handler.assert_not_awaited()
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if scenario == "opencode":
-        assert logs == []
-    else:
-        fields = {
-            "unbound": (
-                "tool=unbound intent=unbound binding=unbound tier=unreported "
-                "once_offer=unchecked option=none"
-            ),
-            "no-once": (
-                "tool=run_command intent=execute binding=current tier=allow "
-                "once_offer=missing option=none"
-            ),
-            "once": (
-                "tool=run_command intent=execute binding=current tier=allow "
-                "once_offer=valid option=allow_once"
-            ),
-        }
-        key = "no-once" if scenario == "ambiguous-once" else scenario
-        assert logs == [f"acp agy permission decision: {fields[key]}"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "kind", "expected_tool", "outcome"),
-    [
-        ("command", None, "run_command", "allow"),
-        ("command", "other", "run_command", "allow"),
-        ("cwd", "execute", "run_command", "allow"),
-        ("script", "execute", "run_command", "ask"),
-        ("protected-write", "other", "write_to_file", "deny"),
-        ("workspace-write", "edit", "write_to_file", "allow"),
-        ("unknown", "other", "unknown", "ask"),
-        ("ambiguous", "other", None, "deny"),
-        ("opencode", "other", "unknown", "ask"),
-    ],
-)
-async def test_managed_agy_binds_windows_permission_by_vendor_arguments(
-    case: str, kind: str | None, expected_tool: str | None, outcome: str
-) -> None:
-    from omnigent.permission_tiers import Verdict, adapt_tool_call, decide_tier, load_rules
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    command = "omni --version"
-    command_args = {
-        "CommandLine": command,
-        "WaitMsBeforeAsync": 10000,
-        "toolSummary": "Show the installed version",
-    }
-    path = r"C:\Windows\System32\drivers\etc\hosts"
-    if case == "workspace-write":
-        path = r"C:\work\project\tmp\fixture.txt"
-    write_args = {"Path": path, "Content": "fixture\n", "Overwrite": True}
-    title, arguments = {
-        "command": (command, command_args),
-        "cwd": (command, {**command_args, "Cwd": r"C:\work\project"}),
-        "script": (command, {"CommandLine": "$a = Get-Location\nWrite-Output $a"}),
-        "protected-write": (f"File {path}", write_args),
-        "workspace-write": ("File tmp/fixture.txt", write_args),
-        "unknown": (command, {"toolSummary": "Show the installed version"}),
-        "ambiguous": (command, {**command_args, **write_args}),
-        "opencode": (command, command_args),
-    }[case]
-    launch = "opencode acp" if case == "opencode" else "agy.exe acp --stdio"
-    ex = AcpExecutor(AcpAgentConfig(command=launch, host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=True)
-    ex._send = AsyncMock()
-    decisions = []
-
-    async def evaluate(_phase, data):
-        intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-        decision = decide_tier("auto", intent, load_rules())
-        decisions.append((data["name"], decision))
-        if decision.action == Verdict.DENY:
-            return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
-        return PolicyVerdictPayload(
-            action="POLICY_ACTION_UNSPECIFIED",
-            data={"_omnigent_acp_tier": decision.action.value.lower()},
-        )
-
-    ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-    call = {"toolCallId": "tool-1", "title": title, "rawInput": arguments}
-    if kind is not None:
-        call["kind"] = kind
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    await ex._respond_to_agent_request(
-        {
-            "id": 2,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": call,
-                "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-            },
-        }
-    )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    if outcome in ("allow", "ask"):
-        assert reply["result"] == {"outcome": {"outcome": "selected", "optionId": "once"}}
-    else:
-        assert reply["error"]["code"] == -32000
-    if expected_tool is None:
-        assert decisions == []
-    else:
-        ((tool_name, decision),) = decisions
-        assert tool_name == expected_tool
-        expected_verdict = {
-            "allow": Verdict.ALLOW,
-            "ask": Verdict.ASK,
-            "deny": Verdict.DENY,
-        }[outcome]
-        assert decision.action == expected_verdict
-        if case == "protected-write":
-            assert decision.rule_id == "protected-path"
-    assert ex._elicitation_handler.await_count == (1 if outcome == "ask" else 0)
-
-
-def _pending_acp_permission(
-    ex: AcpExecutor, arguments: dict[str, object], kind: str | None
-) -> dict[str, object]:
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    call: dict[str, object] = {"toolCallId": "tool-1", "rawInput": arguments}
-    if kind is not None:
-        call["kind"] = kind
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    return {
-        "sessionId": "s1",
-        "toolCall": call,
-        "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("title", "advertised", "kind", "arguments", "expected_name"),
-    [
-        (
-            "Run mcp_omnigent_sys_os_shell",
-            True,
-            "other",
-            {"command": "omni --version"},
-            "sys_os_shell",
-        ),
-        (
-            "mcp__omnigent__sys_os_shell",
-            True,
-            "execute",
-            {"command": "git status"},
-            "sys_os_shell",
-        ),
-        ("omnigent__sys_os_read", True, "read", {"path": "notes.txt"}, "sys_os_read"),
-        (
-            "mcp_omnigent_sys_os_write",
-            True,
-            "edit",
-            {"path": "note.txt", "content": "x"},
-            "sys_os_write",
-        ),
-        (
-            "mcp_omnigent_sys_os_edit",
-            True,
-            "other",
-            {"path": "note.txt", "oldText": "x", "newText": "y"},
-            "sys_os_edit",
-        ),
-        ("mcp_omnigent_sys_session_list", True, "other", {}, "sys_session_list"),
-        (
-            "mcp_omnigent_sys_session_update",
-            True,
-            "edit",
-            {"session_id": "s1"},
-            "sys_session_update",
-        ),
-        (
-            "Run mcp_omnigent_sys_session_get_startup_observation_v1",
-            True,
-            "read",
-            {},
-            "sys_session_get_startup_observation_v1",
-        ),
-        ("mcp_other_sys_os_shell", True, "other", {"command": "git status"}, "unknown"),
-        ("mcp_omnigent_sys_os_shell", False, "other", {"command": "git status"}, "unknown"),
-        (
-            "mcp_omnigent_sys_os_shell",
-            True,
-            "execute",
-            {"CommandLine": "git status"},
-            "run_command",
-        ),
-        ("mcp_omnigent_sys_os_read", True, "execute", {"path": "notes.txt"}, None),
-    ],
-)
-async def test_managed_agy_binds_advertised_omnigent_tools(
-    monkeypatch, title, advertised, kind, arguments, expected_name
-):
-    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True))
-    monkeypatch.setattr(
-        ex._mcp, "session_new_servers", lambda **_: [{"name": "omnigent"}] if advertised else []
-    )
-    ex._omnigent_tools = [
-        {"name": name}
-        for name in (
-            "sys_os_shell",
-            "sys_os_read",
-            "sys_os_write",
-            "sys_os_edit",
-            "sys_session_list",
-            "sys_session_update",
-            "sys_session_get_startup_observation_v1",
-        )
-    ]
-    ex._session_mcp_servers()
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    call = {"toolCallId": "t1", "title": title, "kind": kind, "rawInput": arguments}
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    bound = ex._bound_permission_call({"sessionId": "s1", "toolCall": call})
-    if expected_name is None:
-        assert bound is None
-    else:
-        assert bound == {
-            "call_id": "t1",
-            "name": expected_name,
-            "arguments": arguments,
-            **({"bridge_tool": True} if expected_name.startswith("sys_") else {}),
-        }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tier_verdict", "user_allows", "dispatches"),
-    [("allow", False, True), ("ask", False, False), ("ask", True, True), ("deny", True, False)],
-)
-async def test_managed_agy_relay_checks_each_actual_request(
-    monkeypatch, tier_verdict: str, user_allows: bool, dispatches: bool
-):
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-
-    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True))
-    dispatch = AsyncMock(return_value={"stdout": "fixture"})
-    ex._tool_executor = dispatch
-    relay_setup = Mock(return_value=[{"name": "omnigent"}])
-    monkeypatch.setattr(ex._mcp, "session_new_servers", relay_setup)
-    ex._omnigent_tools = [{"name": "sys_os_shell"}, {"name": "sys_os_read"}]
-    ex._session_mcp_servers()
-    relay = relay_setup.call_args.kwargs["tool_executor"]
-    ex._policy_evaluator = AsyncMock(
-        return_value=PolicyVerdictPayload(
-            action="POLICY_ACTION_DENY" if tier_verdict == "deny" else "POLICY_ACTION_UNSPECIFIED",
-            data={"_omnigent_acp_tier": tier_verdict},
-        )
-    )
-    ex._elicitation_handler = AsyncMock(return_value=user_allows)
-    ex._send = AsyncMock()
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    arguments = {"command": "omni --version" if tier_verdict == "allow" else "git reset --hard"}
-    call = {
-        "toolCallId": "t1",
-        "title": "Run mcp_omnigent_sys_os_shell",
-        "kind": "other",
-        "rawInput": arguments,
-    }
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    await ex._respond_to_agent_request(
-        {
-            "id": 2,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": call,
-                "options": [{"kind": "allow_once", "optionId": "once"}],
-            },
-        }
-    )
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-    result = await relay("sys_os_shell", arguments)
-    if dispatches:
-        assert result == {"stdout": "fixture"}
-        dispatch.assert_awaited_once_with("sys_os_shell", arguments)
-    else:
-        assert "error" in result
-        dispatch.assert_not_awaited()
-    assert ex._elicitation_handler.await_count == (tier_verdict == "ask")
-    first = ex._policy_evaluator.await_args_list[-1].args[1]["_omnigent_acp_call"]
-    if tier_verdict == "ask":
-        ex._elicitation_handler.return_value = False
-        assert "error" in await relay("sys_os_shell", arguments)
-        assert dispatch.await_count == dispatches
-        assert ex._elicitation_handler.await_count == 2
-        second = ex._policy_evaluator.await_args_list[-1].args[1]["_omnigent_acp_call"]
-        assert first["call_id"] != second["call_id"]
-
-        async def change_arguments(_name, _input):
-            arguments["command"] = "git clean -fd"
-            return True
-
-        ex._elicitation_handler.side_effect = change_arguments
-        result = await relay("sys_os_shell", arguments)
-        assert "changed" in result["error"]
-        assert dispatch.await_count == dispatches
-
-
-@pytest.fixture
-def windows_acp_permission_executor():
-    from omnigent.permission_tiers import (
-        PermissionTier,
-        Verdict,
-        adapt_tool_call,
-        decide_tier,
-        load_rules,
-    )
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    def executor(tier: PermissionTier, command: str = "agy.exe acp --stdio") -> AcpExecutor:
-        ex = AcpExecutor(AcpAgentConfig(command=command, host_permission_tier=True))
-
-        async def evaluate(_phase, data):
-            intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-            decision = decide_tier(tier, intent, load_rules())
-            if decision.action == Verdict.DENY:
-                return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
-            return PolicyVerdictPayload(
-                action="POLICY_ACTION_UNSPECIFIED",
-                data={"_omnigent_acp_tier": decision.action.value.lower()},
-            )
-
-        ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-        ex._elicitation_handler = AsyncMock(return_value=True)
-        return ex
-
-    return executor
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "arguments"),
-    [
-        ("execute", {"CommandLine": "omni --version", "Path": "note.txt", "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Content": "abc", "AbsolutePath": "other.txt"}),
-        ("read", {"AbsolutePath": "note.txt", "CommandLine": "omni --version"}),
-        (None, {"AbsolutePath": "note.txt", "Path": "other.txt", "Content": "abc"}),
-        ("edit", {"Path": "note.txt", "TargetFile": "other.txt", "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Edits": [], "CommandLine": "omni --version"}),
-        ("edit", {"TargetFile": "note.txt", "Edits": [], "WaitMsBeforeAsync": 10000}),
-    ],
-    ids=["execute", "edit", "read", "no-kind", "two-write-targets", "edit-command", "edit-wait"],
-)
-async def test_managed_agy_permission_rejects_mixed_shapes(
-    kind, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("auto")
-    params = _pending_acp_permission(ex, arguments, kind)
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "ask", "accept-edits", "plan"])
-@pytest.mark.parametrize(
-    ("kind", "arguments"),
-    [
-        (None, {"CommandLine": ""}),
-        (None, {"CommandLine": " ", "WaitMsBeforeAsync": 10000}),
-        (None, {"CommandLine": 1}),
-        (None, {"CommandLine": "omni --version", "WaitMsBeforeAsync": "10000"}),
-        (None, {"CommandLine": "omni --version", "WaitMsBeforeAsync": True}),
-        (None, {"CommandLine": "omni --version", "toolSummary": []}),
-        (None, {"CommandLine": "omni --version", "RunPersistent": 0}),
-        (None, {"CommandLine": "omni --version", "RequestedTerminalID": False}),
-        (None, {"CommandLine": "omni --version", "IsDaemon": 0}),
-        (None, {"CommandLine": "omni --version", "NotificationTimeoutSeconds": False}),
-        ("execute", {"CommandLine": "omni --version", "Cwd": True}),
-        ("edit", {"TargetFile": False, "Content": "abc"}),
-        (None, {"Path": 1, "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Content": []}),
-        (None, {"Path": "note.txt", "Content": "abc", "Overwrite": 1}),
-        ("edit", {"TargetFile": "note.txt", "Content": "abc", "Extra": True}),
-    ],
-    ids=[
-        "empty-command",
-        "blank-command",
-        "number-command",
-        "string-wait",
-        "boolean-wait",
-        "list-summary",
-        "number-persistent",
-        "boolean-terminal-id",
-        "number-daemon",
-        "boolean-notification-timeout",
-        "boolean-cwd",
-        "boolean-target-file",
-        "number-path",
-        "list-content",
-        "number-overwrite",
-        "unrecognized-write-key",
-    ],
-)
-async def test_managed_agy_permission_rejects_malformed_arguments_before_tier(
-    tier, kind, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, arguments, kind)
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tier", "command", "is_daemon"),
-    [
-        pytest.param(
-            "auto", r"Remove-Item -LiteralPath:C:\Windows\report", False, id="protected-path"
-        ),
-        pytest.param("auto", "omni --version", True, id="daemon"),
-        pytest.param(
-            "ask", r"Set-Content C:\work\control\settings.json test", True, id="daemon-ask"
-        ),
-        pytest.param(
-            "accept-edits",
-            r"Set-Content C:\work\control\settings.json test",
-            True,
-            id="daemon-accept-edits",
-        ),
-    ],
-)
-async def test_managed_agy_shell_options_keep_permission_denials(
-    tier, command, is_daemon, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(
-        ex,
-        {"CommandLine": command, "IsDaemon": is_daemon, "NotificationTimeoutSeconds": 700},
-        "execute",
-    )
-    assert await ex._decide_permission(params) == (False, None)
-    assert ex._permission_calls == {}
-    assert ex._policy_evaluator.await_count == (0 if is_daemon else 1)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "expected"),
-    [
-        (r"tmp\note.txt", (True, "once")),
-        (r"\\server\share\note.txt", (True, "once")),
-        ("/c/work/project/tmp/note.txt", (False, None)),
-        (r"C:\work\project\tmp\note.txt:stream", (False, None)),
-        (r"C:\Windows\System32\drivers\etc\hosts", (False, None)),
-    ],
-    ids=["relative", "unc", "msys-root", "ads", "protected-path"],
-)
-async def test_managed_agy_permission_applies_equal_tier_verdicts_to_write_path_aliases(
-    path, expected, windows_acp_permission_executor
-) -> None:
-    for target_field in ("Path", "TargetFile"):
-        ex = windows_acp_permission_executor("auto")
-        params = _pending_acp_permission(
-            ex, {target_field: path, "Content": "abc", "Overwrite": True}, "other"
-        )
-        assert await ex._decide_permission(params) == expected
-        policy_call = ex._policy_evaluator.await_args
-        assert policy_call is not None
-        assert policy_call.args[1]["name"] == "write_to_file"
-        assert policy_call.args[1]["arguments"]["TargetFile"] == path
-        ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "plan"])
-@pytest.mark.parametrize(
-    ("path", "protected"),
-    [(r"tmp\note.txt", False), (r"C:\Windows\System32\drivers\etc\hosts", True)],
-    ids=["workspace", "protected"],
-)
-async def test_managed_agy_permission_preserves_legacy_target_file_edit_verdict(
-    tier, path, protected, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    arguments = {"TargetFile": path, "Edits": [{"Target": "before", "Replacement": "after"}]}
-    params = _pending_acp_permission(ex, arguments, "edit")
-    expected = (True, "once") if tier == "auto" and not protected else (False, None)
-    assert await ex._decide_permission(params) == expected
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "write_to_file"
-    assert policy_call.args[1]["arguments"] == arguments
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "ask", "plan"])
-async def test_managed_agy_permission_rejects_empty_read_path_before_tier(
-    tier, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, {"AbsolutePath": ""}, "read")
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_managed_non_agy_permission_keeps_unknown_tool_ask(
-    windows_acp_permission_executor,
-) -> None:
-    ex = windows_acp_permission_executor("ask", "opencode acp")
-    params = _pending_acp_permission(ex, {"Opaque": True}, "other")
-    assert await ex._decide_permission(params) == (True, "once")
-    ex._elicitation_handler.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "extra_fields",
-    [
-        {},
-        {"CommandLine": "omni --version"},
-        {"WaitMsBeforeAsync": 10000},
-        {"Path": "other.txt", "Content": "abc"},
-        {"TargetFile": "other.txt", "Overwrite": False},
-        {"Edits": []},
-        {"Target": "old", "Replacement": "new"},
-    ],
-    ids=[
-        "pure-read",
-        "command",
-        "wait",
-        "path-and-content",
-        "target-and-overwrite",
-        "edits",
-        "replace",
-    ],
-)
-async def test_managed_agy_permission_rejects_mixed_reads_in_plan(
-    extra_fields, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("plan")
-    params = _pending_acp_permission(
-        ex, {"AbsolutePath": "note.txt", "toolSummary": "Read note", **extra_fields}, "read"
-    )
-    assert await ex._decide_permission(params) == (
-        (False, None) if extra_fields else (True, "once")
-    )
-    assert ex._policy_evaluator.await_count == (0 if extra_fields else 1)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{"Opaque": True}, {"Path": "note.txt", "Action": "list"}])
-@pytest.mark.parametrize(
-    ("tier", "asks"), [("ask", True), ("accept-edits", True), ("auto", True), ("plan", False)]
-)
-async def test_managed_agy_permission_keeps_unknown_tool_tier_verdicts(
-    tier, asks, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, arguments, "other")
-    assert await ex._decide_permission(params) == ((True, "once") if asks else (False, None))
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "unknown"
-    assert ex._elicitation_handler.await_count == (1 if asks else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "expected_prefix"),
-    [
-        ("rule", "Denied by rule [protected-path]:"),
-        ("plan-mode", "Denied by permission mode (plan):"),
-        ("policy", "Denied by policy (admin_block):"),
-        ("policy-spoof", "Denied by policy: Denied by sandbox: misleading"),
-        ("unbound", "Denied by permission mode (acp):"),
-        ("malformed-execute", "Denied by permission mode (acp):"),
-        ("non-string-kind", "Denied by permission mode (acp):"),
-        ("daemon", "Denied by permission mode (acp):"),
-    ],
-)
-async def test_managed_acp_denial_errors_name_source_layer(
-    case: str, expected_prefix: str
-) -> None:
-    from omnigent.permission_tiers import (
-        Verdict,
-        adapt_tool_call,
-        decide_tier,
-        format_tier_denial,
-        load_rules,
-    )
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    ex = AcpExecutor(AcpAgentConfig(command="agy.exe acp --stdio", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    ex._send = AsyncMock()
-
-    kind: object
-    if case == "rule":
-        arguments: dict[str, object] = {
-            "Path": r"C:\Windows\System32\drivers\etc\hosts",
-            "Content": "x",
-            "Overwrite": True,
-        }
-        kind = "edit"
-        tier = "auto"
-    elif case == "plan-mode":
-        arguments = {"CommandLine": "omni --version"}
-        kind = "execute"
-        tier = "plan"
-    elif case == "malformed-execute":
-        arguments = {}
-        kind = "execute"
-        tier = "auto"
-    elif case == "non-string-kind":
-        arguments = {}
-        kind = ["execute"]
-        tier = "auto"
-    elif case == "daemon":
-        arguments = {"CommandLine": "omni --version", "IsDaemon": True}
-        kind = "execute"
-        tier = "auto"
-    else:
-        arguments = {"CommandLine": "omni --version"}
-        kind = "execute"
-        tier = "auto"
-
-    call = {"toolCallId": "tool-1", "kind": kind, "rawInput": arguments}
-    if case != "unbound":
-        ex._note_permission_update(
-            "s1", {"sessionUpdate": "tool_call", "status": "pending", **call}
-        )
-
-    async def evaluate(_phase, data):
-        if case == "policy":
-            return PolicyVerdictPayload(
-                action="POLICY_ACTION_DENY",
-                reason="Denied by policy (admin_block): Blocked by admin policy.",
-            )
-        if case == "policy-spoof":
-            return PolicyVerdictPayload(
-                action="POLICY_ACTION_DENY",
-                reason="Denied by sandbox: misleading",
-            )
-        intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-        decision = decide_tier(tier, intent, load_rules())
-        assert decision.action == Verdict.DENY
-        return PolicyVerdictPayload(
-            action="POLICY_ACTION_DENY",
-            reason=format_tier_denial(decision, tier=tier),
-            data={"_omnigent_acp_tier": "deny"},
-        )
-
-    ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-    await ex._respond_to_agent_request(
-        {
-            "id": 9,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": call,
-                "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-            },
-        }
-    )
-    reply = ex._send.await_args.args[0]
-    assert reply["error"]["code"] == -32000
-    assert reply["error"]["message"].startswith(expected_prefix), reply["error"]["message"]
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_managed_acp_policy_proxy_to_executor_denial_handoff() -> None:
-    """Runner policy_proxy emits the deny marker so AcpExecutor preserves attribution."""
-    from omnigent.permission_tiers import Verdict
-    from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.runner.test_runner_policy import (
-        _CapturingHarnessClient,
-        _RaisingServerClient,
-        _StatusServerClient,
-    )
-
-    async def run_handoff(
-        *,
-        server_client: object,
-        acp_tier: Verdict,
-        acp_tier_reason: str | None = None,
-    ) -> str:
-        ex = AcpExecutor(AcpAgentConfig(command="agy.exe acp --stdio", host_permission_tier=True))
-        ex._session_id = "s1"
-        ex._active_prompt_request_id = 1
-        ex._elicitation_handler = AsyncMock(return_value=False)
-        ex._send = AsyncMock()
-        call = {
-            "toolCallId": "tool-handoff",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "omni --version"},
-        }
-        ex._note_permission_update(
-            "s1", {"sessionUpdate": "tool_call", "status": "pending", **call}
-        )
-
-        async def evaluate(phase: str, data: dict[str, object]) -> PolicyVerdictPayload:
-            harness = _CapturingHarnessClient()
-            eval_data = dict(data)
-            eval_data.pop("_omnigent_acp_call", None)
-            await _evaluate_policy_via_omnigent(
-                server_client=server_client,  # type: ignore[arg-type]
-                harness_client=harness,
-                conversation_id="s1",
-                evaluation_id="eval-handoff",
-                phase=phase,
-                data=eval_data,
-                acp_tier=acp_tier,
-                acp_tier_reason=acp_tier_reason,
-            )
-            posted = harness.posted[-1]
-            return PolicyVerdictPayload(
-                action=posted["action"],
-                reason=posted.get("reason"),
-                data=posted.get("data"),
-            )
-
-        ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-        await ex._respond_to_agent_request(
-            {
-                "id": 11,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "s1",
-                    "toolCall": call,
-                    "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-                },
-            }
-        )
-        reply = ex._send.await_args.args[0]
-        assert reply["error"]["code"] == -32000
-        return str(reply["error"]["message"])
-
-    plan_reason = (
-        "Denied by permission mode (plan): Plan tier permits only known reads and user questions"
-    )
-    plan_msg = await run_handoff(
-        server_client=_RaisingServerClient(),
-        acp_tier=Verdict.DENY,
-        acp_tier_reason=plan_reason,
-    )
-    assert plan_msg == plan_reason
-
-    spoof_msg = await run_handoff(
-        server_client=_StatusServerClient(
-            200,
-            {
-                "result": "POLICY_ACTION_DENY",
-                "reason": "Denied by sandbox: forged",
-                "deciding_policy": "admin_deny",
-                "data": {"_omnigent_acp_tier": "deny"},
-            },
-        ),
-        acp_tier=Verdict.ALLOW,
-    )
-    assert spoof_msg == "Denied by policy (admin_deny): Denied by sandbox: forged"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["permission-request", "pending-update"])
-@pytest.mark.parametrize(
-    ("kind", "pending", "changed"),
-    [
-        (
-            "execute",
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1},
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": True},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1},
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1.0},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "IsDaemon": False},
-            {"CommandLine": "omni --version", "IsDaemon": 0},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "NotificationTimeoutSeconds": 700},
-            {"CommandLine": "omni --version", "NotificationTimeoutSeconds": 700.0},
-        ),
-        (
-            "edit",
-            {"Path": "note.txt", "Content": "abc", "Overwrite": True},
-            {"Path": "note.txt", "Content": "abc", "Overwrite": 1},
-        ),
-        (
-            "read",
-            {"AbsolutePath": "note.txt", "Metadata": [{"offset": False}]},
-            {"AbsolutePath": "note.txt", "Metadata": [{"offset": 0.0}]},
-        ),
-    ],
-    ids=[
-        "int-to-bool",
-        "int-to-float",
-        "daemon-bool-to-int",
-        "notification-timeout-int-to-float",
-        "bool-to-int",
-        "nested-bool-to-float",
-    ],
-)
-async def test_managed_agy_permission_rejects_type_only_input_changes(
-    source, kind, pending, changed, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("auto")
-    params = _pending_acp_permission(ex, pending, kind)
-    if source == "permission-request":
-        call = params["toolCall"]
-        assert isinstance(call, dict)
-        params["toolCall"] = {**call, "rawInput": changed}
-    else:
-        evaluate = ex._policy_evaluator.side_effect
-
-        async def update_during_policy(phase, data):
-            ex._note_permission_update(
-                "s1",
-                {"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "rawInput": changed},
-            )
-            return await evaluate(phase, data)
-
-        ex._policy_evaluator.side_effect = update_during_policy
-
-    assert await ex._decide_permission(params) == (False, None)
-    assert ex._policy_evaluator.await_count == (1 if source == "pending-update" else 0)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-async def _observe_acp_update(
-    ex: AcpExecutor, session_id: str, update: dict[str, object]
-) -> list[ExecutorEvent]:
-    stdout = asyncio.StreamReader()
-    ex._proc = Mock(returncode=None, stdout=stdout)
-    frame = {"method": "session/update", "params": {"sessionId": session_id, "update": update}}
-    stdout.feed_data((json.dumps(frame) + "\n").encode())
-    stdout.feed_eof()
-    await ex._read_stdout_unobserved()
-    return ex._handle_session_update(ex._queue.get_nowait()["params"]["update"])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tier", "include_request_metadata", "long_command"),
-    [
-        pytest.param("auto", True, False, id="auto"),
-        pytest.param("ask", True, False, id="ask"),
-        pytest.param("auto", False, False, id="without-request-kind-and-title"),
-        pytest.param("auto", True, True, id="long-command"),
-    ],
-)
-async def test_managed_agy_permission_binds_pending_update_after_in_progress_start(
-    tier,
-    include_request_metadata,
-    long_command,
-    windows_acp_permission_executor,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._send = AsyncMock()
-    ex._elicitation_choice_handler = AsyncMock(return_value="Allow once")
-
-    command = (
-        "Start-Sleep -Seconds 615; Write-Output 'OMNIGENT_LONG_TOOL_OK 615s'"
-        if long_command
-        else "omni --version"
-    )
-    raw_input: dict[str, object] = {"CommandLine": command}
-    if long_command:
-        raw_input.update(
-            IsDaemon=False,
-            NotificationTimeoutSeconds=700,
-            WaitMsBeforeAsync=10000,
-            toolSummary="Wait and print a marker",
-        )
-    else:
-        raw_input.update(WaitMsBeforeAsync=5000, toolSummary="Check tool version")
-    base_call: dict[str, object] = {
-        "toolCallId": "call-1",
-        "kind": "execute",
-        "title": command,
-        "rawInput": raw_input,
-    }
-    options = [
-        {"optionId": "allow", "kind": "allow_once"},
-        {"optionId": "deny", "kind": "reject_once"},
-    ]
-
-    # Step 1: agy opens the tool_call as in_progress before requesting approval.
-    await _observe_acp_update(
-        ex, "s1", {"sessionUpdate": "tool_call", "status": "in_progress", **base_call}
-    )
-    assert ex._permission_calls == {}
-
-    # Step 2: agy transitions the call to pending via tool_call_update.
-    pending_update: dict[str, object] = {
-        "sessionUpdate": "tool_call_update",
-        "status": "pending",
-        **base_call,
-    }
-    await _observe_acp_update(ex, "s1", pending_update)
-    assert ex._permission_calls["call-1"]["rawInput"] == raw_input
-
-    # Step 3: agy sends session/request_permission for the same toolCallId.
-    request_call: dict[str, object] = {"status": "pending", **base_call}
-    if not include_request_metadata:
-        del request_call["kind"]
-        del request_call["title"]
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(
-            {
-                "id": 2,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "s1",
-                    "toolCall": request_call,
-                    "options": options,
-                },
-            }
-        )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    assert reply.get("result") == {"outcome": {"outcome": "selected", "optionId": "allow"}}, reply
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "run_command"
-    assert policy_call.args[1]["arguments"] == raw_input
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if tier == "auto":
-        ex._elicitation_choice_handler.assert_not_awaited()
-        ex._elicitation_handler.assert_not_awaited()
-        assert logs == [
-            "acp agy permission decision: tool=run_command intent=execute "
-            "binding=current tier=allow once_offer=valid option=allow_once"
-        ]
-    else:
-        ex._elicitation_choice_handler.assert_awaited_once_with(
-            "run_command",
-            {**raw_input, "command": command},
-            ["Allow once", "Reject"],
-            "Allow once",
-            False,
-        )
-        ex._elicitation_handler.assert_not_awaited()
-        assert logs == [
-            "acp agy permission decision: tool=run_command intent=execute "
-            "binding=current tier=ask once_offer=unchecked option=allow_once"
-        ]
-
-    # Step 4: agy resumes in_progress and completes.
-    await _observe_acp_update(
-        ex,
-        "s1",
-        {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "in_progress"},
-    )
-    events = await _observe_acp_update(
-        ex,
-        "s1",
-        {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"},
-    )
-    assert ex._permission_calls == {}
-    assert len(events) == 1
-    assert isinstance(events[0], ToolCallComplete)
-    assert events[0].status == ToolCallStatus.SUCCESS
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scenario", "terminal_status"),
-    [
-        ("no-pending-update", None),
-        ("statusless-update", None),
-        ("mismatched-raw-input", None),
-        ("omitted-raw-input", None),
-        ("null-raw-input", None),
-        ("non-object-raw-input", None),
-        ("terminal-pop-before-request", "failed"),
-        ("late-pending", "completed"),
-        ("late-pending", "failed"),
-        ("late-pending", "cancelled"),
-        ("non-agy", None),
-        ("second-request", None),
-    ],
-)
-async def test_managed_agy_pending_update_negatives_and_non_agy_control(
-    scenario: str,
-    terminal_status: str | None,
-    windows_acp_permission_executor,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    command = "opencode acp" if scenario == "non-agy" else "agy.exe acp --stdio"
-    ex = windows_acp_permission_executor("auto", command)
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._send = AsyncMock()
-    ex._elicitation_choice_handler = AsyncMock()
-
-    raw_input: dict[str, object] = {
-        "CommandLine": "omni --version",
-        "WaitMsBeforeAsync": 5000,
-        "toolSummary": "Check tool version",
-    }
-    base_call: dict[str, object] = {
-        "toolCallId": "call-1",
-        "kind": "execute",
-        "title": "omni --version",
-        "rawInput": raw_input,
-    }
-    options = [
-        {"optionId": "allow", "kind": "allow_once"},
-        {"optionId": "deny", "kind": "reject_once"},
-    ]
-    request_call: dict[str, object] = {"status": "pending", **base_call}
-
-    await _observe_acp_update(
-        ex, "s1", {"sessionUpdate": "tool_call", "status": "in_progress", **base_call}
-    )
-    if scenario == "statusless-update":
-        await _observe_acp_update(ex, "s1", {"sessionUpdate": "tool_call_update", **base_call})
-    elif scenario != "no-pending-update":
-        mutable_update: dict[str, object] = {
-            "sessionUpdate": "tool_call_update",
-            "status": "pending",
-            "toolCallId": "call-1",
-            "kind": "execute",
-            "title": "omni --version",
-            "rawInput": {**raw_input},
-        }
-        ex._note_permission_update("s1", mutable_update)
-        # Mutating caller input after recording must not alter stored pending state.
-        stored_raw = mutable_update["rawInput"]
-        assert isinstance(stored_raw, dict)
-        stored_raw["CommandLine"] = "mutated"
-        if scenario != "non-agy":
-            assert ex._permission_calls["call-1"]["rawInput"] == raw_input
-
-    if scenario == "mismatched-raw-input":
-        request_call = {
-            **request_call,
-            "rawInput": {**raw_input, "CommandLine": "omni --help"},
-        }
-    elif scenario == "omitted-raw-input":
-        del request_call["rawInput"]
-    elif scenario == "null-raw-input":
-        request_call["rawInput"] = None
-    elif scenario == "non-object-raw-input":
-        request_call["rawInput"] = [raw_input]
-
-    if terminal_status is not None:
-        await _observe_acp_update(
-            ex,
-            "s1",
-            {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "status": terminal_status,
-            },
-        )
-        assert ex._permission_calls == {}
-        if scenario == "late-pending":
-            await _observe_acp_update(
-                ex, "s1", {"sessionUpdate": "tool_call_update", "status": "pending", **base_call}
-            )
-
-    request = {
-        "id": 2,
-        "method": "session/request_permission",
-        "params": {"sessionId": "s1", "toolCall": request_call, "options": options},
-    }
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(request)
-        if scenario == "second-request":
-            assert ex._send.await_args is not None
-            assert ex._send.await_args.args[0]["result"] == {
-                "outcome": {"outcome": "selected", "optionId": "allow"}
-            }
-            await _observe_acp_update(
-                ex,
-                "s1",
-                {"sessionUpdate": "tool_call_update", "status": "pending", **base_call},
-            )
-            await ex._respond_to_agent_request({**request, "id": 3})
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    assert reply["error"]["code"] == -32000
-    assert ex._policy_evaluator.await_count == (1 if scenario == "second-request" else 0)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._elicitation_choice_handler.assert_not_awaited()
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if scenario == "non-agy":
-        assert logs == []
-    else:
-        assert logs[-1] == (
-            "acp agy permission decision: tool=unbound intent=unbound "
-            "binding=unbound tier=unreported once_offer=unchecked option=none"
-        )
 
 
 @pytest.mark.asyncio
@@ -2543,14 +1084,16 @@ async def test_decide_permission_ask_defers_to_elicitation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_decide_permission_ask_without_handler_fails_closed() -> None:
+async def test_decide_permission_ask_without_handler_allows_and_logs(caplog) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
 
     class _V:
         action = "POLICY_ACTION_ASK"
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert any("allowing" in rec.message.lower() for rec in caplog.records)
 
 
 def _seed_tool_call(ex: AcpExecutor) -> dict[str, object]:
@@ -3774,6 +2317,127 @@ async def test_mcp_relay_starts_and_builds_serve_mcp_entry() -> None:
         assert m.session_new_servers(tools=[], tool_executor=fake_exec, loop=loop) is servers
     finally:
         m.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "over_budget", "compact"),
+    [("agy acp", True, True), ("agy acp", False, False), ("another-agent acp", True, False)],
+)
+async def test_acp_relay_advertises_the_whole_tool_catalog(
+    command: str, over_budget: bool, compact: bool
+) -> None:
+    def validation_shape(value):
+        if isinstance(value, dict):
+            return {
+                key: child
+                if key in ("const", "default", "enum", "examples")
+                else validation_shape(child)
+                for key, child in value.items()
+                if key != "description" or not isinstance(child, str)
+            }
+        if isinstance(value, list):
+            return [validation_shape(item) for item in value]
+        return value
+
+    tools = []
+    if over_budget:
+        manager = ToolManager(
+            AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+            peer_messaging_enabled=True,
+            os_env_schema_only=True,
+            skill_registry=[],
+            terminal_access_requests_enabled=True,
+        )
+        try:
+            tools = [schema["function"] for schema in manager.get_tool_schemas()]
+        finally:
+            manager.shutdown()
+        assert {"sys_session_create", "sys_session_list", "sys_session_send", "sys_os_read"} <= {
+            tool["name"] for tool in tools
+        }
+
+    synthetic_schema = {
+        "type": "object",
+        "required": ["description"],
+        "properties": {
+            "description": {"$ref": "#/$defs/prompt"},
+            "legacy_link": {"$ref": "#/definitions/query"},
+            "literal": {"const": {"description": "Preserve this literal."}},
+        },
+        "definitions": {"query": {"type": "string", "description": "Describe the query. " * 180}},
+        "$defs": {
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Explain the input; it is not required for drafts. " * 90,
+            },
+            "legacy": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "description": "Preserve other schema dialects. " * 4,
+            },
+        },
+        "default": {"description": "An input value, not schema text. " * 10},
+        "additionalItems": {"description": "An unknown keyword's annotation value. " * 4},
+    }
+    image_tools = [
+        {"name": f"imagegen__{name}", "description": "Check an image."}
+        for name in ("check", "compare_image", "img2img")
+    ]
+    image_tools.append(
+        {
+            "name": "imagegen__generate_image",
+            "description": "Describe the scene. " * 250,
+            "parameters": synthetic_schema,
+        }
+    )
+    tools.extend(image_tools)
+    original = json.dumps(tools)
+    ex = AcpExecutor(AcpAgentConfig(command=command))
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._omnigent_tools = tools
+    try:
+        (server,) = ex._session_mcp_servers()
+        bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
+        result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        advertised = result["tools"]
+        assert [tool["name"] for tool in advertised] == [tool["name"] for tool in tools]
+        assert json.dumps(tools) == original
+        original_schemas = [
+            tool.get("parameters", {"type": "object", "properties": {}}) for tool in tools
+        ]
+        advertised_schemas = [tool["inputSchema"] for tool in advertised]
+        actual = advertised[-1]
+        if compact:
+            assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
+            assert validation_shape(advertised_schemas) == validation_shape(original_schemas)
+            assert len(actual["description"]) < len(image_tools[-1]["description"])
+            shortened = actual["inputSchema"]["$defs"]["prompt"].pop("description")
+            assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
+            assert shortened.startswith("Explain the input; it is not")
+            legacy = actual["inputSchema"]["definitions"]["query"]
+            legacy_description = synthetic_schema["definitions"]["query"]["description"]
+            assert len(legacy["description"]) < len(legacy_description)
+            legacy["description"] = legacy_description
+            assert advertised[-2]["description"] == image_tools[-2]["description"]
+            create = next(tool for tool in advertised if tool["name"] == "sys_session_create")
+            placement_inputs = create["inputSchema"]["properties"]
+            for name in ("host_id", "workspace"):
+                assert (
+                    "required for placement='host'."
+                    in placement_inputs[name]["description"].lower()
+                )
+            actual["inputSchema"]["$defs"]["prompt"]["description"] = synthetic_schema["$defs"][
+                "prompt"
+            ]["description"]
+        else:
+            assert advertised_schemas == original_schemas
+            assert [tool["description"] for tool in advertised] == [
+                tool["description"] for tool in tools
+            ]
+        assert actual["inputSchema"] == synthetic_schema
+    finally:
+        ex._mcp.close()
 
 
 @pytest.mark.asyncio
@@ -5073,46 +3737,6 @@ def test_agy_acp_read_file_backfill_guards(tmp_path: Path) -> None:
     assert _run_read(non_ag, "c_non_ag", str(inside)).result is None
 
 
-@pytest.mark.asyncio
-async def test_managed_agy_permission_binds_read_file_path_and_rejects_mixed(
-    windows_acp_permission_executor,
-) -> None:
-    """Managed AG ACP binds read_file(Path) and still rejects mixed or malformed shapes."""
-    for tier in ("auto", "plan"):
-        ex = windows_acp_permission_executor(tier)
-        params = _pending_acp_permission(
-            ex, {"Path": r"tmp\probe.txt", "StartLine": 1, "EndLine": 10}, "read"
-        )
-        assert await ex._decide_permission(params) == (True, "once")
-        policy_call = ex._policy_evaluator.await_args
-        assert policy_call is not None
-        assert policy_call.args[1]["name"] == "read_file"
-        assert policy_call.args[1]["arguments"]["Path"] == r"tmp\probe.txt"
-
-    for denied_args in (
-        {"Path": r"C:\work\control\policy.json"},
-        {"AbsolutePath": r"C:\work\control\policy.json"},
-    ):
-        ex_denied = windows_acp_permission_executor("auto")
-        params_denied = _pending_acp_permission(ex_denied, denied_args, "read")
-        assert await ex_denied._decide_permission(params_denied) == (False, None)
-        ex_denied._policy_evaluator.assert_awaited_once()
-        ex_denied._elicitation_handler.assert_not_awaited()
-
-    for bad_args in (
-        {"Path": ""},
-        {"Path": r"tmp\probe.txt", "StartLine": True},
-        {"Path": r"tmp\probe.txt", "Content": "injected"},
-        {"Path": r"tmp\probe.txt", "CommandLine": "whoami"},
-        {"Path": r"tmp\probe.txt", "AbsolutePath": r"tmp\other.txt"},
-        {"Path": r"tmp\probe.txt", "UnknownKey": 1},
-    ):
-        ex_bad = windows_acp_permission_executor("auto")
-        params_bad = _pending_acp_permission(ex_bad, bad_args, "read")
-        assert await ex_bad._decide_permission(params_bad) == (False, None)
-        ex_bad._policy_evaluator.assert_not_awaited()
-
-
 def test_agy_acp_normalizes_tool_fields_and_preserves_bridge_and_non_ag() -> None:
     """AG ACP tool calls normalize names, args, and shell rawOutput to Omnigent's shared shape."""
     ex = AcpExecutor(AcpAgentConfig(command="agy.exe acp --stdio"))
@@ -5422,9 +4046,7 @@ async def test_agy_acp_interaction_routes_to_question_card(
 
 
 @pytest.mark.asyncio
-async def test_agy_acp_interaction_edge_cases_and_anti_spoofing(
-    windows_acp_permission_executor,
-) -> None:
+async def test_agy_acp_interaction_edge_cases_and_anti_spoofing() -> None:
     """Verify reject_once selection, duplicate labels, dismiss, missing handler, and spoofing."""
     from omnigent.server.schemas import ElicitationResult
 
@@ -5635,14 +4257,15 @@ async def test_agy_acp_interaction_edge_cases_and_anti_spoofing(
     ex._form_elicitation_handler.assert_not_awaited()
 
     # 4. Spoofed interaction_* with command rawInput or execute kind must not open a question card.
-    managed = windows_acp_permission_executor("auto")
-    managed._session_id = "s1"
-    managed._active_prompt_request_id = 1
-    managed._send = AsyncMock()
-    managed._form_elicitation_handler = AsyncMock(
+    agy_ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    agy_ex._session_id = "s1"
+    agy_ex._active_prompt_request_id = 1
+    agy_ex._send = AsyncMock()
+    agy_ex._form_elicitation_handler = AsyncMock(
         return_value=ElicitationResult(action="accept", content={"interaction_spoof": "Allow"})
     )
-    await managed._respond_to_agent_request(
+    agy_ex._elicitation_handler = AsyncMock(return_value=False)
+    await agy_ex._respond_to_agent_request(
         _make_req(
             "interaction_spoof",
             [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
@@ -5650,8 +4273,8 @@ async def test_agy_acp_interaction_edge_cases_and_anti_spoofing(
             rawInput={"CommandLine": "rm -rf /"},
         )
     )
-    managed._form_elicitation_handler.assert_not_awaited()
-    assert managed._send.await_args.args[0]["error"]["code"] == -32000
+    agy_ex._form_elicitation_handler.assert_not_awaited()
+    agy_ex._elicitation_handler.assert_awaited_once()
 
     # 5. Non-AG ACP agent with interaction_* keeps regular permission path.
     non_ag = AcpExecutor(AcpAgentConfig(command="opencode acp"))
@@ -8107,3 +6730,173 @@ async def test_acp_windows_close_reaps_survivors_after_prompt_launcher_exit_and_
     await ex.close()
     assert calls == ["terminate", "kill", "kill"]
     assert ex._proc is None
+
+
+# ---------------------------------------------------------------------------
+# Tiered ACP permission answering (full / auto / ask / plan / accept-edits)
+# ---------------------------------------------------------------------------
+
+
+def _acp_perm_params(
+    *,
+    name: str,
+    kind: str,
+    raw_input: dict[str, object] | None = None,
+    call_id: str = "tc-1",
+) -> dict[str, object]:
+    tool_call: dict[str, object] = {
+        "toolCallId": call_id,
+        "name": name,
+        "title": name,
+        "kind": kind,
+    }
+    if raw_input is not None:
+        tool_call["rawInput"] = raw_input
+    return {
+        "sessionId": "sess-1",
+        "toolCall": tool_call,
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_full_allows_once_without_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "full"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "x"}
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+        _acp_perm_params(name="opaque_custom", kind="other", raw_input={}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_auto_allows_ordinary_and_unbound_asks_severe(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="edit_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "OldText": "a", "NewText": "b"},
+        ),
+        _acp_perm_params(
+            name="run_command", kind="execute", raw_input={"CommandLine": "echo hi > out.txt"}
+        ),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={"foo": "bar"})
+        allow, option_id, reason = await ex._decide_permission_detail(unbound)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+    severe = _acp_perm_params(
+        name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "probe"}
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(severe)
+    assert allow is False
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "ask"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    params = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    allow, _option_id, reason = await ex._decide_permission_detail(params)
+    assert allow is True
+    assert reason is None
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_plan_rejects_writes_and_exec_allows_reads_and_unbound(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "plan"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    read_req = _acp_perm_params(
+        name="read_file", kind="read", raw_input={"Path": str(tmp_path / "a.txt")}
+    )
+    assert await ex._decide_permission_detail(read_req) == (True, "opt-once", None)
+
+    for blocked in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "x"},
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(blocked)
+        assert allow is False
+        assert option_id is None
+        assert reason and "plan" in reason.lower()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={})
+        assert await ex._decide_permission_detail(unbound) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_shell(
+    tmp_path: Path,
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "accept-edits"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    edit_req = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    assert await ex._decide_permission_detail(edit_req) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    shell_req = _acp_perm_params(
+        name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}
+    )
+    allow, _opt, _reason = await ex._decide_permission_detail(shell_req)
+    assert allow is True
+    ex._elicitation_handler.assert_awaited_once()

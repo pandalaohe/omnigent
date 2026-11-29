@@ -1069,11 +1069,21 @@ async def test_continued_child_prompt_outage_reports_failed_with_reason(
                 },
             )
         assert eval_resp.status_code == 200
-        eval_out = eval_resp.json()
-        assert eval_out["decision"] == "block"
-        assert "server returned HTTP 502" in eval_out["reason"]
+        # Under the permission baseline, an unreachable/502 policy server fails open.
+        assert eval_resp.text == ""
     finally:
         relay.close()
+
+    # Record a StopFailure hook event (e.g. turn/gate refusal with a diagnostic detail)
+    # to verify Stage 2/3 forwarder and restart recovery still deliver status="failed".
+    claude_native_bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "error": "policy_evaluation_failed",
+            "error_details": "server returned HTTP 502",
+        },
+    )
 
     def _status_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))

@@ -395,8 +395,56 @@ def ask_on_instruction_layer_update(event: PolicyEvent) -> PolicyResponse:
         return _ALLOW
     data = event.get("data")
     args = data.get("arguments") if isinstance(data, dict) else None
-    args = args if isinstance(args, dict) else {}
-    key = {name: args.get(name, "") for name in ("scope", "agent_key", "host_id")}
+    if not isinstance(args, dict):
+        return {
+            "result": "DENY",
+            "reason": "Invalid instruction layer update: arguments must be an object",
+        }
+    required = {"scope", "text", "expected_revision_id"}
+    allowed = {"scope", "agent_key", "host_id", "text", "expected_revision_id"}
+    if not required <= args.keys():
+        return {
+            "result": "DENY",
+            "reason": (
+                "Invalid instruction layer update: "
+                "scope, text and expected_revision_id are required; read the layer first"
+            ),
+        }
+    if args.keys() - allowed:
+        return {
+            "result": "DENY",
+            "reason": "Invalid instruction layer update: unexpected update arguments",
+        }
+    from omnigent.stores.global_instructions_store import InstructionLayerKey
+
+    scope = args.get("scope", "")
+    agent_key = args.get("agent_key", "")
+    host_id = args.get("host_id", "")
+    expected_revision_id = args.get("expected_revision_id")
+    if not all(isinstance(v, str) for v in (scope, agent_key, host_id)):
+        return {
+            "result": "DENY",
+            "reason": (
+                "Invalid instruction layer update: scope, agent_key, and host_id must be strings"
+            ),
+        }
+    if not isinstance(args["text"], str):
+        return {
+            "result": "DENY",
+            "reason": "Invalid instruction layer update: text must be a string",
+        }
+    if expected_revision_id is not None and not isinstance(expected_revision_id, str):
+        return {
+            "result": "DENY",
+            "reason": (
+                "Invalid instruction layer update: expected_revision_id must be a string or null"
+            ),
+        }
+    try:
+        InstructionLayerKey(scope, agent_key, host_id)
+    except ValueError as exc:
+        return {"result": "DENY", "reason": f"Invalid instruction layer update: {exc}"}
+    key = {"scope": scope, "agent_key": agent_key, "host_id": host_id}
     return {
         "result": "ASK",
         "reason": (
@@ -437,11 +485,33 @@ def ask_on_standing_approval_grant(event: PolicyEvent) -> PolicyResponse:
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict) or args.get("op") != "grant":
         return _ALLOW
+    if args.keys() - {"op", "kinds", "source"}:
+        return {
+            "result": "DENY",
+            "reason": "Invalid standing approval grant: unexpected arguments",
+        }
+    source = args.get("source")
+    if source is not None and (not isinstance(source, str) or len(source) > 256):
+        return {
+            "result": "DENY",
+            "reason": "Invalid standing approval grant: source must be at most 256 characters",
+        }
+    from omnigent.server.standing_approval import approval_strings
+
+    try:
+        kinds = approval_strings(args.get("kinds"))
+    except ValueError as exc:
+        return {"result": "DENY", "reason": f"Invalid standing approval grant: {exc}"}
+    if not kinds:
+        return {
+            "result": "DENY",
+            "reason": "Invalid standing approval grant: kinds must not be empty",
+        }
     return {
         "result": "ASK",
         "reason": (
             "Grant these standing approval kinds for this parent session: "
-            f"{_json.dumps(args.get('kinds', []))}. Approve?"
+            f"{_json.dumps(kinds)}. Approve?"
         ),
     }
 
@@ -458,11 +528,37 @@ def ask_on_project_settings_update(event: PolicyEvent) -> PolicyResponse:
         return _ALLOW
     data = event.get("data")
     args = data.get("arguments") if isinstance(data, dict) else None
-    args = args if isinstance(args, dict) else {}
+    if not isinstance(args, dict):
+        return {
+            "result": "DENY",
+            "reason": "Invalid project settings update: arguments must be an object",
+        }
+    project_id = args.get("project_id")
+    if not isinstance(project_id, str) or not project_id:
+        return {
+            "result": "DENY",
+            "reason": "Invalid project settings update: project_id must be a non-empty string",
+        }
+    if not isinstance(args.get("expected_revision"), str):
+        return {
+            "result": "DENY",
+            "reason": (
+                "Invalid project settings update: "
+                "expected_revision must be the revision returned by read"
+            ),
+        }
+    from pydantic import ValidationError
+
+    from omnigent.server.routes.project_settings import _SettingsPatch
+
+    try:
+        _SettingsPatch.model_validate({k: v for k, v in args.items() if k != "project_id"})
+    except ValidationError as exc:
+        return {"result": "DENY", "reason": f"Invalid project settings update: {exc}"}
     return {
         "result": "ASK",
         "reason": (
-            f"Change project {args.get('project_id', '')!r} future-session defaults. "
+            f"Change project {project_id!r} future-session defaults. "
             "A new entry may initialize an Agent template and an online entry change may run "
             "the project's setup hook after saving. Approve?"
         ),
@@ -486,6 +582,14 @@ def ask_on_session_choice_update(event: PolicyEvent) -> PolicyResponse:
         }
     if event.get("target") != "sys_session_choice_update":
         return _ALLOW
+    from omnigent.server.session_choice import session_choice_update_error
+
+    error = session_choice_update_error(args)
+    if error is not None:
+        return {
+            "result": "DENY",
+            "reason": f"Invalid session choice update: {error}",
+        }
     return {
         "result": "ASK",
         "reason": (

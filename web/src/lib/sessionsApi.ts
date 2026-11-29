@@ -207,6 +207,13 @@ interface SessionResponseWire {
   permission_tier_revision?: number | null;
   permission_tier_state?: "ready" | "switching" | "blocked" | null;
   permission_tiers_capability?: boolean;
+  acp_settings?: {
+    state: NonNullable<Session["acpSettings"]>["state"];
+    model: string | null;
+    effort: string | null;
+    permission_mode: string | null;
+  } | null;
+  pi_settings?: Session["piSettings"] | null;
   agent_id: string;
   agent_template_id?: string | null;
   /** Human-readable name of the bound agent, e.g. ``"research-agent"``. */
@@ -451,6 +458,7 @@ function usageByModelFromWire(
 interface PendingInputWire {
   sending_since_ms?: number;
   received?: boolean;
+  can_dismiss?: boolean;
   stable_id?: string;
   pending_id: string;
   content: MessageContentBlock[];
@@ -463,6 +471,7 @@ function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInp
     content: p.content,
     ...(p.sending_since_ms === undefined ? {} : { sendingSinceMs: p.sending_since_ms }),
     ...(p.received === true ? { received: true } : {}),
+    ...(p.can_dismiss === true ? { canDismiss: true } : {}),
     ...(p.stable_id === undefined ? {} : { stableId: p.stable_id }),
     ...(p.created_by !== undefined ? { createdBy: p.created_by } : {}),
   }));
@@ -527,6 +536,17 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     items: wire.items ?? [],
     queuedItems: wire.queued_items,
     reasoningEffort: wire.reasoning_effort,
+    ...(wire.acp_settings
+      ? {
+          acpSettings: {
+            state: wire.acp_settings.state,
+            model: wire.acp_settings.model,
+            effort: wire.acp_settings.effort,
+            permissionMode: wire.acp_settings.permission_mode,
+          },
+        }
+      : {}),
+    ...(wire.pi_settings ? { piSettings: wire.pi_settings } : {}),
     llmModel: wire.llm_model,
     harness: wire.harness ?? null,
     harnessNamespace: wire.harness_namespace ?? null,
@@ -1848,6 +1868,14 @@ export async function getSession(sessionId: string): Promise<Session> {
     sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res)),
     readMarker,
   );
+}
+
+export async function dismissPendingInput(sessionId: string, pendingId: string): Promise<void> {
+  const response = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/pending-inputs/${encodeURIComponent(pendingId)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) await readJsonOrThrow(response);
 }
 
 export interface SessionRepositoryBranch {

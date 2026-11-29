@@ -4,6 +4,7 @@ import { startTransition, Suspense, useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { sandboxHostChoice, SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 
 import {
   cancelHarnessLogin,
@@ -64,6 +65,28 @@ afterEach(() => {
 });
 
 describe("host catalog refresh", () => {
+  it("keeps AG CLI previews visible to Model list and out of selection", async () => {
+    const row = {
+      id: "preview-model",
+      source: { kind: "agy-cli-preview", label: "AG CLI (ACP unverified)" },
+    };
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ models: [row] })));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => ({
+        choices: useHostModelOptions("host", "ag-acp", true, { poll: false }),
+        preview: useHostModelOptions("host", "ag-acp", true, { poll: false, includePreview: true }),
+      }),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(result.current.preview.data).toEqual([row]));
+    expect(result.current.choices.data).toEqual([]);
+  });
+
   it.each([200, 502])(
     "updates active ACP delivery labels after a %i model probe",
     async (status) => {
@@ -72,7 +95,7 @@ describe("host catalog refresh", () => {
       const { result } = renderHook(
         () =>
           useQuery({
-            queryKey: ["calling-default-catalogs"],
+            queryKey: callingDefaultCatalogQueryKey(),
             queryFn: async () => ({
               rows: [{ host_id: "host", harness: "acp:neutral", injects_prompt: injectsPrompt }],
             }),

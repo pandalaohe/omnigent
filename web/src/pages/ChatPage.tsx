@@ -93,7 +93,7 @@ import { useRecordReportedContext } from "@/hooks/useRecordReportedContext";
 import { useStableProviderUsageLimits } from "@/hooks/useStableProviderUsageLimits";
 import { usageContextSourceKey } from "@/lib/usageContextPreferences";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { isAcpHarness, useFileMentionHarnesses } from "@/lib/agentLabels";
 import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
 import {
   effectiveWorktree,
@@ -166,8 +166,8 @@ import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
   AGY_NATIVE_PERMISSION_TIERS,
-  AGY_RESTRICTED_HOOK_RULE,
   DEVIN_NATIVE_PERMISSION_MODES,
+  agyPermissionTierFromSession,
 } from "@/lib/nativeHarnessModes";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
@@ -3128,12 +3128,11 @@ function ComposerImpl(
     (hostMcpRoutingId ? `?host=${encodeURIComponent(hostMcpRoutingId)}` : "");
   const composerBranch = useChatStore((s) => s.gitBranch);
   const storedPermissionMode = useChatStore((s) => s.claudePermissionMode);
-  const acpHarnessId =
-    composerSession?.harnessNamespace ??
-    (sessionHarness?.startsWith("acp:") ? sessionHarness : undefined);
+  const acpHarnessId = composerSession?.harnessNamespace ?? sessionHarness;
   const tierPermissionControl = composerSession?.permissionTierState != null;
+  const agyNativePermissionControl = modelPickerKind === "antigravity" && !tierPermissionControl;
   const hostPermissionControl = showClaudePermissionMode || tierPermissionControl;
-  const acpSession = sessionHarness === "acp" || sessionHarness?.startsWith("acp:");
+  const acpSession = isAcpHarness(sessionHarness);
   const acpPermissionControl = acpSession && !tierPermissionControl;
   const acpHostId = composerSession?.effectiveHostId ?? composerSession?.hostId;
   const [acpCatalog, setAcpCatalog] = useState<CallingDefaultsCatalogRow | null>(null);
@@ -3156,14 +3155,19 @@ function ComposerImpl(
       current = false;
     };
   }, [acpPermissionControl, acpHostId, acpHarnessId]);
-  const acpMode = composerSession?.labels?.["omnigent.acp.session_mode"] ?? "";
+  const acpMode =
+    composerSession?.acpSettings?.permissionMode ??
+    composerSession?.labels?.["omnigent.acp.session_mode"] ??
+    "";
   const acpOptions =
     acpCatalog !== null && acpCatalog.host_id === acpHostId && acpCatalog.harness === acpHarnessId
       ? (acpCatalog.permission_options ?? [])
       : [];
   const claudePermissionMode = tierPermissionControl
     ? (composerSession?.permissionTier ?? "")
-    : storedPermissionMode;
+    : agyNativePermissionControl
+      ? agyPermissionTierFromSession(composerSession)
+      : storedPermissionMode;
   const tierDisabledReason = tierPermissionControl
     ? permissionTierSwitchDisabledReason(composerSession)
     : undefined;
@@ -3308,8 +3312,8 @@ function ComposerImpl(
       : null) ??
     (sdkPermissionControl ? sdkPermissionOptions(sessionHarness) : null) ??
     (hostPermissionControl
-      ? tierPermissionControl
-        ? AGY_NATIVE_PERMISSION_TIERS.filter((option) => !acpSession || option.value !== "full")
+      ? tierPermissionControl || agyNativePermissionControl
+        ? AGY_NATIVE_PERMISSION_TIERS
         : devinPermissionControl
           ? DEVIN_NATIVE_PERMISSION_MODES
           : CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES
@@ -3322,10 +3326,13 @@ function ComposerImpl(
           ? PERMISSION_TIER_BLOCKED
           : (AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
               ?.label ?? "Permission state unconfirmed")
-        : devinPermissionControl
-          ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === claudePermissionMode)?.label ??
-            claudePermissionMode)
-          : claudePermissionModeLabel(claudePermissionMode)
+        : agyNativePermissionControl
+          ? (AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
+              ?.label ?? claudePermissionMode)
+          : devinPermissionControl
+            ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === claudePermissionMode)?.label ??
+              claudePermissionMode)
+            : claudePermissionModeLabel(claudePermissionMode)
       : sdkPermissionControl
         ? (permissionOptions.find((mode) => mode.value === codexApprovalMode)?.label ??
           codexApprovalMode)
@@ -3337,16 +3344,13 @@ function ComposerImpl(
       (acpPermissionControl && acpOptions.length > 0)) &&
     !isReadOnly &&
     !unreachable &&
+    !(tierPermissionControl && runnerOnline === false) &&
     !nativePermissionOffline &&
     !tierPickerDisabledReason &&
     (!nativePermissionControl || Boolean(nativePermissionReadback)) &&
     isOwnerLevel(permissionLevel);
   const permissionOptionDisabled = (mode: string) =>
-    sessionHarness === "antigravity-native"
-      ? claudePermissionMode === "full"
-        ? mode !== "full"
-        : mode === "full"
-      : sessionHarness === "codex-native" && (mode === "read-only" || mode === "configured");
+    sessionHarness === "codex-native" && (mode === "read-only" || mode === "configured");
   const cyclePermissionOptions = permissionOptions.filter(
     (option) => !permissionOptionDisabled(option.value),
   );
@@ -3363,6 +3367,12 @@ function ComposerImpl(
           ?.permissionTier ?? claudePermissionMode
       );
     }
+    if (agyNativePermissionControl) {
+      const latest =
+        chatQueryClient()?.getQueryData<Session>(["session", state.conversationId]) ??
+        composerSession;
+      return agyPermissionTierFromSession(latest);
+    }
     return acpPermissionControl
       ? acpMode
       : showClaudePermissionMode
@@ -3373,6 +3383,7 @@ function ComposerImpl(
     if (
       isReadOnly ||
       unreachable ||
+      (tierPermissionControl && runnerOnline === false) ||
       nativePermissionOffline ||
       tierPickerDisabledReason ||
       permissionOptionDisabled(mode) ||
@@ -3393,7 +3404,23 @@ function ComposerImpl(
           preserveStreamModelDisplay(updated, modelDisplayBeforeFetch),
         );
         void chatQueryClient()?.invalidateQueries({ queryKey: ["session", sourceSessionId] });
-        return updated.labels?.["omnigent.acp.session_mode"] === mode;
+        if (updated.acpSettings?.state === "deferred") {
+          toast.info("Permission mode saved for the next ACP turn.");
+          return false;
+        }
+        return (
+          (updated.acpSettings?.permissionMode ?? updated.labels?.["omnigent.acp.session_mode"]) ===
+          mode
+        );
+      } else if (agyNativePermissionControl && sourceSessionId) {
+        const modelDisplayBeforeFetch = streamModelDisplayRevisions(sourceSessionId);
+        const updated = await updateSession(sourceSessionId, { claudePermissionMode: mode });
+        chatQueryClient()?.setQueryData(
+          ["session", sourceSessionId],
+          preserveStreamModelDisplay(updated, modelDisplayBeforeFetch),
+        );
+        void chatQueryClient()?.invalidateQueries({ queryKey: ["session", sourceSessionId] });
+        return agyPermissionTierFromSession(updated) === mode;
       } else if (
         tierPermissionControl &&
         sourceSessionId &&
@@ -5795,30 +5822,11 @@ function ComposerImpl(
                             ? claudePermissionMode
                             : codexApprovalMode
                     }
-                    options={
-                      sessionHarness === "antigravity-native"
-                        ? permissionOptions.map((option) => ({
-                            ...option,
-                            description: `${option.description}. ${
-                              option.value === "full" || claudePermissionMode === "full"
-                                ? "Changing to or from Full access requires a new Antigravity session. "
-                                : ""
-                            }${AGY_RESTRICTED_HOOK_RULE}`,
-                          }))
-                        : permissionOptions
-                    }
+                    options={permissionOptions}
                     disabledOptions={
-                      sessionHarness === "antigravity-native"
-                        ? permissionOptions
-                            .filter((option) =>
-                              claudePermissionMode === "full"
-                                ? option.value !== "full"
-                                : option.value === "full",
-                            )
-                            .map((option) => option.value)
-                        : showCodexApprovalMode && sessionHarness === "codex-native"
-                          ? ["read-only", "configured"]
-                          : []
+                      showCodexApprovalMode && sessionHarness === "codex-native"
+                        ? ["read-only", "configured"]
+                        : []
                     }
                     disabled={
                       isReadOnly ||
@@ -5883,7 +5891,10 @@ function ComposerImpl(
                 className="size-8 md:size-7"
                 enableHotkey
                 disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
-                onVoiceStart={voiceCleanup.begin}
+                onVoiceStart={() => {
+                  voiceCleanup.begin();
+                  dictation.beginTake();
+                }}
                 onVoiceDiscard={voiceCleanup.discard}
                 onListeningChange={setDictating}
                 inputRef={textareaRef}
@@ -5901,6 +5912,10 @@ function ComposerImpl(
                   dictation.replaceInterim(text);
                   dirtyRef.current = true;
                   resetCursor();
+                }}
+                onReplaceTranscript={(original, next, range) => {
+                  if (!voiceCleanup.canInsert()) return;
+                  dictation.replaceTail(original, next, range);
                 }}
               />
               <TooltipProvider>
@@ -6413,6 +6428,7 @@ export function shouldShowPermissionModeControl(
   return (
     isClaudeNativeSession(conv) ||
     modelPickerKindForConv(conv) === "devin" ||
+    modelPickerKindForConv(conv) === "antigravity" ||
     (isSdkHarnessSession(conv) && conv?.harness === "claude-sdk")
   );
 }

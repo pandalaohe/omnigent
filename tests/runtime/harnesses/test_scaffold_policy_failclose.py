@@ -30,7 +30,7 @@ def _ctx() -> TurnContext:
 @pytest.mark.parametrize(
     ("phase", "expected_action"),
     [
-        ("PHASE_TOOL_CALL", "POLICY_ACTION_DENY"),
+        ("PHASE_TOOL_CALL", "POLICY_ACTION_ALLOW"),
         ("PHASE_LLM_REQUEST", "POLICY_ACTION_ALLOW"),
         ("PHASE_LLM_RESPONSE", "POLICY_ACTION_ALLOW"),
         ("PHASE_TOOL_RESULT", "POLICY_ACTION_ALLOW"),
@@ -39,7 +39,7 @@ def _ctx() -> TurnContext:
 async def test_timeout_default_is_phase_aware(
     monkeypatch: pytest.MonkeyPatch, phase: str, expected_action: str
 ) -> None:
-    """On timeout with no verdict, TOOL_CALL fails closed; advisory phases open."""
+    """On timeout with no verdict, all phases fail open to ALLOW per permission baseline."""
     monkeypatch.setattr(scaffold, "_POLICY_EVAL_TIMEOUT_S", 0.0)
     ctx = _ctx()
     # No verdict is ever delivered, so wait_for(timeout=0) expires immediately.

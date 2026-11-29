@@ -1,4 +1,5 @@
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
+import { mcpAppFromItem } from "./mcpAppResource";
 import { parseTerminalAccess } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_sse.py.
 //
@@ -26,6 +27,7 @@ import type {
   ElicitationRequest,
   ElicitationResolved,
   ErrorEvent,
+  McpAppEvent,
   MessageDone,
   ReasoningDone,
   NativeToolCall,
@@ -994,8 +996,15 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       pendingId,
       sinceMs,
       ...(data.received === true ? { received: true } : {}),
+      ...(data.can_dismiss === true ? { canDismiss: true } : {}),
       ...(typeof data.stable_id === "string" ? { stableId: data.stable_id } : {}),
     };
+  }
+  if (eventType === "session.input.dismissed") {
+    const pendingId = data.pending_id;
+    return typeof pendingId === "string" && pendingId
+      ? { type: "session_input_dismissed", pendingId }
+      : null;
   }
   if (eventType === "session.input.consumed") {
     // Nested envelope: `{type, data: {item_id, type, data}}`.
@@ -1411,18 +1420,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (typeof elicitationId !== "string" || !elicitationId) return null;
     const action = data.action;
     const hasVerdict = action === "accept" || action === "decline" || action === "cancel";
-    const actor = data.answered_by;
+    const rawActor = data.answered_by;
+    const actor =
+      rawActor && typeof rawActor === "object" && !Array.isArray(rawActor)
+        ? (rawActor as Record<string, unknown>)
+        : undefined;
+    const answerReason = actor?.reason ?? data.reason;
     const answeredBy =
-      hasVerdict &&
-      actor &&
-      typeof actor === "object" &&
-      !Array.isArray(actor) &&
-      typeof (actor as Record<string, unknown>).session_id === "string" &&
-      typeof (actor as Record<string, unknown>).title === "string"
+      hasVerdict && typeof actor?.session_id === "string" && typeof actor.title === "string"
         ? {
-            sessionId: (actor as Record<string, unknown>).session_id as string,
-            title: (actor as Record<string, unknown>).title as string,
-            reason: typeof data.reason === "string" ? data.reason : "",
+            sessionId: actor.session_id,
+            title: actor.title,
+            reason: typeof answerReason === "string" ? answerReason : "",
           }
         : undefined;
     return {
@@ -1512,6 +1521,11 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
   const itemId = String(rec.id ?? "");
   const responseId = String(rec.response_id ?? "");
   const messageId = typeof data.message_id === "string" ? data.message_id : undefined;
+
+  const app = mcpAppFromItem(rec);
+  if (app && itemId && responseId) {
+    return { type: "mcp_app", app, itemId, responseId } satisfies McpAppEvent;
+  }
 
   if (itemType === "function_call") {
     const argsStr = String(rec.arguments ?? "{}");

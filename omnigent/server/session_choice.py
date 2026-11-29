@@ -20,6 +20,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StrictStr,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -39,7 +40,7 @@ from omnigent.server.session_choice_external import ExternalAdmission, ExternalA
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
-    from omnigent.usage.contract import UsageAccountView
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
@@ -142,10 +143,13 @@ class Row(_DocumentModel):
     adjusted: StrictBool = False
 
 
+WORK_TYPE_DEFINITION_MAX_CHARS = 500
+
+
 class WorkType(_DocumentModel):
     id: Identifier
     label: Annotated[StrictStr, Field(min_length=1)]
-    definition: Annotated[StrictStr, Field(max_length=160)] = ""
+    definition: Annotated[StrictStr, Field(max_length=WORK_TYPE_DEFINITION_MAX_CHARS)] = ""
     aliases: tuple[Identifier, ...] = ()
     if_full: Literal["queue", "ask"] = "queue"
 
@@ -477,7 +481,7 @@ def evaluate_binding_caps(
     running: Mapping[str, tuple[str, ...]],
     groups: ProviderGroups | None = None,
 ) -> tuple[EvaluatedBindingCap, ...]:
-    """Count running sessions per cap and order tightest-first independent of rule list order."""
+    """Count running child sessions per cap, ordered tightest-first independent of rule order."""
     evaluated = [
         EvaluatedBindingCap(
             cap=cap,
@@ -492,9 +496,14 @@ def evaluate_binding_caps(
     return tuple(sorted(evaluated, key=_cap_tightness_key))
 
 
+SESSION_CHOICE_MAX_LIMIT_RULES = 256
+SESSION_CHOICE_MAX_INTERSECTION_CELLS = 4096
+
+
 def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
     """Check every selector equivalence cell, including unlisted host/model identities."""
     single_rules = [rule for rule in rules if not rule.is_multi_member]
+    total_cells = 0
     for agent in dict.fromkeys(rule.scopes[0].agent for rule in single_rules):
         agent_rules = [rule for rule in single_rules if rule.scopes[0].agent == agent]
         hosts = list(
@@ -507,6 +516,12 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
                 rule.scopes[0].model for rule in agent_rules if rule.scopes[0].model is not None
             )
         )
+        total_cells += (len(hosts) + 1) * (len(models) + 1)
+        if total_cells > SESSION_CHOICE_MAX_INTERSECTION_CELLS:
+            raise ValueError(
+                "limitRules exceed the "
+                f"{SESSION_CHOICE_MAX_INTERSECTION_CELLS} intersection cell limit"
+            )
         for host in [*hosts, None]:
             for model in [*models, None]:
                 fields = resolve_limit_rules(agent_rules, agent=agent, host=host, model=model)
@@ -545,7 +560,9 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
 
 class SessionChoice(_DocumentModel):
     schema_version: Annotated[int, Field(strict=True, ge=1, le=2)] = 1
-    limit_rules: tuple[LimitRule, ...] = ()
+    limit_rules: Annotated[
+        tuple[LimitRule, ...], Field(max_length=SESSION_CHOICE_MAX_LIMIT_RULES)
+    ] = ()
     enabled: StrictBool = False
     strategy: Literal["drain", "balance"] = "drain"
     default_work_type: Identifier | None = None
@@ -611,9 +628,75 @@ class SessionChoice(_DocumentModel):
         return self
 
 
+SESSION_CHOICE_MAX_BYTES = 256 * 1024
+# Raw pre-parse ceiling so an oversized document is rejected before Pydantic / intersection work.
+_SESSION_CHOICE_RAW_MAX_BYTES = SESSION_CHOICE_MAX_BYTES * 2
+_SESSION_CHOICE_UPDATE_KEYS = frozenset({"settings", "expected_revision", "conversion_proof"})
+
+
 def parse_session_choice(value: object) -> SessionChoice:
     """Validate the same document at the write and runtime boundaries."""
     return SessionChoice.model_validate(value)
+
+
+def validate_session_choice_size(
+    value: object, *, max_bytes: int = SESSION_CHOICE_MAX_BYTES
+) -> None:
+    """Validate compact UTF-8 JSON size of a session choice document against its own budget."""
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError("sessionChoice must be valid UTF-8 JSON") from exc
+    if len(serialized) > max_bytes:
+        raise ValueError(f"sessionChoice exceeds the {SESSION_CHOICE_MAX_BYTES // 1024} KiB limit")
+
+
+def session_choice_update_error(args: Any) -> str | None:
+    """Return a validation error for sys_session_choice_update arguments, or None when valid."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return "malformed JSON arguments"
+    if not isinstance(args, Mapping):
+        return "arguments must be an object"
+    extra = sorted(set(args) - _SESSION_CHOICE_UPDATE_KEYS)
+    if extra:
+        return f"Extra inputs are not permitted: {', '.join(extra)}"
+    if "settings" not in args:
+        return "settings is required (pass a session choice document or null to clear)"
+    if "expected_revision" not in args:
+        return "expected_revision is required"
+    if not isinstance(args["expected_revision"], str):
+        return "expected_revision must be a string"
+    conversion_proof = args.get("conversion_proof")
+    if conversion_proof is not None:
+        from omnigent.server.user_preferences_store import ChoiceConversionProof
+
+        try:
+            ChoiceConversionProof.model_validate(conversion_proof)
+        except ValidationError as exc:
+            return str(exc)
+    settings = args["settings"]
+    if settings is None:
+        if conversion_proof is not None:
+            return "A conversion cannot clear the choice document."
+        return None
+    if not isinstance(settings, dict):
+        return "settings must be an object or null"
+    try:
+        validate_session_choice_size(settings, max_bytes=_SESSION_CHOICE_RAW_MAX_BYTES)
+        parsed = parse_session_choice(settings)
+        validate_session_choice_size(choice_document(parsed))
+    except (ValidationError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def choice_document(settings: SessionChoice) -> dict[str, object]:
@@ -955,7 +1038,7 @@ def tile_line(
     floor_off: FloorOff | None,
     now: float,
 ) -> TileLine:
-    """Evaluate fresh window and balance sections without retaining enforcement state."""
+    """Evaluate fresh window and balance sections, retaining reserve state until reset."""
     reserve = limits.reserve
     health = (reading.mark or {}).get("provider_refusal") if reading is not None else None
     if reading is not None and reading.state == "stopped" and isinstance(health, dict):
@@ -976,53 +1059,113 @@ def tile_line(
         if reading
         else None,
     )
-    if reading is None or (
+    if reading is None:
+        return result
+
+    def usable_window(candidate: UsageWindowView | None) -> bool:
+        return bool(
+            reserve
+            and candidate
+            and not candidate.past_reset
+            and candidate.remaining_pct is not None
+            and (candidate.resets_at is None or candidate.resets_at > now)
+            and (
+                reserve.mode == "total"
+                or (candidate.resets_at is not None and (candidate.window_minutes or 0) >= 1440)
+            )
+        )
+
+    def evaluate_reserve(
+        candidate: UsageWindowView,
+        base: TileLine,
+        *,
+        released_flag: bool,
+        stale_reason: str | None = None,
+    ) -> TileLine:
+        assert reserve is not None and candidate.remaining_pct is not None
+        warn_line = (
+            reserve_now(reserve.mode, reserve.pct, candidate.resets_at or now, now)
+            if reserve.pct is not None
+            else None
+        )
+        stop_line = (
+            reserve_now(reserve.mode, reserve.stop_pct, candidate.resets_at or now, now)
+            if reserve.stop_pct is not None
+            else None
+        )
+        enriched = replace(
+            base,
+            remaining_pct=candidate.remaining_pct,
+            resets_at=candidate.resets_at,
+            warn_line_pct=warn_line,
+            stop_line_pct=stop_line,
+            reason=stale_reason if stale_reason is not None else base.reason,
+        )
+
+        def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
+            assert candidate.remaining_pct is not None and reserve is not None
+            clears = candidate.resets_at
+            if clears is not None and reserve.mode == "daily" and pct > 0:
+                clears = min(
+                    clears,
+                    max(now, clears - (math.ceil(candidate.remaining_pct / pct) - 1) * 86400),
+                )
+            return replace(enriched, state=state, clears_at=clears)
+
+        if not released_flag and stop_line is not None and candidate.remaining_pct <= stop_line:
+            assert reserve.stop_pct is not None
+            return reached("stop", reserve.stop_pct)
+        if not released_flag and warn_line is not None and candidate.remaining_pct <= warn_line:
+            assert reserve.pct is not None
+            return reached("warn", reserve.pct)
+        return replace(enriched, released=released_flag)
+
+    released = floor_off is not None and floor_off_active(floor_off, reading, now)
+    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
+    usable = usable_window(window)
+    retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
+    window_reset = window is not None and (
+        window.past_reset or (window.resets_at is not None and window.resets_at <= now)
+    )
+    retained_usable = (
+        retained
+        if retained is not None
+        and usable_window(retained[0])
+        and (not window_reset or retained[0].resets_at is not None)
+        else None
+    )
+    is_stale = (
         reading.freshness != "fresh"
         if reading.windows
         else reading.balance_freshness != "fresh" or not reading.balances
-    ):
-        return result
-    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
-    usable = bool(
-        reserve
-        and window
-        and not window.past_reset
-        and window.remaining_pct is not None
-        and (window.resets_at is None or window.resets_at > now)
-        and (
-            reserve.mode == "total"
-            or (window.resets_at is not None and (window.window_minutes or 0) >= 1440)
-        )
     )
-    released = floor_off is not None and floor_off_active(floor_off, reading, now)
-    if usable:
-        assert reserve is not None and window is not None
-        result = replace(
-            result,
-            remaining_pct=window.remaining_pct,
-            resets_at=window.resets_at,
-            warn_line_pct=reserve_now(reserve.mode, reserve.pct, window.resets_at or now, now)
-            if reserve.pct is not None
-            else None,
-            stop_line_pct=reserve_now(reserve.mode, reserve.stop_pct, window.resets_at or now, now)
-            if reserve.stop_pct is not None
-            else None,
+
+    effective_line: TileLine | None = None
+    if usable and not is_stale:
+        assert window is not None
+        effective_line = evaluate_reserve(window, result, released_flag=released)
+    elif usable:
+        assert window is not None
+        effective_line = evaluate_reserve(
+            window,
+            replace(result, read_at=reading.read_at),
+            released_flag=released,
+            stale_reason=reading.reason or "stale_report",
+        )
+    elif retained_usable is not None:
+        effective_line = evaluate_reserve(
+            retained_usable[0],
+            replace(result, read_at=retained_usable[1]),
+            released_flag=released,
+            stale_reason=reading.reason or "stale_report",
         )
 
-    def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        clears = window.resets_at
-        if clears is not None and reserve.mode == "daily" and pct > 0:
-            clears = min(
-                clears, max(now, clears - (math.ceil(window.remaining_pct / pct) - 1) * 86400)
-            )
-        return replace(result, state=state, clears_at=clears)
+    if is_stale:
+        return effective_line if effective_line is not None else result
 
-    if usable and not released and result.stop_line_pct is not None:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        if window.remaining_pct <= result.stop_line_pct:
-            assert reserve.stop_pct is not None
-            return reached("stop", reserve.stop_pct)
+    if effective_line is not None and effective_line.state == "stop":
+        return effective_line
+
     live_balance = reading.balance_freshness == "fresh" and any(
         b.remaining > 0 and (b.expires_at is None or b.expires_at > now) for b in reading.balances
     )
@@ -1035,21 +1178,29 @@ def tile_line(
         and w.remaining_pct <= 0
     ]
     if not live_balance and (full or not reading.windows):
+        base = effective_line if usable and effective_line is not None else result
         return replace(
-            result,
+            base,
             state="exhausted",
             clears_at=max((w.resets_at for w in full if w.resets_at is not None), default=None),
         )
     if not usable:
-        return replace(result, state="ok")
-    if released:
-        return replace(result, state="ok", released=True)
-    if result.warn_line_pct is not None:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        if window.remaining_pct <= result.warn_line_pct:
-            assert reserve.pct is not None
-            return reached("warn", reserve.pct)
-    return replace(result, state="ok")
+        if effective_line is not None:
+            return effective_line
+        if reserve is None:
+            return replace(result, state="ok")
+        if (
+            reserve.mode == "daily"
+            and window is not None
+            and not window_reset
+            and window.remaining_pct is not None
+        ):
+            return replace(result, state="ok")
+        return replace(result, state="unknown")
+    assert effective_line is not None
+    if effective_line.state == "warn":
+        return effective_line
+    return replace(effective_line, state="ok", released=released)
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1226,7 @@ class ChoiceRequest:
     quota_periods: Mapping[tuple[str, str | None], str] = field(default_factory=dict)
     link_exclusions: Mapping[str, float] | None = None
     required_model: str | None = None
+    blocked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1433,6 +1585,7 @@ class Skipped:
     until: float | None = None
     running: tuple[str, ...] = ()
     rule_id: str | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -1463,6 +1616,8 @@ class Choice:
     notes: tuple[dict[str, str], ...] = ()
     permission_tier: str | None = None
     permission_tier_source: PermissionTierSource | None = None
+    effort_source: Literal["explicit", "link", "project_host"] | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
         link_payload = (
@@ -1476,6 +1631,7 @@ class Choice:
             "outcome": self.outcome,
             "work_type": self.work_type,
             **link_payload,
+            **({"effortSource": self.effort_source} if self.effort_source is not None else {}),
             **(
                 {"permissionTier": self.permission_tier}
                 if self.permission_tier is not None
@@ -1574,6 +1730,10 @@ def _filter_link(
     link = resolved_link(settings, link, request)
     product = request.products.get(link.agent_id, link.agent_id)
     pool = pool_of(settings, link, product, request.provider_groups)
+    from omnigent.project_agent_blocks import normalize_block_id
+
+    if link.agent_id in request.blocked or normalize_block_id(link.agent_id) in request.blocked:
+        return Skipped(link, "blocked_for_project")
     if link.agent_id in request.unavailable:
         return Skipped(link, "unavailable")
     required_model = request.required_model
@@ -1735,7 +1895,9 @@ def plan_choice(
                     settings, work, link, request, readings, running, floor_off, cooldowns, now
                 )
                 if failure is not None:
-                    skipped.append(failure)
+                    skipped.append(
+                        replace(failure, model_was_omitted=row.links[slot].model is None)
+                    )
                 else:
                     survivors.append((index, position, row, link, len(tier) - position))
                     winner_slots[key] = slot
@@ -1857,6 +2019,7 @@ def plan_choice(
                 warnings,
                 notes=model_notes(link, request),
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=saved_link.model is None,
             ),
             credits,
             tuple(drops),
@@ -1895,6 +2058,7 @@ def plan_choice(
                 notes=model_notes(first.link, request),
                 clears_at=first.until,
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=first.model_was_omitted,
             ),
             drops=tuple(drops),
         )
@@ -2218,7 +2382,7 @@ def state_for(app: Any) -> ChoiceState:
 
 
 def holds_slot(session: Conversation, now: float) -> bool:
-    if session.archived:
+    if session.archived or session.parent_conversation_id is None:
         return False
     marker = session.labels.get(SLOT_LABEL, "")
     if marker.startswith("queued@"):

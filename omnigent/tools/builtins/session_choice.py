@@ -79,7 +79,7 @@ class SysSessionChoiceUpdateTool(_ChoiceTool):
         "In schemaVersion 2, each limitRules entry accepts either single-scope "
         "{id, agent, host?, model?, maxRunning?, reserve?, reserveExempt?} or multi-member "
         "{id, members: [{agent, host?, model?}, ...], maxRunning?} (1..n exact scopes; "
-        "maxRunning caps the summed running sessions across all members; every matching cap "
+        "maxRunning caps the summed running child sessions across all members; every matching cap "
         "holds and the tightest decides; reserve and reserveExempt are refused on multi-member "
         "rules). Any preset or row link may also carry optional permissionTier "
         "(ask | plan | accept-edits | auto), used when sys_session_create omits permission_tier "
@@ -92,7 +92,7 @@ class SysSessionChoiceUpdateTool(_ChoiceTool):
             "description": (
                 "Complete session choice document, or null to clear. Supports single-scope or "
                 "multi-member limitRules (members: 1..n {agent, host?, model?} scopes with a "
-                "summed maxRunning cap) and optional link permissionTier "
+                "summed running-child maxRunning cap) and optional link permissionTier "
                 "(ask, plan, accept-edits, auto)."
             ),
         },

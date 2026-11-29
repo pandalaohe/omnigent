@@ -95,8 +95,95 @@ def test_browser_schemas_offer_session_tab_targets() -> None:
         assert parameters["properties"]["tab_id"]["type"] == "string"
         assert parameters["additionalProperties"] is False
     assert schemas["browser_navigate"]["properties"]["new_tab"]["type"] == "boolean"
-    for name in ("browser_snapshot", "browser_click", "browser_type", "browser_screenshot"):
+    for name in (
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_screenshot",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
+    ):
         assert "new_tab" not in schemas[name]["properties"]
+
+
+def test_existing_browser_tool_schemas_unchanged() -> None:
+    """Pin the six pre-existing browser tools' parameter sets and required fields."""
+    schemas = {
+        tool.name(): tool().get_schema()["function"]["parameters"] for tool in BROWSER_TOOL_CLASSES
+    }
+    assert set(schemas["browser_navigate"]["properties"]) == {"url", "tab_id", "new_tab"}
+    assert schemas["browser_navigate"]["required"] == ["url"]
+    assert set(schemas["browser_snapshot"]["properties"]) == {"tab_id"}
+    assert set(schemas["browser_click"]["properties"]) == {
+        "ref",
+        "snapshot_id",
+        "selector",
+        "tab_id",
+    }
+    assert set(schemas["browser_type"]["properties"]) == {
+        "ref",
+        "snapshot_id",
+        "selector",
+        "tab_id",
+        "text",
+    }
+    assert schemas["browser_type"]["required"] == ["text"]
+    assert set(schemas["browser_screenshot"]["properties"]) == {"tab_id"}
+    assert set(schemas["browser_fill_saved_login"]["properties"]) == {"tab_id"}
+
+
+def test_extended_browser_tool_schemas() -> None:
+    """Verify the five custom extended browser tools declare expected properties and fields."""
+    schemas = {
+        tool.name(): tool().get_schema()["function"]["parameters"] for tool in BROWSER_TOOL_CLASSES
+    }
+    assert set(schemas["browser_wait_for"]["properties"]) == {
+        "selector",
+        "text",
+        "url",
+        "state",
+        "timeout_ms",
+        "tab_id",
+    }
+    assert schemas["browser_wait_for"]["properties"]["state"]["enum"] == [
+        "visible",
+        "attached",
+        "hidden",
+    ]
+    assert set(schemas["browser_dialog"]["properties"]) == {"action", "prompt_text", "tab_id"}
+    assert schemas["browser_dialog"]["required"] == ["action"]
+    assert set(schemas["browser_upload"]["properties"]) == {
+        "ref",
+        "snapshot_id",
+        "selector",
+        "paths",
+        "tab_id",
+    }
+    assert schemas["browser_upload"]["required"] == ["paths"]
+    assert set(schemas["browser_set_viewport"]["properties"]) == {
+        "preset",
+        "width",
+        "height",
+        "mobile",
+        "device_scale_factor",
+        "tab_id",
+    }
+    assert schemas["browser_set_viewport"]["properties"]["preset"]["enum"] == [
+        "mobile",
+        "tablet",
+        "desktop",
+        "reset",
+    ]
+    assert set(schemas["browser_set_theme"]["properties"]) == {"theme", "tab_id"}
+    assert schemas["browser_set_theme"]["required"] == ["theme"]
+    assert schemas["browser_set_theme"]["properties"]["theme"]["enum"] == [
+        "dark",
+        "light",
+        "system",
+    ]
 
 
 @pytest.mark.asyncio
@@ -215,6 +302,11 @@ _EXPECTED_BROWSER_NAMES = {
     "browser_check",
     "browser_screenshot",
     "browser_fill_saved_login",
+    "browser_wait_for",
+    "browser_dialog",
+    "browser_upload",
+    "browser_set_viewport",
+    "browser_set_theme",
 }
 
 

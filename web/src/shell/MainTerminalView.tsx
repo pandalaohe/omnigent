@@ -14,7 +14,7 @@ import { TERMINAL_KEY_SURFACE } from "@/lib/terminalKeys";
 // single header row (identity + Back to chat). There is no tab strip here —
 // shells are opened and created from the rail's tab strip ("+" menu).
 
-import { Loader2Icon, TerminalIcon } from "lucide-react";
+import { ArrowLeftIcon, Loader2Icon, TerminalIcon } from "lucide-react";
 import {
   lazy,
   Suspense,
@@ -37,6 +37,7 @@ import {
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useIsPhone } from "@/hooks/useIsPhone";
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
 import { usePaneCycleHotkey } from "@/hooks/usePaneCycleHotkey";
 import {
@@ -49,9 +50,9 @@ import type { Session } from "@/lib/types";
 import { TerminalSplitDivider } from "./TerminalSplitDivider";
 import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanesStore";
 import { useTerminalFirst } from "./TerminalFirstContext";
-import { TerminalStatusBadge } from "./terminalStatus";
+import { STATUS_CONFIG, TerminalStatusBadge } from "./terminalStatus";
 import { useTerminalStatuses } from "./useTerminalStatuses";
-import { TerminalAgentAccess } from "./TerminalAgentAccess";
+import { hasTerminalAgentAccess, TerminalAgentAccess } from "./TerminalAgentAccess";
 import { BELOW_SESSION_HEADER } from "./sessionHeaderInset";
 
 const TerminalView = lazy(() =>
@@ -309,6 +310,9 @@ export function MainTerminalView({
   }, [conversationId, resumePhase, agentTerminal]);
   const serverInfo = useServerInfo();
   const isMobile = useIsMobileViewport();
+  const isPhone = useIsPhone();
+  // Narrow Electron windows disable the mobile layout policy; keep desktop chrome there.
+  const isPhoneHeader = isMobile && isPhone;
   // Splits are managed only by desktop owners, so only they see them.
   const splitEnabled =
     splittable &&
@@ -439,9 +443,12 @@ export function MainTerminalView({
       // Distinguishes the revealed surface from the hidden pre-warmed
       // mount for tests — both are in the DOM.
       data-visible={visible}
+      data-phone-shell-header={isShellView && isPhoneHeader ? "" : undefined}
       className={cn(
         "main-terminal-view flex min-h-0 flex-1 flex-col",
-        BELOW_SESSION_HEADER,
+        isShellView && isPhoneHeader
+          ? "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))] md:pt-12"
+          : BELOW_SESSION_HEADER,
         className,
       )}
     >
@@ -536,35 +543,98 @@ export function MainTerminalView({
                 )}
               </div>
             )}
-            {isShellView && activeTerminal && (
-              // Returning to chat leaves the shell running.
-              <div className="flex shrink-0 items-center gap-1.5 border-b border-border px-2 pt-1 pb-2">
-                <span className="flex items-center gap-1.5 rounded-sm bg-muted px-2 py-1 text-foreground text-sm">
-                  <TerminalIcon className="size-3 shrink-0" />
-                  <span className="max-w-[8rem] truncate">
-                    {activeTerminal.elevated ? "root" : activeTerminal.name}
-                  </span>
-                  <span className="shrink-0 text-muted-foreground/60">
-                    · {activeTerminal.session}
-                  </span>
-                  {activeTerminal.hostName && (
-                    <span className="truncate rounded border px-1 text-xs text-muted-foreground">
-                      {activeTerminal.hostName}
+            {isShellView &&
+              activeTerminal &&
+              (isPhoneHeader ? (
+                (() => {
+                  const statusConfig = STATUS_CONFIG[getStatus(activeTerminal)];
+                  const shellLabel = activeTerminal.elevated ? "root" : activeTerminal.name;
+                  const shellTitle = [
+                    shellLabel,
+                    activeTerminal.session,
+                    activeTerminal.hostName,
+                    statusConfig.label,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const phoneShellLeading = (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Back to chat"
+                        title="Back to chat"
+                        onClick={() => terminalFirstCtx?.setView("chat")}
+                        className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <ArrowLeftIcon className="size-4" aria-hidden="true" />
+                      </button>
+                      <span
+                        title={shellTitle}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm bg-muted/75 px-2 py-1 text-xs text-foreground"
+                      >
+                        <span
+                          aria-label={statusConfig.label}
+                          className={cn(
+                            "inline-block size-1.5 shrink-0 rounded-full",
+                            statusConfig.className,
+                          )}
+                        />
+                        <span className="truncate font-medium">{shellLabel}</span>
+                        {activeTerminal.hostName && (
+                          <span className="max-w-[4.5rem] shrink-0 truncate rounded border px-1 text-[10px] text-muted-foreground">
+                            {activeTerminal.hostName}
+                          </span>
+                        )}
+                      </span>
+                    </>
+                  );
+                  const terminalKey = `${conversationId}:${activeTerminal.id}:${activeTerminal.instanceId ?? ""}`;
+                  return hasTerminalAgentAccess(activeTerminal) ? (
+                    <TerminalAgentAccess
+                      key={terminalKey}
+                      conversationId={conversationId}
+                      terminal={activeTerminal}
+                      compact
+                      leading={phoneShellLeading}
+                    />
+                  ) : (
+                    <div
+                      data-testid="phone-shell-header"
+                      className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-2 text-xs"
+                    >
+                      {phoneShellLeading}
+                    </div>
+                  );
+                })()
+              ) : (
+                // Returning to chat leaves the shell running.
+                <div className="flex shrink-0 items-center gap-1.5 border-b border-border px-2 pt-1 pb-2">
+                  <span className="flex items-center gap-1.5 rounded-sm bg-muted px-2 py-1 text-foreground text-sm">
+                    <TerminalIcon className="size-3 shrink-0" />
+                    <span className="max-w-[8rem] truncate">
+                      {activeTerminal.elevated ? "root" : activeTerminal.name}
                     </span>
-                  )}
-                  <TerminalStatusBadge status={getStatus(activeTerminal)} />
-                </span>
-                <span className="flex-1" />
-                <button
-                  type="button"
-                  aria-label="Back to chat"
-                  onClick={() => terminalFirstCtx?.setView("chat")}
-                  className="min-h-11 cursor-pointer rounded px-3 text-ui text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  Back to chat
-                </button>
-              </div>
-            )}
+                    <span className="shrink-0 text-muted-foreground/60">
+                      · {activeTerminal.session}
+                    </span>
+                    {activeTerminal.hostName && (
+                      <span className="truncate rounded border px-1 text-xs text-muted-foreground">
+                        {activeTerminal.hostName}
+                      </span>
+                    )}
+                    <TerminalStatusBadge status={getStatus(activeTerminal)} />
+                  </span>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    aria-label="Back to chat"
+                    onClick={() => terminalFirstCtx?.setView("chat")}
+                    className="min-h-11 cursor-pointer rounded px-3 text-ui text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    Back to chat
+                  </button>
+                </div>
+              ))}
             <div ref={panesRef} className="relative min-h-0 flex-1">
               {geometry.panes.map((pane) => {
                 const terminal = terminals.find((t) => terminalTabKey(t) === pane.key);
@@ -588,7 +658,12 @@ export function MainTerminalView({
                   >
                     {terminal ? (
                       <>
-                        <TerminalAgentAccess conversationId={conversationId} terminal={terminal} />
+                        {!(isShellView && isPhoneHeader) && (
+                          <TerminalAgentAccess
+                            conversationId={conversationId}
+                            terminal={terminal}
+                          />
+                        )}
                         <Suspense fallback={null}>
                           <TerminalView
                             keySurface={TERMINAL_KEY_SURFACE.mainTerminal}

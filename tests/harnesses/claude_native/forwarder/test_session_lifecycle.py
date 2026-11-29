@@ -716,9 +716,22 @@ async def test_clear_hook_transfer_failure_does_not_loop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason_code", ["source_changed", "unknown"])
+@pytest.mark.parametrize(
+    ("response_error", "safe_reason"),
+    [
+        ({"code": "source_changed"}, "Source session changed."),
+        (
+            {"code": "conflict", "reason": "host_admission_busy"},
+            "Another operation is using the host admission lease.",
+        ),
+        ({"code": "unknown"}, "Successor rejection reason unavailable."),
+    ],
+)
 async def test_clear_successor_refusal_preserves_reason_and_handover_recovery(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, reason_code: str
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    response_error: dict[str, str],
+    safe_reason: str,
 ) -> None:
     directory = prepare_bridge_dir("conv_old", bridge_id="shared", workspace=tmp_path)
     record_hook_event(directory, {"hook_event_name": "SessionStart", "source": "clear"})
@@ -739,7 +752,7 @@ async def test_clear_successor_refusal_preserves_reason_and_handover_recovery(
                 },
             )
         if request.url.path.endswith("/successor"):
-            return httpx.Response(409, json={"error": {"code": reason_code, "message": synthetic}})
+            return httpx.Response(409, json={"error": {**response_error, "message": synthetic}})
         assert request.url.path == "/v1/sessions/conv_old/events"
         notices.append(json.loads(request.content))
         return httpx.Response(202, json={})
@@ -761,11 +774,6 @@ async def test_clear_successor_refusal_preserves_reason_and_handover_recovery(
     text = notices[0]["data"]["content"][0]["text"]
     assert "Clear accepted" in text
     assert "successor creation was refused" in text
-    safe_reason = (
-        "Source session changed."
-        if reason_code == "source_changed"
-        else "Successor rejection reason unavailable."
-    )
     assert "HTTP 409" in text and safe_reason in text
     assert "sys_session_get_history" in text and "conv_old" in text
     assert "HTTP 409" in caplog.text and safe_reason in caplog.text

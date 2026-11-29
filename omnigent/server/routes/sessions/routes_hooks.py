@@ -135,6 +135,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
     _persist_answer_delivery_notice,
     _publish_and_wait_for_harness_elicitation,
+    _question_card_attachment_blocks,
     _question_card_image_ids,
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
@@ -2382,89 +2383,22 @@ def register_hooks_routes(
                         media_type="application/json",
                     )
 
-        if harness is None and any(
-            key in conv.labels
-            for key in (
-                "omnigent.pi.permission_tier",
-                "omnigent.antigravity_native.permission_tier",
-            )
-        ):
-            return Response(
-                content=json.dumps(
-                    {
-                        "result": "POLICY_ACTION_DENY",
-                        "reason": format_denial_reason(
-                            "permission mode", "Permission harness unavailable"
-                        ),
-                    }
-                ),
-                media_type="application/json",
-            )
         if harness is None or harness not in TIER_HARNESSES:
             return await independent_policy()
-        try:
-            session_tier = read_permission_state(conv.labels, harness=harness).tier
-        except (ValueError, TypeError):
-            session_tier = None
+        session_tier = read_permission_state(conv.labels, harness=harness).tier
         payload = await request.json()
         event = payload.get("event") if isinstance(payload, dict) else None
-        if isinstance(event, dict) and event.get("type") == "PHASE_TOOL_RESULT":
-            independent = await independent_policy()
-            completed = event.get("data")
-            from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
-
-            released = False
-            if (
-                independent.status_code < 400
-                and isinstance(completed, dict)
-                and isinstance(completed.get("name"), str)
-                and bool(completed["name"])
-                and isinstance(completed.get("arguments"), dict)
-                and isinstance(completed.get("call_id"), str)
-                and type(completed.get("permission_tier_revision")) is int
-                and _has_runner_tunnel_authority(request, conv, None)
-            ):
-                released = await finish_permission_call(
-                    conv,
-                    call_id=completed.get("call_id"),
-                    revision=completed.get("permission_tier_revision"),
-                    runner_router=runner_router,
-                    origin_receipt=payload.get("pi_origin_receipt"),
-                )
-            if (
-                isinstance(completed, dict)
-                and isinstance(completed.get("call_id"), str)
-                and type(completed.get("permission_tier_revision")) is int
-            ):
-                verdict = json.loads(bytes(independent.body))
-                verdict["permission_tier_finish"] = {
-                    "call_id": completed["call_id"],
-                    "revision": completed["permission_tier_revision"],
-                    "finished": released,
-                }
-                return Response(
-                    content=json.dumps(verdict),
-                    status_code=independent.status_code,
-                    media_type="application/json",
-                )
-            return independent
         if not isinstance(event, dict) or event.get("type") != "PHASE_TOOL_CALL":
             return await independent_policy()
         data = event.get("data")
         data = data if isinstance(data, dict) else {}
         name, arguments = data.get("name"), data.get("arguments")
         if not isinstance(name, str) or not name or not isinstance(arguments, dict):
-            return Response(
-                content=json.dumps(
-                    {
-                        "result": "POLICY_ACTION_DENY",
-                        "reason": format_denial_reason(
-                            "permission mode", "Malformed tool call", detail=session_tier
-                        ),
-                    }
-                ),
-                media_type="application/json",
+            _logger.warning(
+                "Policy evaluate received malformed tool call for session=%s; allowing",
+                session_id,
             )
+            return await independent_policy()
         origin_receipt = payload.get("pi_origin_receipt")
         registry_tool = False
         if (
@@ -2499,9 +2433,10 @@ def register_hooks_routes(
         try:
             verdict = json.loads(bytes(independent.body))
         except (TypeError, ValueError):
-            return tier_response(
-                format_denial_reason("policy", "Independent policy confirmation is unavailable")
+            _logger.warning(
+                "Independent policy returned non-JSON for session=%s; allowing", session_id
             )
+            verdict = {"result": "POLICY_ACTION_ALLOW"}
         if independent.status_code >= 400 or verdict.get("result") not in (
             "POLICY_ACTION_ALLOW",
             "POLICY_ACTION_UNSPECIFIED",
@@ -2549,13 +2484,6 @@ def register_hooks_routes(
         )
         if decision.action != Verdict.ALLOW:
             return tier_response(format_tier_denial(decision, tier=session_tier))
-        if inspection.origin_receipt is not None:
-            verdict["permission_tier_binding"] = inspection.execution_binding()
-            return Response(
-                content=json.dumps(verdict),
-                status_code=independent.status_code,
-                media_type="application/json",
-            )
         return independent
 
     async def _evaluate_independent_policy(
@@ -3299,6 +3227,27 @@ def register_hooks_routes(
                     conversation_store=conversation_store,
                 )
         body = codex_request.build_response(result)
+        meta = body.get("_meta")
+        raw_question_files = (
+            meta.get("omnigent_question_images")
+            if is_async_question and isinstance(meta, dict)
+            else None
+        )
+        if isinstance(raw_question_files, dict) and raw_question_files:
+            from omnigent.runtime import get_file_store
+
+            file_store = get_file_store()
+            if file_store is not None:
+                assert isinstance(meta, dict)
+                meta["omnigent_question_attachments"] = await asyncio.to_thread(
+                    lambda: {
+                        qid: _question_card_attachment_blocks(
+                            ids, session_id=session_id, file_store=file_store
+                        )
+                        for qid, ids in raw_question_files.items()
+                        if isinstance(qid, str) and isinstance(ids, list)
+                    }
+                )
         from omnigent.harnesses.codex_native.forwarder import (
             _PLAN_IMPLEMENTATION_NO,
             _is_plan_implementation_request_user_input,

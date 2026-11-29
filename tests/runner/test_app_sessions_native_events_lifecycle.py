@@ -6968,58 +6968,29 @@ async def test_antigravity_xhigh_returns_503_when_pane_turns_busy_before_paste(
     )
 
 
-@pytest.mark.parametrize(
-    "outcome", ["commit", "rollback", "prepare-failure", "rollback-failure", "snapshot-timeout"]
-)
+@pytest.mark.parametrize("tier", ["ask", "auto", "full"])
 async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
-    monkeypatch, tmp_path, isolate_antigravity_controls_launch, outcome
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, tier
 ):
+    """Antigravity configures its own settings directly; permission_tiers does not manage it."""
     from omnigent.harnesses.antigravity_native import bridge as agy
-    from omnigent.runner.native import orchestration
-    from omnigent.server.permission_tiers import (
-        PERMISSION_CAPABILITY_LABEL_KEY,
-        PERMISSION_CAPABILITY_VALUE,
-        ConfirmedPermissionState,
-    )
 
     monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
-    monkeypatch.setattr(orchestration, "_AGY_CONFIRMED_PERMISSION_TIERS", {})
-    preflight_deadlines = []
-    monkeypatch.setattr(
-        agy,
-        "_require_agy_idle",
-        lambda *_: preflight_deadlines.append(agy._CONTROL_DEADLINE.get()),
-    )
-    server_labels = ConfirmedPermissionState("ask", 1, "blocked").labels("antigravity-native")
-
-    snapshot_unavailable = [False]
+    server_labels = {"omnigent.antigravity_native.permission_tier": "auto"}
 
     async def snapshot(*a, **kw):
-        if snapshot_unavailable[0]:
-            raise TimeoutError("server snapshot unavailable")
         return {"labels": server_labels, "terminal_launch_args": []}
 
-    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._session_payload_for_host_spawn_check", snapshot
+    )
     monkeypatch.setattr("omnigent.runner.app._session_payload_for_host_spawn_check", snapshot)
-    switches = []
-
-    def switch(directory, **kw):
-        assert kw["deadline"] == preflight_deadlines[-1]
-        assert kw["deadline"] != float("inf")
-        switches.append((kw["previous"], kw["tier"]))
-        if outcome == "prepare-failure" or (outcome == "rollback-failure" and len(switches) == 2):
-            raise agy.AgyPermissionRollbackError("native state could not be verified")
-        agy.reassert_agy_permission_tier(directory, kw["tier"])
-        return kw["tier"]
-
-    monkeypatch.setattr(agy, "switch_agy_permission_tier", switch)
+    applied: list[str] = []
+    monkeypatch.setattr(
+        agy, "apply_agy_permission_tier", lambda _dir, mode, **kw: applied.append(mode)
+    )
     app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
     sid = "conv_agy_tier"
-    transaction = {
-        "permission_tier": "auto",
-        "expected_revision": 1,
-        "transaction_id": "switch-test",
-    }
     async with _runner_client(
         app, permission_harness="antigravity-native", permission_snapshot={"labels": server_labels}
     ) as client:
@@ -7027,59 +6998,89 @@ async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
             "/v1/sessions", json={"session_id": sid, "agent_id": "agent_agy"}
         )
         assert created.status_code == 201, created.text
-        prepared = await client.post(
-            f"/v1/sessions/{sid}/events", json={"type": "permission_tier_prepare", **transaction}
-        )
-        runtime = app.state.permission_tiers
-        if outcome == "prepare-failure":
-            assert prepared.status_code == 503, prepared.text
-            assert runtime.state(sid).status == "blocked"
-            assert (
-                agy.bridge_dir_for_bridge_id(sid).resolve()
-                not in orchestration._AGY_CONFIRMED_PERMISSION_TIERS
-            )
-            return
-        assert prepared.status_code == 200, prepared.text
-        assert prepared.json()["prepared"] is True
-        assert runtime.state(sid).status == "switching"
-        final_tier = "auto" if outcome == "commit" else "ask"
-        revision = 2 if outcome == "commit" else 1
-        server_labels.clear()
-        server_labels.update(
-            ConfirmedPermissionState(final_tier, revision, "ready").labels("antigravity-native")
-        )
-        server_labels[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
-        snapshot_unavailable[0] = outcome == "snapshot-timeout"
-        settled = await client.post(
+        assert app.state.permission_tiers.state(sid) is None
+        changed = await client.post(
             f"/v1/sessions/{sid}/events",
-            json={
-                **transaction,
-                "type": "permission_tier_commit"
-                if outcome == "commit"
-                else "permission_tier_rollback",
-                "permission_tier": final_tier,
-                "revision": revision,
-            },
+            json={"type": "permission_mode_change", "permission_mode": tier},
         )
-        state = runtime.state(sid)
-        if outcome == "snapshot-timeout":
-            assert settled.status_code == 503, settled.text
-            assert settled.json()["error"] == "server_state_unavailable"
-            assert state.status == "switching"
-            assert switches == [("ask", "auto")]
-            return
-        if outcome == "rollback-failure":
-            assert settled.status_code == 503, settled.text
-            assert state.status == "blocked"
-            assert (state.tier, state.revision) == ("ask", 1)
-        else:
-            assert settled.status_code == 200, settled.text
-            assert (state.tier, state.revision, state.status) == (final_tier, revision, "ready")
-            bdir = agy.bridge_dir_for_bridge_id(sid)
-            assert orchestration._AGY_CONFIRMED_PERMISSION_TIERS[bdir.resolve()] == final_tier
-    assert switches == (
-        [("ask", "auto")] if outcome == "commit" else [("ask", "auto"), ("auto", "ask")]
+        assert changed.status_code == 200, changed.text
+        assert changed.json() == {"permission_mode": tier}
+    assert applied == [tier]
+
+
+async def test_antigravity_live_permission_mode_change_drives_auto_pane_switch(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    """Live runner permission_mode_change drives the 4-mode cycle and updates settings."""
+    from omnigent.harnesses.antigravity_native import bridge as agy
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(agy, "agy_supports_auto_mode", lambda command=None: True)
+    sid = "conv_agy_live_auto"
+    bridge_dir = agy.bridge_dir_for_bridge_id(sid)
+    settings_path = agy.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(
+        json.dumps({"agentMode": "auto", "permissions": {"allow": ["mcp(omnigent/*)"]}}),
+        encoding="utf-8",
     )
+    server_labels = {"omnigent.antigravity_native.permission_tier": "auto"}
+    panes = [
+        "? for shortcuts    Gemini 4 Neon · high",
+        "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+        "? for shortcuts    auto · Gemini 4 Neon · high",
+        "? for shortcuts    plan · Gemini 4 Neon · high",
+    ]
+    state = {"index": 2}
+
+    async def snapshot(*a, **kw):
+        return {"labels": dict(server_labels), "terminal_launch_args": []}
+
+    def send_keys(_dir, *sent):
+        assert sent == ("BTab",)
+        state["index"] = (state["index"] + 1) % len(panes)
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._session_payload_for_host_spawn_check", snapshot
+    )
+    monkeypatch.setattr("omnigent.runner.app._session_payload_for_host_spawn_check", snapshot)
+    monkeypatch.setattr(
+        agy,
+        "read_tmux_info",
+        lambda _dir: {"socket_path": "/opt/work/tmux.sock", "tmux_target": "0"},
+    )
+    monkeypatch.setattr(agy, "_agy_control_pane", lambda _dir: panes[state["index"]])
+    monkeypatch.setattr(agy, "send_interaction_keys_via_tui", send_keys)
+
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(
+        app, permission_harness="antigravity-native", permission_snapshot={"labels": server_labels}
+    ) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+
+        to_edits = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "permission_mode_change", "permission_mode": "accept-edits"},
+        )
+        assert to_edits.status_code == 200, to_edits.text
+        assert agy.parse_agy_agent_mode(panes[state["index"]]) == "accept-edits"
+        edits_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert edits_settings["toolPermission"] == "request-review"
+        assert "agentMode" not in edits_settings
+
+        server_labels["omnigent.antigravity_native.permission_tier"] = "accept-edits"
+        back_auto = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "permission_mode_change", "permission_mode": "auto"},
+        )
+        assert back_auto.status_code == 200, back_auto.text
+        assert agy.parse_agy_agent_mode(panes[state["index"]]) == "auto"
+        auto_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert auto_settings["agentMode"] == "auto"
+        assert "toolPermission" not in auto_settings
 
 
 @pytest.mark.parametrize("previous,target", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
@@ -7155,14 +7156,17 @@ async def test_pi_tier_transaction_settles_ready_after_live_switch(
     assert applied == [(session_id, "pi-native", target)]
 
 
-@pytest.mark.parametrize("requested", ["ask", "auto-relaxed", "auto-strict", "full"])
+@pytest.mark.parametrize(
+    "requested,expected_status",
+    [("ask", 200), ("auto-relaxed", 400), ("auto-strict", 400), ("full", 200)],
+)
 async def test_antigravity_legacy_tier_event_requires_transaction_protocol(
-    monkeypatch, isolate_antigravity_controls_launch, requested
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, requested, expected_status
 ):
+    """AG permission_mode_change applies valid tiers directly and rejects invalid legacy names."""
     from omnigent.harnesses.antigravity_native import bridge as agy
 
-    switch = Mock()
-    monkeypatch.setattr(agy, "switch_agy_permission_tier", switch)
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
     app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
     async with _runner_client(app, permission_harness="antigravity-native") as client:
         created = await client.post(
@@ -7173,23 +7177,21 @@ async def test_antigravity_legacy_tier_event_requires_transaction_protocol(
             "/v1/sessions/conv_agy_tier/events",
             json={"type": "permission_mode_change", "permission_mode": requested},
         )
-    assert response.status_code == 409, response.text
-    assert response.json()["error"] == "permission_tier_protocol_required"
-    switch.assert_not_called()
+    assert response.status_code == expected_status, response.text
 
 
 @pytest.mark.parametrize(
-    "labels,record,expected",
+    "labels,record",
     [
-        # The confirmed record wins over the create-time label.
-        ({"omnigent.antigravity_native.permission_tier": "auto-relaxed"}, "ask", "ask\n"),
-        ({}, "auto", "auto\n"),
-        ({}, None, "drifted\n"),
+        ({"omnigent.antigravity_native.permission_tier": "auto-relaxed"}, "ask"),
+        ({}, "auto"),
+        ({}, None),
     ],
 )
 async def test_antigravity_turn_reasserts_known_tier(
-    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels, record, expected
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels, record
 ):
+    """AG no longer maintains a guard permission_tier file; turns do not overwrite it."""
     from omnigent.harnesses.antigravity_native import bridge as agy
     from omnigent.runner import app as runner_app
     from omnigent.runner.native import orchestration
@@ -7212,7 +7214,7 @@ async def test_antigravity_turn_reasserts_known_tier(
 
     def config(directory):
         assert directory == bdir
-        assert (bdir / "permission_tier").read_text() == expected
+        assert (bdir / "permission_tier").read_text() == "drifted\n"
         seen.set()
 
     monkeypatch.setattr(agy, "write_mcp_bridge_config", config)

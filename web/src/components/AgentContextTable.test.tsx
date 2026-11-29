@@ -93,38 +93,59 @@ describe("agent context lenses", () => {
       expect(screen.queryByText("Personal subscription")).toBeNull();
   });
 
-  it("folds rows with no reported provider or prompt below the configured rows", () => {
+  it("folds only agents installed on no host while keeping installed agents without provider or prompt on top", () => {
+    const winHost: Host = {
+      ...host,
+      host_id: "win-host",
+      name: "Windows box",
+      platform: "win32",
+      configured_harnesses: { codex: true, "devin-native": false },
+    };
+    const macHost: Host = {
+      ...host,
+      configured_harnesses: { "codex-native": true, codex: true, "devin-native": "binary-missing" },
+      harness_accounts: { codex: { kind: "none" } as HarnessAccount },
+      gateway_inference: { codex: true },
+    };
     const { unmount } = render(
       <MemoryRouter>
         <AgentContextTable
           {...props}
           field="provider"
-          foldUnconfigured
-          hosts={[
-            {
-              ...host,
-              harness_accounts: { codex: { kind: "none" } as HarnessAccount },
-              gateway_inference: { codex: true },
-            },
-          ]}
+          harnesses={["codex-native", "codex", "devin-native"]}
+          names={{ "codex-native": "Codex", codex: "Codex SDK", "devin-native": "Devin" }}
+          foldUnavailable
+          hosts={[winHost, macHost]}
         />
       </MemoryRouter>,
     );
     expect(screen.getByText("Unity Gateway")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Not configured (1)" })).toHaveAttribute(
+    expect(screen.getByText("Not signed in")).toBeVisible();
+    expect(screen.getByText("Not on Windows")).toBeVisible();
+    expect(screen.queryByText("Devin")).toBeNull();
+    expect(screen.getByRole("button", { name: "Not installed (1)" })).toHaveAttribute(
       "aria-expanded",
       "false",
     );
-    expect(screen.queryByText("Not signed in")).toBeNull();
     unmount();
 
     render(
       <MemoryRouter>
-        <AgentContextTable {...props} field="prompt" foldUnconfigured />
+        <AgentContextTable
+          {...props}
+          field="prompt"
+          harnesses={["codex-native", "codex", "devin-native"]}
+          names={{ "codex-native": "Codex", codex: "Codex SDK", "devin-native": "Devin" }}
+          foldUnavailable
+          hosts={[winHost, macHost]}
+        />
       </MemoryRouter>,
     );
-    expect(screen.getByRole("button", { name: "Not configured (2)" })).toBeVisible();
-    expect(screen.queryByText("Not available")).toBeNull();
+    expect(screen.getByText("Codex")).toBeVisible();
+    expect(screen.getByText("Codex SDK")).toBeVisible();
+    expect(screen.getAllByText("Not available").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Devin")).toBeNull();
+    expect(screen.getByRole("button", { name: "Not installed (1)" })).toBeVisible();
   });
 
   it("reads the same Claude account for Native and SDK through the product family", () => {

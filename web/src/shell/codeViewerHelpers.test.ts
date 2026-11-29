@@ -18,10 +18,13 @@ import {
   isModelFile,
   isNotebookPath,
   isPdfFile,
+  isRawBinaryPreviewPath,
   lineOverlapsSelection,
   modelViewerTheme,
   openHtmlArtifactInNewTab,
   prepareHtmlPreviewDoc,
+  previewMimeTypeForPath,
+  resolveBinaryPreviewKind,
 } from "./codeViewerHelpers";
 
 // ---------------------------------------------------------------------------
@@ -227,47 +230,59 @@ describe("isPdfFile", () => {
 });
 
 // ---------------------------------------------------------------------------
-// isModelFile — 3D model preview detection (STL / 3MF / OBJ)
+// isModelFile — 3D model preview detection (STL / 3MF / OBJ / GLB / GLTF / FBX)
 // ---------------------------------------------------------------------------
 
 describe("isModelFile", () => {
-  it.each(["part.stl", "assembly.3mf", "mesh.obj", "dir/nested/widget.STL", "MODEL.OBJ"])(
-    "classifies %s as a model by extension",
+  it.each([
+    "part.stl",
+    "assembly.3mf",
+    "mesh.obj",
+    "model.glb",
+    "scene.gltf",
+    "rig.fbx",
+    "dir/nested/widget.STL",
+    "MODEL.OBJ",
+    "ASSET.GLB",
+    "dir/character.FBX",
+  ])("classifies %s as a model by extension", (path) => {
+    expect(isModelFile(path)).toBe(true);
+  });
+
+  it.each(["app.py", "logo.png", "part.step", "part.stp", "notes.txt", "data.json"])(
+    "classifies %s as non-model (out of scope or unrelated)",
     (path) => {
-      expect(isModelFile(path)).toBe(true);
+      expect(isModelFile(path)).toBe(false);
     },
   );
-
-  it.each([
-    "app.py",
-    "logo.png",
-    "scene.gltf",
-    "model.glb",
-    "part.step",
-    "part.stp",
-    "notes.txt",
-    "data.json",
-  ])("classifies %s as non-model (out of scope or unrelated)", (path) => {
-    expect(isModelFile(path)).toBe(false);
-  });
 
   it("treats a recognized model content type as authoritative on an unknown extension", () => {
     expect(isModelFile("blob", "model/stl")).toBe(true);
     expect(isModelFile("download", "application/vnd.ms-pki.stl")).toBe(true);
     expect(isModelFile("blob", "model/3mf")).toBe(true);
     expect(isModelFile("blob", "model/obj")).toBe(true);
+    expect(isModelFile("blob", "model/gltf-binary")).toBe(true);
+    expect(isModelFile("blob", "model/gltf+json")).toBe(true);
+    expect(isModelFile("blob", "model/vnd.fbx")).toBe(true);
+    expect(isModelFile("blob", "model/fbx")).toBe(true);
+    expect(isModelFile("blob", "application/vnd.autodesk.fbx")).toBe(true);
+    expect(isModelFile("blob", "application/x-fbx")).toBe(true);
   });
 
   it("ignores charset parameters on the content type", () => {
     expect(isModelFile("blob", "model/obj; charset=utf-8")).toBe(true);
+    expect(isModelFile("blob", "model/gltf+json; charset=utf-8")).toBe(true);
   });
 
   it("still previews a model extension even when the server reports a generic type", () => {
-    // Binary STL/3MF are commonly served as octet-stream and ASCII OBJ as
-    // text/plain — the extension must win so they don't fall to the binary or
-    // raw-text paths.
+    // Binary STL/3MF/GLB/FBX are commonly served as octet-stream, ASCII OBJ as
+    // text/plain, and GLTF as application/json — the extension must win so they
+    // don't fall to the binary or raw-text paths.
     expect(isModelFile("part.stl", "application/octet-stream")).toBe(true);
     expect(isModelFile("mesh.obj", "text/plain")).toBe(true);
+    expect(isModelFile("model.glb", "application/octet-stream")).toBe(true);
+    expect(isModelFile("scene.gltf", "application/json")).toBe(true);
+    expect(isModelFile("rig.fbx", "application/octet-stream")).toBe(true);
   });
 
   it("does not treat plain text (no model extension) as a model", () => {
@@ -288,7 +303,12 @@ describe("getModelFormat", () => {
     ["part.stl", "stl"],
     ["assembly.3mf", "3mf"],
     ["mesh.obj", "obj"],
+    ["model.glb", "gltf"],
+    ["scene.gltf", "gltf"],
+    ["rig.fbx", "fbx"],
     ["dir/WIDGET.STL", "stl"],
+    ["dir/SCENE.GLB", "gltf"],
+    ["dir/RIG.FBX", "fbx"],
   ])("resolves %s to %s by extension", (path, format) => {
     expect(getModelFormat(path)).toBe(format);
   });
@@ -300,25 +320,33 @@ describe("getModelFormat", () => {
     expect(getModelFormat("download.bin", "application/vnd.ms-pki.stl")).toBe("stl");
     expect(getModelFormat("blob", "model/3mf")).toBe("3mf");
     expect(getModelFormat("blob", "model/obj")).toBe("obj");
+    expect(getModelFormat("blob", "model/gltf-binary")).toBe("gltf");
+    expect(getModelFormat("blob", "model/gltf+json")).toBe("gltf");
+    expect(getModelFormat("blob", "model/vnd.fbx")).toBe("fbx");
+    expect(getModelFormat("blob", "application/vnd.autodesk.fbx")).toBe("fbx");
   });
 
   it("prefers the MIME format over the extension when both are model types", () => {
     // A .obj served with an STL MIME resolves to the STL loader (MIME-first).
     expect(getModelFormat("weird.obj", "model/stl")).toBe("stl");
+    expect(getModelFormat("weird.fbx", "model/gltf-binary")).toBe("gltf");
   });
 
   it("falls back to the extension for generic content types", () => {
     expect(getModelFormat("part.stl", "application/octet-stream")).toBe("stl");
     expect(getModelFormat("mesh.obj", "text/plain")).toBe("obj");
+    expect(getModelFormat("scene.gltf", "application/json")).toBe("gltf");
+    expect(getModelFormat("rig.fbx", "application/octet-stream")).toBe("fbx");
   });
 
   it("ignores charset parameters on the content type", () => {
     expect(getModelFormat("blob", "model/obj; charset=utf-8")).toBe("obj");
+    expect(getModelFormat("blob", "model/gltf+json; charset=utf-8")).toBe("gltf");
   });
 
   it("returns null for non-model files", () => {
     expect(getModelFormat("app.py")).toBeNull();
-    expect(getModelFormat("scene.gltf")).toBeNull();
+    expect(getModelFormat("part.step")).toBeNull();
     expect(getModelFormat("readme.txt", "text/plain")).toBeNull();
     expect(getModelFormat("Dockerfile")).toBeNull();
   });
@@ -354,6 +382,73 @@ describe("modelViewerTheme", () => {
   it("provides an STL default material color for each mode", () => {
     expect(typeof modelViewerTheme("light").stlMaterial).toBe("number");
     expect(typeof modelViewerTheme("dark").stlMaterial).toBe("number");
+  });
+});
+
+describe("isRawBinaryPreviewPath and previewMimeTypeForPath", () => {
+  it.each([
+    ["assets/photo.png", true],
+    ["assets/photo.jpe", true],
+    ["docs/report.pdf", true],
+    ["cad/part.stl", true],
+    ["cad/assembly.3mf", true],
+    ["cad/mesh.obj", true],
+    ["cad/model.glb", true],
+    ["cad/scene.gltf", true],
+    ["cad/rig.fbx", true],
+    ["icons/logo.svg", true],
+    ["src/app.ts", false],
+    ["docs/readme.md", false],
+    ["archive/data.bin", false],
+    ["video/clip.mp4", false],
+  ])("classifies %s as raw binary preview = %s", (path, expected) => {
+    expect(isRawBinaryPreviewPath(path)).toBe(expected);
+  });
+
+  it("keeps recognized preview server MIME authoritative and strips parameters", () => {
+    expect(previewMimeTypeForPath("photo.png", "image/webp; charset=binary")).toBe("image/webp");
+    expect(previewMimeTypeForPath("links/report.png", "application/pdf")).toBe("application/pdf");
+    expect(previewMimeTypeForPath("notes.txt", "text/plain; charset=utf-8")).toBe("text/plain");
+  });
+
+  it("uses extension MIME when server sends missing, octet-stream, or non-preview MIME", () => {
+    expect(previewMimeTypeForPath("icons/logo.svg", "application/octet-stream")).toBe(
+      "image/svg+xml",
+    );
+    expect(previewMimeTypeForPath("icons/symlink.svg", "text/plain; charset=utf-8")).toBe(
+      "image/svg+xml",
+    );
+    expect(previewMimeTypeForPath("pics/shot.jpe", null)).toBe("image/jpeg");
+    expect(previewMimeTypeForPath("pics/shot.avif", null)).toBe("image/avif");
+    expect(previewMimeTypeForPath("docs/report.pdf", "application/octet-stream")).toBe(
+      "application/pdf",
+    );
+    expect(previewMimeTypeForPath("cad/part.stl", null)).toBe("model/stl");
+    expect(previewMimeTypeForPath("cad/mesh.obj", "text/plain; charset=utf-8")).toBe("model/obj");
+    expect(previewMimeTypeForPath("cad/model.glb", "application/octet-stream")).toBe(
+      "model/gltf-binary",
+    );
+    expect(previewMimeTypeForPath("cad/scene.gltf", "application/json")).toBe("model/gltf+json");
+    expect(previewMimeTypeForPath("cad/rig.fbx", "application/octet-stream")).toBe("model/vnd.fbx");
+    expect(previewMimeTypeForPath("raw/unknown.xyz", null)).toBe("application/octet-stream");
+  });
+
+  it("ignores Object.prototype keys like .constructor in extension lookups", () => {
+    expect(getModelFormat("sample.constructor")).toBeNull();
+    expect(isRawBinaryPreviewPath("sample.constructor")).toBe(false);
+    expect(previewMimeTypeForPath("sample.constructor", null)).toBe("application/octet-stream");
+    expect(resolveBinaryPreviewKind("sample.constructor", "application/octet-stream")).toBeNull();
+  });
+
+  it("resolves binary preview kind MIME-first across image, PDF, and model types", () => {
+    expect(resolveBinaryPreviewKind("links/report.png", "application/pdf")).toBe("pdf");
+    expect(resolveBinaryPreviewKind("links/part.pdf", "model/stl")).toBe("model");
+    expect(resolveBinaryPreviewKind("links/scene.bin", "model/gltf-binary")).toBe("model");
+    expect(resolveBinaryPreviewKind("links/rig.bin", "model/vnd.fbx")).toBe("model");
+    expect(resolveBinaryPreviewKind("links/mesh.stl", "image/png")).toBe("image");
+    expect(resolveBinaryPreviewKind("cad/part.stl", "application/octet-stream")).toBe("model");
+    expect(resolveBinaryPreviewKind("cad/model.glb", "application/octet-stream")).toBe("model");
+    expect(resolveBinaryPreviewKind("cad/rig.fbx", "application/octet-stream")).toBe("model");
   });
 });
 

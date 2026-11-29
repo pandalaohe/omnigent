@@ -33,27 +33,39 @@ describe("effortLevelsFor", () => {
     const models = [{ id: "__default__", isDefault: true, efforts: ["precise"] }];
     expect(effortLevelsFor("acp:neutral", models, "agent-current-model")).toEqual(["precise"]);
   });
-  it("uses opaque ACP advertised values without guessing a ladder", () => {
+  it.each(["acp:neutral", "ag-acp"])("uses the advertised ladder for %s", (harness) => {
     const models = [
       { id: "a", isDefault: true, efforts: ["quick", "deliberate"] },
       { id: "b", efforts: [] },
     ];
-    expect(effortLevelsFor("acp:neutral", models, "a")).toEqual(["quick", "deliberate"]);
-    expect(effortLevelsFor("acp:neutral", models, "b")).toEqual([]);
-    expect(effortLevelsFor("acp:neutral", models, null)).toEqual(["quick", "deliberate"]);
-    expect(effortLevelsFor("acp:neutral", [], null)).toEqual([]);
+    expect(effortLevelsFor(harness, models, "a")).toEqual(["quick", "deliberate"]);
+    expect(effortLevelsFor(harness, models, "b")).toEqual([]);
+    expect(effortLevelsFor(harness, models, null)).toEqual(["quick", "deliberate"]);
+    expect(effortLevelsFor(harness, [], null)).toEqual([]);
   });
   it.each([
     ["claude-native", ["low", "medium", "high", "xhigh", "max"]],
     ["codex-native", ["low", "high"]],
     ["devin-native", ["low", "high"]],
     ["pi-native", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
-    ["pi", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
+    ["pi", ["low", "high"]],
     ["claude-sdk", ["low", "medium", "high", "xhigh", "max"]],
     ["codex", ["low", "high"]],
     [null, null],
   ])("returns the ladder for %s", (harness, expected) => {
     expect(effortLevelsFor(harness, rows, "model-a")).toEqual(expected);
+  });
+  it("uses Pi's active ladder and requires a unique model when the provider is omitted", () => {
+    const models = [
+      { id: "first/available", isActive: true, efforts: ["none", "low"] },
+      { id: "second/available", efforts: ["high", "max"] },
+      { id: "second/no-reasoning", efforts: ["none"] },
+    ];
+    expect(effortLevelsFor("pi", models, null)).toEqual(["none", "low"]);
+    expect(effortLevelsFor("pi", models, "available")).toEqual([]);
+    expect(effortLevelsFor("pi", models, "second/available")).toEqual(["high", "max"]);
+    expect(startEffortLevelsFor("pi", models, "no-reasoning")).toEqual(["none"]);
+    expect(reconcileEffortOnModelChange("pi", models, "no-reasoning", "high")).toBeNull();
   });
 
   it("uses the selected model's efforts and leaves unknown models empty", () => {

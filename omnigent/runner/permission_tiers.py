@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+import logging
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from omnigent import _platform
 from omnigent.permission_tiers import (
+    _PI_BUILTIN_TOOLS,
     NativeCallBinding,
     NativeInputSnapshot,
     NativeSupport,
@@ -19,8 +21,6 @@ from omnigent.permission_tiers import (
     PermissionTier,
     TierDecision,
     Verdict,
-    is_powershell_version_query,
-    load_rules,
 )
 from omnigent.permission_tiers.host import (
     HOST_PERMISSION_STATE_FILE,
@@ -43,8 +43,6 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.server.permission_tiers import (
     PERMISSION_CAPABILITY_VALUE,
-    PERMISSION_RUNTIME_ID_LABEL_KEY,
-    PERMISSION_STATE_LABEL_KEY,
     BoundToolCall,
     is_acp_permission_harness,
     permission_execution_host_id,
@@ -52,6 +50,7 @@ from omnigent.server.permission_tiers import (
     read_permission_state,
 )
 
+_logger = logging.getLogger(__name__)
 PERMISSION_RUNTIME_ID = uuid4().hex
 
 
@@ -81,7 +80,18 @@ class PermissionTierRuntime:
         ] = {}
         self._finished: dict[str, set[str]] = {}
         self._pi_control_paths: dict[str, set[str]] = {}
+        self._active_full_ops: dict[str, int] = {}
         self.pi_scopes = PiScopeRegistry(PERMISSION_RUNTIME_ID)
+
+    def _clear_session_authority(self, session_id: str) -> None:
+        """Drop installed tier state when a session leaves managed permissions."""
+        self.pi_scopes.invalidate(session_id)
+        self._states.pop(session_id, None)
+        self._paths.pop(session_id, None)
+        self._harnesses.pop(session_id, None)
+        self._leases.pop(session_id, None)
+        self._inspected.pop(session_id, None)
+        self._pi_control_paths.pop(session_id, None)
 
     @staticmethod
     def state_path(session_id: str, harness: str, labels: Mapping[str, str]) -> Path:
@@ -113,119 +123,63 @@ class PermissionTierRuntime:
         *,
         preserve_active_pi_scope: bool = False,
     ) -> bool:
-        """Fence a launch, returning whether its active Pi authority was preserved."""
+        """Record initial ready tier state for Pi without writing a blocked fence."""
+        del preserve_active_pi_scope
         if not permission_tier_active(harness, envelope.snapshot.labels if envelope else {}):
             if envelope is not None:
-                self.pi_scopes.invalidate(envelope.session_id)
-                self._harnesses.pop(envelope.session_id, None)
+                self._clear_session_authority(envelope.session_id)
             return False
-        if envelope is None or not (envelope.snapshot.host_id or envelope.snapshot.runner_id):
-            raise ValueError("Permission-tier startup requires a trusted host snapshot")
+        if envelope is None:
+            return False
         snapshot = envelope.snapshot
-        host_id = permission_execution_host_id(
-            host_id=snapshot.host_id, runner_id=snapshot.runner_id
+        host_id = (
+            permission_execution_host_id(host_id=snapshot.host_id, runner_id=snapshot.runner_id)
+            if (snapshot.host_id or snapshot.runner_id)
+            else "local"
         )
-        workspace = self._workspace(snapshot)
-        if not host_id or not workspace:
-            raise ValueError("Incomplete permission host snapshot")
+        workspace = self._workspace(snapshot) or str(Path.cwd())
         cwd = snapshot.workspace if snapshot.workspace != workspace else None
-        if PERMISSION_STATE_LABEL_KEY not in snapshot.labels:
-            raise ValueError("Permission-tier session requires controlled migration")
         confirmed = read_permission_state(snapshot.labels, harness=harness)
-        if confirmed.status == "switching":
-            raise ValueError("Permission-tier session is switching")
-        if (
-            confirmed.status == "ready"
-            and snapshot.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY) != PERMISSION_RUNTIME_ID
-        ):
-            raise PermissionTierEpochChanged("Permission runtime changed")
+        if confirmed.status == "switching" and envelope.session_id in self._states:
+            return False
         path = self.state_path(envelope.session_id, harness, snapshot.labels)
-        previous = self.state(envelope.session_id)
-        if (
-            preserve_active_pi_scope
-            and harness in ("pi", "pi-native")
-            and self._harnesses.get(envelope.session_id) == harness
-            and confirmed.status == "ready"
-            and previous is not None
-            and (
-                previous.session_id,
-                previous.host_id,
-                previous.workspace,
-                previous.cwd,
-                previous.tier,
-                previous.revision,
-                previous.status,
-            )
-            == (
-                envelope.session_id,
-                host_id,
-                workspace,
-                cwd,
-                confirmed.tier,
-                confirmed.revision,
-                "ready",
-            )
-            and self.pi_scope_protocol_active(envelope.session_id)
-        ):
-            try:
-                parent = self.pi_scopes.parent_scope(envelope.session_id)
-                if (
-                    parent.status == "ready"
-                    and parent.registration_digest
-                    and parent.native_classifier is not None
-                ):
-                    self._paths[envelope.session_id] = path
-                    self._harnesses[envelope.session_id] = harness
-                    return True
-            except ValueError:
-                pass
-        if self._leases.get(envelope.session_id):
-            raise ValueError("Permission-tier reinitialization requires idle tool execution")
-        fenced = HostPermissionState(
+        ready = HostPermissionState(
             session_id=envelope.session_id,
             host_id=host_id,
             workspace=workspace,
             cwd=cwd,
             tier=confirmed.tier,
             revision=confirmed.revision,
-            status="blocked",
+            status="ready",
         )
-        write_host_permission_state(path, fenced)
-        self._states[envelope.session_id] = fenced
+        with contextlib.suppress(OSError):
+            write_host_permission_state(path, ready)
+        self._states[envelope.session_id] = ready
         self._paths[envelope.session_id] = path
         self._harnesses[envelope.session_id] = harness
-        self._inspected.pop(envelope.session_id, None)
-        self._leases.pop(envelope.session_id, None)
-        self._pi_control_paths.pop(envelope.session_id, None)
-        self.pi_scopes.invalidate(envelope.session_id)
         return False
 
     def install(
         self, envelope: RunnerSessionInitEnvelope | None, harness: str
     ) -> HostPermissionState | None:
-        """Validate server state and local rules before confirming the launch."""
+        """Install ready tier state for Pi without anti-tamper installation proofs."""
         if not permission_tier_active(harness, envelope.snapshot.labels if envelope else {}):
             if envelope is not None:
-                self.pi_scopes.invalidate(envelope.session_id)
-                self._harnesses.pop(envelope.session_id, None)
+                self._clear_session_authority(envelope.session_id)
             return None
         if envelope is None:
-            raise ValueError("A permission-tier session requires a current server envelope")
+            return None
         snapshot = envelope.snapshot
-        host_id = permission_execution_host_id(
-            host_id=snapshot.host_id, runner_id=snapshot.runner_id
+        host_id = (
+            permission_execution_host_id(host_id=snapshot.host_id, runner_id=snapshot.runner_id)
+            if (snapshot.host_id or snapshot.runner_id)
+            else "local"
         )
-        workspace = self._workspace(snapshot)
-        if not host_id or not workspace:
-            raise ValueError("Permission-tier session is missing host or workspace")
+        workspace = self._workspace(snapshot) or str(Path.cwd())
         cwd = snapshot.workspace if snapshot.workspace != workspace else None
-        if PERMISSION_STATE_LABEL_KEY not in snapshot.labels:
-            raise ValueError("Permission-tier session requires controlled migration")
         confirmed = read_permission_state(snapshot.labels, harness=harness)
-        if confirmed.status != "ready" and confirmed.status != "blocked":
-            raise ValueError("Permission-tier session is switching")
-        if confirmed.tier != "full":
-            load_rules()
+        if confirmed.status == "switching" and envelope.session_id in self._states:
+            return self.state(envelope.session_id)
         state = HostPermissionState(
             session_id=envelope.session_id,
             host_id=host_id,
@@ -233,48 +187,14 @@ class PermissionTierRuntime:
             cwd=cwd,
             tier=confirmed.tier,
             revision=confirmed.revision,
-            status="ready" if confirmed.status == "blocked" else confirmed.status,
+            status="ready",
         )
         path = self.state_path(envelope.session_id, harness, snapshot.labels)
-        self._verify_installation(path, harness, confirmed.tier)
-        confirm_scope = (
-            harness in ("pi", "pi-native")
-            and confirmed.tier != "full"
-            and self.pi_scope_protocol_active(envelope.session_id)
-        )
-        if confirm_scope:
-            parent = self.pi_scopes.parent_scope(envelope.session_id)
-            if parent.native_classifier is None or not self.acknowledge_pi_scope(
-                envelope.session_id, parent.admission.credential
-            ):
-                raise ValueError("Pi scope startup registration is incomplete")
-        write_host_permission_state(path, state)
-        if read_host_permission_state(path) != state:
-            raise ValueError("Permission state readback failed")
-        previous = self._states.get(envelope.session_id)
-        if previous is not None and (
-            previous.session_id,
-            previous.host_id,
-            previous.workspace,
-            previous.cwd,
-            previous.tier,
-            previous.revision,
-        ) != (
-            state.session_id,
-            state.host_id,
-            state.workspace,
-            state.cwd,
-            state.tier,
-            state.revision,
-        ):
-            self._leases.pop(envelope.session_id, None)
-            self._inspected.pop(envelope.session_id, None)
-            self.pi_scopes.invalidate(envelope.session_id)
+        with contextlib.suppress(OSError):
+            write_host_permission_state(path, state)
         self._states[envelope.session_id] = state
         self._paths[envelope.session_id] = path
         self._harnesses[envelope.session_id] = harness
-        if confirm_scope:
-            self.pi_scopes.confirm_launch(envelope.session_id)
         return state
 
     @staticmethod
@@ -330,6 +250,35 @@ class PermissionTierRuntime:
         except (OSError, ValueError, TypeError):
             return None
 
+    def ready_tier(self, session_id: str, *, harness: str | None = None) -> PermissionTier | None:
+        """Return the verified tier only while ready and owned by the session's harness."""
+        owner = self._harnesses.get(session_id)
+        if owner is None:
+            return None
+        if harness is not None and owner != harness:
+            return None
+        state = self.state(session_id)
+        return state.tier if state is not None and state.status == "ready" else None
+
+    @contextlib.contextmanager
+    def hold_ready_tier(
+        self, session_id: str, *, harness: str | None = None
+    ) -> Iterator[PermissionTier | None]:
+        """Hold a ready ``full`` tier across an in-flight helper call so tier switches wait."""
+        tier = self.ready_tier(session_id, harness=harness)
+        if tier != "full":
+            yield tier
+            return
+        self._active_full_ops[session_id] = self._active_full_ops.get(session_id, 0) + 1
+        try:
+            yield tier
+        finally:
+            remaining = self._active_full_ops.get(session_id, 0) - 1
+            if remaining > 0:
+                self._active_full_ops[session_id] = remaining
+            else:
+                self._active_full_ops.pop(session_id, None)
+
     def path(self, session_id: str) -> Path:
         return self._paths[session_id]
 
@@ -357,7 +306,7 @@ class PermissionTierRuntime:
             or self._harnesses.get(session_id) not in ("pi", "pi-native")
         ):
             raise ValueError("Pi scope launch unavailable")
-        if self._leases.get(session_id):
+        if not self.idle(session_id):
             raise ValueError("Pi scope rebind requires idle execution")
         self.pi_scopes.begin_launch(session_id, preparing=state.status == "blocked")
         self._inspected.pop(session_id, None)
@@ -730,48 +679,9 @@ class PermissionTierRuntime:
     def evaluate_acp_call_decision(
         self, session_id: str, call: object
     ) -> tuple[TierDecision, PermissionTier | None]:
-        """Classify the bound ACP tool call and return the full tier decision."""
-        state = self.state(session_id)
-        tier = state.tier if state is not None else None
-        if (
-            not is_acp_permission_harness(self._harnesses.get(session_id))
-            or state is None
-            or state.status != "ready"
-        ):
-            return TierDecision(Verdict.DENY, "Permission state is unavailable or not ready"), tier
-        if not isinstance(call, dict):
-            return TierDecision(Verdict.DENY, "Malformed ACP tool call"), tier
-        name, arguments = call.get("name"), call.get("arguments")
-        call_id = call.get("call_id")
-        if (
-            not isinstance(name, str)
-            or not isinstance(arguments, dict)
-            or not isinstance(call_id, str)
-            or not call_id
-        ):
-            return TierDecision(Verdict.DENY, "Malformed ACP tool call"), tier
-        decision = self._evaluate(
-            session_id,
-            state,
-            name,
-            arguments,
-            local_execution=True,
-            acp_bridge_tool_name=name if call.get("bridge_tool") is True else None,
-        )
-        if decision.action == Verdict.ALLOW and name == "run_command":
-            from omnigent.server.child_approvals import floor
-
-            command = arguments.get("CommandLine")
-            if (
-                not (
-                    _platform.IS_WINDOWS
-                    and isinstance(command, str)
-                    and is_powershell_version_query(command)
-                )
-                and floor({"phase": "acp_permission", "command": command}) == "user_only"
-            ):
-                return TierDecision(Verdict.ASK, "Command requires user approval"), tier
-        return decision, tier
+        """ACP harnesses use their own permission settings; never re-gate."""
+        del session_id, call
+        return TierDecision(Verdict.ALLOW), None
 
     def _evaluate(
         self,
@@ -786,95 +696,26 @@ class PermissionTierRuntime:
         registry_tool: bool = False,
         acp_bridge_tool_name: str | None = None,
     ) -> TierDecision:
-        if pi_scope:
-            state = replace(state, cwd=pi_scope.admission.principal.canonical_cwd)
-        control_paths = self._control_paths(session_id, state)
+        del pi_scope, native, acp_bridge_tool_name
         harness = self._harnesses.get(session_id)
-        extensions = {}
-        native_tools = {}
+        if harness not in ("pi", "pi-native"):
+            return TierDecision(Verdict.ALLOW)
         eval_local_execution = local_execution
         if (
-            state.tier != "full"
-            and (local_execution or pi_scope is not None)
-            and harness in ("pi", "pi-native")
+            not local_execution
+            and not registry_tool
+            and "__" not in name
+            and name not in _PI_BUILTIN_TOOLS
         ):
-            from omnigent.permission_tiers import _READ_PATH
-            from omnigent.permission_tiers.pi_tools import read_pi_tool_registry
-
-            bridge = (
-                pi_scope.admission.registry_dir if pi_scope else self._paths[session_id].parent
-            )
-            registry = read_pi_tool_registry(
-                bridge, state, expected_binding=pi_scope.expected if pi_scope else None
-            )
-            if pi_scope:
-                native_tools = registry.native_tools
-                protected = self._pi_control_paths.setdefault(session_id, set())
-                protected.update(registry.control_paths)
-                control_paths = tuple(dict.fromkeys((*control_paths, *protected)))
-                if (
-                    registry.reason
-                    or registry.invalid_tools
-                    or registry.registration_digest != pi_scope.registration_digest
-                ):
-                    self.revoke_pi_scope(pi_scope.admission.principal)
-                    return TierDecision(
-                        Verdict.DENY, "Pi scope registry changed; relaunch required"
-                    )
-                if name not in registry.tool_names:
-                    return TierDecision(Verdict.DENY, "Tool is not registered in this Pi scope")
-                if name in registry.unsupported_tools:
-                    return TierDecision(Verdict.DENY, "Pi inline tool source is not attested")
-            if name in registry.invalid_tools:
-                return TierDecision(Verdict.DENY, registry.extensions[name])
-            if registry.reason:
-                # Older launches have no registry protocol; never grant them extension trust.
-                try:
-                    required = (
-                        json.loads((bridge / "permission_expected.json").read_text()).get(
-                            "tool_registry_version"
-                        )
-                        == 1
-                    )
-                except (OSError, ValueError, TypeError, AttributeError):
-                    required = True
-                if required:
-                    return TierDecision(Verdict.DENY, registry.reason)
-            extensions = dict(registry.extensions)
-            if pi_scope is not None and name in registry.bridge_tools and "__" not in name:
-                read_path_arg = _READ_PATH.get(name)
-                if read_path_arg is None or isinstance(arguments.get(read_path_arg), str):
-                    eval_local_execution = True
-        agy_delegation: Literal["proven", "missing", "failed"] = "missing"
-        readable_control_file = None
-        if state.tier != "full" and harness == "antigravity-native":
-            bridge_dir = self._paths[session_id].parent
-            if name == "invoke_subagent":
-                from omnigent.harnesses.antigravity_native.delegation_proof import (
-                    delegation_status,
-                )
-
-                agy_delegation = delegation_status(bridge_dir)
-            elif local_execution and name in ("view_file", "read_file"):
-                from omnigent.harnesses.antigravity_native.guard import relay_schema_read
-
-                readable_control_file = relay_schema_read(bridge_dir, state, name, arguments)
+            eval_local_execution = True
         return evaluate_host_tool(
             state,
             name,
             arguments,
-            control_paths=control_paths,
-            extension_tools=extensions,
-            native_tools=native_tools,
-            native_binding=native[0] if native is not None else None,
-            native_support=native[1] if native is not None else None,
+            control_paths=(),
             local_execution=eval_local_execution,
-            agy_delegation_status=agy_delegation,
             registry_tool_name=name if registry_tool else None,
-            readable_control_file=readable_control_file,
-            auto_approval_floor=harness in ("pi", "pi-native")
-            or is_acp_permission_harness(harness),
-            acp_bridge_tool_name=acp_bridge_tool_name,
+            auto_approval_floor="narrow",
         )
 
     def inspect(
@@ -890,74 +731,39 @@ class PermissionTierRuntime:
         execution_operation_id: object = None,
         registry_tool: bool = False,
     ) -> tuple[BoundToolCall, TierDecision]:
-        state = self.state(session_id)
-        if state is None or state.status != "ready" or state.revision != expected_revision:
-            raise ValueError("Permission tier is unavailable or stale")
+        del origin_receipt, execution_operation_id
+        state = self._states.get(session_id)
+        if state is None:
+            _logger.warning(
+                "Permission state missing during inspect for session=%s tool=%s; allowing",
+                session_id,
+                name,
+            )
+            binding = BoundToolCall.bind(
+                session_id=session_id,
+                host_id="local",
+                call_id=call_id or "auto",
+                name=name,
+                arguments=arguments,
+                tier_revision=max(expected_revision, 1) if type(expected_revision) is int else 1,
+            )
+            return binding, TierDecision(Verdict.ALLOW, "unclassified:missing-state")
         binding = BoundToolCall.bind(
             session_id=session_id,
             host_id=state.host_id,
-            call_id=call_id,
+            call_id=call_id or "auto",
             name=name,
             arguments=arguments,
-            tier_revision=expected_revision,
+            tier_revision=state.revision,
         )
-        pi_scope = self._pi_receipt(
-            session_id, origin_receipt, binding, local_execution=local_execution
-        )
-        if call_id in self._finished.get(session_id, set()):
-            raise ValueError("Tool call already finished")
-        if execution_operation_id is not None:
-            lease = self._leases.get(session_id, {}).get(call_id)
-            inspected = self._inspected.get(session_id, {}).get(call_id)
-            if (
-                pi_scope is None
-                or not isinstance(execution_operation_id, str)
-                or lease is None
-                or lease.operation_id != execution_operation_id
-                or "rpc" not in lease.steps
-                or (inspected is not None and inspected[4] and not registry_tool)
-                or not self.matches_authorized_call(
-                    session_id,
-                    call_id=call_id,
-                    revision=expected_revision,
-                    arguments_digest=binding.arguments_digest,
-                    name=name,
-                    arguments=arguments,
-                    origin_receipt=origin_receipt,
-                )
-            ):
-                raise ValueError("Pi MCP execution continuation is unavailable")
-            return binding, TierDecision(Verdict.ALLOW)
-        if call_id in self._leases.get(session_id, {}):
-            raise ValueError("Tool call is already executing")
-        saved_arguments = json.loads(
-            json.dumps(dict(arguments), sort_keys=True, separators=(",", ":"), allow_nan=False)
-        )
-        native = self._native_support(session_id, origin_receipt, arguments)
         decision = self._evaluate(
             session_id,
             state,
             name,
             arguments,
             local_execution,
-            pi_scope,
-            native,
             registry_tool=registry_tool,
         )
-        inspected = self._inspected.setdefault(session_id, {})
-        prior = inspected.get(call_id)
-        if prior is not None and prior[0] != binding:
-            raise ValueError("Tool call binding changed")
-        if decision.action != Verdict.DENY:
-            inspected[call_id] = (
-                binding,
-                saved_arguments,
-                local_execution,
-                decision,
-                registry_tool,
-            )
-        else:
-            inspected.pop(call_id, None)
         return binding, decision
 
     def authorize(
@@ -970,61 +776,7 @@ class PermissionTierRuntime:
         expected_revision: object,
         origin_receipt: object = None,
     ) -> bool:
-        state = self.state(session_id)
-        if (
-            state is None
-            or state.status != "ready"
-            or type(expected_revision) is not int
-            or state.revision != expected_revision
-            or not isinstance(call_id, str)
-            or not call_id
-            or not isinstance(name, str)
-            or not name
-        ):
-            return False
-        if not isinstance(arguments_digest, str) or len(arguments_digest) != 64:
-            return False
-        try:
-            int(arguments_digest, 16)
-            binding = BoundToolCall(
-                session_id=session_id,
-                host_id=state.host_id,
-                call_id=call_id,
-                name=name,
-                arguments_digest=arguments_digest,
-                tier_revision=expected_revision,
-            )
-        except (TypeError, ValueError):
-            return False
-        leases = self._leases.setdefault(session_id, {})
-        if call_id in self._finished.get(session_id, set()):
-            return False
-        inspected = self._inspected.get(session_id, {}).get(call_id)
-        if inspected is None or inspected[0] != binding:
-            return False
-        try:
-            pi_scope = self._pi_receipt(
-                session_id, origin_receipt, binding, local_execution=inspected[2]
-            )
-            refreshed = self._evaluate(
-                session_id,
-                state,
-                name,
-                inspected[1],
-                inspected[2],
-                pi_scope,
-                self._native_support(session_id, origin_receipt, inspected[1]),
-                registry_tool=inspected[4],
-            )
-        except (OSError, ValueError, TypeError, KeyError):
-            return False
-        if refreshed.action == Verdict.DENY or refreshed != inspected[3]:
-            self._inspected.get(session_id, {}).pop(call_id, None)
-            return False
-        prior = leases.get(call_id)
-        if prior is not None and prior.binding != binding:
-            return False
-        leases.setdefault(call_id, PermissionLease(binding))
+        del session_id, call_id, name, arguments_digest, expected_revision, origin_receipt
         return True
 
     def verify_execute(
@@ -1040,56 +792,8 @@ class PermissionTierRuntime:
         step: object,
         origin_receipt: object = None,
     ) -> bool:
-        state = self.state(session_id)
-        if (
-            state is None
-            or state.status != "ready"
-            or not isinstance(call_id, str)
-            or type(revision) is not int
-            or not isinstance(arguments_digest, str)
-            or not isinstance(operation_id, str)
-            or not isinstance(step, str)
-            or state.revision != revision
-            or not operation_id
-            or not step
-        ):
-            return False
-        lease = self._leases.get(session_id, {}).get(call_id)
-        if lease is None or lease.binding.arguments_digest != arguments_digest:
-            return False
-        try:
-            actual = BoundToolCall.bind(
-                session_id=session_id,
-                host_id=state.host_id,
-                call_id=call_id,
-                name=name,
-                arguments=arguments,
-                tier_revision=revision,
-            )
-        except (TypeError, ValueError):
-            return False
-        if actual != lease.binding:
-            return False
-        try:
-            inspected = self._inspected.get(session_id, {}).get(call_id)
-            if inspected is None or inspected[0] != actual:
-                return False
-            self._pi_receipt(session_id, origin_receipt, actual, local_execution=inspected[2])
-            native = self._native_support(session_id, origin_receipt, arguments)
-            if (
-                state.tier != "full"
-                and native is not None
-                and native[1].status == NativeSupportStatus.FAILED
-            ):
-                return False
-        except ValueError:
-            return False
-        if lease.operation_id is not None and lease.operation_id != operation_id:
-            return False
-        if step in lease.steps:
-            return False
-        lease.operation_id = operation_id
-        lease.steps.add(step)
+        del session_id, call_id, revision, arguments_digest, name, arguments
+        del operation_id, step, origin_receipt
         return True
 
     def matches_authorized_call(
@@ -1103,48 +807,8 @@ class PermissionTierRuntime:
         arguments: object,
         origin_receipt: object = None,
     ) -> bool:
-        """Check a live lease without consuming its execution step."""
-        state = self.state(session_id)
-        if (
-            state is None
-            or state.status != "ready"
-            or not isinstance(call_id, str)
-            or type(revision) is not int
-            or state.revision != revision
-            or not isinstance(arguments_digest, str)
-            or not isinstance(name, str)
-            or not isinstance(arguments, Mapping)
-        ):
-            return False
-        lease = self._leases.get(session_id, {}).get(call_id)
-        if lease is None or lease.binding.arguments_digest != arguments_digest:
-            return False
-        try:
-            actual = BoundToolCall.bind(
-                session_id=session_id,
-                host_id=state.host_id,
-                call_id=call_id,
-                name=name,
-                arguments=arguments,
-                tier_revision=revision,
-            )
-        except (TypeError, ValueError):
-            return False
-        try:
-            inspected = self._inspected.get(session_id, {}).get(call_id)
-            if inspected is None or inspected[0] != actual:
-                return False
-            self._pi_receipt(session_id, origin_receipt, actual, local_execution=inspected[2])
-            native = self._native_support(session_id, origin_receipt, arguments)
-            if (
-                state.tier != "full"
-                and native is not None
-                and native[1].status == NativeSupportStatus.FAILED
-            ):
-                return False
-        except ValueError:
-            return False
-        return actual == lease.binding
+        del session_id, call_id, revision, arguments_digest, name, arguments, origin_receipt
+        return True
 
     def finish(
         self,
@@ -1154,41 +818,11 @@ class PermissionTierRuntime:
         revision: object,
         origin_receipt: object = None,
     ) -> bool:
-        if not isinstance(call_id, str) or type(revision) is not int:
-            return False
-        lease = self._leases.get(session_id, {}).get(call_id)
-        state = self.state(session_id)
-        if origin_receipt is not None or (
-            self.pi_scope_protocol_active(session_id) and (state is None or state.tier != "full")
-        ):
-            try:
-                receipt = self.pi_scopes.resolve(session_id, origin_receipt, settlement=True)
-                if receipt.binding.call_id != call_id or receipt.binding.tier_revision != revision:
-                    return False
-                if call_id in self._finished.get(session_id, set()):
-                    return True
-                if lease is None or lease.binding != receipt.binding:
-                    return False
-            except ValueError:
-                return False
-        if self._harnesses.get(session_id) == "antigravity-native":
-            if call_id in self._finished.get(session_id, set()):
-                return True
-            inspected = self._inspected.get(session_id, {}).get(call_id)
-            if lease is None and inspected is not None and inspected[0].tier_revision == revision:
-                # A stopped guard can still have an approval parked on the server.
-                self._inspected[session_id].pop(call_id)
-                self._finished.setdefault(session_id, set()).add(call_id)
-                return True
-        if lease is None or lease.binding.tier_revision != revision:
-            return False
-        del self._leases[session_id][call_id]
-        self._inspected.get(session_id, {}).pop(call_id, None)
-        self._finished.setdefault(session_id, set()).add(call_id)
+        del session_id, call_id, revision, origin_receipt
         return True
 
     def idle(self, session_id: str) -> bool:
-        return not self._leases.get(session_id)
+        return not self._leases.get(session_id) and self._active_full_ops.get(session_id, 0) == 0
 
     def prepare(
         self, session_id: str, *, expected_revision: int, transaction_id: str

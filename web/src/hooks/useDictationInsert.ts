@@ -47,10 +47,16 @@ import {
  *    land in one batch, before the caret this hook requested has been applied.
  *
  *  Valid only while the live draft still equals ``value``. */
+interface SegmentSpan {
+  start: number;
+  length: number;
+}
+
 interface Produced {
   value: string;
   region: { start: number; text: string } | null;
   tail: number;
+  segments: SegmentSpan[];
 }
 
 /** What follows the insertion point when no separating space belongs after the
@@ -77,7 +83,12 @@ function splice(
   base: string,
   at: number,
   text: string,
-): { next: string; region: { start: number; text: string }; caret: number } {
+): {
+  next: string;
+  region: { start: number; text: string };
+  textStart: number;
+  caret: number;
+} {
   const start = Math.min(Math.max(at, 0), base.length);
   const before = base.slice(0, start);
   const after = base.slice(start);
@@ -87,19 +98,30 @@ function splice(
   return {
     next: before + body + after,
     region: { start, text: body },
+    textStart: start + lead.length,
     caret: start + lead.length + text.length,
   };
 }
 
 export function useDictationInsert(
   draft: string,
-  setDraft: (next: string, region?: { start: number; text: string }) => void,
+  setDraft: (next: string, region?: { start: number; text: string; replaceEnd?: number }) => void,
   textareaRef?: RefObject<ComposerTextTarget | null>,
 ): {
+  /** Reset take-scoped segment tracking when a new dictation take starts. */
+  beginTake: () => void;
+  /** Whether this hook still owns the current draft (no external edits since last write). */
+  ownsDraft: () => boolean;
   /** Pin a final utterance, replacing any pending interim region. */
   appendFinal: (text: string) => void;
   /** Replace the pending interim region ("" clears it). */
   replaceInterim: (text: string) => void;
+  /** Replace previously dictated text in place while this hook still owns the draft. */
+  replaceTail: (
+    original: string,
+    replacement: string,
+    range?: { startIndex: number; endIndex: number },
+  ) => void;
   /** Report that the composer has been focused, so its caret is real. */
   noteFocus: () => void;
   /** A streaming partial is in the draft, so the composer must not swap its input now. */
@@ -176,11 +198,25 @@ export function useDictationInsert(
       const stale = mine !== null && wantCaretRef.current !== null;
       const at = region?.start ?? (stale ? mine.tail : (live ?? base.length));
       const spliced = splice(base, at, text);
+      let nextSegments = (mine?.segments ?? []).map((seg) => {
+        let segStart = seg.start;
+        if (region && segStart >= region.start + region.text.length) {
+          segStart -= region.text.length;
+        }
+        if (segStart >= spliced.region.start) {
+          segStart += spliced.region.text.length;
+        }
+        return { start: segStart, length: seg.length };
+      });
+      if (pin && text) {
+        nextSegments = [...nextSegments, { start: spliced.textStart, length: text.length }];
+      }
 
       const settled: Produced = {
         value: spliced.next,
         region: pin || !text ? null : spliced.region,
         tail: spliced.caret,
+        segments: nextSegments,
       };
 
       // The draft already reads exactly like this. Two ways to get here: the
@@ -208,9 +244,94 @@ export function useDictationInsert(
     [setDraft, textareaRef],
   );
 
+  const replaceTail = useCallback(
+    (original: string, replacement: string, range?: { startIndex: number; endIndex: number }) => {
+      if (!original || original === replacement) return;
+      const current = draftRef.current;
+      const mine = producedRef.current;
+      if (!mine || mine.value !== current || mine.segments.length === 0) return;
+
+      let start = -1;
+      let end = -1;
+      if (range) {
+        if (
+          range.startIndex < 0 ||
+          range.endIndex < range.startIndex ||
+          range.endIndex >= mine.segments.length
+        )
+          return;
+        const firstSeg = mine.segments[range.startIndex];
+        const lastSeg = mine.segments[range.endIndex];
+        for (let i = range.startIndex; i < range.endIndex; i += 1) {
+          const prevSeg = mine.segments[i];
+          const nextSeg = mine.segments[i + 1];
+          const prevEnd = prevSeg.start + prevSeg.length;
+          if (nextSeg.start < prevEnd || !/^\s*$/.test(current.slice(prevEnd, nextSeg.start))) {
+            return;
+          }
+        }
+        start = firstSeg.start;
+        end = lastSeg.start + lastSeg.length;
+        if (start < 0 || end < start || end > current.length) return;
+        if (range.startIndex === range.endIndex && current.slice(start, end) !== original) return;
+      } else {
+        const takeStart = mine.segments[0].start;
+        const searchEnd = mine.region ? mine.region.start : mine.tail;
+        if (searchEnd <= takeStart) return;
+        const offset = current.slice(takeStart, searchEnd).lastIndexOf(original);
+        if (offset === -1) return;
+        start = takeStart + offset;
+        end = start + original.length;
+      }
+
+      const delta = replacement.length - (end - start);
+      const next = current.slice(0, start) + replacement + current.slice(end);
+      const nextSegments = mine.segments.map((seg, index) => {
+        if (range) {
+          if (index === range.startIndex) return { start, length: replacement.length };
+          if (index > range.startIndex && index <= range.endIndex)
+            return { start: start + replacement.length, length: 0 };
+          if (seg.start >= end) return { start: seg.start + delta, length: seg.length };
+          return seg;
+        }
+        if (seg.start === start && seg.start + seg.length === end) {
+          return { start, length: replacement.length };
+        }
+        if (seg.start >= end) return { start: seg.start + delta, length: seg.length };
+        return seg;
+      });
+      const nextRegion = mine.region
+        ? {
+            start: mine.region.start + (mine.region.start >= end ? delta : 0),
+            text: mine.region.text,
+          }
+        : null;
+      const nextTail = mine.tail + (mine.tail >= end ? delta : 0);
+      draftRef.current = next;
+      producedRef.current = {
+        value: next,
+        region: nextRegion,
+        tail: nextTail,
+        segments: nextSegments,
+      };
+      wantCaretRef.current = nextTail;
+      setDraft(next, { start, text: replacement, replaceEnd: end });
+    },
+    [setDraft],
+  );
+
   return {
+    beginTake: useCallback(() => {
+      producedRef.current = null;
+      setInterimPending(false);
+    }, []),
+    ownsDraft: useCallback(
+      () => producedRef.current !== null && producedRef.current.value === draftRef.current,
+      [],
+    ),
     appendFinal: useCallback((text: string) => insert(text, true), [insert]),
     replaceInterim: useCallback((text: string) => insert(text, false), [insert]),
+    replaceTail,
     noteFocus: useCallback(() => {
       focusedRef.current = true;
     }, []),

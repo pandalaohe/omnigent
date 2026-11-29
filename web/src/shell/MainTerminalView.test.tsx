@@ -1,6 +1,7 @@
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, useLayoutEffect, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -616,6 +617,77 @@ describe("MainTerminalView — terminal-first SDK sessions", () => {
     // hidden in shell view — ConnectionIndicator gates on isShellView).
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     expect(setView).toHaveBeenCalledWith("chat");
+  });
+
+  it("merges Back to chat and Agent access into one compact header row on phones", () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    vi.stubGlobal("matchMedia", (query: string) => {
+      const maxWidth = query.match(/max-width:\s*(\d+(?:\.\d+)?)px/);
+      const matches = maxWidth ? 390 <= Number(maxWidth[1]) : false;
+      return {
+        matches,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const setView = vi.fn();
+    const zshShell: TerminalInfo = {
+      id: "terminal_zsh_u1",
+      name: "zsh",
+      session: "u-0a0de7d8",
+      running: true,
+      agentTier: "read_write",
+      instanceId: "inst-1",
+    };
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, zshShell],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+            setView,
+          })}
+        </QueryClientProvider>,
+      );
+
+      const view = screen.getByTestId("main-terminal-view");
+      expect(view).toHaveAttribute("data-phone-shell-header", "");
+      expect(view.className).toContain(
+        "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]",
+      );
+      const header = screen.getByTestId("phone-shell-header");
+      expect(header.className).toContain("h-11");
+      expect(header).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
+      expect(header).toContainElement(screen.getByText("zsh"));
+      expect(header).toContainElement(screen.getByRole("radiogroup", { name: "Agent access" }));
+      expect(screen.getAllByRole("radiogroup", { name: "Agent access" })).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+      expect(setView).toHaveBeenCalledWith("chat");
+
+      // Narrow Electron windows disable the mobile layout policy and keep desktop chrome.
+      cleanup();
+      vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+      render(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, zshShell],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+            setView,
+          })}
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByTestId("phone-shell-header")).toBeNull();
+      expect(screen.getByTestId("main-terminal-view")).not.toHaveAttribute(
+        "data-phone-shell-header",
+      );
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("never substitutes an open user shell for the agent terminal", () => {

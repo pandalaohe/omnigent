@@ -178,6 +178,44 @@ describe("index.css backdrop-filter glass rules", () => {
     expect(rules.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("skips backdrop filtering only for pending async question cards in dark transcripts", () => {
+    const minified = transform({
+      filename: "index.css",
+      code: new TextEncoder().encode(rules.filter((rule) => rule.includes(".bg-card")).join("\n")),
+      minify: true,
+      targets: TARGETS,
+    }).code;
+    const css = new TextDecoder().decode(minified);
+    expect(css).toMatch(/[;{]backdrop-filter:var\(--menu-surface-backdrop-filter\)!important/);
+    expect(css).toMatch(/[;{]backdrop-filter:none!important/);
+    // jsdom ignores specificity between important rules. Both declarations
+    // have equal priority, so strip the flags to exercise their specificity.
+    const surface = document.createElement("div");
+    surface.className = "dark";
+    surface.innerHTML = `<style>${css.replaceAll("!important", "")}</style>
+      <div class="session-chat-transcript">
+        <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="question"></div>
+        <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="approval"></div>
+        <div class="bg-card" data-slot="alert" data-state="pending"></div>
+        <div class="bg-card" data-slot="alert" data-state="responded" data-async-kind="question"></div>
+      </div>
+      <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="question"></div>`;
+    document.body.append(surface);
+    try {
+      const cards = Array.from(surface.querySelectorAll(".bg-card"));
+      const filters = () =>
+        cards.map((card) => getComputedStyle(card).getPropertyValue("backdrop-filter"));
+      expect(filters()).toEqual([
+        "none",
+        ...Array<string>(4).fill("var(--menu-surface-backdrop-filter)"),
+      ]);
+      surface.classList.remove("dark");
+      expect(filters()).toEqual(Array<string>(5).fill("none"));
+    } finally {
+      surface.remove();
+    }
+  });
+
   it.each(rules.map((rule) => [rule.trim().slice(0, 60), rule] as const))(
     "keeps both backdrop-filter forms after build minification: %s",
     (_label, rule) => {

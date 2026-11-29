@@ -73,6 +73,17 @@ export interface SessionModeSet {
 
 /** ``capabilities.integration_mode`` of every generic-ACP harness. */
 const ACP_INTEGRATION_MODE = "acp-subprocess";
+const LEGACY_ACP_HARNESSES = new Set(["ag-acp", "devin", "grok", "jcode"]);
+
+export function isAcpHarness(
+  harness: string | null | undefined,
+  capabilities?: Readonly<Record<string, HarnessCapability>>,
+): boolean {
+  if (!harness) return false;
+  if (harness === "acp" || harness.startsWith("acp:")) return true;
+  const mode = capabilities?.[harness]?.integration_mode;
+  return mode != null ? mode === ACP_INTEGRATION_MODE : LEGACY_ACP_HARNESSES.has(harness);
+}
 
 interface HarnessCatalogWire {
   data?: HarnessCatalogRow[];

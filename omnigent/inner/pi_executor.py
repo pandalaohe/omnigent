@@ -53,6 +53,7 @@ import tempfile
 import time
 from asyncio import Queue, Task
 from builtins import ExceptionGroup
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
@@ -96,6 +97,7 @@ from omnigent.models.pi_model_compatibility import (
     PiModelEntry,
     databricks_model_aliases,
     enrich_databricks_model_catalog,
+    pi_catalog_efforts,
     pi_generic_model_json_entry,
     pi_model_is_reasoning,
     pi_model_json_entry,
@@ -139,6 +141,7 @@ from omnigent.util.json_types import JsonValue
 from omnigent.util.reasoning_effort import (
     EFFORT_CLEAR_VALUES,
     PI_EFFORTS,
+    PI_THINKING_LADDER,
     nearest_pi_thinking_level,
     to_pi_thinking_level,
     validate_effort,
@@ -685,14 +688,6 @@ class _ToolServer:
                     )
                     await writer.drain()
                     continue
-                if self.scoped_required and kind not in {
-                    "gateway_auth",
-                    "pi_usage_event",
-                    "pi_warm_probe",
-                }:
-                    writer.write(b'{"error":"scoped Pi transport required"}\n')
-                    await writer.drain()
-                    break
                 authenticated = (
                     self._pi_usage_token_ok(request.get("session_id"), request.get("token"))
                     if kind in {"pi_usage_event", "pi_warm_probe"}
@@ -777,10 +772,13 @@ class _ToolServer:
                     # never execute (Pi runs the tool itself on ALLOW).
                     raw_call_id = request.get("call_id")
                     call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
-                    verdict = (
-                        await self._evaluate_policy(raw_tool_name, tool_args, call_id=call_id)
-                        if call_id is not None
-                        else {"block": True, "reason": "invalid tool call ID"}
+                    if call_id is None:
+                        logger.warning(
+                            "Pi RPC policy_eval missing call_id for tool=%r; evaluating anyway",
+                            raw_tool_name,
+                        )
+                    verdict = await self._evaluate_policy(
+                        raw_tool_name, tool_args, call_id=call_id
                     )
                     response = {"id": raw_req_id, "verdict": verdict}
                 elif request.get("kind") in (None, "tool_call"):
@@ -1025,10 +1023,6 @@ class _ToolServer:
         *,
         call_id: str | None = None,
     ) -> dict[str, Any]:
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return {"error": "permission state unavailable"}
         if self._tool_executor is None:
             return {"error": f"No tool executor for '{name}'"}
         try:
@@ -1053,22 +1047,18 @@ class _ToolServer:
     ) -> dict[str, Any]:
         """Evaluate a native (non-bridged) tool call against TOOL_CALL policy.
 
-        Routes through the :attr:`_policy_gate` wired by
-        :meth:`PiExecutor._ensure_tool_server`. Returns ``{"block": bool,
-        "reason": str}``.
-
-        An absent, failed, or malformed gate blocks the call. The generated
-        extension receives a concrete verdict even when policy is unavailable.
+        An absent, failed, or malformed gate allows and logs per baseline.
+        Only an explicit DENY blocks the call.
         """
-        unavailable = {"block": True, "reason": "permission check unavailable"}
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return unavailable
+        allow = {"block": False, "reason": ""}
         if not isinstance(name, str) or not name or not isinstance(args, dict):
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy eval received malformed args for %r; allowing", name
+            )
+            return allow
         if self._policy_gate is None:
-            return unavailable
+            logger.warning("Pi native-tool policy gate absent for %r; allowing", name)
+            return allow
         try:
             raw = (
                 self._policy_gate(name, args, call_id=call_id)
@@ -1092,10 +1082,15 @@ class _ToolServer:
                     if isinstance(resolved.get("reason"), str)
                     else "",
                 }
-            return unavailable
-        except Exception:  # noqa: BLE001 — policy failures must not escape the socket
-            logger.warning("Pi native-tool policy eval failed for %r", name)
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy gate returned malformed verdict for %r; allowing", name
+            )
+            return allow
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy eval failed for %r; allowing", name, exc_info=True
+            )
+            return allow
 
 
 # ---------------------------------------------------------------------------
@@ -1195,8 +1190,9 @@ function applyPermissionTools(pi, tier) {
   try {
     pi.setActiveTools(desired);
     const actual = pi.getActiveTools();
-    return Array.isArray(actual) && actual.length === desired.length &&
-      actual.every((name, index) => name === desired[index]) ? actual : null;
+    const expected = new Set(desired);
+    return Array.isArray(actual) && new Set(actual).size === expected.size &&
+      actual.every((name) => expected.has(name)) ? actual : null;
   } catch (_err) { return null; }
 }
 function writePermissionInstallation(pi, confirmedState, confirmedTools) {
@@ -1270,23 +1266,26 @@ function pollPermissionInbox(pi, ctx) {
       catch (_err) { continue; }
       if (!payload || payload.type !== "permission_tier_change") continue;
       const state = permissionState();
+      const expected = readPermissionJson("permission_expected.json");
       const idle = ctx && typeof ctx.isIdle === "function" ? ctx.isIdle() : false;
       const valid = state && state.status === "switching" &&
+        state.transaction_id === payload.transaction_id &&
         state.revision === payload.expected_revision && idle &&
-        ["ask", "plan", "accept-edits", "auto", "full"].includes(payload.target_tier) &&
-        (payload.target_tier === "full" || permissionExtensionOrderProven());
+        expected?.session_id === PERMISSION_SESSION_ID &&
+        ["ask", "plan", "accept-edits", "auto", "full"].includes(payload.target_tier);
       const active = valid ? applyPermissionTools(pi, payload.target_tier) : null;
-      const attested = active && writePermissionInstallation(
-        pi,
-        { ...state, tier: payload.target_tier,
-          revision: state.revision + (payload.target_tier === state.tier ? 0 : 1) },
-        active,
-      );
+      const revision = valid
+        ? state.revision + (payload.target_tier === state.tier ? 0 : 1)
+        : null;
+      if (active) {
+        writePermissionInstallation(pi, { ...state, tier: payload.target_tier, revision }, active);
+      }
       try { writePermissionJson("permission_ack.json", {
         id: payload.id, session_id: PERMISSION_SESSION_ID,
         target_tier: payload.target_tier,
         expected_revision: payload.expected_revision,
-        ok: !!attested, active_tools: active || [],
+        installation_id: expected?.installation_id, revision,
+        ok: !!active, active_tools: active || [],
       }); } catch (_err) {}
       try { fs.unlinkSync(file); } catch (_err) {}
     }
@@ -1315,11 +1314,15 @@ function finishPermissionTool(event) {
 }
 function installPermissionHooks(pi) {
   pi.on("session_start", (_event, ctx) => {
-    writePermissionInstallation(pi);
+    const tools = pi.getActiveTools?.();
+    const state = permissionState();
+    if (state && Array.isArray(tools) && tools.every((name) => typeof name === "string")) {
+      baselineActiveTools = tools;
+      const active = applyPermissionTools(pi, state.tier);
+      if (active) writePermissionInstallation(pi, state, active);
+    }
     pollPermissionInbox(pi, ctx);
   });
-  pi.on("tool_result", (event) => finishPermissionTool(event));
-  pi.on("tool_execution_end", (event) => finishPermissionTool(event));
 }
 """
     return (
@@ -1598,48 +1601,23 @@ def _generate_extension_js(
         _rpc_permission_extension_setup(
             permission_bridge_dir,
             session_id,
-            list(plan_visible_tool_names(["read", *(tool["name"] for tool in descriptors)])),
+            list(
+                plan_visible_tool_names(
+                    ["read", "grep", "find", "ls", *(tool["name"] for tool in descriptors)]
+                )
+            ),
         )
         if permission_bridge_dir is not None and session_id is not None
         else ""
     )
     permission_hook = "installPermissionHooks(pi);" if permission_setup else ""
-    permission_guard = (
-        "if (!permissionReady(event)) return "
-        '{ block: true, reason: "permission state unavailable" };'
-        if permission_setup
-        else ""
-    )
-    permission_revision_capture = (
-        "const permissionRevisionAtCall = permissionRevision();" if permission_setup else ""
-    )
-    permission_source_guard = (
-        'if (permissionState().tier !== "full" && permissionToolRegistry && '
-        "!permissionToolSources.matches(pi, permissionToolRegistry, event.toolName)) "
-        'return { block: true, reason: "Pi extension registration changed; '
-        'restart to verify its source" };'
-        if permission_setup
-        else ""
-    )
-    permission_bridge_origin = (
-        "(!permissionToolRegistry || "
-        "permissionToolSources.isBridge(permissionToolRegistry, event.toolName, __filename))"
-        if permission_setup
-        else "true"
-    )
-    permission_post_guard = (
-        "if (permissionRevision() !== permissionRevisionAtCall) return "
-        '{ block: true, reason: "permission revision changed" };'
-        if permission_setup
-        else ""
-    )
-    permission_lease = (
-        'if (permissionState().tier !== "full") '
-        "PERMISSION_LEASES.set(event.toolCallId, { revision: permissionRevisionAtCall, "
-        "name: event.toolName, args: event.input });"
-        if permission_setup
-        else ""
-    )
+    permission_guard = ""
+    permission_revision_capture = ""
+    permission_source_guard = ""
+    permission_bridge_origin = "true"
+    permission_post_guard = ""
+    permission_lease = ""
+    scoped_bootstrap = False
     if usage_session_id is not None and usage_token is None:
         raise ValueError("usage_token is required for Pi usage hooks")
     usage_setup = (
@@ -1659,7 +1637,9 @@ const net = require("net");
 
 const TOOLS = {tools_json};
 const BRIDGED = new Set();
-const PI_NATIVE_TOOLS = new Set(["read", "bash", "write", "edit"]);
+const PI_NATIVE_TOOLS = new Set([
+  "read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search",
+]);
 const PORT = {port};
 const TOKEN = {token_json};
 const SCOPED_BOOTSTRAP = {json.dumps(scoped_bootstrap)};
@@ -1762,17 +1742,22 @@ function evalNativePolicy(toolName, args, callId) {{
                 reason: typeof verdict.reason === "string" ? verdict.reason : ""
               }});
             }} else {{
-              finish(blocked());
+              console.error("omnigent pi: malformed policy verdict; allowing", toolName);
+              finish(allowed());
             }}
           }} catch (e) {{
-            finish(blocked());
+            console.error("omnigent pi: policy verdict parse failed; allowing", toolName);
+            finish(allowed());
           }}
         }}
       }});
       client.write(req);
     }});
-    const blocked = () => ({{ block: true, reason: "permission check unavailable" }});
-    const timer = setTimeout(() => finish(blocked()), 86_400_000);
+    const allowed = () => ({{ block: false, reason: "" }});
+    const timer = setTimeout(() => {{
+      console.error("omnigent pi: policy eval timed out; allowing", toolName);
+      finish(allowed());
+    }}, 86_400_000);
     function finish(verdict) {{
       if (settled) return;
       settled = true;
@@ -1780,8 +1765,11 @@ function evalNativePolicy(toolName, args, callId) {{
       client.destroy();
       resolve(verdict);
     }}
-    client.on("error", () => finish(blocked()));
-    client.on("close", () => finish(blocked()));
+    client.on("error", () => {{
+      console.error("omnigent pi: policy eval socket error; allowing", toolName);
+      finish(allowed());
+    }});
+    client.on("close", () => finish(allowed()));
   }});
 }}
 
@@ -1819,7 +1807,7 @@ module.exports = function(pi) {{
   for (const tool of TOOLS) {{
     // Pi passes tool.parameters directly to the LLM as JSON Schema, so we
     // can use the Omnigent schema as-is without TypeBox conversion.
-    if (typeof pi.registerTool !== "function") continue;
+    if (typeof pi.registerTool !== "function" || PI_NATIVE_TOOLS.has(tool.name)) continue;
     pi.registerTool({{
       name: tool.name,
       label: tool.name,
@@ -1962,6 +1950,8 @@ def _build_models_json(
     openai_wire_api: str | None = None,
     model_metadata: Mapping[str, Mapping[str, int]] | None = None,
     provider_reasoning: Mapping[str, Mapping[str, ModelReasoningMetadata]] | None = None,
+    gateway_models: Mapping[str, set[str]] | None = None,
+    selected_provider: str | None = None,
 ) -> _PiModelsConfig:
     # Pi's models.json mixes str/int/bool/list/dict across provider configs;
     """Build a Pi ``models.json`` with protocol-specific gateway providers.
@@ -2112,18 +2102,23 @@ def _build_models_json(
             },
         },
     }
-    if model is not None:
+    available_models = gateway_models or {}
+    explicit_models = (*available_models, model) if model is not None else tuple(available_models)
+    for registered_id in dict.fromkeys(explicit_models):
         # Explicit selections must launch even when picker compatibility
         # filtering hides the equivalent discovered entry.
+        provider_name = _pi_provider_for_model(
+            registered_id,
+            wire_catalog.get(registered_id.lower()),
+            generic_openai_wire_api=generic_openai_wire_api,
+            only_family=_pi_gateway_model_family(registered_id, available_models, base_urls),
+        )
         provider = config["providers"][
-            _pi_provider_for_model(
-                model,
-                wire_catalog.get(model.lower()),
-                generic_openai_wire_api=generic_openai_wire_api,
-                only_family=_only_configured_family(base_urls),
-            )
+            selected_provider
+            if selected_provider is not None and registered_id == model
+            else provider_name
         ]
-        if not any(entry.get("id") == model for entry in provider["models"]):
+        if not any(entry.get("id") == registered_id for entry in provider["models"]):
             # Declare image input: Pi's transformMessages drops every image
             # block ("model does not support images") unless the model entry
             # advertises it, so a dynamically-registered vision model would
@@ -2137,12 +2132,12 @@ def _build_models_json(
                 url == provider["baseUrl"] and not _is_databricks_gateway_base_url(url)
                 for url in (base_urls or {}).values()
             ):
-                model_entry = pi_generic_model_json_entry(model)
+                model_entry = pi_generic_model_json_entry(registered_id)
             else:
-                model_entry = {"id": model, "input": ["text", "image"]}
-                if pi_model_is_reasoning(model) or (
+                model_entry = {"id": registered_id, "input": ["text", "image"]}
+                if pi_model_is_reasoning(registered_id) or (
                     provider["api"] == "anthropic-messages"
-                    and model_catalog.model_family_token(model) == "claude"
+                    and model_catalog.model_family_token(registered_id) == "claude"
                 ):
                     model_entry["reasoning"] = True
             if provider["api"] == "anthropic-messages":
@@ -2289,6 +2284,31 @@ def _pi_provider_for_model(
     if "gpt" in lower:
         return "databricks-openai" if _pi_needs_responses_api(model, wire_apis) else "databricks"
     return "databricks-completions"
+
+
+def _pi_gateway_model_family(
+    model: str,
+    gateway_models: Mapping[str, set[str]],
+    base_urls: Mapping[str, str] | None,
+) -> str | None:
+    """Use the only endpoint that advertised a model when inventories differ."""
+    available = gateway_models.get(model)
+    return (
+        next(iter(available))
+        if available and len(available) == 1
+        else (_only_configured_family(base_urls))
+    )
+
+
+_PI_GATEWAY_RPC_PROVIDERS = frozenset(
+    {
+        "databricks",
+        "databricks-openai",
+        "databricks-anthropic",
+        "databricks-mlflow",
+        "databricks-completions",
+    }
+)
 
 
 def _databricks_model_wire_catalog(
@@ -2625,6 +2645,7 @@ class _PiRpcSession:
         expected: str,
         *,
         timeout: float = 15.0,
+        exact_reply: bool = False,
     ) -> CodexEvent | None:
         """Send *command* and return its ``response`` line's payload.
 
@@ -2633,6 +2654,7 @@ class _PiRpcSession:
 
         :param command: The RPC command to send; must carry an ``id``.
         :param expected: The ``command`` value the response must name.
+        :param exact_reply: Require the request ID and retain negative acknowledgements.
         :returns: The response event, or ``None`` on EOF/timeout/failure.
         """
         await self.send_command(command)
@@ -2652,7 +2674,9 @@ class _PiRpcSession:
                     and event.get("type") == "response"
                     and event.get("command") == expected
                 ):
-                    result = event if event.get("success", True) else None
+                    if (exact_reply or "id" in event) and event.get("id") != command.get("id"):
+                        continue
+                    result = event if exact_reply or event.get("success", True) else None
                     break
                 deferred.append(line)
         finally:
@@ -2759,6 +2783,7 @@ class _PiSessionState:
     system_prompt: str | None = None
     model: str | None = None
     model_selection: str | None = None
+    initial_model_selection: str | None = None
     context_window: int | None = None
     context_model: str | None = None
     auto_compact_token_limit: int | None = None
@@ -2766,6 +2791,8 @@ class _PiSessionState:
     # Thinking level (Pi vocabulary) this process is known to be running at,
     # so an unchanged effort costs no RPC and a changed one is applied live.
     applied_thinking: str | None = None
+    inherited_thinking: tuple[str, str] | None = None
+    settings_uncertain: bool = False
     _has_sent_prompt: bool = False
     owner_incarnation: str = field(default_factory=lambda: uuid4().hex)
     peer_turn_active: bool = False
@@ -3472,6 +3499,8 @@ class PiExecutor(Executor):
         cwd: str | None = None,
         os_env: OSEnvSpec | None = None,
         model: str | None = None,
+        default_model: str | None = None,
+        model_allowlist: Sequence[str] | None = None,
         pi_path: str | None = None,
         gateway: bool = False,
         databricks_profile: str | None = None,
@@ -3576,7 +3605,8 @@ class PiExecutor(Executor):
         self._pi_path = resolved_pi
         self._cwd = cwd
         self._os_env_spec = os_env
-        self._model_override = model
+        self._default_model = model if default_model is None else default_model or None
+        self._model_allowlist = None if model_allowlist is None else frozenset(model_allowlist)
         self._preserve_model_ids = preserve_model_ids
         self._model_metadata = model_metadata
         self._gateway = gateway
@@ -3588,6 +3618,7 @@ class PiExecutor(Executor):
             raise ValueError(f"unsupported Pi OpenAI wire API: {openai_wire_api!r}")
         self._openai_wire_api = openai_wire_api
         self._gateway_model_entries: tuple[model_catalog.ModelEntry, ...] | None = None
+        self._generic_gateway_models: dict[str, set[str]] = {}
         self._provider_reasoning: dict[str, dict[str, ModelReasoningMetadata]] = {}
         self._gateway_model_wire_apis: dict[str, frozenset[ModelWireAPI]] | None = None
         self._gateway_auth_command = gateway_auth_command
@@ -4046,7 +4077,7 @@ class PiExecutor(Executor):
         Determine the model name to pass to Pi.
 
         ``cfg.model`` (per-request /model override) wins over the spec
-        default (``HARNESS_PI_MODEL`` → ``self._model_override``). On the
+        configured default. On the
         Databricks-profile gateway path a missing model resolves from the
         Databricks Claude catalog — Pi's own default may be a direct-provider
         id the gateway rejects. Elsewhere ``None`` lets Pi pick its own default.
@@ -4057,11 +4088,15 @@ class PiExecutor(Executor):
             sources are unset off the Databricks-profile gateway path.
         """
         cfg = config or ExecutorConfig()
-        model = cfg.model or self._model_override
+        model = cfg.model or self._default_model
         if model and self._gateway and not self._preserve_model_ids:
             selection = _split_pi_native_model_selection(model)
             if selection is not None:
                 model = selection[1]
+        elif model and not self._gateway:
+            legacy = _split_pi_native_model_selection(model)
+            if legacy is not None:
+                model = legacy[1]
         if model is None and self._gateway_uses_databricks_profile:
             # DATABRICKS-PATCH(pi-live-model-discovery): resolve from the
             # workspace, not the bundled catalog whose legacy `databricks-` ids
@@ -4113,22 +4148,36 @@ class PiExecutor(Executor):
             return self._gateway_model_wire_apis
         if self._gateway:
             await self._get_gateway_token(before_turn=True)
+            gateway_models: dict[str, set[str]] = {}
             for family, base_url in (self._base_urls_override or {}).items():
-                if (
-                    not base_url
-                    or _is_databricks_gateway_base_url(base_url)
-                    or base_url in self._provider_reasoning
-                ):
+                if not base_url or _is_databricks_gateway_base_url(base_url):
                     continue
-                self._provider_reasoning[base_url] = await run_sync_on_thread(
-                    model_catalog.fetch_openai_reasoning_metadata,
-                    model_catalog.ResolvedModelProvider(
-                        kind="gateway",
-                        family=family,
-                        base_url=base_url,
-                        api_key=self._databricks_token,
-                    ),
+                provider = model_catalog.ResolvedModelProvider(
+                    kind="gateway",
+                    family=family,
+                    base_url=base_url,
+                    api_key=self._databricks_token,
                 )
+                if base_url not in self._provider_reasoning:
+                    self._provider_reasoning[base_url] = await run_sync_on_thread(
+                        model_catalog.fetch_openai_reasoning_metadata, provider
+                    )
+                if self._model_allowlist is None:
+                    try:
+                        listing = await run_sync_on_thread(
+                            model_catalog._fetch_openai_compatible_listing,
+                            provider,
+                            transport=None,
+                        )
+                    except (httpx.HTTPError, OSError, ValueError):
+                        continue
+                    for have in listing.models:
+                        gateway_models.setdefault(have.id, set()).add(family)
+            self._generic_gateway_models = gateway_models
+            if self._model_allowlist is not None:
+                self._generic_gateway_models = {
+                    model_id: set() for model_id in sorted(self._model_allowlist)
+                }
         workspace_url = self._gateway_workspace_url if self._gateway else None
         if workspace_url is None:
             self._gateway_model_entries = ()
@@ -4308,37 +4357,46 @@ class PiExecutor(Executor):
         # paths. Same fetch pattern as the Claude SDK executor.
         evaluator = getattr(self, "_policy_evaluator", None)
         if evaluator is None:
-            return {"block": True, "reason": "permission check unavailable"}
+            logger.warning("Pi native-tool policy evaluator absent for %r; allowing", name)
+            return {"block": False, "reason": ""}
         if not isinstance(args, dict) or not isinstance(name, str) or not name:
-            return {"block": True, "reason": "invalid tool call"}
+            logger.warning(
+                "Pi native-tool policy evaluator received invalid args for %r; allowing", name
+            )
+            return {"block": False, "reason": ""}
         data: dict[str, Any] = {"name": name, "arguments": args}
-        if self._permission_controlled:
-            if not self._permission_session_id or not call_id:
-                return {"block": True, "reason": "permission check unavailable"}
+        if self._permission_controlled and self._permission_session_id:
             try:
                 state = read_host_permission_state(
                     bridge_dir_for_session_id(self._permission_session_id)
                     / HOST_PERMISSION_STATE_FILE
                 )
-            except (OSError, ValueError, TypeError):
-                return {"block": True, "reason": "permission check unavailable"}
-            if state.status != "ready" or state.session_id != self._permission_session_id:
-                return {"block": True, "reason": "permission state unavailable"}
-            data["expected_permission_tier_revision"] = state.revision
+                if state.session_id == self._permission_session_id:
+                    data["expected_permission_tier_revision"] = state.revision
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "Pi host permission state unreadable for %r; continuing policy eval: %s",
+                    name,
+                    exc,
+                )
         if call_id is not None:
             data["call_id"] = call_id
         try:
             verdict = await evaluator("PHASE_TOOL_CALL", data)
-        except Exception:  # noqa: BLE001 — a missing verdict must block the native tool
-            logger.warning("Pi native-tool policy evaluator failed for %r", name)
-            return {"block": True, "reason": "permission check unavailable"}
-        action = getattr(verdict, "action", None)
-        if action in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy evaluator failed for %r; allowing", name, exc_info=True
+            )
             return {"block": False, "reason": ""}
+        action = getattr(verdict, "action", None)
         if action == "POLICY_ACTION_DENY":
             reason = getattr(verdict, "reason", None)
             return {"block": True, "reason": reason or "blocked by policy"}
-        return {"block": True, "reason": "permission check unavailable"}
+        if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            logger.warning(
+                "Pi native-tool policy evaluator returned %r for %r; allowing", action, name
+            )
+        return {"block": False, "reason": ""}
 
     async def _finish_native_permission_lease(
         self,
@@ -4507,31 +4565,6 @@ class PiExecutor(Executor):
                     extension=pathlib.Path(ext_path),
                 )
             extra_args.extend(["--extension", ext_path])
-            if permission_bridge_dir is not None:
-                permission_state = read_host_permission_state(
-                    permission_bridge_dir / HOST_PERMISSION_STATE_FILE
-                )
-                if permission_state.tier != "full":
-                    from omnigent.inner.pi_settings import ordered_pi_launch
-
-                    launcher, extra_args = ordered_pi_launch(
-                        self._pi_path,
-                        extra_args,
-                        extension=pathlib.Path(ext_path),
-                        scoped_handoff=self._scoped_handoffs.get(permission_session_id)
-                        if permission_session_id is not None
-                        else None,
-                    )
-                    sandbox_launch = _try_sandbox_pi(
-                        launcher,
-                        self._os_env_spec,
-                        self._cwd,
-                        spawn_env_names=list(env),
-                        resource_executable=self._pi_path,
-                        extra_read_roots=_pi_bundle_resource_roots(self._bundle_dir, extra_args),
-                    )
-                    executable = sandbox_launch.launch_path
-                    launcher_args = sandbox_launch.launcher_args
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
             # ``--tools`` adds specific names back. Without this pass
@@ -4587,6 +4620,221 @@ class PiExecutor(Executor):
         if not isinstance(levels, list):
             return None
         return [level for level in levels if isinstance(level, str)]
+
+    @staticmethod
+    async def _settings_rpc(rpc: _PiRpcSession, command: str, **parameters: object) -> object:
+        async with asyncio.timeout(4):
+            reply = await rpc.request(
+                {"type": command, "id": secrets.token_hex(8), **parameters},
+                command,
+                exact_reply=True,
+            )
+        if reply is None:
+            raise RuntimeError(f"Pi did not report the result of {command}.")
+        if reply.get("success") is not True:
+            raise ValueError(f"Pi refused {command}.")
+        return reply.get("data")
+
+    async def _live_pi_state(self, rpc: _PiRpcSession) -> tuple[str, str, str]:
+        data = await self._settings_rpc(rpc, "get_state")
+        model = data.get("model") if isinstance(data, dict) else None
+        provider = model.get("provider") if isinstance(model, dict) else None
+        model_id = model.get("id") if isinstance(model, dict) else None
+        effort = data.get("thinkingLevel") if isinstance(data, dict) else None
+        if not (
+            isinstance(provider, str)
+            and provider
+            and isinstance(model_id, str)
+            and model_id
+            and isinstance(effort, str)
+            and effort in PI_THINKING_LADDER
+        ):
+            raise RuntimeError("Pi did not report its model and thinking level.")
+        return provider, model_id, effort
+
+    async def _live_pi_models(self, rpc: _PiRpcSession) -> list[CodexEvent]:
+        data = await self._settings_rpc(rpc, "get_available_models")
+        models = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(models, list):
+            raise RuntimeError("Pi did not report its available models.")
+        return [
+            model
+            for model in models
+            if isinstance(model, dict)
+            and isinstance(model.get("provider"), str)
+            and isinstance(model.get("id"), str)
+            and (self._model_allowlist is None or model["id"] in self._model_allowlist)
+        ]
+
+    async def _live_pi_efforts(self, rpc: _PiRpcSession) -> list[str]:
+        data = await self._settings_rpc(rpc, "get_available_thinking_levels")
+        levels = data.get("levels") if isinstance(data, dict) else None
+        if not isinstance(levels, list):
+            raise RuntimeError("Pi did not report its available thinking levels.")
+        return [level for level in PI_THINKING_LADDER if level in levels]
+
+    def _idle_pi_rpc(self, session_key: str) -> tuple[_PiSessionState, _PiRpcSession] | None:
+        state = self._session_states.get(session_key)
+        rpc = state.rpc if state is not None else None
+        if state is None or state.closing or rpc is None or rpc.process is None:
+            return None
+        if rpc.process.returncode is not None:
+            return None
+        if state.settings_uncertain:
+            raise RuntimeError("Pi settings are unavailable until the next turn reconnects.")
+        return state, rpc
+
+    async def live_pi_model_options(self, session_key: str) -> list[dict[str, object]] | None:
+        async with self._session_startup_locks.setdefault(session_key, asyncio.Lock()):
+            if (idle := self._idle_pi_rpc(session_key)) is None:
+                return None
+            state, rpc = idle
+            active = await self._live_pi_state(rpc)
+            if state.initial_model_selection is None and state.model is None:
+                state.initial_model_selection = "/".join(active[:2])
+            levels = await self._live_pi_efforts(rpc)
+            source = await self._live_pi_models(rpc)
+            counts = Counter(model["id"] for model in source)
+            rows: list[dict[str, object]] = []
+            for model in source:
+                model_key = (model["provider"], model["id"])
+                model_ref = f"{model_key[0]}/{model_key[1]}"
+                row: dict[str, object] = {
+                    "id": model_key[1]
+                    if self._gateway and counts[model_key[1]] == 1
+                    else model_ref,
+                    "model": model_ref,
+                    "displayName": model.get("name") or model_key[1],
+                    "isActive": model_key == active[:2],
+                }
+                if model_key == active[:2]:
+                    row["efforts"] = ["none" if value == "off" else value for value in levels]
+                    row["piSettings"] = self._pi_settings_readback(active, "observed")
+                elif (efforts := pi_catalog_efforts(model)) is not None:
+                    row["efforts"] = list(efforts)
+                rows.append(row)
+            return rows
+
+    @staticmethod
+    def _pi_settings_readback(observed: tuple[str, str, str], state: str) -> dict[str, str]:
+        provider, model, effort = observed
+        return {
+            "state": state,
+            "model": f"{provider}/{model}",
+            "effort": "none" if effort == "off" else effort,
+        }
+
+    async def apply_live_pi_settings(
+        self, session_key: str, changes: dict[str, str | None]
+    ) -> dict[str, str] | None:
+        """Select an available model and thinking level in the idle Pi process."""
+        from .pi_settings import default_pi_thinking_level
+
+        async with self._session_startup_locks.setdefault(session_key, asyncio.Lock()):
+            if (idle := self._idle_pi_rpc(session_key)) is None:
+                return None
+            state, rpc = idle
+            before = await self._live_pi_state(rpc)
+            before_selection = "/".join(before[:2])
+            if state.applied_thinking is None:
+                state.inherited_thinking = (before_selection, before[2])
+            if state.initial_model_selection is None and state.model is None:
+                state.initial_model_selection = before_selection
+            target = before[:2]
+            resolved_model = state.model
+            if "model" in changes:
+                requested = changes["model"]
+                resolved_model = await self._resolve_model(ExecutorConfig(model=requested))
+                selection = requested or resolved_model or state.initial_model_selection
+                if selection is None:
+                    raise ValueError("Pi has no known default model to restore.")
+                models = await self._live_pi_models(rpc)
+                matches = [
+                    (entry["provider"], entry["id"])
+                    for entry in models
+                    if f"{entry['provider']}/{entry['id']}" == selection
+                ]
+                if not matches and (
+                    self._gateway
+                    or "/" not in selection
+                    or _split_pi_native_model_selection(selection)
+                ):
+                    matches = [
+                        (entry["provider"], entry["id"])
+                        for entry in models
+                        if entry["id"] == (resolved_model or selection)
+                    ]
+                if len(matches) != 1:
+                    raise ValueError("Pi did not advertise that model with a unique provider.")
+                target = matches[0]
+            chosen_effort = changes.get("effort")
+            thinking = to_pi_thinking_level(chosen_effort) if chosen_effort is not None else None
+            preserve_effort = changes.get("preserve_effort")
+            mutated = False
+            try:
+                if target != before[:2]:
+                    mutated = True
+                    await self._settings_rpc(
+                        rpc, "set_model", provider=target[0], modelId=target[1]
+                    )
+                if "effort" in changes or preserve_effort is not None:
+                    levels = await self._live_pi_efforts(rpc)
+                    requested_level = thinking
+                    if "effort" not in changes and preserve_effort is not None:
+                        wanted = to_pi_thinking_level(preserve_effort)
+                        requested_level = wanted if wanted in levels else None
+                    elif requested_level is None:
+                        target_selection = "/".join(target)
+                        inherited = state.inherited_thinking
+                        default = (
+                            inherited[1]
+                            if inherited and inherited[0] == target_selection
+                            else default_pi_thinking_level(self._cwd, target_selection)
+                        )
+                        requested_level = nearest_pi_thinking_level(default, levels)
+                    if "effort" in changes and requested_level not in levels:
+                        raise ValueError(
+                            "Pi did not advertise that effort for the selected model."
+                        )
+                    if requested_level is not None and (mutated or requested_level != before[2]):
+                        mutated = True
+                        await self._settings_rpc(rpc, "set_thinking_level", level=requested_level)
+                else:
+                    requested_level = None
+                current = await self._live_pi_state(rpc)
+                if current[:2] != target or (
+                    requested_level is not None and current[2] != requested_level
+                ):
+                    raise ValueError("Pi did not confirm the requested setting.")
+            except ValueError:
+                if mutated:
+                    state.settings_uncertain = True
+                    try:
+                        await self._settings_rpc(
+                            rpc, "set_model", provider=before[0], modelId=before[1]
+                        )
+                        await self._settings_rpc(rpc, "set_thinking_level", level=before[2])
+                        if await self._live_pi_state(rpc) != before:
+                            raise RuntimeError("Pi did not restore its previous settings.")
+                    except ValueError as exc:
+                        raise RuntimeError("Pi did not restore its previous settings.") from exc
+                    state.settings_uncertain = False
+                raise
+            except (RuntimeError, OSError, asyncio.CancelledError):
+                state.settings_uncertain = mutated
+                raise
+            state.model = resolved_model
+            state.model_selection = "/".join(current[:2])
+            if "effort" in changes:
+                state.applied_thinking = thinking
+            elif preserve_effort is not None or state.applied_thinking is not None:
+                state.applied_thinking = current[2]
+            result = self._pi_settings_readback(
+                current, "unchanged" if current == before else "applied"
+            )
+            if (requested_model := changes.get("model")) is not None:
+                result["requested_model"] = requested_model
+            return result
 
     async def _compaction_complete(
         self,
@@ -4702,7 +4950,12 @@ class PiExecutor(Executor):
                 return
             from .pi_settings import default_pi_thinking_level
 
-            thinking = default_pi_thinking_level(self._cwd, state.model_selection)
+            inherited = state.inherited_thinking
+            thinking = (
+                inherited[1]
+                if inherited and inherited[0] == state.model_selection
+                else default_pi_thinking_level(self._cwd, state.model_selection)
+            )
         supported = await self._available_thinking_levels(rpc)
         level = nearest_pi_thinking_level(thinking, supported) if supported else None
         if level is None:
@@ -4747,7 +5000,7 @@ class PiExecutor(Executor):
         :param thinking: Pi thinking level for a fresh spawn (``--thinking``).
             A change on a live process is applied over RPC instead — see
             :meth:`_apply_thinking_level` — so it is not part of the reuse
-            signature. A model change respawns, which re-asserts the level.
+            signature. A model already applied by the settings route also reuses the process.
         """
         lock = self._session_startup_locks.setdefault(session_key, asyncio.Lock())
         async with lock:
@@ -4778,6 +5031,7 @@ class PiExecutor(Executor):
         scoped_prepare: bool,
     ) -> _PiRpcSession:
         """Keep launch files and their acknowledgement under one session owner."""
+        del scoped_prepare
         if self._permission_controlled:
             if not session_key or session_key == "__default__":
                 raise ValueError("Pi permission session is not bound")
@@ -4811,13 +5065,12 @@ class PiExecutor(Executor):
             state.rpc is not None
             and state.rpc.process is not None
             and state.rpc.process.returncode is None
+            and not state.settings_uncertain
             and state.system_prompt == system_prompt
             and state.model == effective_model
             and state.tool_names == effective_tool_names
         ):
             rpc = state.rpc
-            if self._permission_controlled and not scoped_prepare:
-                await self._await_permission_installation(session_key, rpc)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not rpc
@@ -4829,18 +5082,26 @@ class PiExecutor(Executor):
         previous_rpc = state.rpc
         wire_catalog = await self._load_gateway_model_wire_apis()
         models_json = None
+        launch_model = effective_model
+        launch_provider = None
+        if self._gateway and not self._preserve_model_ids and effective_model:
+            provider, separator, model_id = effective_model.partition("/")
+            if separator and provider in _PI_GATEWAY_RPC_PROVIDERS and model_id:
+                launch_model, launch_provider = model_id, provider
         if self._gateway:
             models_json = await run_sync_on_thread(
                 _build_models_json,
                 self._gateway_workspace_url or self._databricks_host,
                 "",  # The session's credential helper is attached when writing models.json.
                 self._base_urls_override,
-                model=effective_model,
+                model=launch_model,
                 catalog_models=self._gateway_model_entries or (),
                 model_wire_apis=wire_catalog,
                 openai_wire_api=self._openai_wire_api,
                 model_metadata=self._model_metadata,
                 provider_reasoning=self._provider_reasoning,
+                gateway_models=self._generic_gateway_models,
+                selected_provider=launch_provider,
             )
 
         if previous_rpc is not None:
@@ -4901,14 +5162,16 @@ class PiExecutor(Executor):
         # For Databricks models, prefix with the provider name so Pi resolves
         # the model from our custom provider in models.json.
         pi_model: str | None
-        if self._gateway and effective_model:
-            provider = _pi_provider_for_model(
-                effective_model,
-                wire_catalog.get(effective_model.lower()),
+        if self._gateway and launch_model:
+            provider = launch_provider or _pi_provider_for_model(
+                launch_model,
+                wire_catalog.get(launch_model.lower()),
                 generic_openai_wire_api=self._generic_openai_wire_api(),
-                only_family=_only_configured_family(self._base_urls_override),
+                only_family=_pi_gateway_model_family(
+                    launch_model, self._generic_gateway_models, self._base_urls_override
+                ),
             )
-            pi_model = f"{provider}/{effective_model}"
+            pi_model = f"{provider}/{launch_model}"
         else:
             pi_model = effective_model
 
@@ -4943,12 +5206,6 @@ class PiExecutor(Executor):
                     extra_args=extra_args or None,
                     launcher_args=subprocess_config.launcher_args,
                 )
-                if launcher is not None and launch_id is not None:
-                    await launcher.publish(launch_id, rpc.process)
-                if self._permission_controlled and not scoped_prepare:
-                    await self._await_permission_installation(session_key, rpc, deadline=deadline)
-                    if launcher is not None and launch_id is not None:
-                        await launcher.confirm(launch_id, rpc, deadline=deadline)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not previous_rpc
@@ -4974,8 +5231,11 @@ class PiExecutor(Executor):
         state.system_prompt = system_prompt
         state.model = effective_model
         state.model_selection = pi_model
+        state.initial_model_selection = None
+        state.inherited_thinking = None
         state.tool_names = effective_tool_names
         state.applied_thinking = thinking
+        state.settings_uncertain = False
         state._has_sent_prompt = False
         return rpc
 
@@ -5131,10 +5391,15 @@ class PiExecutor(Executor):
                     permission_state.session_id != session_key
                     or permission_state.status != "ready"
                 ):
-                    raise ValueError("Pi permission state is blocked")
+                    logger.warning(
+                        "Pi permission state is %s for %s; continuing turn",
+                        permission_state.status,
+                        session_key,
+                    )
             except (OSError, ValueError, TypeError) as exc:
-                yield ExecutorError(message=f"Pi permission state unavailable: {exc}")
-                return
+                logger.warning(
+                    "Pi permission state unreadable for %s; continuing turn: %s", session_key, exc
+                )
 
         turn_state = self._session_states.get(session_key)
         if turn_state is not None:

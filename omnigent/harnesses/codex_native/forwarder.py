@@ -824,13 +824,37 @@ class _CodexAsyncQuestionTracker:
         question_id = _async_question_id(question.call_id, question.index)
         answer = _first_async_question_answer(result, question_id)
         meta = result.get("_meta") if isinstance(result, dict) else None
-        images = meta.get("omnigent_question_images") if isinstance(meta, dict) else None
-        image_ids = images.get(question_id) if isinstance(images, dict) else None
-        if not isinstance(image_ids, list):
-            image_ids = []
-        image_ids = [file_id for file_id in image_ids if isinstance(file_id, str) and file_id]
+        attachment_blocks: list[dict[str, str]] = []
+        attachments = meta.get("omnigent_question_attachments") if isinstance(meta, dict) else None
+        raw_blocks = attachments.get(question_id) if isinstance(attachments, dict) else None
+        if isinstance(raw_blocks, list):
+            for entry in raw_blocks:
+                if not isinstance(entry, dict):
+                    continue
+                block_type = entry.get("type")
+                file_id = entry.get("file_id")
+                if (
+                    block_type not in {"input_image", "input_file"}
+                    or not isinstance(file_id, str)
+                    or not file_id
+                ):
+                    continue
+                block: dict[str, str] = {"type": block_type, "file_id": file_id}
+                filename = entry.get("filename")
+                if isinstance(filename, str) and filename:
+                    block["filename"] = filename
+                attachment_blocks.append(block)
+        else:
+            images = meta.get("omnigent_question_images") if isinstance(meta, dict) else None
+            image_ids = images.get(question_id) if isinstance(images, dict) else None
+            if isinstance(image_ids, list):
+                attachment_blocks = [
+                    {"type": "input_image", "file_id": file_id}
+                    for file_id in image_ids
+                    if isinstance(file_id, str) and file_id
+                ]
         comment_ids = meta.get("omnigent_comment_ids") if isinstance(meta, dict) else None
-        if answer is None and not image_ids:
+        if answer is None and not attachment_blocks:
             return
         reply = build_question_reply(
             [(answer or "", question.title, question_item_id(question.call_id, question.index))]
@@ -844,7 +868,7 @@ class _CodexAsyncQuestionTracker:
                 "role": "user",
                 "content": [
                     {"type": "input_text", "text": reply},
-                    *({"type": "input_image", "file_id": file_id} for file_id in image_ids),
+                    *attachment_blocks,
                 ],
                 **(
                     {"omnigent_comment_ids": comment_ids}

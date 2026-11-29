@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -21,6 +22,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.utils import generate_task_id
+from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation, ErrorData, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX
@@ -47,9 +49,17 @@ from omnigent.server.auto_rotation import (
 from omnigent.server.child_cap import CHILD_CAP_LABEL_KEY
 from omnigent.server.handover_notes import handover_stable_id
 from omnigent.server.managed_hosts import managed_repo_labels, read_managed_repo_workspaces
-from omnigent.server.permission_tiers import ConfirmedPermissionState, read_permission_state
+from omnigent.server.permission_tiers import (
+    AGY_PERMISSION_TIER_LABEL_KEY,
+    TIER_HARNESSES,
+    ConfirmedPermissionState,
+    read_permission_state,
+)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_access as _require_access,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
@@ -60,6 +70,10 @@ from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
     _publish_external_conversation_item,
     _resolve_harness,
+)
+from omnigent.server.routes._sessions.orchestration import (
+    _is_host_admission_lease_busy,
+    _retry_host_admission_lease,
 )
 from omnigent.server.schemas import SessionHandoverRequest, SessionSuccessionRequest
 from omnigent.server.session_succession import advance_succession, commit_succession_move
@@ -78,6 +92,8 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.stores.permission_store import PermissionStore
+
+_logger = logging.getLogger(__name__)
 
 #: The only native harnesses whose rotation (a new session taking over the
 #: old one's live children) this fork's runner implements.
@@ -155,13 +171,35 @@ def _successor_labels(
                 retained[key] = source.labels[key]
         retained.update(managed_repo_labels(read_managed_repo_workspaces(source.labels)))
     if tier is not None:
-        retained.update(ConfirmedPermissionState(tier, 1, "blocked").labels(harness))
+        if harness in TIER_HARNESSES:
+            retained.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        elif harness == "antigravity-native":
+            retained[AGY_PERMISSION_TIER_LABEL_KEY] = tier
     return retained
 
 
 def _rotate_notice_stable_id(handover_item_id: str) -> str:
     """Return the dedupe id for the rotation notice of one handover item."""
     return hashlib.sha256(f"session_rotate:{handover_item_id}".encode()).hexdigest()[:32]
+
+
+def _successor_refused(session_id: str, reason: str, message: str) -> JSONResponse:
+    error = OmnigentError(message, code=ErrorCode.CONFLICT)
+    add_audit_attrs(
+        code=error.code,
+        http_status=error.http_status,
+        error_category=error.category.value,
+        error_impact=error.impact.value,
+        error_phase=error.phase.value,
+        successor_refusal_reason=reason,
+    )
+    _logger.warning(
+        "Successor creation refused: session=%s reason=%s detail=%s", session_id, reason, message
+    )
+    return JSONResponse(
+        status_code=error.http_status,
+        content={"error": {"code": error.code, "reason": reason, "message": message}},
+    )
 
 
 def register_succession_routes(
@@ -271,47 +309,56 @@ def register_succession_routes(
         return {"status": outcome}
 
     @router.post("/sessions/{session_id}/successor", status_code=200, response_model=None)
-    async def create_session_successor(request: Request, session_id: str) -> dict[str, str]:
+    async def create_session_successor(
+        request: Request, session_id: str
+    ) -> dict[str, str] | JSONResponse:
         """Create or recover a successor before its runner can initialize it."""
         user_id = _get_user_id(request, auth_provider)
         source = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if source is None:
             raise _session_not_found()
-        await _require_access_and_level(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
-        )
-        if (
-            source.parent_conversation_id is not None
-            or not source.agent_id
-            or not source.runner_id
-        ):
-            raise OmnigentError(
-                "Successor requires a top-level session with an agent and runner",
-                code=ErrorCode.CONFLICT,
+
+        async def require_edit() -> None:
+            # An edit grant may be revoked on another replica while we wait.
+            await _require_access(
+                user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )
+
+        await require_edit()
+        if source.parent_conversation_id is not None:
+            return _successor_refused(session_id, "not_top_level", "Child sessions cannot rotate")
+        if not source.agent_id:
+            return _successor_refused(session_id, "missing_agent", "Source session has no agent")
+        if not source.runner_id:
+            return _successor_refused(session_id, "missing_runner", "Source session has no runner")
         harness = await asyncio.to_thread(_resolve_harness, source, agent_store=agent_store)
         if harness is None or harness not in _ROTATION_NATIVE_HARNESSES:
-            raise OmnigentError(
-                "Harness does not support session succession", code=ErrorCode.CONFLICT
+            return _successor_refused(
+                session_id, "unsupported_harness", "Harness does not support session succession"
             )
         tier = None
         if harness in {"pi", "pi-native", "antigravity-native"}:
             try:
                 permission = read_permission_state(source.labels, harness=harness)
-            except ValueError as exc:
-                raise OmnigentError(
-                    f"Source permission state requires recovery: {exc}", code=ErrorCode.CONFLICT
-                ) from exc
+            except ValueError:
+                return _successor_refused(
+                    session_id,
+                    "permission_state_invalid",
+                    "Source permission state requires recovery",
+                )
             if permission.status != "ready":
-                raise OmnigentError(
-                    "Source permission state is not ready", code=ErrorCode.CONFLICT
+                return _successor_refused(
+                    session_id,
+                    "permission_state_not_ready",
+                    "Source permission state is not ready",
                 )
             tier = permission.tier
         await asyncio.to_thread(request.app.state.standing_approval_service.resolve, source)
         try:
-            successor = await asyncio.to_thread(
+            successor = await _retry_host_admission_lease(
                 conversation_store.create_session_successor,
                 source,
+                before_retry=require_edit,
                 initial_labels=_successor_labels(source, harness, tier),
                 terminal_launch_args=(
                     _fresh_pi_launch_args(source.terminal_launch_args)
@@ -320,7 +367,11 @@ def register_succession_routes(
                 ),
             )
         except SuccessionRefusedError as exc:
-            raise OmnigentError(f"Successor refused: {exc}", code=ErrorCode.CONFLICT) from exc
+            return _successor_refused(session_id, exc.code, str(exc))
+        except OmnigentError as exc:
+            if not _is_host_admission_lease_busy(exc):
+                raise
+            return _successor_refused(session_id, "host_admission_busy", exc.message)
         return {"id": successor.id}
 
     @router.post(
