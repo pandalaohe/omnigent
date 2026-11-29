@@ -143,7 +143,7 @@ export interface BinaryPreviewResponse {
   bytes: number;
   /** Content fingerprint so unchanged refetches keep the cached Blob/source identity. */
   fingerprint: string;
-  /** True for small UTF-8 text-backed previews (SVG/OBJ/ASCII STL) that poll while visible. */
+  /** True for small UTF-8 text-backed previews (SVG/OBJ/ASCII STL/GLTF) that poll while visible. */
   pollable: boolean;
 }
 
@@ -152,7 +152,7 @@ export interface BinaryPreviewResponse {
 const BINARY_PREVIEW_GC_MS = 30_000;
 
 // Preview extensions whose files can be UTF-8 text edited on disk while open.
-const TEXT_POLLABLE_PREVIEW_EXTENSIONS = new Set(["svg", "obj", "stl"]);
+const TEXT_POLLABLE_PREVIEW_EXTENSIONS = new Set(["svg", "obj", "stl", "gltf"]);
 
 function isPollableUtf8Preview(
   path: string,
@@ -812,8 +812,9 @@ export function fileContentQuery(serverId: string, path: string, sshTarget?: str
  * Decide how often to re-read an on-screen raw binary preview.
  *
  * Mirrors `fileContentPollInterval`: only small UTF-8 text-backed previews
- * (SVG, OBJ, ASCII STL up to `FILE_CONTENT_POLL_MAX_BYTES`) poll while visible
- * so external edits appear live; binary images, PDFs, and larger files do not.
+ * (SVG, OBJ, ASCII STL, GLTF up to `FILE_CONTENT_POLL_MAX_BYTES`) poll while
+ * visible so external edits appear live; binary images, PDFs, and larger files
+ * do not.
  */
 export function binaryPreviewPollInterval(
   data: BinaryPreviewResponse | undefined,

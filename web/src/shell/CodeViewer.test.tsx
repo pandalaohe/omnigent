@@ -1351,6 +1351,17 @@ describe("CodeViewer 3D model routing", () => {
     expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
   });
 
+  it.each([
+    ["scene.glb", "base64", "application/octet-stream"],
+    ["scene.gltf", "utf-8", "application/json"],
+    ["character.fbx", "base64", "application/octet-stream"],
+  ] as const)("routes %s to the 3D model viewer", async (path, encoding, contentType) => {
+    renderModel(path, encoding, contentType);
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByText(/binary file/i)).toBeNull();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
   it("routes by content_type when the extension is unknown (MIME-only)", async () => {
     // A file with no recognizable model extension but a model MIME must still
     // route to the viewer — dispatch and loader selection share one resolver.
@@ -1363,6 +1374,12 @@ describe("CodeViewer 3D model routing", () => {
     // Same MIME-only resolver path for 3MF: no recognizable model extension but
     // a model/3mf content type must still route to the viewer.
     renderModel("download", "base64", "model/3mf");
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByText(/binary file/i)).toBeNull();
+  });
+
+  it("routes a GLB by content_type when the extension is absent (MIME-only)", async () => {
+    renderModel("download", "base64", "model/gltf-binary");
     expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
     expect(screen.queryByText(/binary file/i)).toBeNull();
   });

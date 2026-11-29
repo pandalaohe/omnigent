@@ -214,9 +214,9 @@ export function isPdfFile(path: string, contentType?: string | null): boolean {
   return path.split(".").pop()?.toLowerCase() === "pdf";
 }
 
-// 3D model formats we render in an interactive WebGL preview (three.js). Scoped
-// deliberately to the three loaders we ship — STL, 3MF, OBJ — and nothing else.
-export type ModelFormat = "stl" | "3mf" | "obj";
+// 3D model formats we render in an interactive WebGL preview (three.js):
+// STL, 3MF, OBJ, GLB/GLTF, and FBX.
+export type ModelFormat = "stl" | "3mf" | "obj" | "gltf" | "fbx";
 
 // Model file extensions → the loader format they select.
 // Maps prevent inherited Object.prototype keys (e.g. `.constructor`) from matching.
@@ -224,14 +224,18 @@ const MODEL_EXTENSION_FORMATS: ReadonlyMap<string, ModelFormat> = new Map([
   ["stl", "stl"],
   ["3mf", "3mf"],
   ["obj", "obj"],
+  ["glb", "gltf"],
+  ["gltf", "gltf"],
+  ["fbx", "fbx"],
 ]);
 
 // MIME types servers commonly report for these formats → the loader format.
 // Extension-driven `guess_type` and some toolchains disagree on the canonical
-// value (STL in particular has several historical types), so match a small
-// explicit set rather than a `model/` prefix — `model/gltf+json` etc. are NOT
-// in scope. Generic types (`application/octet-stream`, `text/plain`) are
-// deliberately absent so they fall through to the extension.
+// value (STL and FBX in particular have several historical types), so match an
+// explicit set rather than a `model/` prefix — `model/step` etc. are NOT in
+// scope. Generic types (`application/octet-stream`, `text/plain`,
+// `application/json`) are deliberately absent so they fall through to the
+// extension.
 const MODEL_CONTENT_TYPE_FORMATS: ReadonlyMap<string, ModelFormat> = new Map([
   ["model/stl", "stl"],
   ["application/sla", "stl"],
@@ -239,6 +243,12 @@ const MODEL_CONTENT_TYPE_FORMATS: ReadonlyMap<string, ModelFormat> = new Map([
   ["model/3mf", "3mf"],
   ["application/vnd.ms-package.3dmanufacturing-3dmodel+xml", "3mf"],
   ["model/obj", "obj"],
+  ["model/gltf-binary", "gltf"],
+  ["model/gltf+json", "gltf"],
+  ["model/vnd.fbx", "fbx"],
+  ["model/fbx", "fbx"],
+  ["application/vnd.autodesk.fbx", "fbx"],
+  ["application/x-fbx", "fbx"],
 ]);
 
 /**
@@ -323,6 +333,9 @@ const BINARY_PREVIEW_MIME_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   ["stl", "model/stl"],
   ["3mf", "model/3mf"],
   ["obj", "model/obj"],
+  ["glb", "model/gltf-binary"],
+  ["gltf", "model/gltf+json"],
+  ["fbx", "model/vnd.fbx"],
 ]);
 
 /**

@@ -1364,6 +1364,41 @@ describe("useBinaryFilePreview", () => {
     }
   });
 
+  it("marks small UTF-8 .gltf previews pollable and binary .glb/.fbx previews non-pollable", async () => {
+    const gltfBytes = new TextEncoder().encode('{"asset":{"version":"2.0"}}');
+    const gltfRes = await readBoundedBinaryPreviewResponse(
+      streamResponse([gltfBytes], {
+        "content-type": "application/json",
+        "content-length": String(gltfBytes.byteLength),
+      }).response,
+      "models/scene.gltf",
+    );
+    expect(gltfRes.contentType).toBe("model/gltf+json");
+    expect(gltfRes.pollable).toBe(true);
+
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00]);
+    const glbRes = await readBoundedBinaryPreviewResponse(
+      streamResponse([glbBytes], {
+        "content-type": "application/octet-stream",
+        "content-length": String(glbBytes.byteLength),
+      }).response,
+      "models/scene.glb",
+    );
+    expect(glbRes.contentType).toBe("model/gltf-binary");
+    expect(glbRes.pollable).toBe(false);
+
+    const fbxBytes = new Uint8Array([0x4b, 0x61, 0x79, 0x64, 0x61, 0x72, 0x61, 0x00]);
+    const fbxRes = await readBoundedBinaryPreviewResponse(
+      streamResponse([fbxBytes], {
+        "content-type": "application/octet-stream",
+        "content-length": String(fbxBytes.byteLength),
+      }).response,
+      "models/rig.fbx",
+    );
+    expect(fbxRes.contentType).toBe("model/vnd.fbx");
+    expect(fbxRes.pollable).toBe(false);
+  });
+
   it("falls back to host-backed JSON without waking an asleep runner", async () => {
     onlineMock.mockReturnValue(false);
     hostOnlineMock.mockReturnValue(true);
