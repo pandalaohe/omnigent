@@ -278,6 +278,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _logger,
     _managed_launch_tasks,
     _MirroredToolCall,
+    _model_catalog_scope,
     _model_options_cache,
     _model_options_inflight,
     _model_options_stale,
@@ -327,6 +328,7 @@ from omnigent.server.routes._sessions.helpers import (
     _blocked_on_for,
     _build_new_item,
     _build_policy_engine_from_spec,
+    _cached_codex_sdk_model_options,
     _can_wake_for_card_answer,
     _canonical_worktree_path,
     _child_session_summary_from_conversation,
@@ -21207,10 +21209,13 @@ async def _get_session_snapshot(
     # and cache-backed so a snapshot poll cannot wedge the
     # runner while a turn is active.
     from omnigent.acp_cli_harnesses import is_acp_harness
+    from omnigent.harness_aliases import canonicalize_harness
     from omnigent.server.routes.sandbox_inference import configured_snapshot, inference_service
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
     inference_error = None
+    catalog_host_id: str | None = None
+    sdk_catalog_scope: tuple[object, ...] | None = None
     # Resolved once, off the event loop: the model picker and the response
     # both need it, and resolving reads the agent row and its bundle.
     if isinstance(harness, _UnresolvedHarness):
@@ -21240,6 +21245,7 @@ async def _get_session_snapshot(
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
     else:
+        catalog_host_id = await asyncio.to_thread(effective_host_id, conv_store, conv)
         model_options = await _fetch_model_options(
             runner_client,
             session_id,
@@ -21250,8 +21256,11 @@ async def _get_session_snapshot(
             harness=harness,
             agent_cache=agent_cache,
             allow_host_fill=allow_host_fill,
-            host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
+            host_id=catalog_host_id,
         )
+        catalog_harness = canonicalize_harness(harness)
+        if not model_options and allow_host_fill and catalog_harness == "codex":
+            sdk_catalog_scope = _model_catalog_scope.get(session_id)
         if not conv.reported_model and is_acp_harness(harness):
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)
@@ -21473,6 +21482,12 @@ async def _get_session_snapshot(
         response.failed_inputs.extend(
             item for item in failed if item["pending_id"] not in known_failed
         )
+    # Read last so a catalog published while building the snapshot wins.
+    if sdk_catalog_scope is not None:
+        options = await _cached_codex_sdk_model_options(
+            request, conv, catalog_host_id, "codex", sdk_catalog_scope
+        )
+        response.model_options = [NativeModelOption.model_validate(option) for option in options]
     return response
 
 

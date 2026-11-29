@@ -1842,6 +1842,7 @@ def register_core_routes(
             _model_catalog_fetched_at,
             _model_catalog_scope,
         )
+        from omnigent.server.routes._sessions.helpers import _cached_codex_sdk_model_options
 
         catalog_host_id = await asyncio.to_thread(effective_host_id, conversation_store, conv)
         catalog_harness = _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
@@ -1895,7 +1896,10 @@ def register_core_routes(
             and bool(cached)
             and time.monotonic() - model_refresh_at.get(session_id, 0) <= 300
         ):
-            return {"models": await visible_models(cached or [])}
+            options = cached or await _cached_codex_sdk_model_options(
+                request, conv, catalog_host_id, catalog_harness, catalog_scope
+            )
+            return {"models": await visible_models(options)}
 
         async def probe() -> list[dict[str, Any]]:
             wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -2007,6 +2011,12 @@ def register_core_routes(
         try:
             return {"models": await visible_models(await asyncio.shield(task))}
         except HTTPException:
+            if refresh == "auto" and not cached:
+                fallback = await _cached_codex_sdk_model_options(
+                    request, conv, catalog_host_id, catalog_harness, catalog_scope
+                )
+                if fallback:
+                    return {"models": fallback}
             if _model_catalog_scope.get(session_id) == catalog_scope:
                 _model_catalog_error[session_id] = "Model refresh failed; retry"
             raise

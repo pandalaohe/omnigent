@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import SQLAlchemyError, StatementError
 
 from omnigent.entities import Conversation, ConversationItem, MessageData, PagedList
 from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
@@ -72,6 +72,53 @@ def test_model_options_wire_skips_malformed_rows_not_the_catalog() -> None:
         ]
     )
     assert [option["id"] for option in options] == ["opus"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_read", ["store-error", "live-catalog", "host-rebind"])
+async def test_cached_codex_sdk_models_yield_to_current_session_catalog(during_read: str) -> None:
+    from omnigent.server.routes._sessions import common, helpers
+
+    session_id = f"conv_cached_codex_{during_read}"
+    host_id = "host_original"
+    conv = Conversation(
+        id=session_id, root_conversation_id=session_id, created_at=1, updated_at=1, host_id=host_id
+    )
+    scope = (host_id, "codex")
+    common._bind_model_catalog(session_id, scope)
+    loop = asyncio.get_running_loop()
+    cache_entered = asyncio.Event()
+    release_cache = threading.Event()
+
+    def load_catalog(hosts: list[str]) -> list[dict[str, object]]:
+        assert hosts == [host_id]
+        loop.call_soon_threadsafe(cache_entered.set)
+        assert release_cache.wait(5)
+        if during_read == "store-error":
+            raise SQLAlchemyError("catalog unavailable")
+        return [{"harness": "codex", "models": [{"id": "synced-model"}]}]
+
+    catalog = SimpleNamespace(list=load_catalog)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(host_model_catalog_cache_store=catalog))
+    )
+    reading = asyncio.create_task(
+        helpers._cached_codex_sdk_model_options(request, conv, host_id, "codex", scope)
+    )
+    live = [{"id": "live-model"}]
+    try:
+        await asyncio.wait_for(cache_entered.wait(), timeout=5)
+        if during_read == "host-rebind":
+            common._bind_model_catalog(session_id, ("host_replacement", "codex"))
+        if during_read != "store-error":
+            common._model_options_cache[session_id] = live
+        release_cache.set()
+        assert await reading == (live if during_read == "live-catalog" else [])
+    finally:
+        release_cache.set()
+        await asyncio.gather(reading, return_exceptions=True)
+        common._model_options_cache.pop(session_id, None)
+        common._model_catalog_scope.pop(session_id, None)
 
 
 def test_snapshot_metadata_resolvers_ignore_malformed_agent_ids() -> None:
