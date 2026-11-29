@@ -17420,22 +17420,25 @@ def _build_spawn_env_from_spec(
                 config={**spec.executor.config, "harness": identity},
             ),
         )
+
+    def _with_executor_model(base_spec: AgentSpec, model: str | None) -> AgentSpec:
+        executor = getattr(base_spec, "executor", None)
+        if dataclasses.is_dataclass(base_spec) and dataclasses.is_dataclass(executor):
+            return dataclasses.replace(
+                base_spec,
+                executor=dataclasses.replace(base_spec.executor, model=model),
+            )
+        if hasattr(base_spec, "model_copy") and hasattr(executor, "model_copy"):
+            copied_executor = cast(_ModelCopyValue, executor).model_copy(update={"model": model})
+            return cast(
+                AgentSpec,
+                cast(_ModelCopyValue, base_spec).model_copy(update={"executor": copied_executor}),
+            )
+        return base_spec
+
     launch_default_spec = effective_spec
     if model_override is not None:
-        executor = getattr(spec, "executor", None)
-        if dataclasses.is_dataclass(effective_spec) and dataclasses.is_dataclass(executor):
-            effective_spec = dataclasses.replace(
-                effective_spec,
-                executor=dataclasses.replace(effective_spec.executor, model=model_override),
-            )
-        elif hasattr(spec, "model_copy") and hasattr(executor, "model_copy"):
-            copied_executor = cast(_ModelCopyValue, executor).model_copy(
-                update={"model": model_override}
-            )
-            effective_spec = cast(
-                AgentSpec,
-                cast(_ModelCopyValue, spec).model_copy(update={"executor": copied_executor}),
-            )
+        effective_spec = _with_executor_model(effective_spec, model_override)
     acp_default_model: str | None = None
     if is_acp_harness(harness):
         from omnigent.models.model_catalog import _acp_launch_model, validate_acp_model
@@ -17477,7 +17480,22 @@ def _build_spawn_env_from_spec(
         elif harness == "pi":
             env = _build_pi_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             if model_override is not None:
-                default_env = _build_pi_spawn_env(launch_default_spec, cwd=cwd, workdir=workdir)
+                from omnigent.inference_config import ModelNotAllowedError
+
+                try:
+                    default_env = _build_pi_spawn_env(
+                        launch_default_spec, cwd=cwd, workdir=workdir
+                    )
+                except ModelNotAllowedError:
+                    # An obsolete spec pin must not block an allowed override.
+                    try:
+                        default_env = _build_pi_spawn_env(
+                            _with_executor_model(launch_default_spec, None),
+                            cwd=cwd,
+                            workdir=workdir,
+                        )
+                    except ModelNotAllowedError:
+                        default_env = {}
                 env["HARNESS_PI_DEFAULT_MODEL"] = default_env.get("HARNESS_PI_MODEL", "")
         elif harness == "openai-agents":
             env = _build_openai_agents_sdk_spawn_env(effective_spec)

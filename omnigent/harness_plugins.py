@@ -474,7 +474,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _EL.APPROVAL_MIRROR,
         _RS.WARM_REATTACH,
         _EF.ANTIGRAVITY,
-        _MF.GEMINI,
+        _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=True,
         interrupt=True,

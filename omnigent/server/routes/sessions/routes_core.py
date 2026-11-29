@@ -1244,8 +1244,11 @@ async def _validate_deferred_acp_selection(
     if model is None and effort is None:
         return
     host_id = await asyncio.to_thread(effective_host_id, conversation_store, conversation)
+    if not host_id:
+        # Unbound sessions have no host catalog to sync; provider/spec validation already ran.
+        return
     store = getattr(request.app.state, "host_model_catalog_cache_store", None)
-    records = await asyncio.to_thread(store.list, [host_id]) if store and host_id else []
+    records = await asyncio.to_thread(store.list, [host_id]) if store else []
     catalog = next((row for row in records if row["harness"] == harness), None)
     rows = [
         row
@@ -6979,13 +6982,24 @@ def register_core_routes(
                     session_acp_harness, current, agent_store, agent_cache
                 ):
                     body = body.model_copy(update={"silent": False})
-        if (
+        needs_live_lock = bool(
             "speed_tier" in body.model_fields_set
             or "permission_mode" in body.model_fields_set
             or "approval_mode" in body.model_fields_set
-            or body.runner_id is not None
             or (not body.silent and settings_change_requested)
-        ):
+        )
+        if not needs_live_lock and body.runner_id is not None:
+            from omnigent.server.managed_hosts import is_move_claim
+
+            current_for_lock = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            # Move-claimed sessions have no bound runner and must reject competing
+            # runner mutations immediately rather than queuing behind recovery settlement.
+            needs_live_lock = current_for_lock is None or not is_move_claim(
+                current_for_lock.runner_id
+            )
+        if needs_live_lock:
             live_change = _live_settings_change(session_id)
             async with live_change.lock:
                 return await _update_session(
