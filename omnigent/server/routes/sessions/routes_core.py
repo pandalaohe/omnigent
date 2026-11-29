@@ -7109,6 +7109,8 @@ def register_core_routes(
                 )
                 allowed_permission_modes = tuple(row["value"] for row in options)
                 acp_permission_mode = True
+                if body.silent:
+                    body = body.model_copy(update={"silent": False})
             elif wrapper_for_permission_mode == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE:
                 allowed_permission_modes: tuple[str, ...] = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
             elif wrapper_for_permission_mode == ANTIGRAVITY_NATIVE_WRAPPER_VALUE:
@@ -7992,6 +7994,12 @@ def register_core_routes(
         acp_runner_deferred = False
         acp_options: list[dict[str, Any]] = []
         acp_selection_id = secrets.token_hex(16) if acp_permission_mode else None
+        settings_labels: dict[str, str] = {}
+        if defer_side_settings and (clear_effort or effort is not None):
+            settings_labels[EFFORT_RESET_LABEL] = "true" if clear_effort else "false"
+        if requested_permission_mode is not None and acp_selection_id is not None:
+            settings_labels[ACP_SESSION_MODE_LABEL_KEY] = requested_permission_mode
+            settings_labels[ACP_SESSION_MODE_SELECTION_LABEL_KEY] = acp_selection_id
         async with write_guard:
             if acp_harness and not body.silent:
                 changes: dict[str, Any] = {"type": "acp_settings_change"}
@@ -8085,11 +8093,7 @@ def register_core_routes(
                     body.share_workspace_files if set_share_workspace else None
                 ),
                 terminal_launch_args=terminal_launch_args,
-                label_updates=(
-                    {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                    if defer_side_settings and (clear_effort or effort is not None)
-                    else None
-                ),
+                label_updates=settings_labels or None,
             )
             updated = update_result.conversation
             if acp_settings is not None and concrete_reported_model(acp_settings.model):
@@ -8525,10 +8529,6 @@ def register_core_routes(
                     )
         if requested_permission_mode is not None and sdk_permission_mode and live_forward:
             labels_to_set[CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY] = requested_permission_mode
-        if requested_permission_mode is not None and acp_permission_mode:
-            labels_to_set[ACP_SESSION_MODE_LABEL_KEY] = requested_permission_mode
-            assert acp_selection_id is not None
-            labels_to_set[ACP_SESSION_MODE_SELECTION_LABEL_KEY] = acp_selection_id
         if (
             requested_codex_approval_mode is not None
             and live_forward

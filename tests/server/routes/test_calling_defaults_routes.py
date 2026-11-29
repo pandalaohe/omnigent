@@ -1396,7 +1396,9 @@ async def test_acp_modes_sync_resolve_create_and_offline_patch(client, app, stor
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     assert created.json()["labels"][ACP_SESSION_MODE_LABEL_KEY] == "review"
-    offline = await client.patch(f"/v1/sessions/{sid}", json={"permission_mode": "go"})
+    offline = await client.patch(
+        f"/v1/sessions/{sid}", json={"permission_mode": "go", "silent": True}
+    )
     assert offline.status_code == 503, offline.text
     assert conversations.get_conversation(sid).labels[ACP_SESSION_MODE_LABEL_KEY] == "review"
     conversations.clear_runner_id(sid)
