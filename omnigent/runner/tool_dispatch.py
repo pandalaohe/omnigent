@@ -150,10 +150,12 @@ from omnigent.tools.builtins.spawn import (
     _HISTORY_DEFAULT_TAIL,
     _HISTORY_MAX_TOTAL_CHARS,
     SysSessionCreateTool,
-    _bound_history_content_chars,
+    _budget_history_response,
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _ProjectedHistoryItem,
+    _slice_window,
 )
 from omnigent.tools.builtins.sys_terminal import (
     SysTerminalCloseTool,
@@ -9881,30 +9883,6 @@ def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
     return _ParsedTitle(agent=head, title=tail)
 
 
-def _truncate_activity(
-    text: str | None,
-    *,
-    max_chars: int = _ACTIVITY_MAX_CHARS,
-    offset_chars: int = 0,
-) -> str | None:
-    """
-    Return a bounded window of ``text`` to bound peek prompt size.
-
-    :param text: The text to truncate, or ``None``.
-    :param max_chars: Maximum characters retained before the marker.
-    :param offset_chars: Characters skipped before the window.
-    :returns: ``text[offset_chars : offset_chars + max_chars]`` with a
-        ``" [truncated]"`` suffix when content remains past the window,
-        or ``None`` when the input is ``None``.
-    """
-    if text is None:
-        return None
-    window = text[offset_chars : offset_chars + max_chars]
-    if offset_chars + max_chars >= len(text):
-        return window
-    return window + " [truncated]"
-
-
 def _text_from_api_content(content: object) -> str:
     """
     Join the text blocks of an API message ``content`` array.
@@ -9928,25 +9906,14 @@ def _project_api_item(
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
-) -> _JsonObject:
+) -> _ProjectedHistoryItem:
     """
-    Project a REST API conversation item into the compact peek shape.
+    Project a REST API conversation item into the compact peek shape with
+    truncation metadata.
 
     Mirrors :func:`omnigent.tools.builtins.spawn._project_activity_item`
     but reads the API item JSON returned by
-    ``GET /v1/sessions/{id}/items`` (``ConversationItem.to_api_dict()``)
-    rather than the in-process entity, so the harness peek result reads
-    the same as the in-process tool's.
-
-    :param item: One API item dict from the items endpoint.
-    :param max_chars: Maximum characters retained in each content field.
-    :param offset_chars: Characters skipped from the start of each
-        content field before the window is taken.
-    :returns: A compact dict — ``{id, created_at, type, tool, args}`` for
-        tool calls, ``{id, created_at, type, output}`` for tool results,
-        ``{id, created_at, type, role, text}`` for messages. Tool calls
-        and results also carry ``call_id`` when the API item has one; a
-        tool result carries ``tool`` when the API item has ``name``.
+    ``GET /v1/sessions/{id}/items`` (``ConversationItem.to_api_dict()``).
     """
     itype = _optional_string(item.get("type"))
     common: _JsonObject = {
@@ -9954,25 +9921,41 @@ def _project_api_item(
         "created_at": item.get("created_at"),
     }
     if itype == "function_call":
+        raw_args = _optional_string(item.get("arguments"))
+        if raw_args is None:
+            args_window: str | None = None
+            truncated = False
+            remaining = 0
+        else:
+            args_window, truncated, remaining = _slice_window(
+                raw_args,
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            )
         projected: _JsonObject = {
             "type": "function_call",
             "tool": _optional_string(item.get("name")),
-            "args": _truncate_activity(
-                _optional_string(item.get("arguments")),
-                max_chars=max_chars,
-                offset_chars=offset_chars,
-            ),
+            "args": args_window,
         }
         call_id = _optional_string(item.get("call_id"))
         if call_id is not None:
             projected["call_id"] = call_id
-        return {**common, **projected}
+        return _ProjectedHistoryItem(
+            item={**common, **projected},
+            truncated=truncated,
+            remaining_chars=remaining,
+        )
     if itype == "function_call_output":
         output = item.get("output")
         rendered = output if isinstance(output, str) else json.dumps(output)
+        output_window, truncated, remaining = _slice_window(
+            rendered,
+            max_chars=max_chars,
+            offset_chars=offset_chars,
+        )
         projected = {
             "type": "function_call_output",
-            "output": _truncate_activity(rendered, max_chars=max_chars, offset_chars=offset_chars),
+            "output": output_window,
         }
         call_id = _optional_string(item.get("call_id"))
         if call_id is not None:
@@ -9980,19 +9963,32 @@ def _project_api_item(
         tool = _optional_string(item.get("name"))
         if tool is not None:
             projected["tool"] = tool
-        return {**common, **projected}
+        return _ProjectedHistoryItem(
+            item={**common, **projected},
+            truncated=truncated,
+            remaining_chars=remaining,
+        )
     if itype == "message":
-        return {
-            **common,
-            "type": "message",
-            "role": _optional_string(item.get("role")),
-            "text": _truncate_activity(
-                _text_from_api_content(item.get("content")),
-                max_chars=max_chars,
-                offset_chars=offset_chars,
-            ),
-        }
-    return {**common, "type": itype}
+        text_window, truncated, remaining = _slice_window(
+            _text_from_api_content(item.get("content")),
+            max_chars=max_chars,
+            offset_chars=offset_chars,
+        )
+        return _ProjectedHistoryItem(
+            item={
+                **common,
+                "type": "message",
+                "role": _optional_string(item.get("role")),
+                "text": text_window,
+            },
+            truncated=truncated,
+            remaining_chars=remaining,
+        )
+    return _ProjectedHistoryItem(
+        item={**common, "type": itype},
+        truncated=False,
+        remaining_chars=0,
+    )
 
 
 async def _execute_session_query_tool(
@@ -12890,10 +12886,6 @@ async def _session_get_history_via_rest(
     )
     if isinstance(content_max_chars, str):
         return content_max_chars
-    content_max_chars = _bound_history_content_chars(
-        tail_items=tail_items,
-        content_max_chars=content_max_chars,
-    )
     content_offset_chars = _clamp_history_offset_chars(args.get("content_offset_chars", 0))
     if isinstance(content_offset_chars, str):
         return content_offset_chars
@@ -12922,10 +12914,7 @@ async def _session_get_history_via_rest(
     has_more: bool = bool(body.get("has_more", False))
     # ``order="desc"`` returns newest-first; reverse to chronological so
     # the LLM reads top-to-bottom (matches the in-process peek).
-    items: list[_JsonObject] = [
-        _project_api_item(it, max_chars=content_max_chars, offset_chars=content_offset_chars)
-        for it in reversed(data)
-    ]
+    chronological = list(reversed(data))
     meta = await _fetch_peek_meta(target_id, server_client)
     # Load the server's pending-index helpers only when a history tool needs them.
     from omnigent.runtime import pending_elicitations
@@ -12936,18 +12925,27 @@ async def _session_get_history_via_rest(
     # after the stored tail — they are the sub-agent's most recent act.
     # Only on the first page: they trail the tail, so a before_item
     # page of older items must not repeat them.
-    if not before_item:
-        items.extend(
-            pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
-        )
-    return json.dumps(
-        {
+    pending_items = (
+        [pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations]
+        if not before_item
+        else []
+    )
+    return _budget_history_response(
+        raw_items=chronological,
+        project=lambda it, max_c, off_c: _project_api_item(
+            it,
+            max_chars=max_c,
+            offset_chars=off_c,
+        ),
+        content_max_chars=content_max_chars,
+        content_offset_chars=content_offset_chars,
+        envelope={
             "conversation_id": target_id,
             "agent": meta.agent,
             "title": meta.title,
-            "items": items,
-            "has_more": has_more,
-        }
+        },
+        pending_items=pending_items,
+        has_more=has_more,
     )
 
 

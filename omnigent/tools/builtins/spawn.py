@@ -9,8 +9,9 @@ sub-agent. See designs/STEERABLE_SUBAGENTS.md for the full design.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 from omnigent.entities import (
     Conversation,
@@ -43,20 +44,16 @@ _ACTIVITY_MAX_CHARS = 2000
 # sys_session_get_history bounds. ``tail_items`` defaults to 10 (more
 # context than ``check_task``'s 5 because peek is invoked
 # explicitly by the LLM rather than auto-injected on a poll).
-# The cap of 50 keeps the worst-case prompt addition bounded
-# (50 items × _ACTIVITY_MAX_CHARS ≈ 100k chars) while still
-# letting the LLM request a substantial slice for triage. Individual
-# content fields keep the compact activity limit by default, but an
-# explicit read may raise that limit to recover one substantive child
-# response without sending another turn.
+# Whole-response size is capped in UTF-8 bytes (not characters) so
+# CJK transcripts (~3 bytes, ~1 token/char) stay under caller MCP
+# payload limits; callers page older items with ``before_item`` and
+# long fields with ``content_offset_chars``.
 _HISTORY_DEFAULT_TAIL = 10
 _HISTORY_MAX_TAIL = 50
-# The total budget intentionally follows the default preview and tail cap;
-# changing either value above also changes this budget. An explicit
-# ``content_max_chars`` is honored up to this budget (divided across the
-# requested tail), so a narrow read can recover one long child result in
-# full; ``content_offset_chars`` pages beyond it for even longer items.
-_HISTORY_MAX_TOTAL_CHARS = _HISTORY_MAX_TAIL * _ACTIVITY_MAX_CHARS
+_HISTORY_MAX_TOTAL_BYTES = 30_000
+_HISTORY_MAX_TOTAL_CHARS = _HISTORY_MAX_TOTAL_BYTES
+
+_HistoryItemT = TypeVar("_HistoryItemT")
 
 # sys_session_close still rewrites the stored title internally to free
 # the DB's ``(parent_conversation_id, title)`` unique slot. API display
@@ -1493,32 +1490,30 @@ class SysSessionCreateTool(Tool):
 # ── Check / result helpers ────────────────────────────
 
 
+@dataclass(frozen=True)
+class _ProjectedHistoryItem:
+    """One projected history item paired with its truncation metadata."""
+
+    item: dict[str, Any]
+    truncated: bool
+    remaining_chars: int
+
+
 def _project_activity_item(
     item: ConversationItem,
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
-) -> dict[str, Any]:
+) -> _ProjectedHistoryItem:
     """
-    Project a conversation item into a compact dict.
+    Project a conversation item into a compact dict with truncation metadata.
 
     Handles three item types: messages (user/assistant text),
     function calls (tool name + args), and function call
     outputs (tool name + result). Every item carries its ``id``
     and ``created_at`` so callers can page with ``before_item``
     and correlate results; tool calls and results also carry
-    their ``call_id``. Content fields are truncated to
-    ``max_chars``, which defaults to ``_ACTIVITY_MAX_CHARS``;
-    ``offset_chars`` skips that many leading characters first so
-    callers can page through one long field window by window.
-
-    :param item: A conversation item from the sub-agent's
-        conversation.
-    :param max_chars: Maximum characters retained in each content field.
-    :param offset_chars: Characters skipped from the start of each
-        content field before the window is taken.
-    :returns: A compact dict with the item identity, ``role``,
-        ``type``, and content fields.
+    their ``call_id``.
     """
     # Convert Pydantic model to dict so .get() works uniformly
     # across all data types (MessageData, FunctionCallData, etc.).
@@ -1528,37 +1523,43 @@ def _project_activity_item(
         "created_at": item.created_at,
     }
     if item.type == "function_call":
+        window, truncated, remaining = _slice_window(
+            data.get("arguments", ""),
+            max_chars=max_chars,
+            offset_chars=offset_chars,
+        )
         projected.update(
             {
                 "role": "assistant",
                 "type": "tool_call",
                 "name": data.get("name"),
-                "args": _truncate(
-                    data.get("arguments", ""),
-                    max_chars=max_chars,
-                    offset_chars=offset_chars,
-                ),
+                "args": window,
             }
         )
         if data.get("call_id") is not None:
             projected["call_id"] = data["call_id"]
-        return projected
+        return _ProjectedHistoryItem(
+            item=projected, truncated=truncated, remaining_chars=remaining
+        )
     if item.type == "function_call_output":
+        window, truncated, remaining = _slice_window(
+            data.get("output", ""),
+            max_chars=max_chars,
+            offset_chars=offset_chars,
+        )
         projected.update(
             {
                 "role": "tool",
                 "type": "tool_result",
                 "name": data.get("name"),
-                "content": _truncate(
-                    data.get("output", ""),
-                    max_chars=max_chars,
-                    offset_chars=offset_chars,
-                ),
+                "content": window,
             }
         )
         if data.get("call_id") is not None:
             projected["call_id"] = data["call_id"]
-        return projected
+        return _ProjectedHistoryItem(
+            item=projected, truncated=truncated, remaining_chars=remaining
+        )
     # Message item — extract role and text content.
     role = data.get("role", "unknown")
     text_parts: list[str] = []
@@ -1569,39 +1570,33 @@ def _project_activity_item(
                 text_parts.append(text)
         elif isinstance(block, str):
             text_parts.append(block)
+    window, truncated, remaining = _slice_window(
+        "\n".join(text_parts),
+        max_chars=max_chars,
+        offset_chars=offset_chars,
+    )
     projected.update(
         {
             "role": role,
             "type": "text",
-            "content": _truncate(
-                "\n".join(text_parts),
-                max_chars=max_chars,
-                offset_chars=offset_chars,
-            ),
+            "content": window,
         }
     )
-    return projected
+    return _ProjectedHistoryItem(item=projected, truncated=truncated, remaining_chars=remaining)
 
 
-def _truncate(
+def _slice_window(
     text: str,
     *,
     max_chars: int = _ACTIVITY_MAX_CHARS,
     offset_chars: int = 0,
-) -> str:
-    """
-    Return a bounded window of ``text``.
-
-    :param text: The input string.
-    :param max_chars: Maximum characters retained before the marker.
-    :param offset_chars: Characters skipped before the window.
-    :returns: ``text[offset_chars : offset_chars + max_chars]``, with a
-        ``" [truncated]"`` suffix when content remains past the window.
-    """
+) -> tuple[str, bool, int]:
+    """Return ``(bounded_window, truncated, remaining_chars)`` for ``text``."""
+    remaining = max(0, len(text) - offset_chars)
     window = text[offset_chars : offset_chars + max_chars]
     if offset_chars + max_chars >= len(text):
-        return window
-    return window + " [truncated]"
+        return window, False, remaining
+    return window + " [truncated]", True, remaining
 
 
 # ── 13a: sys_session_get_history / sys_session_close ─────────
@@ -1962,9 +1957,120 @@ def _clamp_history_offset_chars(raw: Any) -> int | str:
     return offset
 
 
-def _bound_history_content_chars(*, tail_items: int, content_max_chars: int) -> int:
-    """Keep the requested per-item limit within the total history prompt budget."""
-    return min(content_max_chars, _HISTORY_MAX_TOTAL_CHARS // tail_items)
+def _json_utf8_bytes(value: Any) -> int:
+    """Return the UTF-8 byte length of ``value`` serialized with ``ensure_ascii=False``."""
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _shrink_pending_items(
+    pending_items: Sequence[dict[str, Any]],
+    max_bytes: int,
+) -> list[dict[str, Any]]:
+    """Bound pending elicitation prompts so they cannot exceed ``max_bytes``."""
+    pending_list = list(pending_items)
+    if not pending_list or _json_utf8_bytes(pending_list) <= max_bytes:
+        return pending_list
+    per_item_budget = max(256, max_bytes // len(pending_list))
+    bounded: list[dict[str, Any]] = []
+    for entry in pending_list:
+        prompt = entry.get("prompt")
+        if _json_utf8_bytes(entry) <= per_item_budget or not isinstance(prompt, str) or not prompt:
+            bounded.append(entry)
+            continue
+        low, high, best = 1, len(prompt) - 1, 0
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = {**entry, "prompt": prompt[:mid] + " [truncated]"}
+            if _json_utf8_bytes(candidate) <= per_item_budget:
+                best = mid
+                low = mid + 1
+            else:
+                high = mid - 1
+        bounded.append({**entry, "prompt": prompt[:best] + " [truncated]"})
+    return bounded
+
+
+def _budget_history_response(
+    *,
+    raw_items: Sequence[_HistoryItemT],
+    project: Callable[[_HistoryItemT, int, int], _ProjectedHistoryItem],
+    content_max_chars: int,
+    content_offset_chars: int,
+    envelope: dict[str, Any],
+    pending_items: Sequence[dict[str, Any]],
+    has_more: bool,
+    max_bytes: int = _HISTORY_MAX_TOTAL_BYTES,
+) -> str:
+    """
+    Serialize a history page bounded to ``max_bytes`` UTF-8 bytes.
+
+    Walks ``raw_items`` newest-first so the most recent items always win
+    the budget, shrinks a single oversized item by binary search instead
+    of returning an empty page, sets ``has_more`` when older items were
+    trimmed, and adds ``next_content_offset_chars`` when any kept item's
+    content was truncated.
+    """
+    pending_list = _shrink_pending_items(pending_items, max_bytes // 2)
+    worst_envelope: dict[str, Any] = {
+        **envelope,
+        "items": pending_list,
+        "has_more": False,
+        "next_content_offset_chars": content_offset_chars + content_max_chars,
+    }
+    pending_join_bytes = 2 if pending_list else 0
+    item_budget = max(0, max_bytes - _json_utf8_bytes(worst_envelope) - pending_join_bytes)
+
+    kept_reversed: list[dict[str, Any]] = []
+    used_bytes = 0
+    any_truncated = False
+    effective_max_chars = content_max_chars
+    dropped_older = False
+
+    for raw_item in reversed(raw_items):
+        projected = project(raw_item, content_max_chars, content_offset_chars)
+        item_bytes = _json_utf8_bytes(projected.item)
+        join_bytes = 2 if kept_reversed else 0
+        if used_bytes + join_bytes + item_bytes <= item_budget:
+            kept_reversed.append(projected.item)
+            used_bytes += join_bytes + item_bytes
+            if projected.truncated:
+                any_truncated = True
+            continue
+        if kept_reversed:
+            dropped_older = True
+            break
+        # Single newest item exceeds budget: binary-search its content length.
+        high = min(content_max_chars, projected.remaining_chars) - 1
+        if high >= 1:
+            low = 1
+            best = 1
+            while low <= high:
+                mid = (low + high) // 2
+                candidate = project(raw_item, mid, content_offset_chars)
+                if _json_utf8_bytes(candidate.item) <= item_budget:
+                    best = mid
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            projected = project(raw_item, best, content_offset_chars)
+            effective_max_chars = best
+        kept_reversed.append(projected.item)
+        if projected.truncated:
+            any_truncated = True
+        if len(raw_items) > 1:
+            dropped_older = True
+        break
+
+    kept_items = list(reversed(kept_reversed))
+    kept_items.extend(pending_list)
+    payload: dict[str, Any] = {
+        **envelope,
+        "items": kept_items,
+        "has_more": has_more or dropped_older,
+    }
+    if any_truncated:
+        payload["next_content_offset_chars"] = content_offset_chars + effective_max_chars
+    return json.dumps(payload, ensure_ascii=False)
 
 
 class SysSessionGetHistoryTool(Tool):
@@ -1986,11 +2092,12 @@ class SysSessionGetHistoryTool(Tool):
     Item content uses the same compact activity format as
     ``check_task``. It defaults to ``_ACTIVITY_MAX_CHARS`` per field;
     callers may request a larger bounded field through
-    ``content_max_chars`` when they need a substantive response (up
-    to the total prompt budget divided across the tail), and page
-    through a field longer than one window with
-    ``content_offset_chars``, so long sub-agent handoffs stay fully
-    reachable.
+    ``content_max_chars`` when they need a substantive response (with
+    the whole response capped at ``_HISTORY_MAX_TOTAL_BYTES`` UTF-8
+    bytes), and page through a field longer than one window with
+    ``content_offset_chars`` using the returned
+    ``next_content_offset_chars``, so long sub-agent handoffs stay
+    fully reachable.
 
     Returns ``session_not_found`` when the conversation_id does
     not exist, ``session_out_of_tree`` when the server denies the read
@@ -2060,24 +2167,19 @@ class SysSessionGetHistoryTool(Tool):
                             "minimum": 1,
                             "maximum": _HISTORY_MAX_TOTAL_CHARS,
                             "description": (
-                                "Maximum characters returned per message, tool call, "
-                                "or tool result. Defaults to the compact activity "
-                                f"preview limit ({_ACTIVITY_MAX_CHARS}); scaled down "
-                                "when needed to keep the whole read near the "
-                                f"~{_HISTORY_MAX_TOTAL_CHARS}-character budget "
-                                "(use tail_items=1 to spend it on one item). "
-                                "Truncation markers and pending prompts are extra."
+                                f"Max characters per item (default {_ACTIVITY_MAX_CHARS}). "
+                                f"Whole response is capped at ~{_HISTORY_MAX_TOTAL_BYTES} "
+                                "UTF-8 bytes (use tail_items=1 to spend it on one item)."
                             ),
                         },
                         "content_offset_chars": {
                             "type": "integer",
                             "minimum": 0,
                             "description": (
-                                "Characters to skip from the start of each content "
-                                "field before applying content_max_chars. Defaults "
-                                "to 0. To page through one long item, use "
-                                "tail_items=1 and step this by content_max_chars "
-                                "until the ' [truncated]' suffix disappears."
+                                "Characters to skip from each item's content (default 0). "
+                                "To page one long item, use tail_items=1 (pass the next "
+                                "newer item's id as before_item if not the latest) and "
+                                "step by next_content_offset_chars."
                             ),
                         },
                         "before_item": {
@@ -2125,10 +2227,6 @@ class SysSessionGetHistoryTool(Tool):
         )
         if isinstance(content_max_chars, str):
             return content_max_chars
-        content_max_chars = _bound_history_content_chars(
-            tail_items=tail_items,
-            content_max_chars=content_max_chars,
-        )
         content_offset_chars = _clamp_history_offset_chars(
             resolution.args.get("content_offset_chars", 0),
         )
@@ -2155,14 +2253,7 @@ class SysSessionGetHistoryTool(Tool):
             return json.dumps({"error": f"unknown before_item: {before_item}"})
         # ``list_items(order="desc")`` returns newest-first; reverse
         # to chronological order so the LLM reads top-to-bottom.
-        items: list[dict[str, Any]] = [
-            _project_activity_item(
-                item,
-                max_chars=content_max_chars,
-                offset_chars=content_offset_chars,
-            )
-            for item in reversed(page.data)
-        ]
+        chronological = list(reversed(page.data))
         # The server's pending index imports ORM models for workspace scoping.
         from omnigent.runtime import pending_elicitations
 
@@ -2174,20 +2265,31 @@ class SysSessionGetHistoryTool(Tool):
         # thing the sub-agent did. Only on the first page: they trail
         # the tail, so a before_item page of older items must not
         # repeat them.
-        if not before_item:
-            items.extend(
+        pending_items = (
+            [
                 pending_elicitations.project_for_peek(event)
                 for event in pending_elicitations.snapshot_for(resolution.child.id)
-            )
+            ]
+            if not before_item
+            else []
+        )
         labelled = _agent_title_from_conversation(resolution.child)
-        return json.dumps(
-            {
+        return _budget_history_response(
+            raw_items=chronological,
+            project=lambda item, max_c, off_c: _project_activity_item(
+                item,
+                max_chars=max_c,
+                offset_chars=off_c,
+            ),
+            content_max_chars=content_max_chars,
+            content_offset_chars=content_offset_chars,
+            envelope={
                 "conversation_id": resolution.child.id,
                 "agent": labelled.agent,
                 "title": labelled.title,
-                "items": items,
-                "has_more": page.has_more,
-            }
+            },
+            pending_items=pending_items,
+            has_more=page.has_more,
         )
 
 
