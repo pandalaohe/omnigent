@@ -10659,6 +10659,8 @@ def create_runner_app(
         :returns: ``{"effort": "<level>"}`` or ``None``.
         """
         raw = msg_body.get("reasoning")
+        if "reasoning" in msg_body and raw is None:
+            return None
         if isinstance(raw, dict):
             effort = raw.get("effort")
             if isinstance(effort, str) and effort:
@@ -14140,17 +14142,26 @@ def create_runner_app(
             await _settle_control_input(body, control_response)
             return control_response
 
-        if body_type == "acp_settings_change":
+        if body_type in {"acp_settings_change", "pi_settings_change"}:
             harness = _session_harness_name(conversation_id)
-            if not is_acp_harness(harness):
-                return JSONResponse({"detail": "Session is not bound to ACP."}, status_code=409)
+            pi_request = body_type == "pi_settings_change"
+            runtime = "Pi" if pi_request else "ACP"
+            if not (harness == "pi" if pi_request else is_acp_harness(harness)):
+                return JSONResponse(
+                    {"detail": f"Session is not bound to {runtime}."}, status_code=409
+                )
             if conversation_id in _active_turns:
-                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
-            changes = {
-                key: body[key] for key in ("model", "effort", "permission_mode") if key in body
-            }
-            result = await _apply_acp_settings(conversation_id, changes)
-            if result.status_code == 200:
+                return JSONResponse(
+                    {"detail": f"{runtime} session is running a turn."}, status_code=409
+                )
+            fields = (
+                ("model", "effort", "preserve_effort")
+                if pi_request
+                else ("model", "effort", "permission_mode")
+            )
+            changes = {key: body[key] for key in fields if key in body}
+            result = await _apply_idle_runtime_settings(conversation_id, changes, runtime)
+            if result.status_code == 200 and not pi_request:
                 if "effort" in changes:
                     effort = changes["effort"]
                     if isinstance(effort, str):
@@ -15661,39 +15672,51 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    async def _apply_acp_settings(session_id: str, changes: _JsonObject) -> Response:
+    async def _apply_idle_runtime_settings(
+        session_id: str, changes: _JsonObject, runtime: str
+    ) -> Response:
         if process_manager is None:
-            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
         try:
             client = await process_manager.get_client(session_id, "any")
         except NoLiveHarnessError:
             return JSONResponse({"state": "deferred"}, status_code=202)
         except RuntimeError:
-            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
         try:
+            session_path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}"
             response = await client.post(
-                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/acp-settings",
+                f"{session_path}/{runtime.lower()}-settings",
                 json=changes,
                 timeout=36.0,
             )
         except httpx.TimeoutException:
-            return JSONResponse({"detail": "ACP settings readback timed out."}, status_code=504)
+            return JSONResponse(
+                {"detail": f"{runtime} settings readback timed out."}, status_code=504
+            )
         except httpx.HTTPError:
-            return JSONResponse({"detail": "ACP runtime unavailable."}, status_code=503)
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
         if response.status_code == 404:
-            return JSONResponse({"detail": "Update the ACP session runtime."}, status_code=503)
+            return JSONResponse(
+                {"detail": f"Update the {runtime} session runtime."}, status_code=503
+            )
         return Response(
             content=response.content,
             status_code=response.status_code,
             media_type="application/json",
         )
 
-    async def _acp_model_options(session_id: str) -> list[_JsonObject]:
+    async def _runtime_model_options(session_id: str) -> list[_JsonObject]:
         # "any" reads an existing harness and cannot launch a new one.
         if process_manager is None:
-            raise RuntimeError("ACP harness process manager is not ready")
-        client = await process_manager.get_client(session_id, "any")
-        response = await client.get("/v1/model-options", timeout=5.0)
+            raise RuntimeError("Harness process manager is not ready")
+        try:
+            client = await process_manager.get_client(session_id, "any")
+        except NoLiveHarnessError:
+            if _session_harness_name(session_id) == "pi":
+                return []
+            raise
+        response = await client.get("/v1/model-options", timeout=13.0)
         response.raise_for_status()
         rows = response.json().get("models", [])
         return [row for row in rows if isinstance(row, dict)]
@@ -15704,7 +15727,7 @@ def create_runner_app(
         _claude_model_options_rows=_claude_model_options_rows,
         _codex_native_model_options=_codex_native_model_options,
         _opencode_native_model_options=_opencode_native_model_options,
-        _acp_model_options=_acp_model_options,
+        _runtime_model_options=_runtime_model_options,
         _resolve_session_agent_spec=_resolve_session_agent_spec,
         _resolve_session_claude_launch_config=_resolve_session_claude_launch_config,
         _resolve_session_skills=_resolve_session_skills,
@@ -17294,7 +17317,7 @@ def _build_spawn_env_from_spec(
                 config={**spec.executor.config, "harness": identity},
             ),
         )
-    acp_default_spec = effective_spec
+    launch_default_spec = effective_spec
     if model_override is not None:
         executor = getattr(spec, "executor", None)
         if dataclasses.is_dataclass(effective_spec) and dataclasses.is_dataclass(executor):
@@ -17316,11 +17339,11 @@ def _build_spawn_env_from_spec(
 
         acp_identity = requested_harness if requested_harness.startswith("acp:") else None
         acp_default_model = _acp_launch_model(
-            acp_default_spec, harness=harness if harness in ACP_CLI_HARNESSES else acp_identity
+            launch_default_spec, harness=harness if harness in ACP_CLI_HARNESSES else acp_identity
         )
         if harness == "acp":
-            validate_acp_model(acp_default_spec, acp_default_model)
-            validate_acp_model(acp_default_spec, model_override)
+            validate_acp_model(launch_default_spec, acp_default_model)
+            validate_acp_model(launch_default_spec, model_override)
     try:
         from omnigent.runtime.workflow import (
             _build_acp_cli_spawn_env,
@@ -17350,6 +17373,9 @@ def _build_spawn_env_from_spec(
             )
         elif harness == "pi":
             env = _build_pi_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            if model_override is not None:
+                default_env = _build_pi_spawn_env(launch_default_spec, cwd=cwd, workdir=workdir)
+                env["HARNESS_PI_DEFAULT_MODEL"] = default_env.get("HARNESS_PI_MODEL", "")
         elif harness == "openai-agents":
             env = _build_openai_agents_sdk_spawn_env(effective_spec)
         elif harness == "cursor":

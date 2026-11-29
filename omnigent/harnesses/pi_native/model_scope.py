@@ -25,6 +25,7 @@ class ScopableModel:
     provider: str
     model_id: str
     name: str | None = None
+    efforts: tuple[str, ...] | None = None
 
     @property
     def reference(self) -> str:

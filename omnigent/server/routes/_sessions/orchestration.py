@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    PI_SETTINGS_DEFERRED_LABEL,
     _acp_effort_options_cache,
     _deferred_elicitation_clear_tasks,
     _detached_elicitation_tasks,
@@ -490,6 +491,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    PiSessionSettingsReadback,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -11988,6 +11990,8 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    elif (_routed_harness or await _resolve_harness_async(conv)) == "pi":
+        runner_body["reasoning"] = None
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -13216,17 +13220,18 @@ async def _dispatch_session_event_to_runner_impl(
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
     from omnigent.acp_cli_harnesses import is_acp_harness
 
-    acp_turn = body.type == "message" and is_acp_harness(await _resolve_harness_async(conv))
-    live_change = _live_settings_change(session_id) if acp_turn else None
+    message_harness = await _resolve_harness_async(conv) if body.type == "message" else None
+    confirmed_settings_turn = message_harness == "pi" or is_acp_harness(message_harness)
+    live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
     guard = live_change.lock if live_change is not None else contextlib.nullcontext()
     async with guard:
-        if acp_turn:
+        if confirmed_settings_turn:
             # A settings PATCH can finish while this input awaits admission.
             current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if current is None:
                 raise _session_not_found()
             if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
-                raise HTTPException(409, "ACP session binding changed; retry the message")
+                raise HTTPException(409, "Session binding changed; retry the message")
             conv = current
         item_id = await _forward_event_to_runner(
             session_id,
@@ -20151,6 +20156,44 @@ async def _handle_mcp_tools_call(
     return _mcp_ok_response(rpc_id, result)
 
 
+def _clear_pi_model_observation(session_id: str) -> None:
+    """Keep the last available choices after the runner confirms Pi is stopped."""
+    previous = _model_options_cache.get(session_id, [])
+    visible = [
+        {key: value for key, value in row.items() if key not in ("piSettings", "isActive")}
+        for row in previous
+    ]
+    if visible != previous:
+        _model_options_cache[session_id] = visible
+        _publish_model_options(session_id)
+
+
+def _pi_options_for_inference_catalog(
+    configured: list[dict[str, Any]], advertised: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Keep the inference binding's identities and project Pi's model capabilities."""
+    if not any(row.get("piSettings") for row in advertised):
+        return configured
+    result = []
+    for row in configured:
+        model = row["id"]
+        exact = [option for option in advertised if option["id"] == model]
+        matches = exact or [
+            option for option in advertised if option["id"].partition("/")[2] == model
+        ]
+        runtime_fields = (
+            {
+                key: matches[0][key]
+                for key in ("efforts", "isActive", "piSettings")
+                if key in matches[0]
+            }
+            if len(matches) == 1
+            else {}
+        )
+        result.append({**row, **runtime_fields})
+    return result
+
+
 async def _fetch_model_options(
     runner_client: httpx.AsyncClient | None,
     session_id: str,
@@ -20295,7 +20338,58 @@ async def _fetch_model_options(
                 _acp_effort_options_cache.get(session_id, []),
                 advertised_only=resolved_harness == "ag-acp",
             )
-        if resolved_harness in {"claude-sdk", "codex", "pi"}:
+        if resolved_harness == "pi":
+            cached = _model_options_cache.get(session_id)
+            if (
+                allow_host_fill
+                and (runner_client is not None or (catalog_host_id and not cached))
+                and session_id not in _model_options_inflight
+                and time.time() - _model_catalog_attempt_at.get(session_id, 0) >= 5
+            ):
+                from .common import _model_catalog_scope
+                from .helpers import _model_options_from_wire
+
+                scope = _model_catalog_scope.get(session_id)
+                _model_catalog_attempt_at[session_id] = time.time()
+
+                async def load_pi_options() -> None:
+                    if runner_client is not None:
+                        try:
+                            reply = await runner_client.get(
+                                f"/v1/sessions/{session_id}/model-options", timeout=15.0
+                            )
+                            if reply.status_code != 404:
+                                reply.raise_for_status()
+                                rows = _model_options_from_wire(reply.json().get("models"))
+                                if _model_catalog_scope.get(session_id) == scope:
+                                    previous = _model_options_cache.get(session_id, [])
+                                    if rows:
+                                        _model_options_cache[session_id] = rows
+                                        _model_catalog_fetched_at[session_id] = time.time()
+                                        if rows != previous:
+                                            _publish_model_options(session_id)
+                                        return
+                                    _clear_pi_model_observation(session_id)
+                        except (httpx.HTTPError, ValueError, AttributeError):
+                            if cached:
+                                return
+                    if (
+                        catalog_host_id
+                        and _model_catalog_scope.get(session_id) == scope
+                        and not _model_options_cache.get(session_id)
+                    ):
+                        await _load_model_options_from_host(session_id, catalog_host_id, "pi")
+
+                task = asyncio.create_task(load_pi_options())
+                _model_options_inflight[session_id] = task
+
+                def clear_pi_inflight(finished: asyncio.Task[None]) -> None:
+                    if _model_options_inflight.get(session_id) is finished:
+                        _model_options_inflight.pop(session_id, None)
+
+                task.add_done_callback(clear_pi_inflight)
+            return cached or []
+        if resolved_harness in {"claude-sdk", "codex"}:
             cached = _model_options_cache.get(session_id)
             if cached and time.time() - _model_catalog_fetched_at.get(session_id, 0) < 300:
                 return cached
@@ -21024,6 +21118,18 @@ async def _get_session_snapshot(
             else conv.inference_snapshot["catalog"]
         )
         model_options = catalog["models"]
+        if harness == "pi":
+            pi_rows = await _fetch_model_options(
+                runner_client,
+                session_id,
+                conv,
+                agent_store,
+                agent=agent,
+                harness=harness,
+                allow_host_fill=allow_host_fill,
+                host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
+            )
+            model_options = _pi_options_for_inference_catalog(model_options, pi_rows)
         inference_error = catalog.get("error")
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
@@ -21216,6 +21322,20 @@ async def _get_session_snapshot(
                 response.acp_settings = AcpSessionSettingsReadback.model_validate(
                     {**active, "state": "observed"}
                 )
+    if harness == "pi" and runner_client is not None:
+        pi_observation = next(
+            (row.get("piSettings") for row in model_options if row.get("isActive") is True),
+            None,
+        )
+        if isinstance(pi_observation, dict):
+            with contextlib.suppress(ValidationError):
+                response.pi_settings = PiSessionSettingsReadback.model_validate(pi_observation)
+    if (
+        harness == "pi"
+        and response.pi_settings is None
+        and conv.labels.get(PI_SETTINGS_DEFERRED_LABEL) == "true"
+    ):
+        response.pi_settings = PiSessionSettingsReadback(state="deferred")
     response.usage_included = include_usage
     response.running_since = running_since
     from omnigent.server.host_load_queue import presentation

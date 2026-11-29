@@ -1622,6 +1622,7 @@ def test_pi_native_model_options_lists_only_managed_models(
             "model": "omnigent/claude-sonnet-4-6",
             "displayName": "claude-sonnet-4-6",
             "isDefault": True,
+            "efforts": ["none", "minimal", "low", "medium", "high"],
         },
     ]
 
@@ -4051,6 +4052,63 @@ def test_pi_own_login_options_empty_without_login(tmp_path: Path) -> None:
         json.dumps({"anthropic": {"models": [{"id": "claude-sonnet-4-5"}]}})
     )
     assert creds.pi_own_login_model_options(agent_dir=tmp_path) == []
+
+
+def test_pi_own_login_options_mark_the_saved_default_and_effort(tmp_path: Path) -> None:
+    (tmp_path / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "example": {
+                        "apiKey": "mock",
+                        "models": [{"id": "other"}, {"id": "org/chosen", "reasoning": True}],
+                    }
+                }
+            }
+        )
+    )
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "example",
+                "defaultModel": "org/chosen",
+            }
+        )
+    )
+    options = creds.pi_own_login_model_options(agent_dir=tmp_path)
+    active = [row for row in options if row.get("isDefault")]
+    assert len(active) == 1
+    assert active[0]["id"] == "example/org/chosen"
+    assert "high" in active[0]["efforts"]
+
+
+def test_pi_own_login_options_mark_the_first_scoped_model_when_default_is_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "example": {
+                        "apiKey": "mock",
+                        "models": [{"id": model} for model in ("outside", "first", "second")],
+                    }
+                }
+            }
+        )
+    )
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "defaultProvider": "example",
+                "defaultModel": "outside",
+                "enabledModels": ["example/second:low", "example/first"],
+            }
+        )
+    )
+    monkeypatch.setattr(creds, "scope_models", lambda patterns, entries: entries[:0:-1])
+    rows = creds.pi_own_login_model_options(agent_dir=tmp_path)
+    assert [row["id"] for row in rows if row.get("isDefault")] == ["example/second"]
 
 
 def test_pi_own_login_options_include_models_json_custom_providers(tmp_path: Path) -> None:

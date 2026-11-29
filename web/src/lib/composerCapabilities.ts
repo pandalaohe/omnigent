@@ -87,6 +87,7 @@ export function effortLevelsForConv(
   currentModel: string | null = null,
   effortFamily: string | null = null,
 ): readonly string[] {
+  if (conv?.harness === "pi") return effortLevelsFor("pi", codexModelOptions, currentModel) ?? [];
   if (isSdkHarnessSession(conv) && effortFamily)
     return effortLevelsForFamily(effortFamily, codexModelOptions, currentModel);
   const harness =

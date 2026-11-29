@@ -10166,8 +10166,8 @@ async def _forward_session_change_to_runner_impl(
         :data:`_TUI_INJECT_FORWARD_TIMEOUT_S`.
     :param conversation: Pin routing to the already-read session binding when supplied.
     :returns: The runner's HTTP status/body, or ``None`` when no runner
-        client could be resolved. A transport failure returns 503 for a
-        confirmation-dependent ACP change, and ``None`` for other controls.
+        client could be resolved. A transport failure returns 503 for an idle
+        runtime settings change and ``None`` for other controls.
     """
     from omnigent.runtime import get_runner_client
     from omnigent.server.runtime_compatibility import RuntimeSupportError
@@ -10212,8 +10212,11 @@ async def _forward_session_change_to_runner_impl(
             timeout=timeout_s,
         )
     except (httpx.HTTPError, ConnectionError):
-        if event_type == "acp_settings_change":
-            return _RunnerForwardResult(503, '{"detail":"ACP settings could not be confirmed."}')
+        if event_type in {"acp_settings_change", "pi_settings_change"}:
+            runtime = "Pi" if event_type == "pi_settings_change" else "ACP"
+            return _RunnerForwardResult(
+                503, json.dumps({"detail": f"{runtime} settings could not be confirmed."})
+            )
         # Transport-level miss (runner asleep, tunnel still reconnecting). The
         # persisted AP-side value stays authoritative and the runner re-reads it,
         # so this is a recovered condition — WARNING, matching the non-2xx branch

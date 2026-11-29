@@ -21396,6 +21396,92 @@ async def test_antigravity_combined_settings_forward_and_rollback(client, status
     )
 
 
+async def test_pi_lost_settings_ack_forwards_the_saved_defaults_to_the_next_turn(
+    client, monkeypatch
+):
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "auto"},
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/sessions/{created.json()['id']}"
+    forwarded = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(request.content)
+        forwarded.append(body)
+        if body["type"] == "pi_settings_change":
+            raise httpx.ReadTimeout("settings reply lost after apply", request=request)
+        return httpx.Response(202, json={})
+
+    async with _runtime_runner(handler) as runner:
+        _route_to_runner(monkeypatch, runner)
+        refused = await client.patch(
+            path, json={"model_override": "new-example-model", "reasoning_effort": "high"}
+        )
+        assert refused.status_code == 503, refused.text
+        snapshot = (await client.get(path)).json()
+        assert (snapshot["model_override"], snapshot["reasoning_effort"]) == (None, None)
+        turn = await client.post(
+            f"{path}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Continue on the confirmed settings."}
+                    ],
+                },
+            },
+        )
+        assert turn.is_success, turn.text
+
+    settings, message = [
+        entry for entry in forwarded if entry["type"] in {"pi_settings_change", "message"}
+    ]
+    assert settings["effort"] == "high"
+    assert message["reasoning"] is None
+    assert message.get("model_override") is None
+
+
+async def test_pi_force_refresh_drops_live_observation_when_host_refresh_fails(
+    client, monkeypatch
+):
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "auto"},
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/sessions/{created.json()['id']}"
+    rows = [
+        {
+            "id": "example/model",
+            "isActive": True,
+            "efforts": ["low"],
+            "piSettings": {"state": "observed", "model": "example/model", "effort": "low"},
+        }
+    ]
+
+    def handler(request):
+        return httpx.Response(200, json={"models": rows})
+
+    async with _runtime_runner(handler) as runner:
+        _route_to_runner(monkeypatch, runner)
+        live = await client.get(f"{path}/model-options?refresh=force")
+        assert live.status_code == 200
+        assert (await client.get(path)).json()["pi_settings"]["effort"] == "low"
+        rows.clear()
+        failed_refresh = await client.get(f"{path}/model-options?refresh=force")
+        assert failed_refresh.status_code == 503
+        snapshot = (await client.get(path)).json()
+    assert snapshot["pi_settings"] is None
+    assert snapshot["model_options"] == [{"id": "example/model", "efforts": ["low"]}]
+
+
 _PI_MODEL_NOT_FOUND = (
     'Pi model error: 404 {"type":"error","error":{"type":"not_found_error",'
     '"message":"model: anthropic/claude-opus-4-8"}}'

@@ -9441,6 +9441,48 @@
         "title": "PermissionObject",
         "type": "object"
       },
+      "PiSessionSettingsReadback": {
+        "description": "Pi RPC's effective controls, or a selection deferred to startup.",
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "state": {
+            "enum": [
+              "applied",
+              "unchanged",
+              "deferred",
+              "observed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "PiSessionSettingsReadback",
+        "type": "object"
+      },
       "PickerInfo": {
         "description": "How a deployment curates what the New Chat picker shows.\n\nDisplay only: it narrows the picker, never what exists. Every agent stays\nseeded, forkable and reachable through the API.",
         "properties": {
@@ -19063,6 +19105,16 @@
             "default": false,
             "title": "Permission Tiers Capability",
             "type": "boolean"
+          },
+          "pi_settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PiSessionSettingsReadback"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "project_id": {
             "anyOf": [

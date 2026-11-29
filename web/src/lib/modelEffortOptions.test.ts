@@ -48,12 +48,24 @@ describe("effortLevelsFor", () => {
     ["codex-native", ["low", "high"]],
     ["devin-native", ["low", "high"]],
     ["pi-native", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
-    ["pi", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
+    ["pi", ["low", "high"]],
     ["claude-sdk", ["low", "medium", "high", "xhigh", "max"]],
     ["codex", ["low", "high"]],
     [null, null],
   ])("returns the ladder for %s", (harness, expected) => {
     expect(effortLevelsFor(harness, rows, "model-a")).toEqual(expected);
+  });
+  it("uses Pi's active ladder and requires a unique model when the provider is omitted", () => {
+    const models = [
+      { id: "first/available", isActive: true, efforts: ["none", "low"] },
+      { id: "second/available", efforts: ["high", "max"] },
+      { id: "second/no-reasoning", efforts: ["none"] },
+    ];
+    expect(effortLevelsFor("pi", models, null)).toEqual(["none", "low"]);
+    expect(effortLevelsFor("pi", models, "available")).toEqual([]);
+    expect(effortLevelsFor("pi", models, "second/available")).toEqual(["high", "max"]);
+    expect(startEffortLevelsFor("pi", models, "no-reasoning")).toEqual(["none"]);
+    expect(reconcileEffortOnModelChange("pi", models, "no-reasoning", "high")).toBeNull();
   });
 
   it("uses the selected model's efforts and leaves unknown models empty", () => {

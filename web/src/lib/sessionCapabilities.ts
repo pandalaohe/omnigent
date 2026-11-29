@@ -179,6 +179,16 @@ export function supportsEffortControl(
     const active = rows.find((row) => row.isActive);
     return (effortLevelsFor(session.harness, rows, active?.id)?.length ?? 0) > 0;
   }
+  if (session?.harness === "pi") {
+    return (
+      session.parentSessionId == null &&
+      (effortLevelsFor(
+        "pi",
+        models ?? session.codexModelOptions ?? [],
+        currentModel ?? session.modelOverride ?? session.llmModel,
+      )?.length ?? 0) > 0
+    );
+  }
   const wrapper = session?.labels?.["omnigent.wrapper"];
   if (
     wrapper === CLAUDE_NATIVE_WRAPPER ||

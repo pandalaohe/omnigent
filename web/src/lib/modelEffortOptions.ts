@@ -41,6 +41,17 @@ function findAntigravityModelRow(
   );
 }
 
+export function findPiModelRow(
+  rows: readonly NativeModelOption[],
+  model: string | null | undefined,
+): NativeModelOption | undefined {
+  if (!model) return rows.find((row) => row.isActive) ?? rows.find((row) => row.isDefault);
+  const exact = rows.find((row) => row.id === model || row.model === model);
+  if (exact) return exact;
+  const matching = rows.filter((row) => row.id.slice(row.id.indexOf("/") + 1) === model);
+  return matching.length === 1 ? matching[0] : undefined;
+}
+
 export function effortLevelsFor(
   harness: string | null | undefined,
   rows: readonly NativeModelOption[],
@@ -77,8 +88,15 @@ export function effortLevelsFor(
       return ["low", "medium", "high", "xhigh"].filter((effort) => efforts.includes(effort));
     }
     case "pi-native":
-    case "pi":
       return PI_NATIVE_EFFORT_LEVELS;
+    case "pi": {
+      const selected = findPiModelRow(rows, model);
+      return (
+        selected?.efforts ??
+        selected?.supportedReasoningEfforts?.map((option) => option.reasoningEffort) ??
+        []
+      );
+    }
     default:
       return null;
   }
@@ -109,6 +127,7 @@ export function reconcileEffortOnModelChange(
     (harness === "codex-native" ||
       harness === "codex" ||
       harness === "antigravity-native" ||
+      harness === "pi" ||
       isAcpHarness(harness)) &&
     effort !== null
   ) {

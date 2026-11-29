@@ -227,8 +227,10 @@ from omnigent.server.routes._sessions.common import (
     _FORK_HISTORY_NATIVE_HARNESSES,
     _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SUBAGENT_ACTIVITY_UNVERIFIED_LABEL_KEY,
+    PI_SETTINGS_DEFERRED_LABEL,
     _acp_effort_options_cache,
     _logger,
+    _model_catalog_attempt_at,
     _model_options_cache,
     _model_options_inflight,
     get_server_runner_router,
@@ -354,6 +356,7 @@ from omnigent.server.schemas import (
     AutoRotationPatch,
     CreatedSessionResponse,
     PaginatedList,
+    PiSessionSettingsReadback,
     ProjectSessionCreateRequest,
     ReadStatePutRequest,
     ResetSessionModelOverrideRequest,
@@ -1097,6 +1100,93 @@ async def _validate_deferred_acp_selection(
         )
 
 
+async def _validate_deferred_pi_selection(
+    request: Request,
+    conversation: Conversation,
+    conversation_store: ConversationStore,
+    changes: Mapping[str, Any],
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+) -> list[str] | None:
+    """Validate a cold Pi selection using the host's pre-launch catalog."""
+    from omnigent.runtime.workflow import _find_spec_by_name
+    from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
+    from omnigent.server.routes.sandbox_inference import configured_snapshot, inference_service
+
+    model = changes.get("model")
+    effort = changes.get("effort")
+    if model is None and effort is None:
+        return None
+    binding = conversation.inference_snapshot
+    configured = configured_snapshot(binding)
+    target = changes.get("model", conversation.model_override)
+    if binding is not None and configured:
+        catalog = await inference_service(request).catalog(binding)
+        rows = catalog["models"]
+        target = target or catalog.get("default_model")
+    else:
+        host_id = await asyncio.to_thread(effective_host_id, conversation_store, conversation)
+        store = getattr(request.app.state, "host_model_catalog_cache_store", None)
+        records = await asyncio.to_thread(store.list, [host_id]) if store and host_id else []
+        record = next((row for row in records if row["harness"] == "pi"), None)
+        rows = (record or {}).get("models", [])
+        if not rows and host_id is not None:
+            from omnigent.server.routes._sessions.helpers import _host_model_options_via_registry
+
+            rows = await _host_model_options_via_registry(host_id, "pi") or []
+        if target is None:
+            spec = await asyncio.to_thread(
+                _load_agent_spec_for_session, conversation, agent_store, agent_cache=agent_cache
+            )
+            if spec is not None and conversation.sub_agent_name:
+                spec = _find_spec_by_name(spec, conversation.sub_agent_name)
+            target = spec.executor.model if spec is not None else None
+    rows = [row for row in rows if isinstance(row, dict)]
+    if not rows:
+        raise OmnigentError(
+            "Pi options are unavailable. Sync the host's model catalog before selecting.",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    matches = [row for row in rows if row.get("id") == target]
+    if not matches and isinstance(target, str) and not configured:
+        from omnigent.harnesses.pi_native.credentials import _split_pi_native_model_selection
+
+        managed = _split_pi_native_model_selection(target)
+        model_id = managed[1] if managed else target
+        matches = [
+            row
+            for row in rows
+            if row.get("id") == model_id or str(row.get("id", "")).partition("/")[2] == model_id
+        ]
+    elif target is None:
+        matches = [row for row in rows if row.get("isDefault") is True]
+        if not matches and len(rows) == 1:
+            matches = rows
+    if len(matches) != 1:
+        raise OmnigentError(
+            "Choose a Pi model available from a unique provider on this host.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    advertised = matches[0].get("efforts")
+    if advertised is None and isinstance(matches[0].get("supportedReasoningEfforts"), list):
+        advertised = [
+            option.get("reasoningEffort")
+            for option in matches[0]["supportedReasoningEfforts"]
+            if isinstance(option, dict)
+        ]
+    efforts = (
+        [choice for choice in advertised if isinstance(choice, str)]
+        if isinstance(advertised, list)
+        else None
+    )
+    if effort is not None and (not isinstance(efforts, list) or effort not in efforts):
+        raise OmnigentError(
+            f"Pi effort {effort!r} is unavailable for the selected model.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return efforts
+
+
 def _acp_saved_default_model(
     conversation: Conversation,
     harness: str,
@@ -1572,6 +1662,7 @@ def register_core_routes(
         from omnigent.harness_aliases import canonicalize_harness
 
         catalog_harness = canonicalize_harness(catalog_harness)
+        pi_rpc = catalog_harness == "pi"
         _bind_model_catalog(
             session_id,
             (
@@ -1585,6 +1676,22 @@ def register_core_routes(
         catalog_scope = _model_catalog_scope.get(session_id)
 
         acp_harness = await asyncio.to_thread(session_acp_harness, conv, agent_store, agent_cache)
+
+        async def visible_models(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            from omnigent.server.routes.sandbox_inference import (
+                configured_snapshot,
+                inference_service,
+            )
+
+            if (
+                pi_rpc
+                and conv.inference_snapshot is not None
+                and configured_snapshot(conv.inference_snapshot)
+            ):
+                catalog = await inference_service(request).catalog(conv.inference_snapshot)
+                return catalog_routes._pi_options_for_inference_catalog(catalog["models"], rows)
+            return rows
+
         cached = _model_options_cache.get(session_id)
         curated = (
             await catalog_routes._load_acp_model_options(session_id, conv, agent_store)
@@ -1602,39 +1709,48 @@ def register_core_routes(
             and bool(cached)
             and time.monotonic() - model_refresh_at.get(session_id, 0) <= 300
         ):
-            return {"models": cached or []}
+            return {"models": await visible_models(cached or [])}
 
         async def probe() -> list[dict[str, Any]]:
             wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-            client = await _get_runner_client(session_id, runner_router) if acp_harness else None
+            client = (
+                await _get_runner_client(session_id, runner_router)
+                if acp_harness or pi_rpc
+                else None
+            )
             if acp_harness == "ag-acp" and client is None:
                 raise HTTPException(status_code=503, detail="AG ACP session runner unavailable")
+            rows = None
             if wrapper is not None or client is not None:
                 from omnigent.server.routes._sessions.common import (
                     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
                 )
 
                 legacy_endpoint = _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER.get(wrapper or "")
-                if legacy_endpoint is None and not acp_harness:
+                if legacy_endpoint is None and not (acp_harness or pi_rpc):
                     raise HTTPException(status_code=409, detail="session catalog is push-owned")
                 client = await _get_runner_client(session_id, runner_router)
                 if client is None:
                     raise HTTPException(status_code=503, detail="session runner unavailable")
                 try:
                     response = await client.get(
-                        f"/v1/sessions/{session_id}/model-options", timeout=10.0
+                        f"/v1/sessions/{session_id}/model-options",
+                        timeout=15.0 if pi_rpc else 10.0,
                     )
                     if response.status_code == 404 and legacy_endpoint:
                         response = await client.get(
                             f"/v1/sessions/{session_id}/{legacy_endpoint}", timeout=10.0
                         )
-                    response.raise_for_status()
-                    rows = response.json().get("models")
+                    if response.status_code != 404 or not pi_rpc:
+                        response.raise_for_status()
+                        rows = response.json().get("models")
                 except (httpx.HTTPError, ValueError, AttributeError) as exc:
                     raise HTTPException(
                         status_code=502, detail="session model refresh failed"
                     ) from exc
-            else:
+            if pi_rpc and rows == [] and _model_catalog_scope.get(session_id) == catalog_scope:
+                catalog_routes._clear_pi_model_observation(session_id)
+            if (wrapper is None and client is None) or (pi_rpc and rows in (None, [])):
                 from omnigent.harness_aliases import canonicalize_harness
                 from omnigent.server.routes._sessions.common import get_server_host_registry
                 from omnigent.server.routes.hosts import _proxy_model_options
@@ -1689,7 +1805,7 @@ def register_core_routes(
         if task is None or task.done():
 
             async def refresh_catalog() -> list[dict[str, Any]]:
-                if not acp_harness:
+                if not (acp_harness or pi_rpc):
                     return await probe()
                 async with _live_settings_change(session_id).lock:
                     return await probe()
@@ -1703,7 +1819,7 @@ def register_core_routes(
 
             task.add_done_callback(clear_finished)
         try:
-            return {"models": await asyncio.shield(task)}
+            return {"models": await visible_models(await asyncio.shield(task))}
         except HTTPException:
             if _model_catalog_scope.get(session_id) == catalog_scope:
                 _model_catalog_error[session_id] = "Model refresh failed; retry"
@@ -6660,7 +6776,12 @@ def register_core_routes(
             if current is not None and not _has_runner_tunnel_authority(
                 request, current, runner_tunnel_tokens
             ):
-                if await asyncio.to_thread(session_acp_harness, current, agent_store, agent_cache):
+                harness = await asyncio.to_thread(
+                    _resolve_harness, current, agent_store=agent_store, agent_cache=agent_cache
+                )
+                if harness == "pi" or await asyncio.to_thread(
+                    session_acp_harness, current, agent_store, agent_cache
+                ):
                     body = body.model_copy(update={"silent": False})
         if (
             "speed_tier" in body.model_fields_set
@@ -7465,17 +7586,29 @@ def register_core_routes(
         if conv is None:
             raise _session_not_found()
         acp_harness = None
+        pi_rpc = False
         if model_override is not None or clear_effort or effort is not None or acp_permission_mode:
             from omnigent.server.routes._session_create_validation import session_acp_harness
 
             acp_harness = await asyncio.to_thread(
                 session_acp_harness, conv, agent_store, agent_cache
             )
-        if acp_harness and (body.runner_id is not None or body.archive_locked is not None):
+            if acp_harness is None:
+                pi_rpc = (
+                    await asyncio.to_thread(
+                        _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                    )
+                    == "pi"
+                )
+        if (acp_harness or pi_rpc) and (
+            body.runner_id is not None or body.archive_locked is not None
+        ):
             raise OmnigentError(
-                "Update ACP settings separately from runner binding or archive locking.",
+                f"Update {'Pi' if pi_rpc else 'ACP'} settings separately from runner binding or archive locking.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if pi_rpc and effort == "ultra":
+            effort = "max"
         if terminal_launch_args is not None:
             agy_native_session = (
                 conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -7991,7 +8124,8 @@ def register_core_routes(
             else contextlib.nullcontext()
         )
         acp_settings = None
-        acp_runner_deferred = False
+        pi_settings = None
+        runtime_runner_deferred = False
         acp_options: list[dict[str, Any]] = []
         acp_selection_id = secrets.token_hex(16) if acp_permission_mode else None
         settings_labels: dict[str, str] = {}
@@ -8001,14 +8135,17 @@ def register_core_routes(
             settings_labels[ACP_SESSION_MODE_LABEL_KEY] = requested_permission_mode
             settings_labels[ACP_SESSION_MODE_SELECTION_LABEL_KEY] = acp_selection_id
         async with write_guard:
-            if acp_harness and not body.silent:
-                changes: dict[str, Any] = {"type": "acp_settings_change"}
+            if (acp_harness or pi_rpc) and not body.silent:
+                runtime = "Pi" if pi_rpc else "ACP"
+                changes: dict[str, Any] = {"type": f"{runtime.lower()}_settings_change"}
                 if live_model_change:
                     changes["model"] = None if clear_model else model_override
                 if effort is not None or clear_effort:
                     changes["effort"] = None if clear_effort else effort
-                elif live_model_change and conv.reasoning_effort is not None:
+                elif acp_harness and live_model_change and conv.reasoning_effort is not None:
                     changes["effort"] = conv.reasoning_effort
+                elif pi_rpc and live_model_change and conv.reasoning_effort is not None:
+                    changes["preserve_effort"] = conv.reasoning_effort
                 if acp_permission_mode:
                     changes["permission_mode"] = requested_permission_mode
                     changes["selection_id"] = acp_selection_id
@@ -8019,12 +8156,14 @@ def register_core_routes(
                 data = result.body if result is not None else ""
                 detail = _runner_reply_field(data, "detail")
                 state = _runner_reply_field(data, "state")
-                acp_runner_deferred = status == 202 and state == "deferred"
+                runtime_runner_deferred = status == 202 and state == "deferred"
                 if result is None and conv.runner_id is None:
                     status, state, data = 202, "deferred", '{"state":"deferred"}'
                 if status in (400, 409):
                     raise OmnigentError(
-                        detail if isinstance(detail, str) else "ACP settings were rejected.",
+                        detail
+                        if isinstance(detail, str)
+                        else f"{runtime} settings were rejected.",
                         code=ErrorCode.INVALID_INPUT if status == 400 else ErrorCode.CONFLICT,
                     )
                 if (status, state) not in (
@@ -8035,16 +8174,55 @@ def register_core_routes(
                     raise OmnigentError(
                         detail
                         if isinstance(detail, str)
-                        else "ACP settings could not be confirmed.",
+                        else f"{runtime} settings could not be confirmed.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 try:
-                    acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
+                    if pi_rpc:
+                        pi_settings = PiSessionSettingsReadback.model_validate_json(data)
+                    else:
+                        acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
                 except ValidationError as exc:
                     raise OmnigentError(
-                        "Invalid ACP settings readback.", code=ErrorCode.RUNNER_UNAVAILABLE
+                        f"Invalid {runtime} settings readback.", code=ErrorCode.RUNNER_UNAVAILABLE
                     ) from exc
-                if state == "deferred":
+                if pi_settings is not None:
+                    settings_labels[PI_SETTINGS_DEFERRED_LABEL] = (
+                        "true" if state == "deferred" else "false"
+                    )
+                    if state == "deferred":
+                        cold_efforts = await _validate_deferred_pi_selection(
+                            request, conv, conversation_store, changes, agent_store, agent_cache
+                        )
+                        if (
+                            "model" in changes
+                            and "effort" not in changes
+                            and conv.reasoning_effort is not None
+                            and cold_efforts is not None
+                            and conv.reasoning_effort not in cold_efforts
+                        ):
+                            clear_effort = True
+                    else:
+                        if (
+                            not concrete_reported_model(pi_settings.model)
+                            or not pi_settings.effort
+                            or (
+                                changes.get("model") is not None
+                                and _runner_reply_field(data, "requested_model")
+                                != changes["model"]
+                            )
+                            or (
+                                changes.get("effort") is not None
+                                and changes["effort"] != pi_settings.effort
+                            )
+                        ):
+                            raise OmnigentError(
+                                "Pi did not confirm the requested setting.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                        if "effort" not in changes and conv.reasoning_effort is not None:
+                            effort = pi_settings.effort
+                elif acp_harness and state == "deferred":
                     await _validate_deferred_acp_selection(
                         request,
                         conv,
@@ -8054,7 +8232,7 @@ def register_core_routes(
                         agent_store,
                         agent_cache,
                     )
-                else:
+                elif acp_settings is not None:
                     for key in ("model", "effort", "permission_mode"):
                         if (
                             changes.get(key) is not None
@@ -8073,7 +8251,9 @@ def register_core_routes(
                 conversation_store,
                 permission_store,
                 runner_router,
-                expected_binding=conv if acp_settings is not None else None,
+                expected_binding=conv
+                if acp_settings is not None or pi_settings is not None
+                else None,
                 title=body.title,
                 reasoning_effort=None if clear_effort else effort,
                 _unset_reasoning_effort=clear_effort,
@@ -8096,14 +8276,40 @@ def register_core_routes(
                 label_updates=settings_labels or None,
             )
             updated = update_result.conversation
-            if acp_settings is not None and concrete_reported_model(acp_settings.model):
+            runtime_settings = acp_settings or pi_settings
+            if runtime_settings is not None and concrete_reported_model(runtime_settings.model):
                 from omnigent.server.routes._sessions.orchestration import (
                     _persist_relay_reported_model,
                 )
 
                 await _persist_relay_reported_model(
-                    {"usage": {"model": acp_settings.model}}, session_id, conversation_store
+                    {"usage": {"model": runtime_settings.model}}, session_id, conversation_store
                 )
+            if pi_settings is not None:
+                pending_catalog = _model_options_inflight.pop(session_id, None)
+                if pending_catalog is not None:
+                    pending_catalog.cancel()
+                _model_catalog_attempt_at.pop(session_id, None)
+                rows = _model_options_cache.get(session_id, [])
+                for row in rows:
+                    row.pop("piSettings", None)
+                    row["isActive"] = pi_settings.model is not None and pi_settings.model in (
+                        row.get("id"),
+                        row.get("model"),
+                    )
+                if pi_settings.model is not None:
+                    active_model: dict[str, Any] | None = next(
+                        (row for row in rows if row["isActive"]), None
+                    )
+                    if active_model is None:
+                        active_model = {
+                            "id": pi_settings.model,
+                            "model": pi_settings.model,
+                            "isActive": True,
+                        }
+                        _model_options_cache[session_id] = [*rows, active_model]
+                    active_model["piSettings"] = {**pi_settings.model_dump(), "state": "observed"}
+                _publish_model_options(session_id)
             if acp_options:
                 pending_catalog = _model_options_inflight.get(session_id)
                 if pending_catalog is not None:
@@ -8159,7 +8365,7 @@ def register_core_routes(
         effort_forward = None
         if (
             live_forward
-            and not acp_harness
+            and not (acp_harness or pi_rpc)
             and (effort is not None or clear_effort)
             and (effort_changed or (live_model_change and (codex_native or agy_native)))
         ):
@@ -8274,7 +8480,7 @@ def register_core_routes(
                 )
         native_model_applied = False
         if live_model_change:
-            if not combined_model_forward and not acp_harness:
+            if not combined_model_forward and not (acp_harness or pi_rpc):
                 _model_forward = await _forward_session_change_to_runner(
                     session_id,
                     runner_router,
@@ -8428,7 +8634,9 @@ def register_core_routes(
                     forward_failed=forward_failed,
                 ):
                     native_model_applied = True
-            elif not acp_harness or (acp_settings is not None and acp_settings.state == "applied"):
+            elif not (acp_harness or pi_rpc) or (
+                runtime_settings is not None and runtime_settings.state == "applied"
+            ):
                 await _persist_model_change_note(
                     session_id,
                     updated.model_override,
@@ -8705,7 +8913,7 @@ def register_core_routes(
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
-        if acp_runner_deferred:
+        if runtime_runner_deferred:
             # Only seed a cold runner after validating and saving the selections.
             if effort is not None or clear_effort:
                 await _forward_session_change_to_runner(
@@ -8852,6 +9060,8 @@ def register_core_routes(
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
         if acp_settings is not None:
             snapshot.acp_settings = acp_settings
+        if pi_settings is not None:
+            snapshot.pi_settings = pi_settings
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────

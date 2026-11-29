@@ -360,6 +360,11 @@ export interface Session {
     effort: string | null;
     permissionMode: string | null;
   };
+  piSettings?: {
+    state: "applied" | "unchanged" | "deferred" | "observed";
+    model: string | null;
+    effort: string | null;
+  };
   agentId: string;
   agentTemplateId?: string | null;
   /**

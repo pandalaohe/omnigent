@@ -617,7 +617,7 @@ def _model_env_key(harness: str) -> str:
     return f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
 
 
-_LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})
+_LIVE_MODEL_CONFIG_HARNESSES = frozenset({"pi", "qwen"})
 
 
 def _acp_startup_config(env: dict[str, str] | None) -> dict[str, str]:

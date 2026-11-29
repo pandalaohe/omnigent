@@ -2709,6 +2709,14 @@ class AcpSessionSettingsReadback(BaseModel):
     permission_mode: str | None = None
 
 
+class PiSessionSettingsReadback(BaseModel):
+    """Pi RPC's effective controls, or a selection deferred to startup."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -3086,6 +3094,7 @@ class SessionResponse(BaseModel):
     effective_git_branch: str | None = None
     reasoning_effort: str | None = None
     acp_settings: AcpSessionSettingsReadback | None = None
+    pi_settings: PiSessionSettingsReadback | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
