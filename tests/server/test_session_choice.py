@@ -2218,6 +2218,7 @@ def test_ambiguous_catalog_miss_tries_the_saved_link_without_exclusion():
         ("running", 301, "", False),
         (None, None, f"admitted@host-a@pool-0@{NOW - 60}", True),
         (None, None, f"admitted@host-a@pool-0@{NOW - 121}", False),
+        (None, None, f"releasing@host-a@pool-0@{NOW - 60}", True),
         ("running", 10, "queued@host-a@pool-0", False),
     ],
 )
@@ -2226,12 +2227,18 @@ def test_slot_states(status, age, marker, expected):
         id="child",
         created_at=NOW,
         updated_at=NOW,
-        root_conversation_id="child",
+        root_conversation_id="parent",
+        parent_conversation_id="parent",
+        kind="sub_agent",
         live_status=status,
         runner_last_seen=NOW - age if age is not None else None,
         labels={SLOT_LABEL: marker},
     )
     assert holds_slot(conv, NOW) == expected
+    top_level = replace(
+        conv, id="mother", root_conversation_id="mother", parent_conversation_id=None
+    )
+    assert not holds_slot(top_level, NOW)
     conv.archived = True
     assert not holds_slot(conv, NOW)
 

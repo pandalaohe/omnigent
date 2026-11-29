@@ -2292,9 +2292,11 @@ def save_rules(env, rules):
     )
 
 
-def occupied(env, *, host=HOST, model="test-model", agent=None):
+def occupied(env, *, host=HOST, model="test-model", agent=None, parent_id=None):
     return env.store.create_conversation(
         agent_id=agent or env.agents[0]["id"],
+        parent_conversation_id=parent_id or env.parent.id,
+        kind="sub_agent",
         host_id=host,
         workspace="/opt/work/project",
         model_override=model,
@@ -2702,6 +2704,8 @@ async def test_ask_explains_each_blocked_candidate_from_locked_snapshot(choice_e
     occupied(env, agent=first)
     env.store.create_conversation(
         agent_id=second,
+        parent_conversation_id=env.parent.id,
+        kind="sub_agent",
         host_id=HOST,
         workspace="/opt/work/project",
         model_override="test-model",
@@ -2908,7 +2912,13 @@ async def test_running_snapshot_resolves_owner_inheritance_and_skips_other_owner
         model_override="test-model",
         labels={SLOT_LABEL: f"admitted@{HOST}@pool-0@{time.time()}"},
     )
-    foreign = occupied(env)
+    foreign_parent = env.store.create_conversation(
+        agent_id=env.agents[0]["id"],
+        host_id=HOST,
+        workspace="/opt/work/project",
+    )
+    permissions.grant("other@example.test", foreign_parent.id, 4)
+    foreign = occupied(env, parent_id=foreign_parent.id)
     permissions.grant("other@example.test", foreign.id, 4)
     env.app.state.permission_store = permissions
     snapshot = running_pools(
@@ -4420,3 +4430,190 @@ async def test_j1_independent_opens_use_project_host_default_and_respect_boundar
     )
     assert r21_named.status_code == 201, r21_named.text
     assert r21_named.json()["agent_id"] == agent_a
+
+
+@pytest.mark.asyncio
+async def test_running_limits_count_only_child_sessions_across_admission_queue_and_preview(
+    choice_env, choice_settings_client, monkeypatch
+):
+    env = choice_env
+    agent = env.agents[0]["id"]
+    now = int(time.time())
+    env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
+    env.settings["limits"] = {"pool-0": {"maxRunning": 2}}
+    env.settings["schemaVersion"] = 2
+    env.settings["limitRules"] = [
+        {"id": "agent-cap", "agent": agent, "model": "test-model", "maxRunning": 2},
+        {
+            "id": "group-cap",
+            "members": [{"agent": agent, "host": HOST, "model": "test-model"}],
+            "maxRunning": 2,
+        },
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    def mark_running(conv_id: str, runner_hex: str) -> None:
+        env.store.set_runner_id(conv_id, runner_hex)
+        bound = env.store.get_conversation(conv_id).runner_id
+        assert bound is not None
+        env.store.touch_runner_liveness([bound], now)
+        env.store.set_session_live_status(conv_id, "running")
+
+    # Mother calling sys_session_create plus three additional running top-level mothers
+    # (including one carrying an active admitted@ slot label) must never consume child slots.
+    mark_running(env.parent.id, "a" * 32)
+    mothers = [env.parent.id]
+    for index in range(3):
+        labels = (
+            {
+                CHOICE_LABEL: json.dumps({"pool": "pool-0", "model": "test-model"}),
+                SLOT_LABEL: f"admitted@{HOST}@pool-0@{now}",
+            }
+            if index == 0
+            else None
+        )
+        mother = env.store.create_conversation(
+            agent_id=agent,
+            host_id=HOST,
+            workspace="/opt/work/project",
+            model_override="test-model",
+            labels=labels,
+        )
+        mark_running(mother.id, f"{index + 1}" * 32)
+        mothers.append(mother.id)
+
+    for mother_id in mothers:
+        assert not holds_slot(env.store.get_conversation(mother_id), now)
+
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_body = first.json()
+    assert first_body["session_choice"]["outcome"] == "pick"
+    assert first_body["session_choice"]["effectiveLimits"]["maxRunning"]["runningCount"] == 0
+    mark_running(first_body["id"], "b" * 32)
+
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    second_body = second.json()
+    assert second_body["session_choice"]["outcome"] == "pick"
+    assert second_body["session_choice"]["effectiveLimits"]["maxRunning"]["runningCount"] == 1
+    mark_running(second_body["id"], "c" * 32)
+
+    # Third child hits maxRunning=2 and queues, reporting only the two running children.
+    third = await create(env)
+    assert third.status_code == 201, third.text
+    third_body = third.json()
+    assert third_body["session_choice"]["outcome"] == "hold"
+    assert third_body["startup"]["reason"] == "pool_full"
+    expected_children = {first_body["id"], second_body["id"]}
+    assert set(third_body["session_choice"]["skipped"][0]["running"]) == expected_children
+
+    # Preview (candidate and selection) and meters all agree on the exact child-only count.
+    candidate = await choice_settings_client.post(
+        f"{CHOICE_URL}/preview",
+        json={
+            "mode": "candidate",
+            "host_id": HOST,
+            "candidate": {"agent_id": agent, "model": "test-model"},
+            "include_running": True,
+        },
+    )
+    assert candidate.status_code == 200, candidate.text
+    cap = candidate.json()["effectiveLimits"]["maxRunning"]
+    assert cap["runningCount"] == 2
+    assert set(cap["runningSessionIds"]) == expected_children
+    assert all(
+        rule["runningCount"] == 2 and set(rule["runningSessionIds"]) == expected_children
+        for rule in cap["bindingRules"]
+    )
+    assert candidate.json()["check"] == {"state": "blocked", "reason": "busy"}
+
+    selection = await choice_settings_client.post(
+        f"{CHOICE_URL}/preview",
+        json={"mode": "selection", "host_id": HOST, "work_type": "work", "include_running": True},
+    )
+    assert selection.status_code == 200, selection.text
+    assert selection.json()["outcome"] == "hold"
+    assert set(selection.json()["skipped"][0]["running"]) == expected_children
+
+    meters = await choice_settings_client.get(f"{CHOICE_URL}/meters", params={"host_id": HOST})
+    assert meters.status_code == 200, meters.text
+    assert set(meters.json()["running"]["pool-0"]) == expected_children
+
+    # Queued child stays held while two children run, and admits once a child frees even with
+    # all four top-level mothers still running.
+    queue = HostLoadQueue(env.store)
+    monkeypatch.setattr(queue, "_start", AsyncMock())
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    assert not await queue.release(env.app, third_body["id"], HOST)
+    queue._start.assert_not_awaited()
+
+    env.store.set_session_live_status(first_body["id"], "idle")
+    assert await queue.release(env.app, third_body["id"], HOST)
+    queue._start.assert_awaited_once()
+    released = choice_record(env.store.get_conversation(third_body["id"]))
+    assert released is not None
+    assert released["outcome"] == "pick"
+    assert released["effectiveLimits"]["maxRunning"]["runningCount"] == 1
+
+    # After release, preview and meters show the remaining running child plus the admitted child.
+    after_children = {second_body["id"], third_body["id"]}
+    after_preview = await choice_settings_client.post(
+        f"{CHOICE_URL}/preview",
+        json={
+            "mode": "candidate",
+            "host_id": HOST,
+            "candidate": {"agent_id": agent, "model": "test-model"},
+            "include_running": True,
+        },
+    )
+    assert after_preview.status_code == 200, after_preview.text
+    assert set(after_preview.json()["effectiveLimits"]["maxRunning"]["runningSessionIds"]) == (
+        after_children
+    )
+    for mother_id in mothers:
+        assert env.store.get_conversation(mother_id).live_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_legacy_pool_max_running_ignores_running_top_level_sessions(
+    choice_env, choice_settings_client
+):
+    env = choice_env
+    agent = env.agents[0]["id"]
+    now = int(time.time())
+    env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
+    env.settings["limits"] = {"pool-0": {"maxRunning": 1}}
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    for index in range(2):
+        mother = env.store.create_conversation(
+            agent_id=agent,
+            host_id=HOST,
+            workspace="/opt/work/project",
+            model_override="test-model",
+            labels={CHOICE_LABEL: json.dumps({"pool": "pool-0"})},
+        )
+        env.store.set_runner_id(mother.id, f"{index + 4}" * 32)
+        env.store.touch_runner_liveness([f"{index + 4}" * 32], now)
+        env.store.set_session_live_status(mother.id, "running")
+
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    assert first.json()["session_choice"]["outcome"] == "pick"
+
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    assert second.json()["session_choice"]["outcome"] == "hold"
+    assert second.json()["session_choice"]["skipped"][0]["running"] == [first.json()["id"]]
+
+    meters = await choice_settings_client.get(f"{CHOICE_URL}/meters", params={"host_id": HOST})
+    assert meters.status_code == 200, meters.text
+    assert meters.json()["running"]["pool-0"] == [first.json()["id"]]

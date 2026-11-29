@@ -69,7 +69,7 @@ def save_external(env, **changes):
     return rule
 
 
-def bind_session_to_agent(env, agent_id, labels=None):
+def bind_session_to_agent(env, agent_id, labels=None, *, parent_conversation_id=None):
     """Move the fixture onto a running session bound to *agent_id* on ``HOST``.
 
     A conversation's agent and host are fixed at creation, so the fixture's
@@ -78,6 +78,8 @@ def bind_session_to_agent(env, agent_id, labels=None):
     env.store.set_session_live_status(env.conv.id, "idle")
     conv = env.store.create_conversation(
         agent_id=agent_id,
+        parent_conversation_id=parent_conversation_id,
+        kind="sub_agent" if parent_conversation_id else "default",
         host_id=HOST,
         workspace="/opt/work/omnigent/fork/session-choice",
         labels=dict(labels or {}),
@@ -441,8 +443,20 @@ async def test_external_stop_exemption_shared_paths_and_running_attribution(
     env.value.update(externalAdmission=[rule], schemaVersion=schema)
     if schema == 2:
         env.value["limitRules"] = []
+    parent = env.store.create_conversation(
+        agent_id=agent["id"],
+        host_id=HOST,
+        workspace="/opt/work/omnigent/fork/session-choice",
+        labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})},
+    )
+    env.store.set_runner_id(parent.id, "b" * 32)
+    env.store.touch_runner_liveness(["b" * 32], int(env.now))
+    env.store.set_session_live_status(parent.id, "running")
     bind_session_to_agent(
-        env, agent["id"], labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})}
+        env,
+        agent["id"],
+        labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})},
+        parent_conversation_id=parent.id,
     )
     env.prefs.replace_session_choice(
         RESERVED_USER_LOCAL, env.value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]

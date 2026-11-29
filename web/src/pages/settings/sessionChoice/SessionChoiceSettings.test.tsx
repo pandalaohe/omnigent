@@ -585,6 +585,10 @@ it("adds, edits, and saves a multi-member group cap rule", async () => {
   });
   expect(created).not.toHaveProperty("agent");
   expect(created).not.toHaveProperty("reserve");
+  expect(screen.getByText(/Max running counts running child sessions only\./)).toBeInTheDocument();
+  expect(
+    screen.getByText(/Max running and Running count running child sessions only\./),
+  ).toBeInTheDocument();
   expect(await screen.findByRole("article", { name: "Rule 3" })).toHaveTextContent(
     "Group cap (2 members)",
   );

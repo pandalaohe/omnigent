@@ -1274,10 +1274,13 @@ def running_pools(
             limit=200,
             after=after,
         )
-        owners = collab_owners_for(page.data, store, app.state.permission_store)
-        for session in page.data:
-            if not holds_slot(session, now):
-                continue
+        slot_holders = [session for session in page.data if holds_slot(session, now)]
+        owners = (
+            collab_owners_for(slot_holders, store, app.state.permission_store)
+            if slot_holders
+            else {}
+        )
+        for session in slot_holders:
             resolved_owner = owners.get(session.id)
             if resolved_owner is not None and resolved_owner != owner:
                 continue
