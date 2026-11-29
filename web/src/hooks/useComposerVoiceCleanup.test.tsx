@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import { CodeMirrorComposerInput } from "@/components/composer/engine/testing/codeMirrorComposer";
 import * as api from "@/lib/voiceInputApi";
 import { useComposerVoiceCleanup } from "./useComposerVoiceCleanup";
 import { useDictationInsert } from "./useDictationInsert";
@@ -211,4 +213,60 @@ it("applies one-step output through the native undo seam before the next segment
   await act(async () => voice.end());
   expect(api.cleanupDictation).toHaveBeenCalledWith("some words", expect.any(AbortSignal));
   expect(field).toHaveValue("Clean. Some words. suffix");
+});
+
+it("streams partials, replaces a segment via insertText, and keeps taking speech on CodeMirror", async () => {
+  vi.mocked(api.cleanupDictation).mockResolvedValue({ text: "Raw words. More." });
+  const targetRef: { current: ComposerTextTarget | null } = { current: null };
+  function CodeMirrorComposer() {
+    const [draft, setDraft] = useState("suffix");
+    const field = useRef<ComposerTextTarget | null>(null);
+    voice = useComposerVoiceCleanup(draft, setDraft, field, "cm-scope");
+    dictation = useDictationInsert(draft, voice.produce, field);
+    return (
+      <CodeMirrorComposerInput
+        ref={(target) => {
+          field.current = target;
+          targetRef.current = target;
+        }}
+        value={draft}
+        onFocus={dictation.noteFocus}
+        onChange={(event) => {
+          voice.invalidate();
+          setDraft(event.currentTarget.value);
+        }}
+      />
+    );
+  }
+  render(<CodeMirrorComposer />);
+  await act(async () => {});
+  const field = targetRef.current!;
+  act(() => {
+    field.focus();
+    field.setSelectionRange(0, 0);
+    dictation.noteFocus();
+    voice.begin();
+    dictation.beginTake();
+  });
+
+  act(() => dictation.replaceInterim("raw wor"));
+  expect(dictation.hasInterim).toBe(true);
+  expect(field.value).toBe("raw wor suffix");
+
+  act(() => dictation.appendFinal("raw words"));
+  expect(dictation.hasInterim).toBe(false);
+  expect(field.value).toBe("raw words suffix");
+
+  // Async in-place replacement calls CodeMirror's insertText (firing onChange / voice.invalidate);
+  // the take must stay alive for further speech and end-of-take cleanup.
+  act(() => dictation.replaceTail("raw words", "Raw words.", { startIndex: 0, endIndex: 0 }));
+  expect(field.value).toBe("Raw words. suffix");
+  expect(voice.canInsert()).toBe(true);
+
+  act(() => dictation.appendFinal("more"));
+  expect(field.value).toBe("Raw words. more suffix");
+
+  await act(async () => voice.end());
+  expect(api.cleanupDictation).toHaveBeenCalledWith("Raw words. more", expect.any(AbortSignal));
+  expect(field.value).toBe("Raw words. More. suffix");
 });
