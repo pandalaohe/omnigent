@@ -1192,6 +1192,7 @@ def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
         input dict.
     """
     event_body = dict(body)
+    event_body.pop("permission_tier", None)
     event_body.pop("host_permission_full", None)
     event_body["type"] = "message"
     event_body["role"] = "user"
@@ -10938,11 +10939,17 @@ def create_runner_app(
                 harness_body["session_mode"] = acp_mode
                 harness_body["session_mode_selection"] = _session_acp_mode_selection.get(conv)
             acp_perm_state = permission_tiers.state(conv)
-            harness_body["host_permission_full"] = (
-                acp_perm_state is not None
-                and acp_perm_state.status == "ready"
-                and acp_perm_state.tier == "full"
+            acp_tier = (
+                acp_perm_state.tier
+                if acp_perm_state is not None
+                else ("auto" if harness_name == "ag-acp" else None)
             )
+            if acp_tier is not None:
+                harness_body["permission_tier"] = acp_tier
+                harness_body["host_permission_full"] = acp_tier == "full"
+            else:
+                harness_body.pop("permission_tier", None)
+                harness_body["host_permission_full"] = False
         if harness_name in {"codex", "claude-sdk"} and (
             service_tier := _session_service_tier.get(conv)
         ):
@@ -11813,12 +11820,23 @@ def create_runner_app(
                 event_body["startup_required"] = True
             else:
                 event_body.pop("startup_required", None)
+            event_body.pop("permission_tier", None)
             event_body.pop("host_permission_full", None)
             if is_acp_permission_harness(harness_name):
                 if acp_mode := _session_acp_mode.get(conv_id):
                     event_body["session_mode"] = acp_mode
                     event_body["session_mode_selection"] = _session_acp_mode_selection.get(conv_id)
-                event_body["host_permission_full"] = False
+                acp_perm_state = permission_tiers.state(conv_id)
+                acp_tier = (
+                    acp_perm_state.tier
+                    if acp_perm_state is not None
+                    else ("auto" if harness_name == "ag-acp" else None)
+                )
+                if acp_tier is not None:
+                    event_body["permission_tier"] = acp_tier
+                    event_body["host_permission_full"] = acp_tier == "full"
+                else:
+                    event_body["host_permission_full"] = False
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _dispatch_tasks: list[_asyncio.Task[object]] = []
             _dispatch_cancelled = (

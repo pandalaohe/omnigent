@@ -6606,3 +6606,173 @@ async def test_acp_windows_close_reaps_survivors_after_prompt_launcher_exit_and_
     await ex.close()
     assert calls == ["terminate", "kill", "kill"]
     assert ex._proc is None
+
+
+# ---------------------------------------------------------------------------
+# Tiered ACP permission answering (full / auto / ask / plan / accept-edits)
+# ---------------------------------------------------------------------------
+
+
+def _acp_perm_params(
+    *,
+    name: str,
+    kind: str,
+    raw_input: dict[str, object] | None = None,
+    call_id: str = "tc-1",
+) -> dict[str, object]:
+    tool_call: dict[str, object] = {
+        "toolCallId": call_id,
+        "name": name,
+        "title": name,
+        "kind": kind,
+    }
+    if raw_input is not None:
+        tool_call["rawInput"] = raw_input
+    return {
+        "sessionId": "sess-1",
+        "toolCall": tool_call,
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_full_allows_once_without_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "full"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "x"}
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+        _acp_perm_params(name="opaque_custom", kind="other", raw_input={}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_auto_allows_ordinary_and_unbound_asks_severe(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="edit_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "OldText": "a", "NewText": "b"},
+        ),
+        _acp_perm_params(
+            name="run_command", kind="execute", raw_input={"CommandLine": "echo hi > out.txt"}
+        ),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={"foo": "bar"})
+        allow, option_id, reason = await ex._decide_permission_detail(unbound)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+    severe = _acp_perm_params(
+        name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "probe"}
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(severe)
+    assert allow is False
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "ask"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    params = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    allow, _option_id, reason = await ex._decide_permission_detail(params)
+    assert allow is True
+    assert reason is None
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_plan_rejects_writes_and_exec_allows_reads_and_unbound(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "plan"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    read_req = _acp_perm_params(
+        name="read_file", kind="read", raw_input={"Path": str(tmp_path / "a.txt")}
+    )
+    assert await ex._decide_permission_detail(read_req) == (True, "opt-once", None)
+
+    for blocked in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "x"},
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(blocked)
+        assert allow is False
+        assert option_id is None
+        assert reason and "plan" in reason.lower()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={})
+        assert await ex._decide_permission_detail(unbound) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_shell(
+    tmp_path: Path,
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "accept-edits"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    edit_req = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    assert await ex._decide_permission_detail(edit_req) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    shell_req = _acp_perm_params(
+        name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}
+    )
+    allow, _opt, _reason = await ex._decide_permission_detail(shell_req)
+    assert allow is True
+    ex._elicitation_handler.assert_awaited_once()

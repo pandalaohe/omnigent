@@ -13,6 +13,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.permission_tiers import (
     AGY_PERMISSION_TIER_LABEL_KEY,
     DEFAULT_PERMISSION_TIER,
+    PERMISSION_TIERS,
     PI_PERMISSION_TIER_LABEL_KEY,
     PermissionTier,
     normalize_permission_tier,
@@ -59,22 +60,44 @@ def is_acp_permission_harness(harness: str | None) -> bool:
 def configured_acp_default_tier(
     registry: HostRegistry | None, host_id: str | None, harness: str | None
 ) -> str | None:
-    del registry, host_id, harness
-    return None
+    if registry is None or not host_id or not is_acp_permission_harness(harness):
+        return None
+    connection = registry.get(host_id)
+    if connection is None:
+        return None
+    tiers = getattr(connection.hello, "acp_permission_tiers", None) or {}
+    tier = tiers.get(harness)
+    return tier if tier in PERMISSION_TIERS else None
 
 
 def supports_delegated_acp_tier(
     registry: HostRegistry | None, host_id: str | None, harness: str | None, spec: AgentSpec | None
 ) -> bool:
-    """ACP harnesses use their own permission settings; Omnigent does not re-gate them."""
-    del registry, host_id, harness, spec
-    return False
+    """ACP AG sessions answer agent permission requests by Omnigent's selected tier."""
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_antigravity_acp_command
+    from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
+
+    if harness == "ag-acp":
+        return True
+    config = spec.executor.config if spec is not None else {}
+    if "acp_agent" in config and harness not in ACP_CLI_HARNESSES:
+        embedded = config["acp_agent"]
+        command = embedded.get("command") if isinstance(embedded, dict) else None
+        return isinstance(command, str) and is_antigravity_acp_command(command)
+    if registry is None or not host_id or harness is None:
+        return False
+    connection = registry.get(host_id)
+    return connection is not None and (
+        CAP_AGY_ACP_PERMISSIONS_PREFIX + harness in connection.hello.capabilities
+    )
 
 
 def permission_tier_active(harness: str | None, labels: Mapping[str, str]) -> bool:
-    """Only Pi harnesses use Omnigent's tier gate; AG/ACP configure their own settings."""
-    del labels
-    return harness in TIER_HARNESSES
+    """Pi always uses tiers; ACP sessions use tiers when stamped on the session."""
+    return harness in TIER_HARNESSES or (
+        is_acp_permission_harness(harness)
+        and (ACP_PERMISSION_TIER_LABEL_KEY in labels or PERMISSION_STATE_LABEL_KEY in labels)
+    )
 
 
 def is_permission_label_key(key: str) -> bool:
@@ -237,9 +260,13 @@ def source_permission_tier(
     *,
     require_ready: bool = False,
 ) -> PermissionTier | None:
-    """Read the source's tier in its own harness, including AG and legacy sessions."""
+    """Read the source's tier in its own harness, including AG, ACP, and legacy sessions."""
     del require_ready
-    if harness is None or (harness not in TIER_HARNESSES and harness != "antigravity-native"):
+    if harness is None or (
+        harness not in TIER_HARNESSES
+        and harness != "antigravity-native"
+        and not permission_tier_active(harness, labels)
+    ):
         return None
     try:
         return legacy_permission_tier(harness=harness, labels=labels, launch_args=launch_args)

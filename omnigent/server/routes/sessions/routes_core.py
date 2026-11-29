@@ -3748,6 +3748,7 @@ def register_core_routes(
             parsed_metadata.permission_tier is not None
             and spec.executor.harness_kind not in TIER_HARNESSES
             and spec.executor.harness_kind != "antigravity-native"
+            and not is_acp_permission_harness(spec.executor.harness_kind)
         ):
             raise OmnigentError(
                 "permission_tier is only supported by Pi and Antigravity sessions",
@@ -4155,11 +4156,36 @@ def register_core_routes(
         )
         bundle_harness = spec_harness(spec)
         agent_create = agent_originated_create(request.headers)
+        acp_tier_enabled = False
         default_tier = (
             bundle_calling_permission
             if bundle_calling_permission is not None
             else project_resolution.permission
         )
+        if is_acp_permission_harness(bundle_harness):
+            from omnigent.session_default_modes import parse_acp_host_tier
+
+            host_registry = getattr(request.app.state, "host_registry", None)
+            permission_host_id = parsed_metadata.host_id or (
+                effective_host_id(conversation_store, parent_conv) if parent_conv else None
+            )
+            calling_default_tier = parse_acp_host_tier(default_tier)
+            configured_default_tier = configured_acp_default_tier(
+                host_registry, permission_host_id, bundle_harness
+            )
+            acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
+                host_registry, permission_host_id, bundle_harness, spec
+            )
+            default_tier = (
+                calling_default_tier
+                if calling_default_tier is not None
+                else configured_default_tier
+            )
+            acp_tier_enabled = (
+                parsed_metadata.permission_tier is not None
+                or default_tier is not None
+                or acp_supported
+            )
         if (
             getattr(request.app.state, "startup_admission", None) is not None
             and parsed_metadata.host_id is not None
@@ -4278,7 +4304,11 @@ def register_core_routes(
                             )
                 with creation_stage("create_persistence_ms"):
                     metadata = parsed_metadata
-                    if bundle_harness in TIER_HARNESSES or bundle_harness == "antigravity-native":
+                    if (
+                        bundle_harness in TIER_HARNESSES
+                        or bundle_harness == "antigravity-native"
+                        or acp_tier_enabled
+                    ):
                         assert bundle_harness is not None
                         source = parent_conv
                         if source is not None and agent_create:
@@ -6742,7 +6772,9 @@ def register_core_routes(
                     getattr(request.app.state, "user_preferences_store", None),
                     action="unarchive",
                 )
+        from omnigent.permission_tiers import PERMISSION_TIERS
         from omnigent.server.permission_tiers import (
+            is_acp_permission_harness,
             permission_tier_active,
             require_permission_protocol,
         )
@@ -6756,6 +6788,7 @@ def register_core_routes(
                 conv_for_protocol,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                preserve_acp_namespace=True,
             )
             managed_tier = permission_tier_active(effective_harness, conv_for_protocol.labels)
             require_permission_protocol(
@@ -6763,9 +6796,16 @@ def register_core_routes(
                 harness=effective_harness,
                 required=managed_tier,
             )
-            if managed_tier and body.permission_mode is not None:
+            acp_tier_patch = (
+                is_acp_permission_harness(effective_harness)
+                and body.permission_mode in PERMISSION_TIERS
+            )
+            if (
+                managed_tier
+                and body.permission_mode is not None
+                and (not is_acp_permission_harness(effective_harness) or acp_tier_patch)
+            ):
                 assert effective_harness is not None
-                from omnigent.permission_tiers import PERMISSION_TIERS
                 from omnigent.server.permission_tiers import (
                     ConfirmedPermissionState,
                     read_permission_state,
@@ -9079,7 +9119,16 @@ def register_core_routes(
         source_harness = await asyncio.to_thread(
             _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
         )
-        target_managed = target_harness in TIER_HARNESSES
+        source_managed = permission_tier_active(source_harness, source.labels)
+        target_acp = is_acp_permission_harness(target_harness)
+        target_managed = target_harness in TIER_HARNESSES or (
+            target_acp
+            and (
+                target_harness == "ag-acp"
+                or body.permission_tier is not None
+                or (is_acp_permission_harness(source_harness) and source_managed)
+            )
+        )
         target_agy = target_harness == "antigravity-native"
         if body.permission_tier is not None and not (target_managed or target_agy):
             raise OmnigentError(
@@ -9772,6 +9821,7 @@ def register_core_routes(
         from omnigent.server.permission_tiers import (
             TIER_HARNESSES,
             ConfirmedPermissionState,
+            permission_tier_active,
             source_permission_tier,
         )
         from omnigent.server.session_mcp_selection import resolve_session_mcp_selection
@@ -9779,7 +9829,10 @@ def register_core_routes(
         continued_harness = await asyncio.to_thread(
             _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
         )
-        if continued_harness is not None and continued_harness in TIER_HARNESSES:
+        if continued_harness is not None and (
+            continued_harness in TIER_HARNESSES
+            or permission_tier_active(continued_harness, source.labels)
+        ):
             tier = source_permission_tier(
                 continued_harness, source.labels, source.terminal_launch_args or []
             )

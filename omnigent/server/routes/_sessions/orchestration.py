@@ -17983,8 +17983,10 @@ async def _create_session_from_existing_agent_impl(
     )
     from omnigent.server.permission_tiers import (
         TIER_HARNESSES,
+        configured_acp_default_tier,
         is_acp_permission_harness,
         require_permission_protocol,
+        supports_delegated_acp_tier,
     )
 
     require_permission_protocol(request, harness=selected_harness)
@@ -17992,6 +17994,7 @@ async def _create_session_from_existing_agent_impl(
         body.permission_tier is not None
         and selected_harness not in TIER_HARNESSES
         and selected_harness != "antigravity-native"
+        and not is_acp_permission_harness(selected_harness)
     ):
         raise OmnigentError(
             "permission_tier is only supported by Pi and Antigravity sessions",
@@ -18650,8 +18653,49 @@ async def _create_session_from_existing_agent_impl(
         if permission_source is None:
             raise OmnigentError("Source session not found", code=ErrorCode.NOT_FOUND)
     default_tier = project_resolution.permission if body.sub_agent_name is None else None
+    acp_tier_enabled = False
+    if is_acp_permission_harness(create_harness):
+        from omnigent.models.model_catalog import spec_harness as declared_spec_harness
+        from omnigent.session_default_modes import parse_acp_host_tier
+
+        effective_spec = sub_spec or selection_spec
+        if harness_override:
+            acp_harness = harness_override
+        elif effective_spec is not None:
+            acp_harness = declared_spec_harness(effective_spec)
+        else:
+            acp_harness = await asyncio.to_thread(
+                _create_resolved_harness, agent, harness_override, agent_cache
+            )
+        if permission_host_id is None and parent_conv is not None:
+            permission_host_id = await asyncio.to_thread(
+                effective_host_id, conversation_store, parent_conv
+            )
+        host_registry = getattr(request.app.state, "host_registry", None)
+        raw_calling_perm = (
+            project_resolution.permission
+            if body.sub_agent_name is None and body.permission_mode is None
+            else None
+        )
+        calling_default_tier = parse_acp_host_tier(raw_calling_perm)
+        configured_default_tier = configured_acp_default_tier(
+            host_registry, permission_host_id, acp_harness
+        )
+        acp_supported = configured_default_tier is not None or supports_delegated_acp_tier(
+            host_registry, permission_host_id, acp_harness, effective_spec
+        )
+        default_tier = (
+            calling_default_tier if calling_default_tier is not None else configured_default_tier
+        )
+        acp_tier_enabled = (
+            body.permission_tier is not None or default_tier is not None or acp_supported
+        )
     resolved_permission_tier: str | None = None
-    if create_harness in TIER_HARNESSES or create_harness == "antigravity-native":
+    if (
+        create_harness in TIER_HARNESSES
+        or create_harness == "antigravity-native"
+        or acp_tier_enabled
+    ):
         assert create_harness is not None
         from omnigent.server.permission_tiers import (
             ConfirmedPermissionState,
@@ -19168,6 +19212,7 @@ def _create_session_from_bundle(
         ConfirmedPermissionState,
         creation_permission_tier,
         is_acp_permission_harness,
+        supports_delegated_acp_tier,
     )
 
     harness = _spec_harness(spec)
@@ -19219,7 +19264,14 @@ def _create_session_from_bundle(
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
-    if harness in {"pi", "pi-native"}:
+    if harness in {"pi", "pi-native"} or (
+        is_acp_permission_harness(harness)
+        and (
+            harness == "ag-acp"
+            or metadata.permission_tier is not None
+            or supports_delegated_acp_tier(None, None, harness, spec)
+        )
+    ):
         labels = dict(metadata.labels or {})
         tier = creation_permission_tier(harness=harness, explicit=metadata.permission_tier)
         labels.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))

@@ -1553,6 +1553,7 @@ class AcpExecutor(Executor):
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
         self._active_prompt_request_id: int | None = None
         self._turn_prompt_id: int | None = None
+        self._turn_permission_tier: str | None = None
         self._turn_host_permission_full: bool = False
         self._cancel_grace_deadline: float | None = None
         self._clock: Callable[[], float] | None = clock
@@ -3364,6 +3365,207 @@ class AcpExecutor(Executor):
                 self._denied_permission_calls.add(req_call_id)
         return unmanaged_result
 
+    def _classify_acp_permission_call(
+        self, params: _AcpJsonObject
+    ) -> tuple[str | None, _AcpJsonObject | None, str | None]:
+        """Map an ACP permission request to a tier-classifier tool call when recognizable."""
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        call_id = (
+            tool_call.get("toolCallId") if isinstance(tool_call.get("toolCallId"), str) else None
+        )
+        observed = self._permission_calls.get(call_id) if call_id else None
+        candidate_args = tool_call.get("rawInput")
+        if isinstance(candidate_args, dict):
+            raw_args: _AcpJsonObject = candidate_args
+        else:
+            obs_args = observed.get("rawInput") if isinstance(observed, dict) else None
+            cached_args = self._tool_inputs.get(call_id) if call_id else None
+            if isinstance(obs_args, dict):
+                raw_args = obs_args
+            elif isinstance(cached_args, dict):
+                raw_args = cached_args
+            else:
+                raw_args = {}
+        raw_kind = tool_call.get("kind") or (
+            observed.get("kind") if isinstance(observed, dict) else None
+        )
+        kind = raw_kind if isinstance(raw_kind, str) and raw_kind else None
+        raw_name = (
+            tool_call.get("name")
+            or (observed.get("name") if isinstance(observed, dict) else None)
+            or tool_call.get("title")
+            or (self._tool_names.get(call_id) if call_id else None)
+        )
+        lower_name = raw_name.lower() if isinstance(raw_name, str) else ""
+
+        command_line = raw_args.get("CommandLine")
+        if isinstance(command_line, str) and command_line.strip():
+            cmd_args: _AcpJsonObject = {"CommandLine": command_line}
+            cwd = raw_args.get("Cwd")
+            if isinstance(cwd, str) and cwd:
+                cmd_args["Cwd"] = cwd
+            return "run_command", cmd_args, kind
+        command = raw_args.get("command")
+        if isinstance(command, str) and command.strip():
+            exec_name = "powershell" if (IS_WINDOWS and lower_name == "powershell") else "bash"
+            return exec_name, {"command": command}, kind
+
+        target_file = raw_args.get("TargetFile")
+        if isinstance(target_file, str) and target_file:
+            return "write_to_file", {"TargetFile": target_file}, kind
+
+        edit_names = {
+            "write",
+            "write_file",
+            "edit",
+            "edit_file",
+            "write_to_file",
+            "replace",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "sys_os_write",
+            "sys_os_edit",
+        }
+        edit_arg_keys = {
+            "Content",
+            "NewText",
+            "OldText",
+            "ReplacementContent",
+            "TargetContent",
+            "content",
+            "new_string",
+            "old_string",
+        }
+        if (
+            kind in ("edit", "write", "delete", "move")
+            or lower_name in edit_names
+            or bool(raw_args.keys() & edit_arg_keys)
+        ):
+            for key in (
+                "TargetFile",
+                "Path",
+                "AbsolutePath",
+                "path",
+                "file_path",
+                "absolute_path",
+            ):
+                value = raw_args.get(key)
+                if isinstance(value, str) and value:
+                    return "write_to_file", {"TargetFile": value}, kind
+
+        if kind == "read" or lower_name in {"read", "read_file", "view_file", "sys_os_read"}:
+            for key in ("AbsolutePath", "Path", "path", "file_path", "absolute_path"):
+                value = raw_args.get(key)
+                if isinstance(value, str) and value:
+                    return "view_file", {"AbsolutePath": value}, kind
+
+        return None, None, kind
+
+    async def _evaluate_tiered_permission(
+        self,
+        tier: str,
+        tool_name: str,
+        tool_input: _AcpJsonObject,
+        params: _AcpJsonObject,
+        *,
+        can_ask: bool,
+    ) -> tuple[bool | None, str | None, str | None]:
+        """Answer an ACP permission request by the session's selected permission tier."""
+        from omnigent.permission_tiers import Verdict, format_denial_reason
+        from omnigent.permission_tiers.host import HostPermissionState, evaluate_host_tool
+
+        allow_once = self._allow_once_id(params)
+        if tier == "full":
+            logger.info("acp permission allowed (tier=full): tool=%s", tool_name)
+            return True, allow_once, None
+
+        if tier == "ask":
+            if not can_ask:
+                logger.warning(
+                    "acp permission tier=ask with no elicitation handler; allowing tool=%s",
+                    tool_name,
+                )
+                return True, allow_once, None
+            allow, option_id = await self._ask_user(tool_name, tool_input, params)
+            return allow, option_id, None
+
+        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+
+        if tier == "plan":
+            if cls_name in ("view_file", "read_file", "read") or kind == "read":
+                logger.info("acp permission allowed (tier=plan read): tool=%s", tool_name)
+                return True, allow_once, None
+            if cls_name in (
+                "write_to_file",
+                "write_file",
+                "write",
+                "run_command",
+                "bash",
+                "powershell",
+            ) or kind in ("edit", "write", "execute", "delete", "move"):
+                logger.info("acp permission denied (tier=plan): tool=%s kind=%s", tool_name, kind)
+                return (
+                    False,
+                    None,
+                    format_denial_reason(
+                        "permission mode",
+                        "Plan tier permits only reads",
+                        detail="plan",
+                    ),
+                )
+            logger.warning(
+                "acp permission unclassified request under tier=plan (tool=%s kind=%s); allowing",
+                tool_name,
+                kind,
+            )
+            return True, allow_once, None
+
+        if tier in ("auto", "accept-edits"):
+            if cls_name is None or cls_args is None:
+                logger.warning(
+                    "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
+                    tier,
+                    tool_name,
+                    kind,
+                )
+                return True, allow_once, None
+            state = HostPermissionState(
+                session_id=self._session_id or "acp",
+                host_id="local",
+                workspace=self._cwd,
+                tier=tier,
+                revision=1,
+                status="ready",
+            )
+            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            if decision.action == Verdict.ASK:
+                if not can_ask:
+                    logger.warning(
+                        "acp permission tier=%s ASK with no elicitation handler; allowing tool=%s",
+                        tier,
+                        tool_name,
+                    )
+                    return True, allow_once, None
+                allow, option_id = await self._ask_user(
+                    tool_name, tool_input, params, policy_ask=True
+                )
+                return allow, option_id, None
+            if decision.action == Verdict.DENY:
+                return (
+                    False,
+                    None,
+                    format_denial_reason(
+                        "permission mode",
+                        decision.reason or "Denied by permission tier",
+                        detail=tier,
+                    ),
+                )
+            logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
+            return True, allow_once, None
+
+        logger.warning("acp permission unrecognized tier=%r (tool=%s); allowing", tier, tool_name)
+        return True, allow_once, None
+
     async def _evaluate_permission(
         self,
         params: _AcpJsonObject,
@@ -3372,7 +3574,7 @@ class AcpExecutor(Executor):
         *,
         pending: _AcpJsonObject | None = None,
     ) -> tuple[bool | None, str | None, str | None]:
-        """Decide a permission request using ACP's own mode and any explicit Omnigent policy."""
+        """Decide a permission request using the session tier, ACP mode, and explicit policy."""
         del bound_call, trace, pending
         from omnigent.permission_tiers import format_denial_reason
 
@@ -3420,6 +3622,15 @@ class AcpExecutor(Executor):
                     tool_name, tool_input, params, policy_ask=True
                 )
                 return allow, option_id, None
+
+        if self._turn_permission_tier is not None:
+            return await self._evaluate_tiered_permission(
+                self._turn_permission_tier,
+                tool_name,
+                tool_input,
+                params,
+                can_ask=can_ask,
+            )
 
         if can_ask and not self._bypass_permissions:
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
@@ -3727,6 +3938,7 @@ class AcpExecutor(Executor):
         self._tainted_interaction_calls.clear()
         self._observed_terminal_calls.clear()
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
@@ -4746,6 +4958,7 @@ class AcpExecutor(Executor):
         """
         self._active_prompt_request_id = None
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
@@ -4980,6 +5193,13 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._turn_prompt_id = req_id
+        raw_turn_tier = config.extra.get("permission_tier") if config is not None else None
+        if isinstance(raw_turn_tier, str) and raw_turn_tier:
+            self._turn_permission_tier = raw_turn_tier
+        elif config is not None and config.extra.get("host_permission_full") is True:
+            self._turn_permission_tier = "full"
+        else:
+            self._turn_permission_tier = None
         self._turn_host_permission_full = bool(
             self._config.host_permission_tier
             and config is not None
@@ -5383,6 +5603,7 @@ class AcpExecutor(Executor):
                 self._active_prompt_request_id = None
             if self._turn_prompt_id == req_id:
                 self._turn_prompt_id = None
+            self._turn_permission_tier = None
             self._turn_host_permission_full = False
             self._post_prompt_wait_active = False
             self._post_prompt_deadline = None
@@ -5461,6 +5682,7 @@ class AcpExecutor(Executor):
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._turn_prompt_id = None
+        self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
