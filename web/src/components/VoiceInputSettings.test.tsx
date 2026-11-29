@@ -54,7 +54,7 @@ it("loads and saves vocabulary, cleanup on/off and custom instructions", async (
   fireEvent.change(screen.getByRole("textbox", { name: "Voice word list" }), {
     target: { value: "ExampleApp may be heard as example app" },
   });
-  await choose("Voice cleanup mode", "Off");
+  await choose("Voice cleanup mode", "On");
   await choose("Cleanup provider", "Example provider");
   await choose("Voice cleanup model", "Cleanup model");
   expect(screen.getByRole("textbox", { name: "Voice cleanup instructions" })).toHaveValue(
@@ -76,7 +76,7 @@ it("loads and saves vocabulary, cleanup on/off and custom instructions", async (
   expect(api.saveVoiceInputSettings).toHaveBeenCalledWith({
     ...api.defaultVoiceInputSettings,
     words: "ExampleApp may be heard as example app",
-    mode: "off",
+    mode: "automatic",
     instructions: "Use short sentences.",
     cleanup_connection: "example",
     cleanup_row: "cleanup",
@@ -235,6 +235,7 @@ it.each([
 it("tests the unsaved cleanup selection and clears its result after another model is picked", async () => {
   vi.mocked(api.getVoiceInputSettings).mockResolvedValue({
     ...api.defaultVoiceInputSettings,
+    mode: "automatic",
     cleanup_connection: "example",
   });
   vi.mocked(api.testVoiceModel).mockResolvedValue({

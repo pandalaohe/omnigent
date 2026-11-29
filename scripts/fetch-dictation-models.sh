@@ -17,7 +17,7 @@
 set -euo pipefail
 
 DEST="${OMNIGENT_DICTATION_MODEL_ROOT:-$HOME/.omnigent/models/dictation}"
-ASR_TARBALL="sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
+ASR_TARBALL="${OMNIGENT_DICTATION_ASR_TARBALL:-sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05}"
 PUNCT_TARBALL="sherpa-onnx-online-punct-en-2024-08-06"
 FINAL_PUNCT_TARBALL="sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
 ASR_GH="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
@@ -45,8 +45,10 @@ fetch() { # fetch <tarball-stem> <base-url> <dest-subdir> <label>
   mv "$TMP/$stem" "$DEST/$sub"
 }
 
-fetch "$ASR_TARBALL" "$ASR_GH" "asr" "streaming ASR model (~650 MB)"
-fetch "$PUNCT_TARBALL" "$PUNCT_GH" "punct" "punctuation model (~38 MB)"
+fetch "$ASR_TARBALL" "$ASR_GH" "asr" "streaming bilingual ASR model (~134 MB)"
+if [ "${OMNIGENT_DICTATION_FETCH_EN_PUNCT:-0}" = "1" ]; then
+  fetch "$PUNCT_TARBALL" "$PUNCT_GH" "punct" "English online punctuation model (~38 MB)"
+fi
 fetch "$FINAL_PUNCT_TARBALL" "$PUNCT_GH" "punct-final" "Chinese/English final punctuation model (~72 MB model)"
 
 echo ">> dictation models ready under $DEST"

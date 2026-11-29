@@ -116,22 +116,28 @@ export function useComposerVoiceCleanup(
     },
     replaceFinal: (original: string, text: string) => {
       const current = take.current;
-      if (!current || current.start === null || !matches(current)) return;
+      if (!current || current.start === null || !matches(current) || !original || original === text)
+        return;
       let end = current.end;
       while (end > current.start && /\s/.test(current.expected[end - 1])) end--;
-      const start = end - original.length;
-      if (start < current.start || current.expected.slice(start, end) !== original) return;
-      const next = current.expected.slice(0, start) + text + current.expected.slice(end);
-      replaceDictatedText(current.field, current.expected, start, end, text);
-      pendingCaret.current = { value: next, position: start + text.length };
+      const span = current.expected.slice(current.start, end);
+      const offset = span.lastIndexOf(original);
+      if (offset === -1) return;
+      const start = current.start + offset;
+      const matchEnd = start + original.length;
+      const next = current.expected.slice(0, start) + text + current.expected.slice(matchEnd);
+      replaceDictatedText(current.field, current.expected, start, matchEnd, text);
+      const nextCaret =
+        matchEnd === end ? start + text.length : current.end + (text.length - original.length);
+      pendingCaret.current = { value: next, position: nextCaret };
       write(next);
       current.end += text.length - original.length;
       current.expected = next;
       current.revision = live.current.revision;
       current.draftRevision = getDraftRevision?.();
-      current.field?.setSelectionRange(start + text.length, start + text.length);
+      current.field?.setSelectionRange(nextCaret, nextCaret);
     },
-    produce: (value: string, region?: { start: number; text: string }) => {
+    produce: (value: string, region?: { start: number; text: string; replaceEnd?: number }) => {
       const current = take.current;
       if (
         !current ||
@@ -141,6 +147,15 @@ export function useComposerVoiceCleanup(
           (region.start > current.end || region.start + region.text.length < current.start))
       )
         return;
+      if (region?.replaceEnd !== undefined) {
+        replaceDictatedText(
+          current.field,
+          current.expected,
+          region.start,
+          region.replaceEnd,
+          region.text,
+        );
+      }
       const delta = value.length - live.current.draft.length;
       write(value);
       if (take.current && region) {

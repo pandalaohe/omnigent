@@ -5879,7 +5879,10 @@ function ComposerImpl(
                 className="size-8 md:size-7"
                 enableHotkey
                 disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
-                onVoiceStart={voiceCleanup.begin}
+                onVoiceStart={() => {
+                  voiceCleanup.begin();
+                  dictation.beginTake();
+                }}
                 onVoiceDiscard={voiceCleanup.discard}
                 onListeningChange={setDictating}
                 inputRef={textareaRef}
@@ -5897,6 +5900,10 @@ function ComposerImpl(
                   dictation.replaceInterim(text);
                   dirtyRef.current = true;
                   resetCursor();
+                }}
+                onReplaceTranscript={(original, next, range) => {
+                  if (!voiceCleanup.canInsert()) return;
+                  dictation.replaceTail(original, next, range);
                 }}
               />
               <TooltipProvider>

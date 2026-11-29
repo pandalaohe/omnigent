@@ -7786,6 +7786,8 @@ describe("Composer reply quotes", () => {
       if (scenario !== "transfer") {
         vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
           ...voiceApi.defaultVoiceInputSettings,
+          speech_source: "browser",
+          mode: "automatic",
           model: "test-cleanup",
         });
         onTestFinished(() => {
@@ -7854,12 +7856,13 @@ describe("Composer reply quotes", () => {
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: "Voice dictation" })),
       );
-      expect(textarea()).toHaveValue(initialText);
+      expect(textarea()).toHaveValue(`${initialText}dictated words`);
       expect(screen.getByRole("button", { name: "Voice dictation" })).toHaveAttribute(
         "aria-busy",
-        "true",
+        "false",
       );
       if (scenario === "history round trip") {
+        fireEvent.change(textarea(), { target: { value: "" } });
         fireEvent.keyDown(textarea(), { key: "ArrowUp" });
         expect(textarea()).toHaveValue("Older prompt");
         textarea().setSelectionRange(textarea().value.length, textarea().value.length);
@@ -7882,7 +7885,7 @@ describe("Composer reply quotes", () => {
         await act(async () =>
           fireEvent.click(screen.getByRole("button", { name: "Voice dictation" })),
         );
-        expect(textarea()).toHaveValue("Fresh voice.");
+        await waitFor(() => expect(textarea()).toHaveValue("Fresh voice."));
         return;
       }
       const command = vi.fn(() => true);
@@ -7893,14 +7896,13 @@ describe("Composer reply quotes", () => {
         else delete (document as Partial<Document>).execCommand;
       });
       await act(async () => finishCleanup({ text: "Dictated words." }));
-      await waitFor(() => expect(textarea().value.toLowerCase()).toContain("dictated words"));
       await waitFor(() => expect(textarea()).toHaveValue("typed prefix Dictated words."));
       expect(voiceApi.cleanupDictation).toHaveBeenCalledWith(
         "dictated words",
         expect.any(AbortSignal),
       );
       expect(screen.queryByRole("button", { name: "Clean up voice" })).not.toBeInTheDocument();
-      expect(command).not.toHaveBeenCalled();
+      expect(command).toHaveBeenCalledWith("insertText", false, "Dictated words.");
     },
   );
 

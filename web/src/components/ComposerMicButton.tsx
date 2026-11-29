@@ -20,7 +20,7 @@ import { DictationBusyError, DictationSession, restoreDictationPunctuation } fro
 import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
+import { Loader2Icon, MicIcon, MicOffIcon, SquareIcon } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 // Local-only types; speech-input.tsx already augments Window globally.
@@ -91,6 +91,11 @@ const WEB_SPEECH_MAX_QUICK_ENDS = 3;
 
 let activeTake: { owner: symbol; cancel: () => void } | null = null;
 
+export interface TranscriptSegmentRange {
+  startIndex: number;
+  endIndex: number;
+}
+
 export interface ComposerMicButtonProps {
   /** Question-card keys belong to this take while it is active. */
   questionCard?: boolean;
@@ -101,8 +106,14 @@ export interface ComposerMicButtonProps {
     meta?: FinalMeta & { source?: "browser" | "server" | "third" },
   ) => void;
   className?: string;
-  /** Clears an older interim insertion on stop; live partials stay buffered. */
+  /** Streams revisable interim text while speaking; "" clears it. */
   onInterim?: (text: string) => void;
+  /** Replaces previously delivered text in place for optional non-blocking cleanup or punctuation. */
+  onReplaceTranscript?: (
+    original: string,
+    replacement: string,
+    range?: TranscriptSegmentRange,
+  ) => void;
   disabled?: boolean;
   lang?: string;
   /** Bind the global ⌘⌥V dictation hotkey to this mic. Enable on exactly one
@@ -128,10 +139,36 @@ const isPermissionError = (error: unknown): boolean =>
   error instanceof DOMException &&
   (error.name === "NotAllowedError" || error.name === "SecurityError");
 
+/** Explain which speech engine is missing and where to switch when none can run. */
+const getUnavailableReason = ({
+  speechSource,
+  electron,
+  systemDictationBridge,
+  hasInputRef,
+}: {
+  speechSource: string;
+  electron: boolean;
+  systemDictationBridge: boolean;
+  hasInputRef: boolean;
+}): string => {
+  if (electron) {
+    if (systemDictationBridge && !hasInputRef) {
+      return "Server dictation is unavailable and system dictation requires a text input here. Switch to a third-party provider in Settings › Voice input.";
+    }
+    return speechSource === "server"
+      ? "Server dictation is unavailable and this desktop app doesn't support local speech recognition. Switch to a third-party provider in Settings › Voice input."
+      : "This desktop app doesn't support browser or system dictation and server dictation is unavailable. Switch to a third-party provider in Settings › Voice input.";
+  }
+  return speechSource === "server"
+    ? "Server dictation is unavailable and this browser doesn't support speech recognition. Switch to a third-party provider in Settings › Voice input."
+    : "This browser doesn't support speech recognition and server dictation is unavailable. Switch to a third-party provider in Settings › Voice input.";
+};
+
 export const ComposerMicButton = ({
   onTranscript,
   className,
   onInterim,
+  onReplaceTranscript,
   disabled,
   lang = getDefaultDictationLang(),
   enableHotkey = false,
@@ -142,15 +179,16 @@ export const ComposerMicButton = ({
   questionCard = false,
   onVoiceEnd,
 }: ComposerMicButtonProps) => {
-  // Web Speech is primary wherever its constructor exists; a take that dies with
-  // "network" falls back to the server for that take only (see handleError).
-  // Electron has no Web Speech backend; browser-first prefers macOS Dictation
-  // when its bridge is available, otherwise the server handles the take.
+  // Server streaming is primary when configured (default: server-first); when
+  // the server advertises no dictation engine, falls back to Web Speech or
+  // macOS Dictation. Browser-first tries Web Speech (or macOS Dictation in
+  // Electron) and falls back to the server per take on "network" errors.
   const [Ctor] = useState(getRecognitionCtor);
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
-  const [speechSource, setSpeechSource] = useState("browser");
+  const [speechSource, setSpeechSource] = useState("server");
+  const [settingsSettled, setSettingsSettled] = useState(false);
   const cleanupEnabledRef = useRef(false);
   const oneStepRef = useRef(false);
   useEffect(() => {
@@ -159,13 +197,16 @@ export const ComposerMicButton = ({
       void getVoiceInputSettings()
         .then((settings) => {
           if (alive) {
-            setSpeechSource(settings.speech_source ?? "browser");
+            setSpeechSource(settings.speech_source ?? "server");
             cleanupEnabledRef.current = settings.mode !== "off" && !!settings.model.trim();
             oneStepRef.current =
               settings.speech_source === "third" && settings.speech_method === "chat_audio";
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setSettingsSettled(true);
+        });
     };
     refresh();
     window.addEventListener(VOICE_INPUT_CHANGED_EVENT, refresh);
@@ -186,6 +227,15 @@ export const ComposerMicButton = ({
     serverInfo !== "loading" &&
     (speechSource === "browser" || !serverAvailable);
   const canDictate = serverAvailable || (Ctor !== null && !electron) || systemDictation;
+  const unavailableReason =
+    !canDictate && serverInfo !== "loading" && settingsSettled
+      ? getUnavailableReason({
+          speechSource,
+          electron,
+          systemDictationBridge,
+          hasInputRef: inputRef !== undefined,
+        })
+      : null;
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const thirdSelectedRef = useRef(thirdSelected);
@@ -208,15 +258,47 @@ export const ComposerMicButton = ({
   // Refs so handlers aren't re-attached on every parent re-render.
   const onTranscriptRef = useRef(onTranscript);
   onTranscriptRef.current = onTranscript;
-  const segmentsRef = useRef<{ text: string; meta?: FinalMeta; excluded: boolean }[]>([]);
+  const onReplaceTranscriptRef = useRef(onReplaceTranscript);
+  onReplaceTranscriptRef.current = onReplaceTranscript;
+  const segmentsRef = useRef<
+    { index: number; displayed: string; raw: string; meta?: FinalMeta; excluded: boolean }[]
+  >([]);
   const serverOneStepRef = useRef(false);
   const cleanupAbortRef = useRef<AbortController | null>(null);
-  const bufferTranscript = useCallback((text: string, meta?: FinalMeta, excluded = false) => {
-    segmentsRef.current.push({ text, meta, excluded });
+  const applyingReplacementRef = useRef(false);
+  const applyReplacement = useCallback(
+    (original: string, replacement: string, range: TranscriptSegmentRange) => {
+      applyingReplacementRef.current = true;
+      try {
+        onReplaceTranscriptRef.current?.(original, replacement, range);
+      } finally {
+        applyingReplacementRef.current = false;
+      }
+    },
+    [],
+  );
+  const deliverTranscript = useCallback((text: string, meta?: FinalMeta, excluded = false) => {
+    const entry = {
+      index: segmentsRef.current.length,
+      displayed: text,
+      raw: meta?.raw ?? text,
+      meta,
+      excluded,
+    };
+    segmentsRef.current.push(entry);
+    if (meta?.cleaned || excluded || cleanupEnabledRef.current) {
+      onTranscriptRef.current(text, {
+        raw: entry.raw,
+        cleaned: meta?.cleaned ?? false,
+        cleanupHandled: true,
+      });
+    } else {
+      onTranscriptRef.current(text);
+    }
+    return entry;
   }, []);
   const takeInputRef = useRef<{
     field: ComposerTextTarget | null;
-    value: string | undefined;
     edited: boolean;
     onEdit: () => void;
   } | null>(null);
@@ -234,10 +316,9 @@ export const ComposerMicButton = ({
     const field = inputRef?.current ?? null;
     const target = {
       field,
-      value: field?.value,
       edited: false,
       onEdit: () => {
-        target.edited = true;
+        if (!applyingReplacementRef.current) target.edited = true;
       },
     };
     if (field) {
@@ -285,52 +366,51 @@ export const ComposerMicButton = ({
   enqueueWebTranscriptRef.current = (text: string) => {
     const transcript = text.trim();
     if (!transcript) return;
+    if (disabledRef.current || discardingRef.current) return;
     const takeGeneration = takeGenerationRef.current;
-    if (!punctuationAvailableRef.current) {
-      if (!disabledRef.current && !discardingRef.current) {
-        bufferTranscript(transcript);
-      }
-      return;
-    }
-    const deliver = async () => {
-      let displayText = transcript;
+    // Deliver recognized words immediately; optional punctuation applies asynchronously after.
+    const entry = deliverTranscript(transcript);
+    if (!punctuationAvailableRef.current) return;
+    const restore = async () => {
+      let displayText: string;
       try {
         displayText = await restoreDictationPunctuation(transcript);
       } catch {
         // Punctuation is an enhancement. Preserve recognized words when the
         // model is cold, unavailable, or the request times out.
+        return;
       }
       if (
+        mountedRef.current &&
         takeGeneration === takeGenerationRef.current &&
         !disabledRef.current &&
-        !discardingRef.current
+        !discardingRef.current &&
+        displayText &&
+        displayText !== entry.displayed &&
+        (!takeInputRef.current ||
+          (!takeInputRef.current.edited &&
+            takeInputRef.current.field === (inputRef?.current ?? null)))
       ) {
-        bufferTranscript(displayText);
+        const previous = entry.displayed;
+        entry.displayed = displayText;
+        applyReplacement(previous, displayText, {
+          startIndex: entry.index,
+          endIndex: entry.index,
+        });
       }
     };
-    punctuationQueueRef.current = punctuationQueueRef.current.then(deliver, deliver);
+    punctuationQueueRef.current = punctuationQueueRef.current.then(restore, restore);
   };
-  const enqueueServerTranscriptRef = useRef<
-    (text: string, ordered: boolean, meta?: FinalMeta) => void
-  >(() => {});
-  enqueueServerTranscriptRef.current = (text: string, ordered: boolean, meta?: FinalMeta) => {
+  const enqueueServerTranscriptRef = useRef<(text: string, meta?: FinalMeta) => void>(() => {});
+  enqueueServerTranscriptRef.current = (text: string, meta?: FinalMeta) => {
     const transcript = text.trim();
     if (!transcript) return;
-    const takeGeneration = takeGenerationRef.current;
-    const excluded = serverOneStepRef.current;
-    const deliver = () => {
-      if (
-        takeGeneration === takeGenerationRef.current &&
-        (!disabledRef.current || thirdSelectedRef.current) &&
-        !discardingRef.current
-      ) {
-        bufferTranscript(transcript, meta, excluded);
-      }
-    };
-    if (ordered) {
-      punctuationQueueRef.current = punctuationQueueRef.current.then(deliver, deliver);
-    } else {
-      deliver();
+    if (
+      (!disabledRef.current || thirdSelectedRef.current) &&
+      !discardingRef.current &&
+      mountedRef.current
+    ) {
+      deliverTranscript(transcript, meta, serverOneStepRef.current);
     }
   };
   // Click guard: true between toggle() and the matching start/end event.
@@ -344,7 +424,6 @@ export const ComposerMicButton = ({
   // Lets the mount-time Web Speech error handler start the fallback take
   // without closing over toggleServer's identity.
   const toggleServerRef = useRef<(continueTake?: boolean) => Promise<void>>(async () => {});
-  const serverContinuesWebTakeRef = useRef(false);
   // Latest server partial for the current take, so a crash can preserve what
   // was spoken instead of blanking it. Set on each partial, cleared on final,
   // and reset when a take starts so a stale partial can't resurrect.
@@ -365,6 +444,7 @@ export const ComposerMicButton = ({
     takeGenerationRef.current += 1;
     punctuationQueueRef.current = Promise.resolve();
     segmentsRef.current = [];
+    interimRef.current = "";
     cleanupAbortRef.current?.abort();
     webSpeechTakeRef.current = null;
     setProcessing(false);
@@ -382,39 +462,41 @@ export const ComposerMicButton = ({
 
   const completeTake = useCallback(() => {
     const generation = takeGenerationRef.current;
-    if (!discardingRef.current) setProcessing(true);
+    if (activeTake?.owner === ownerRef.current) activeTake = null;
+    if (mountedRef.current) setProcessing(false);
+    const segments = segmentsRef.current;
+    segmentsRef.current = [];
+    if (!mountedRef.current || discardingRef.current || generation !== takeGenerationRef.current) {
+      releaseTakeInput();
+      return;
+    }
+    // Text is already on screen; notify end immediately so nothing blocks the user.
+    onVoiceEndRef.current?.();
+    const first = segments.findIndex((segment) => !segment.excluded && !segment.meta?.cleaned);
+    const shouldCleanup = segments.length > 0 && cleanupEnabledRef.current && first !== -1;
+    if (!shouldCleanup) {
+      void punctuationQueueRef.current.finally(() => {
+        if (generation === takeGenerationRef.current) releaseTakeInput();
+      });
+      return;
+    }
     const completion = punctuationQueueRef.current.then(async () => {
       if (
-        mountedRef.current &&
-        !discardingRef.current &&
-        generation === takeGenerationRef.current
-      ) {
-        const segments = segmentsRef.current;
-        segmentsRef.current = [];
-        const text = segments.map((segment) => segment.text).join(" ");
-        const raw = segments.map((segment) => segment.meta?.raw ?? segment.text).join(" ");
-        let output = text;
-        let cleaned = segments.length > 0 && segments.every((segment) => segment.meta?.cleaned);
-        const first = segments.findIndex((segment) => !segment.excluded && !segment.meta?.cleaned);
-        if (text && cleanupEnabledRef.current && first !== -1) {
-          const prefix = segments
-            .slice(0, first)
-            .map((segment) => segment.text)
-            .join(" ");
-          const suffix = segments
-            .slice(first)
-            .map((segment) => segment.meta?.raw ?? segment.text)
-            .join(" ");
-          const controller = new AbortController();
-          cleanupAbortRef.current = controller;
-          try {
-            const result = await cleanupDictation(suffix, controller.signal);
-            output = [prefix, result.text].filter(Boolean).join(" ");
-            cleaned = true;
-          } catch {
-            if (!controller.signal.aborted) showToast("Cleanup unavailable; original kept.");
-          }
-        }
+        !mountedRef.current ||
+        discardingRef.current ||
+        (disabledRef.current && !thirdSelectedRef.current) ||
+        generation !== takeGenerationRef.current
+      )
+        return;
+      const suffixRaw = segments
+        .slice(first)
+        .map((segment) => segment.raw)
+        .join(" ");
+      if (!suffixRaw.trim()) return;
+      const controller = new AbortController();
+      cleanupAbortRef.current = controller;
+      try {
+        const result = await cleanupDictation(suffixRaw, controller.signal);
         if (
           !mountedRef.current ||
           discardingRef.current ||
@@ -422,27 +504,27 @@ export const ComposerMicButton = ({
           generation !== takeGenerationRef.current ||
           (takeInputRef.current &&
             (takeInputRef.current.edited ||
-              takeInputRef.current.field !== (inputRef?.current ?? null) ||
-              takeInputRef.current.value !== inputRef?.current?.value))
+              takeInputRef.current.field !== (inputRef?.current ?? null)))
         )
           return;
-        if (output) {
-          // Cleanup is owned here for every mic; insertion adapters must not retry it.
-          if (cleaned || cleanupEnabledRef.current)
-            onTranscriptRef.current(output, { raw, cleaned, cleanupHandled: true });
-          else onTranscriptRef.current(output);
+        const suffixDisplayed = segments
+          .slice(first)
+          .map((segment) => segment.displayed)
+          .join(" ");
+        if (result.text && result.text !== suffixDisplayed) {
+          applyReplacement(suffixDisplayed, result.text, {
+            startIndex: segments[first].index,
+            endIndex: segments[segments.length - 1].index,
+          });
         }
-        onVoiceEndRef.current?.();
+      } catch {
+        if (!controller.signal.aborted) showToast("Cleanup unavailable; original kept.");
       }
     });
     void completion.finally(() => {
-      if (generation === takeGenerationRef.current) {
-        releaseTakeInput();
-        if (activeTake?.owner === ownerRef.current) activeTake = null;
-        if (mountedRef.current) setProcessing(false);
-      }
+      if (generation === takeGenerationRef.current) releaseTakeInput();
     });
-  }, [inputRef, releaseTakeInput]);
+  }, [applyReplacement, inputRef, releaseTakeInput]);
 
   useEffect(() => {
     if (isListening) {
@@ -492,9 +574,9 @@ export const ComposerMicButton = ({
     if (!Ctor || electron) return;
 
     const recognition = new Ctor();
-    // Ask for one long take; handleEnd restarts browsers that end it anyway.
+    // Ask for one long take with live interim results; handleEnd restarts browsers that end it anyway.
     recognition.continuous = true;
-    recognition.interimResults = false;
+    recognition.interimResults = true;
     recognition.lang = lang;
 
     // A dead recognizer keeps firing start/end/error after the take has
@@ -559,6 +641,14 @@ export const ComposerMicButton = ({
       if (serverTakeOwnsState()) return;
       transitionRef.current = false;
       if (restartTake()) return;
+      const pending = interimRef.current.trim();
+      const hadInterim = interimRef.current !== "";
+      interimRef.current = "";
+      if (pending && !disabledRef.current && !discardingRef.current) {
+        enqueueWebTranscriptRef.current(pending);
+      } else if (hadInterim) {
+        onInterimRef.current?.("");
+      }
       webSpeechTakeRef.current = null;
       setIsListening(false);
     };
@@ -579,6 +669,11 @@ export const ComposerMicButton = ({
         !disabledRef.current &&
         !discardingRef.current
       ) {
+        const pending = interimRef.current.trim();
+        interimRef.current = "";
+        if (pending) {
+          enqueueWebTranscriptRef.current(pending);
+        }
         setIsListening(false);
         void toggleServerRef.current(true);
         return;
@@ -592,20 +687,34 @@ export const ComposerMicButton = ({
       setIsListening(false);
     };
     const handleResult = (event: Event) => {
-      // Drop late events that arrive after the composer went disabled, or after
-      // an Esc discard the parent has already reverted.
-      if (disabledRef.current || discardingRef.current) return;
+      // Drop late events after handoff to server, when the composer goes
+      // disabled, or after an Esc discard the parent has already reverted.
+      if (serverTakeOwnsState() || disabledRef.current || discardingRef.current) return;
       const speechEvent = event as SpeechRecognitionEventLike;
       let finalTranscript = "";
+      let interimTranscript = "";
       for (let i = speechEvent.resultIndex; i < speechEvent.results.length; i += 1) {
         const result = speechEvent.results[i];
+        const piece = result[0]?.transcript ?? "";
         if (result.isFinal) {
-          finalTranscript += result[0]?.transcript ?? "";
+          finalTranscript += piece;
+        } else {
+          interimTranscript += piece;
         }
       }
-      if (finalTranscript.trim() && webSpeechTakeRef.current)
+      if ((finalTranscript.trim() || interimTranscript.trim()) && webSpeechTakeRef.current)
         webSpeechTakeRef.current.lastSpeechAt = Date.now();
-      enqueueWebTranscriptRef.current(finalTranscript);
+      if (finalTranscript.trim()) {
+        interimRef.current = "";
+        enqueueWebTranscriptRef.current(finalTranscript);
+      }
+      if (interimTranscript) {
+        interimRef.current = interimTranscript;
+        onInterimRef.current?.(interimTranscript);
+      } else if (!finalTranscript.trim() && interimRef.current) {
+        interimRef.current = "";
+        onInterimRef.current?.("");
+      }
     };
 
     recognition.addEventListener("start", handleStart);
@@ -640,6 +749,7 @@ export const ComposerMicButton = ({
     setProcessing(false);
     if (!isListening) return;
     if (sessionRef.current) {
+      interimRef.current = "";
       sessionRef.current.cancel();
       sessionRef.current = null;
       setIsListening(false);
@@ -752,38 +862,45 @@ export const ComposerMicButton = ({
       if (session) {
         setProcessing(true);
         const generation = takeGenerationRef.current;
-        const orderedWithWebTake = serverContinuesWebTakeRef.current;
-        serverContinuesWebTakeRef.current = false;
         let stopped: Awaited<ReturnType<DictationSession["stop"]>>;
         try {
           stopped = await session.stop();
         } catch {
           session.cancel();
           reportError("Voice input failed. Please try again.");
-          stopped = { text: "" };
+          stopped = { text: "", failed: true };
         }
         const tail = (typeof stopped === "string" ? stopped : stopped.text).trim();
+        const stopFailed = typeof stopped !== "string" && stopped.failed === true;
+        const pending = interimRef.current.trim();
+        interimRef.current = "";
         if (
           (!disabledRef.current || thirdSelectedRef.current) &&
           !discardingRef.current &&
           generation === takeGenerationRef.current &&
           mountedRef.current
         ) {
-          // A non-empty tail supersedes the pending interim via
-          // onTranscript; an empty one just clears the interim region.
+          // A non-empty tail supersedes the pending interim via onTranscript;
+          // a failed stop preserves any visible partial instead of blanking it;
+          // a clean empty stop clears the interim region.
           if (tail)
             enqueueServerTranscriptRef.current(
               tail,
-              orderedWithWebTake,
               typeof stopped === "string" ? undefined : stopped,
             );
+          else if (stopFailed && pending)
+            deliverTranscript(pending, undefined, serverOneStepRef.current);
           else onInterimRef.current?.("");
         }
         if (generation !== takeGenerationRef.current) return;
         if (typeof stopped !== "string" && stopped.undelivered?.segments) {
-          failedSessionRef.current = session;
           const message = `${stopped.undelivered.segments} phrase(s) (~${stopped.undelivered.seconds} s) were not transcribed.`;
-          reportRetainedFailure(message);
+          if (session.hasRetainedAudio !== false) {
+            failedSessionRef.current = session;
+            reportRetainedFailure(message);
+          } else {
+            reportError(message);
+          }
         }
         sessionRef.current = null;
         setIsListening(false);
@@ -805,7 +922,6 @@ export const ComposerMicButton = ({
           onVoiceStartRef.current?.();
           captureTakeInput();
         }
-        serverContinuesWebTakeRef.current = continueTake;
         serverOneStepRef.current = oneStepRef.current;
         const generation = takeGenerationRef.current;
         const next = await DictationSession.start({
@@ -818,28 +934,33 @@ export const ComposerMicButton = ({
               !discardingRef.current
             ) {
               interimRef.current = text;
+              onInterimRef.current?.(text);
             }
           },
           onFinal: (text, meta) => {
             if (generation !== takeGenerationRef.current || !mountedRef.current) return;
             interimRef.current = "";
-            enqueueServerTranscriptRef.current(text, continueTake, meta);
+            enqueueServerTranscriptRef.current(text, meta);
           },
           onError: (_message, meta) => {
             if (generation !== takeGenerationRef.current || !mountedRef.current) return;
-            if (thirdSelected && sessionRef.current && !serverBusyRef.current) {
+            if (
+              thirdSelected &&
+              sessionRef.current &&
+              sessionRef.current.isWholeTake !== false &&
+              !serverBusyRef.current
+            ) {
               reportError("Recognition connection failed. Stop to retry the recorded audio.");
               return;
             }
             sessionRef.current = null;
-            serverContinuesWebTakeRef.current = false;
             // Preserve anything spoken but not yet finalized: pin the pending
             // partial as a final rather than blanking it, so a crash mid-take
             // doesn't discard the user's words.
             const pending = interimRef.current.trim();
             interimRef.current = "";
             if (pending && !disabledRef.current && !discardingRef.current) {
-              bufferTranscript(pending, undefined, serverOneStepRef.current);
+              deliverTranscript(pending, undefined, serverOneStepRef.current);
             } else {
               onInterimRef.current?.("");
             }
@@ -870,7 +991,6 @@ export const ComposerMicButton = ({
         setError(null);
         setIsListening(true);
       } catch (startError) {
-        serverContinuesWebTakeRef.current = false;
         setIsListening(false);
         reportError(
           startError instanceof DictationBusyError
@@ -887,7 +1007,7 @@ export const ComposerMicButton = ({
       setConnecting(false);
       serverBusyRef.current = false;
     },
-    [reportError, reportRetainedFailure, thirdSelected, bufferTranscript, captureTakeInput],
+    [reportError, reportRetainedFailure, thirdSelected, deliverTranscript, captureTakeInput],
   );
   toggleServerRef.current = toggleServer;
   retryTakeRef.current = () => {
@@ -908,7 +1028,7 @@ export const ComposerMicButton = ({
       .retry()
       .then((tail) => {
         if (generation !== takeGenerationRef.current || !mountedRef.current) return;
-        if (tail.text) enqueueServerTranscriptRef.current(tail.text, false, tail);
+        if (tail.text) enqueueServerTranscriptRef.current(tail.text, tail);
         if (tail.undelivered?.segments) reportRetainedFailure("Recognition failed. Audio is kept.");
         else {
           failedSessionRef.current = null;
@@ -950,6 +1070,10 @@ export const ComposerMicButton = ({
       void toggleServer();
       return;
     }
+    if (!canDictate) {
+      if (unavailableReason) showToast(unavailableReason);
+      return;
+    }
     if (systemDictation) {
       activeTake?.cancel();
       activeTake = null;
@@ -982,11 +1106,11 @@ export const ComposerMicButton = ({
     transitionRef.current = true;
     try {
       if (isListening) {
-        setProcessing(true);
         webSpeechTakeRef.current = null;
         recognition.stop();
       } else {
         setProcessing(false);
+        interimRef.current = "";
         const now = Date.now();
         webSpeechTakeRef.current = {
           lastSpeechAt: now,
@@ -1013,6 +1137,8 @@ export const ComposerMicButton = ({
     processing,
     Ctor,
     electron,
+    canDictate,
+    unavailableReason,
     serverAvailable,
     systemDictation,
     startMacDictation,
@@ -1059,6 +1185,10 @@ export const ComposerMicButton = ({
         discardingRef.current = true;
         takeGenerationRef.current += 1;
         punctuationQueueRef.current = Promise.resolve();
+        segmentsRef.current = [];
+        interimRef.current = "";
+        cleanupAbortRef.current?.abort();
+        releaseTakeInput();
         onVoiceDiscardRef.current?.();
         const session = sessionRef.current;
         if (session) {
@@ -1078,7 +1208,7 @@ export const ComposerMicButton = ({
     };
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [isListening, retrying, toggle, questionCard, cancelTake]);
+  }, [isListening, retrying, toggle, questionCard, cancelTake, releaseTakeInput]);
 
   if (questionCard && systemDictation) {
     return (
@@ -1087,18 +1217,22 @@ export const ComposerMicButton = ({
       </span>
     );
   }
-  if (!canDictate) return null;
+  // Keep the mic hidden only while /v1/info or saved voice settings are still
+  // loading and no working engine is known yet; once settled, keep it visible to explain.
+  if (!canDictate && (serverInfo === "loading" || !settingsSettled)) return null;
 
   // Stable accessible name with aria-pressed signals toggle state to
-  // screen readers. Error text takes over the tooltip when set.
+  // screen readers. Unavailable / error text takes over the tooltip when set.
   const a11yLabel = "Voice dictation";
-  const tooltip =
-    error ??
-    (processing
-      ? "Processing voice input… Click to cancel."
-      : connecting
-        ? "Starting voice input…"
-        : a11yLabel);
+  const showUnavailable = unavailableReason !== null && !isListening && !connecting && !processing;
+  const tooltip = showUnavailable
+    ? unavailableReason
+    : (error ??
+      (processing
+        ? "Processing voice input… Click to cancel."
+        : connecting
+          ? "Starting voice input…"
+          : a11yLabel));
 
   return (
     <KeyboardShortcutTooltip
@@ -1123,7 +1257,7 @@ export const ComposerMicButton = ({
           "size-9 mobile-touch-target md:size-8",
           isListening &&
             "bg-muted/60 text-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive",
-          error && "text-destructive",
+          showUnavailable ? "text-muted-foreground" : error && "text-destructive",
           className,
         )}
       >
@@ -1151,6 +1285,8 @@ export const ComposerMicButton = ({
             </span>
             <SquareIcon className="absolute size-3 fill-current opacity-0 transition-opacity group-hover/button:opacity-100 group-focus-visible/button:opacity-100" />
           </span>
+        ) : showUnavailable ? (
+          <MicOffIcon className="size-4" data-icon-size="16" />
         ) : (
           <MicIcon className="size-4" data-icon-size="16" />
         )}

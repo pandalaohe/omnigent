@@ -1737,7 +1737,10 @@ function SideChatComposer({
               <ComposerMicButton
                 className="size-8 md:size-7"
                 disabled={!ready}
-                onVoiceStart={() => voiceEditsRef.current.clear()}
+                onVoiceStart={() => {
+                  voiceEditsRef.current.clear();
+                  dictation.beginTake();
+                }}
                 onVoiceDiscard={() => {
                   reconcileVoiceEdits(
                     useChatStore.getState().sideChatComposers[composerKey] ??
@@ -1750,6 +1753,7 @@ function SideChatComposer({
                 inputRef={textareaRef}
                 onTranscript={(spoken) => dictation.appendFinal(spoken)}
                 onInterim={(spoken) => dictation.replaceInterim(spoken)}
+                onReplaceTranscript={dictation.replaceTail}
               />
               <ComposerSendButton
                 type="button"
