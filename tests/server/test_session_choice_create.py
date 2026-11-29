@@ -2897,7 +2897,7 @@ async def test_unresolved_running_model_blocks_only_possibly_matching_scope(
 @pytest.mark.asyncio
 async def test_running_snapshot_resolves_owner_inheritance_and_skips_other_owners(choice_env):
     from omnigent.server.session_choice import LimitScope, parse_session_choice
-    from omnigent.server.session_choice_runtime import running_pools
+    from omnigent.server.session_choice_runtime import running_pools, session_products
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     env = choice_env
@@ -2920,8 +2920,13 @@ async def test_running_snapshot_resolves_owner_inheritance_and_skips_other_owner
     permissions.grant("other@example.test", foreign_parent.id, 4)
     occupied(env, parent_id=foreign_parent.id)
     env.app.state.permission_store = permissions
+    settings = parse_session_choice(env.settings)
     snapshot = running_pools(
-        env.app, "owner@example.test", parse_session_choice(env.settings), {}, time.time()
+        env.app,
+        "owner@example.test",
+        settings,
+        session_products(env.app, settings),
+        time.time(),
     )
     assert snapshot.scoped(LimitScope(agent=env.agents[0]["id"], host=HOST)) == (inherited.id,)
 
@@ -4482,9 +4487,7 @@ async def test_running_limits_count_only_child_sessions_across_admission_queue_a
         mark_running(mother.id, f"{index + 1}" * 32)
         if index == 0:
             # Stamp admitted@ after set_session_live_status (which clears prior markers).
-            assert env.store.compare_and_set_label(
-                mother.id, SLOT_LABEL, None, f"admitted@{HOST}@pool-0@{now}"
-            )
+            env.store.set_labels(mother.id, {SLOT_LABEL: f"admitted@{HOST}@pool-0@{now}"})
             assert env.store.get_conversation(mother.id).labels[SLOT_LABEL].startswith("admitted@")
         mothers.append(mother.id)
 
@@ -4595,7 +4598,7 @@ async def test_running_pools_uses_loaded_page_ancestors_when_parent_lookup_fails
     choice_env, monkeypatch
 ):
     from omnigent.server.session_choice import LimitScope, parse_session_choice
-    from omnigent.server.session_choice_runtime import running_pools
+    from omnigent.server.session_choice_runtime import running_pools, session_products
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     env = choice_env
@@ -4603,24 +4606,36 @@ async def test_running_pools_uses_loaded_page_ancestors_when_parent_lookup_fails
     permissions.ensure_user("owner@example.test")
     permissions.grant("owner@example.test", env.parent.id, 4)
     child = occupied(env)
-    # A second child whose parent is archived (absent from the non-archived page) must still
-    # fail closed when ancestor store reads fail.
-    archived_parent = env.store.create_conversation(
+    # A second child whose parent is absent from this page (as across pagination boundaries)
+    # must still fail closed when ancestor store reads fail.
+    other_parent = env.store.create_conversation(
         agent_id=env.agents[1]["id"], host_id=HOST, workspace="/opt/work/project"
     )
-    permissions.grant("owner@example.test", archived_parent.id, 4)
-    env.store.set_archived(archived_parent.id, True)
-    orphan_child = occupied(env, agent=env.agents[1]["id"], parent_id=archived_parent.id)
+    permissions.grant("owner@example.test", other_parent.id, 4)
+    orphan_child = occupied(env, agent=env.agents[1]["id"], parent_id=other_parent.id)
     env.app.state.permission_store = permissions
+
+    original_list = env.store.list_conversations
+
+    def list_without_other_parent(*args, **kwargs):
+        page = original_list(*args, **kwargs)
+        page.data = [row for row in page.data if row.id != other_parent.id]
+        return page
 
     def fail_ancestor_read(*args, **kwargs):
         raise RuntimeError("ancestor lookup unavailable")
 
+    monkeypatch.setattr(env.store, "list_conversations", list_without_other_parent)
     monkeypatch.setattr(env.store, "get_conversations", fail_ancestor_read)
     monkeypatch.setattr(env.store, "get_conversation", fail_ancestor_read)
 
+    settings = parse_session_choice(env.settings)
     snapshot = running_pools(
-        env.app, "owner@example.test", parse_session_choice(env.settings), {}, time.time()
+        env.app,
+        "owner@example.test",
+        settings,
+        session_products(env.app, settings),
+        time.time(),
     )
     assert snapshot.scoped(LimitScope(agent=env.agents[0]["id"], host=HOST)) == (child.id,)
     assert snapshot.get("pool-0") == (child.id,)
