@@ -1266,6 +1266,7 @@ export function ApprovalCard({
     <Alert
       data-testid="approval-card"
       data-state="pending"
+      data-async-kind={asyncKind ?? undefined}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
       {triage?.state === "passed" && (

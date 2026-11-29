@@ -1434,6 +1434,15 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   border: 1px solid var(--menu-surface-border);
 }
 
+/* Async questions can sit under the working animation in the masked transcript.
+ * Keep the card tint and border without resampling its backdrop during repaints. */
+.dark
+  .session-chat-transcript
+  .bg-card[data-slot="alert"][data-state="pending"][data-async-kind="question"] {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
 /* Side panels (FileViewer, TerminalsPanel, FilesPanelDrawer) manage their own
  * left border; suppress the full border that the glass rule applies. */
 .dark aside[data-testid="file-viewer"],

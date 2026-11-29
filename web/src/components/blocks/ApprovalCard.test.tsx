@@ -721,7 +721,7 @@ describe("ApprovalCard — async card", () => {
   });
 
   it("hides the question form's interrupt control on an async card", () => {
-    render(
+    const { rerender } = render(
       <ApprovalCard
         {...props}
         asyncKind="question"
@@ -741,6 +741,19 @@ describe("ApprovalCard — async card", () => {
 
     expect(screen.getByTestId("ask-user-question-form")).toBeDefined();
     expect(screen.queryByTestId("ask-user-question-abort")).toBeNull();
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "pending");
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-async-kind", "question");
+
+    rerender(
+      <ApprovalCard
+        {...props}
+        asyncKind="question"
+        status="responded"
+        response={{ action: "accept" }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "responded");
+    expect(screen.getByTestId("approval-card")).not.toHaveAttribute("data-async-kind");
   });
 });
 
