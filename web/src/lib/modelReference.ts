@@ -1,6 +1,12 @@
 import { comparableModelId, findNativeModelOption } from "./codexNativeModels";
 import type { NativeModelOption } from "./types";
 
+export function selectableModelCatalog(rows: NativeModelOption[]): NativeModelOption[] {
+  return rows.some((row) => row.source?.kind === "agy-cli-preview")
+    ? rows.filter((row) => row.source?.kind !== "agy-cli-preview")
+    : rows;
+}
+
 export interface ModelIdentity {
   provider: string | null;
   model: string;

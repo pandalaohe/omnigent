@@ -49,7 +49,7 @@ for line in sys.stdin:
             "protocolVersion": 1,
             "agentCapabilities": {"sessionCapabilities": {"close": {}}},
         }
-        if mode != "empty":
+        if mode not in ("empty", "agy-config"):
             result["_meta"] = {"omnigent": {"start_efforts": ["high"]}}
     elif method == "session/new":
         if mode == "orphan":
@@ -66,7 +66,7 @@ for line in sys.stdin:
                 "error": {"code": -32000, "message": "probe-secret-canary"}}), flush=True)
             continue
         result = {"sessionId": "probe-session"}
-        if mode == "config":
+        if mode in ("config", "agy-config"):
             result["configOptions"] = [
                 {"id": "effort", "category": "thought_level",
                  "options": [{"value": "deliberate"}]},
@@ -106,6 +106,49 @@ async def test_slow_probe_succeeds_with_default_and_explicit_budget(
     result = await probe_acp_model_options(entry, **({"timeout_s": timeout} if timeout else {}))
     assert result["error"] is None
     assert result["models"]
+
+
+async def test_agy_supplement_keeps_acp_choices_and_filtered_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+    monkeypatch.setenv("EXAMPLE_BLOCKED", "denied")
+    monkeypatch.setenv("EXAMPLE_ALLOWED", "allowed")
+    monkeypatch.setenv("OMNIGENT_ACP_ENV_UNSET", "EXAMPLE_BLOCKED")
+    monkeypatch.setattr("omnigent.inner.acp_harness.is_antigravity_acp_command", lambda _: True)
+    script = tmp_path / "agent.py"
+    script.write_text(AGENT)
+    entry = AcpAgentEntry(
+        slug="neutral",
+        name="Neutral",
+        command=shlex.join([sys.executable, str(script), "agy-config", str(tmp_path / "trace")]),
+        env_passthrough=("EXAMPLE_ALLOWED", "EXAMPLE_BLOCKED"),
+    )
+    calls = []
+
+    def vendor_catalog(*, env, deny_exact, executable):
+        calls.append((executable, frozenset(env), deny_exact))
+        return [
+            {"id": "model-a", "efforts": ["superseded"]},
+            {"id": "model-b", "efforts": ["low", "high"]},
+            {"id": "not-advertised", "efforts": ["high"]},
+        ]
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.main.list_agy_model_options", vendor_catalog
+    )
+    result = await probe_acp_model_options(entry)
+    assert result["error"] is None
+    assert [
+        (row["id"], row.get("efforts"), row.get("start_efforts")) for row in result["models"]
+    ] == [
+        ("model-a", ["deliberate"], None),
+        ("model-b", None, ["low", "high"]),
+    ]
+    ((executable, forwarded, denied),) = calls
+    assert executable == sys.executable
+    assert "EXAMPLE_ALLOWED" in forwarded
+    assert {"OPENAI_API_KEY", "EXAMPLE_BLOCKED"}.isdisjoint(forwarded)
+    assert denied == ("EXAMPLE_BLOCKED",)
 
 
 async def test_timeout_reports_stage_and_private_stderr(tmp_path, monkeypatch, caplog, capsys):

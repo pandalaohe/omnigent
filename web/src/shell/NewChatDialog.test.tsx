@@ -13282,7 +13282,7 @@ describe("NewChatLandingScreen generic model catalog", () => {
     cleanup();
     Reflect.deleteProperty(emptyHarnessCapabilities, "copilot");
   });
-  it.each(["copilot", "acp:neutral"])(
+  it.each(["copilot", "acp:neutral", "ag-acp"])(
     "lists and sends a declared model for %s",
     async (harness) => {
       mockAgents([
@@ -13291,7 +13291,7 @@ describe("NewChatLandingScreen generic model catalog", () => {
           display_name: "Generic agent",
           builtin: true,
           product_of: harness,
-          integration_mode: harness.startsWith("acp:") ? "acp-subprocess" : "cli-subprocess",
+          integration_mode: harness === "copilot" ? "cli-subprocess" : "acp-subprocess",
         }),
       ]);
       mockHosts([{ ...host("online"), configured_harnesses: { [harness]: true } }]);
@@ -13319,27 +13319,62 @@ describe("NewChatLandingScreen generic model catalog", () => {
       ).toBe(true);
     },
   );
-  it("sends an ACP mode from the selected host catalog", async () => {
-    const harness = "acp:neutral";
-    mockAgents([testAgent("generic", "Generic agent", { harness, display_name: "Generic agent" })]);
-    mockHosts([{ ...host("online"), configured_harnesses: { [harness]: true } }]);
-    mockModelQueries(() => ({ ...SUCCESS_QUERY_STATE, data: [] }));
-    listCallingDefaultCatalogsMock.mockResolvedValue([
-      {
-        host_id: "host_1",
-        harness,
-        models: [],
-        permission_options: [{ value: "plan", label: "Agent plan" }],
-        fetched_at: null,
-        stale: false,
-        error: null,
-      },
-    ]);
-    renderLanding();
-    await screen.findByTestId("new-chat-landing-permission-chip");
-    pickPermissionOption("plan");
-    const { body } = await submitAndReadBody();
-    expect(body.permission_mode).toBe("plan");
+  it.each(["acp:neutral", "ag-acp"])(
+    "sends a %s mode from the selected host catalog",
+    async (harness) => {
+      mockAgents([
+        testAgent("generic", "Generic agent", { harness, display_name: "Generic agent" }),
+      ]);
+      mockHosts([{ ...host("online"), configured_harnesses: { [harness]: true } }]);
+      mockModelQueries(() => ({ ...SUCCESS_QUERY_STATE, data: [] }));
+      listCallingDefaultCatalogsMock.mockResolvedValue([
+        {
+          host_id: "host_1",
+          harness,
+          models: [],
+          permission_options: [{ value: "plan", label: "Agent plan" }],
+          fetched_at: null,
+          stale: false,
+          error: null,
+        },
+      ]);
+      renderLanding();
+      await screen.findByTestId("new-chat-landing-permission-chip");
+      pickPermissionOption("plan");
+      const { body } = await submitAndReadBody();
+      expect(body.permission_mode).toBe("plan");
+    },
+  );
+  it("uses the selected ACP harness for the launch and its model catalog", async () => {
+    const agentLabels = await import("@/lib/agentLabels");
+    const labels = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      "ag-acp": "AG ACP",
+      grok: "Grok Build",
+    });
+    try {
+      mockAgents([testAgent("generic", "Generic agent", { harness: "ag-acp" })]);
+      mockHosts([{ ...host("online"), configured_harnesses: { "ag-acp": true, grok: true } }]);
+      mockModelQueries((target) => ({
+        ...SUCCESS_QUERY_STATE,
+        data:
+          target === "grok"
+            ? [{ id: "grok-model", displayName: "Grok model" }]
+            : [{ id: "ag-model", displayName: "AG model" }],
+      }));
+      renderLanding();
+      openAgentConfig("generic");
+      pickSelectOption("new-chat-landing-config-harness", "Grok Build");
+      saveConfig();
+      openAgentModels("generic");
+      expect(screen.queryByText("AG model")).toBeNull();
+      pickPrimaryOption("model", "Grok model");
+      closePrimaryPicker();
+      const { body } = await submitAndReadBody();
+      expect(body).toMatchObject({ harness_override: "grok", model_override: "grok-model" });
+    } finally {
+      labels.mockRestore();
+    }
   });
   it("offers the active ACP model as the agent default and startup effort", async () => {
     const harness = "acp:neutral";

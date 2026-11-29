@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { listCallingDefaultCatalogs } from "@/lib/callingDefaultsApi";
@@ -25,7 +26,7 @@ export function ChoicePolicySettings({
   const agents = useAvailableAgents();
   const hosts = useHosts();
   const catalogs = useQuery({
-    queryKey: ["calling-defaults-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     staleTime: 60_000,
     retry: false,

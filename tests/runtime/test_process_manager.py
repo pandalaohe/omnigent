@@ -35,10 +35,8 @@ class _AliveProc:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["claude-sdk", "acp"])
 async def test_get_client_respawns_only_when_model_changes(
     monkeypatch: pytest.MonkeyPatch,
-    harness: str,
 ) -> None:
     """``get_client`` respawns iff a concrete different model is requested.
 
@@ -52,6 +50,7 @@ async def test_get_client_respawns_only_when_model_changes(
     :param monkeypatch: Pytest monkeypatch fixture used to mock the
         subprocess-spawn boundary.
     """
+    harness = "claude-sdk"
     pm = HarnessProcessManager()
     # Bypass start(): these tests mock the spawn boundary, so no instance
     # dir / orphan sweep / real subprocess is needed.
@@ -109,7 +108,7 @@ async def test_get_client_respawns_only_when_model_changes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["qwen", "acp"])
+@pytest.mark.parametrize("harness", ["qwen", "acp", "ag-acp"])
 async def test_live_acp_model_change_keeps_process(
     monkeypatch: pytest.MonkeyPatch,
     harness: str,
@@ -128,13 +127,13 @@ async def test_live_acp_model_change_keeps_process(
             endpoint=_HarnessEndpoint(socket_path=Path("/tmp/fake-qwen.sock")),
             harness=harness,
             model=model,
-            acp_config=_acp_startup_config(env) if harness == "acp" else None,
+            acp_config=_acp_startup_config(env) if harness in ("acp", "ag-acp") else None,
         )
 
     monkeypatch.setattr(pm, "_spawn_entry", _fake_spawn)
     key = _model_env_key(harness)
 
-    env = {"HARNESS_ACP_MODEL_LIST": "model-a,model-b"} if harness == "acp" else {}
+    env = {"HARNESS_ACP_COMMAND": "agent --acp"} if harness in ("acp", "ag-acp") else {}
     await pm.get_client("conv_acp", harness, env={**env, key: "model-a"})
     await pm.get_client("conv_acp", harness, env={**env, key: "model-b"})
 

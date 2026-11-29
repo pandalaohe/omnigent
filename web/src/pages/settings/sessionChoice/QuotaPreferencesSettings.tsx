@@ -17,6 +17,7 @@ import { USER_PREFERENCES_PATCH_REJECTED_EVENT } from "@/lib/userPreferencesSync
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { listCallingDefaultCatalogs } from "@/lib/callingDefaultsApi";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 
@@ -62,7 +63,7 @@ export function QuotaPreferencesSettings() {
   const registry = useAgentRegistry();
   const agents = useAvailableAgents();
   const catalogs = useQuery({
-    queryKey: ["calling-defaults-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     retry: false,
   });

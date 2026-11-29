@@ -867,15 +867,25 @@ def _legacy_acp_provider(spec: AgentSpec) -> ResolvedModelProvider:
     return ResolvedModelProvider(kind=NONE_KIND, detail="no model provider configured")
 
 
-def _acp_launch_model(spec: AgentSpec) -> str | None:
+def _acp_launch_model(
+    spec: AgentSpec, *, harness: str | None = None, include_host_agent: bool = True
+) -> str | None:
     """The model an ACP worker launches with, mirroring the spawn builder.
 
     :param spec: The worker's (sub-)agent spec.
+    :param harness: Effective ACP harness if the session overrode the declaration.
+    :param include_host_agent: Whether the current machine owns the ACP launch.
     :returns: The spec model, else the embedded/configured agent's model,
         else the explicitly selected provider's default. Uncurated sessions
         retain the legacy filtering of inherited Databricks spec models.
     """
+    if harness is not None and harness != spec.executor.config.get("harness"):
+        spec = replace(
+            spec,
+            executor=replace(spec.executor, config={**spec.executor.config, "harness": harness}),
+        )
     model = getattr(spec.executor, "model", None)
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
     from omnigent.inference_config import (
         binding_for_harness,
         load_runtime_inference_config,
@@ -886,6 +896,12 @@ def _acp_launch_model(spec: AgentSpec) -> str | None:
     harness = str(spec.executor.config.get("harness") or "acp")
     if binding_for_harness(config, harness) is not None:
         return resolve_bound_model(config, harness, model)
+    if harness in ACP_CLI_HARNESSES:
+        return (
+            model.strip()
+            if model and model.strip() and not is_databricks_model_id(model)
+            else None
+        )
     if isinstance(model, str) and model:
         if not model.startswith(("databricks-", "databricks/")) or acp_curated_models(spec):
             return model
@@ -899,7 +915,7 @@ def _acp_launch_model(spec: AgentSpec) -> str | None:
         embedded_model = embedded.get("model") if isinstance(embedded, dict) else None
         if isinstance(embedded_model, str) and embedded_model:
             return embedded_model
-    else:
+    elif include_host_agent:
         raw_harness = str(cfg.get("harness") or "") if isinstance(cfg, dict) else ""
         slug = raw_harness.split(":", 1)[1] if raw_harness.startswith("acp:") else ""
         agent = resolve_acp_agent(slug) if slug else None

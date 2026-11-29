@@ -116,3 +116,100 @@ async def test_host_reads_last_advertised_model_efforts(tmp_path, monkeypatch):
         ]
     )
     assert (await host._handle_model_options(request)).models[0]["efforts"] == []
+
+
+async def test_ag_acp_keeps_last_good_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    probe = AsyncMock(
+        side_effect=[
+            {
+                "models": [
+                    {"id": "active", "efforts": ["exact"]},
+                    {"id": "another", "efforts": ["low", "high"]},
+                ],
+                "permission_options": [{"value": "default", "label": "Default"}],
+                "error": None,
+            },
+            {"models": [], "permission_options": [], "error": "agent unavailable"},
+        ]
+    )
+    monkeypatch.setattr("omnigent._platform.resolve_cli_binary", lambda _: "agy")
+    monkeypatch.setattr("omnigent.inner.acp_harness.probe_acp_model_options", probe)
+    host = _make_host_process()
+    request = HostModelOptionsFrame(request_id="listing", harness="ag-acp")
+    result = await host._handle_model_options(request)
+    assert result.status == "ok", result.error
+    assert [(row["id"], row["efforts"]) for row in result.models] == [
+        ("active", ["exact"]),
+        ("another", ["low", "high"]),
+    ]
+    assert [row["value"] for row in result.permission_options] == ["default"]
+    forced = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="refresh", harness="ag-acp", refresh="force")
+    )
+    assert forced.status == "failed"
+    assert (await host._handle_model_options(request)).models == result.models
+
+
+async def test_ag_acp_refreshes_cli_fallback_until_protocol_catalog_is_available(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("omnigent._platform.resolve_cli_binary", lambda _: "agy")
+    unavailable = {"models": [], "permission_options": [], "error": "probe unavailable"}
+    protocol = {"models": [{"id": "model-a"}], "permission_options": [], "error": None}
+    probe = AsyncMock(side_effect=[unavailable, unavailable, protocol, unavailable])
+    monkeypatch.setattr("omnigent.inner.acp_harness.probe_acp_model_options", probe)
+    cli = AsyncMock(
+        side_effect=[
+            [{"id": "model-a", "efforts": ["low", "high"]}],
+            [{"id": "model-b", "efforts": ["medium", "xhigh"]}],
+        ]
+    )
+    monkeypatch.setattr("omnigent.inner.acp_harness.probe_agy_startup_models", cli)
+    host = _make_host_process()
+    request = HostModelOptionsFrame(request_id="listing", harness="ag-acp", refresh="force")
+    first = await host._handle_model_options(request)
+    assert first.status == "ok"
+    assert [(row["id"], row["efforts"], row["source"]["kind"]) for row in first.models] == [
+        ("model-a", ["low", "high"], "agy-cli-preview")
+    ]
+    refreshed = await host._handle_model_options(request)
+    assert refreshed.status == "ok"
+    assert [row["id"] for row in refreshed.models] == ["model-b"]
+    advertised = await host._handle_model_options(request)
+    assert advertised.status == "ok"
+    assert [row["source"]["label"] for row in advertised.models] == ["Agent"]
+    assert (await host._handle_model_options(request)).status == "failed"
+    assert cli.await_count == 2
+
+
+async def test_ag_acp_cli_preview_preserves_concurrent_protocol_catalog(tmp_path, monkeypatch):
+    from omnigent.models.model_catalog_store import read_catalog, write_catalog
+    from omnigent.models.model_source import ModelSource, _source_catalog
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("omnigent._platform.resolve_cli_binary", lambda _: "agy")
+    namespace, key, _ = _source_catalog("ag-acp", ModelSource(lane="agent"))
+    monkeypatch.setattr(
+        "omnigent.inner.acp_harness.probe_acp_model_options",
+        AsyncMock(return_value={"models": [], "permission_options": [], "error": "unavailable"}),
+    )
+    active = [{"id": "protocol-model", "efforts": ["low"]}]
+
+    async def cli(_entry):
+        write_catalog(namespace, key, active)
+        return [{"id": "cli-model", "efforts": ["high"]}]
+
+    monkeypatch.setattr("omnigent.inner.acp_harness.probe_agy_startup_models", cli)
+    result = await _make_host_process()._handle_model_options(
+        HostModelOptionsFrame(request_id="refresh", harness="ag-acp", refresh="force")
+    )
+    assert result.status == "ok"
+    assert result.models == active
+    assert read_catalog(namespace, key) == active
+    preview = read_catalog("ag-acp-cli", key)
+    assert preview and preview[0]["id"] == "cli-model"

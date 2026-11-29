@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { ChoiceDragContext, ChoiceDraggable } from "./ChoiceDrag";
 import { insertAtAnchor } from "./choiceDrop";
@@ -507,7 +508,7 @@ export function ChoiceLimitRules({
   const agents = useAvailableAgents();
   const hosts = useHosts();
   const catalogs = useQuery({
-    queryKey: ["calling-defaults-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     staleTime: 60_000,
     retry: false,

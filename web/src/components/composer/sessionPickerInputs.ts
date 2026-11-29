@@ -218,6 +218,7 @@ export function useSessionPickerInputs(
   const sessionModelOptions = useSessionField(sessionId, (state) => state.codexModelOptions);
   const llmModel = useSessionField(sessionId, (state) => state.llmModel);
   const sessionModelOverride = useSessionField(sessionId, (state) => state.sessionModelOverride);
+  const piSettings = useSessionField(sessionId, (state) => state.piSettings);
   const sessionReasoningEffort = useSessionField(
     sessionId,
     (state) => state.sessionReasoningEffort,
@@ -237,13 +238,13 @@ export function useSessionPickerInputs(
     harness: session?.harness ?? null,
   });
   const hostProbeHarness =
-    fallbackPickerKind === "sdk"
-      ? (session?.harness ?? null)
+    fallbackPickerKind === "sdk" || fallbackPickerKind === "acp"
+      ? (session?.harnessNamespace ?? session?.harness ?? null)
       : fallbackPickerKind === null
         ? null
         : (HOST_PROBE_HARNESS[fallbackPickerKind] ?? null);
   const { data: hostProbeOptions } = useHostModelOptions(
-    session?.hostId ?? null,
+    session?.effectiveHostId ?? session?.hostId ?? null,
     hostProbeHarness ?? "",
     !session?.inferenceConfigured && hostProbeHarness !== null && sessionModelOptions.length === 0,
   );
@@ -272,9 +273,16 @@ export function useSessionPickerInputs(
     harnessEffortFamilies,
   );
   const effortModel =
-    modelPickerKind === "sdk"
-      ? (sessionModelOverride ?? llmModel)
-      : (llmModel ?? sessionModelOverride);
+    session?.harness === "pi"
+      ? piSettings?.state === "deferred"
+        ? sessionModelOverride
+        : (codexModelOptions.find((row) => row.isActive)?.id ??
+          piSettings?.model ??
+          sessionModelOverride ??
+          llmModel)
+      : modelPickerKind === "sdk"
+        ? (sessionModelOverride ?? llmModel)
+        : (llmModel ?? sessionModelOverride);
   const effortLevels = useMemo(
     () => effortLevelsForConv(capabilitySource, codexModelOptions, effortModel, sdkEffortFamily),
     [capabilitySource, codexModelOptions, effortModel, sdkEffortFamily],

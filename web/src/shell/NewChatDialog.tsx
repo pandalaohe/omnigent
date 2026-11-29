@@ -267,6 +267,7 @@ import { recordCallingLast, callingDefaultHasModels } from "@/lib/callingDefault
 import { HelpTip } from "@/components/HelpTip";
 import { SESSION_PROMPT_MAX_BYTES, SessionPromptField } from "@/components/SessionPromptField";
 import { listCallingDefaultCatalogs, type CallingDefaultsProblem } from "@/lib/callingDefaultsApi";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
@@ -312,6 +313,7 @@ import {
   AUTO_HARNESS_DESCRIPTION,
   AUTO_HARNESS_ID,
   AUTO_NATIVE_HARNESS_ID,
+  isAcpHarness,
   isAutoHarness,
   SMART_ROUTING_LABEL,
   useBrainHarnessLabels,
@@ -331,7 +333,6 @@ import {
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
 import {
-  isAcpHarnessAgent,
   isSdkAgent,
   partitionAgentsByKind,
   partitionPickerEntries,
@@ -4334,19 +4335,17 @@ function NewChatLandingContent({
     (activeSdk === "claude-sdk" || activeSdk === "codex" || activeSdk === "pi")
       ? activeSdk
       : null;
+  const effectiveHarness = activeSdk ?? selectedAgent?.harness ?? null;
   const selectionHarness =
     selectedNativeHarness ??
     sdkHarness ??
-    (selectedAgent?.harness?.startsWith("acp:") ? selectedAgent.harness : null) ??
-    (activeSdk &&
-    (sessionModeHandler(activeSdk, "permission", harnessCapabilities) ||
-      sessionModeHandler(activeSdk, "speed", harnessCapabilities) ||
-      callingDefaultHasModels(activeSdk, harnessCapabilities))
-      ? activeSdk
-      : selectedAgent?.harness &&
-          callingDefaultHasModels(selectedAgent.harness, harnessCapabilities)
-        ? selectedAgent.harness
-        : null);
+    (effectiveHarness &&
+    (isAcpHarness(effectiveHarness, harnessCapabilities) ||
+      sessionModeHandler(effectiveHarness, "permission", harnessCapabilities) ||
+      sessionModeHandler(effectiveHarness, "speed", harnessCapabilities) ||
+      callingDefaultHasModels(effectiveHarness, harnessCapabilities))
+      ? effectiveHarness
+      : null);
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4597,14 +4596,9 @@ function NewChatLandingContent({
           })),
     [availablePiModels, sandboxSelected, sandboxCatalog],
   );
-  const acpHarness =
-    selectionHarness &&
-    (selectionHarness.startsWith("acp:") ||
-      harnessCapabilities?.[selectionHarness]?.integration_mode === "acp-subprocess")
-      ? selectionHarness
-      : null;
+  const acpHarness = isAcpHarness(selectionHarness, harnessCapabilities) ? selectionHarness : null;
   const { data: callingCatalogs } = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     enabled: acpHarness !== null && selectedHostId !== null,
   });
@@ -4656,7 +4650,11 @@ function NewChatLandingContent({
   const hasDeclaredPermissionMode =
     selectionHarness !== null &&
     (acpHarness !== null
-      ? declaredPermissionOptions.length > 0
+      ? acpHarness === "ag-acp" ||
+        acpHarness === "acp" ||
+        acpHarness.startsWith("acp:") ||
+        acpPermissionOptions.length > 0 ||
+        harnessCapabilities[acpHarness]?.integration_mode === "acp-subprocess"
       : harnessCapabilities[selectionHarness]?.session_modes?.permission != null);
   const hasGenericPermissionMode =
     hasDeclaredPermissionMode &&
@@ -8421,8 +8419,7 @@ function NewChatLandingContent({
         writeLastCreatedWorkspace(selectedHostId, workspaceValue);
         addRecent(workspaceValue);
       }
-      const launchedHarness =
-        selectedNativeHarness ?? (isAcpHarnessAgent(selectedAgent) ? selectedAgent?.harness : null);
+      const launchedHarness = selectedNativeHarness ?? acpHarness;
       if (launchedHarness) {
         addRecentHarness(launchedHarness);
       } else if (selectedAgent && isSdkAgent(selectedAgent)) {

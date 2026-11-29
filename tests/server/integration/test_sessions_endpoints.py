@@ -14627,6 +14627,40 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
     )
 
 
+@pytest.mark.parametrize("status", ["switching", "blocked"])
+async def test_stop_recovers_hostless_permission_switch(client, status):
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.permission_tiers import ConfirmedPermissionState
+
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "ask"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    assert not created.json().get("host_id")
+    get_conversation_store().set_labels(
+        session_id, ConfirmedPermissionState("ask", 4, status, "live-fixture").labels("pi")
+    )
+    calls = []
+
+    def handler(request):
+        if request.method in {"POST", "DELETE"}:
+            calls.append((request.method, request.url.path))
+        return httpx.Response(204)
+
+    path = f"/v1/sessions/{session_id}"
+    async with _runtime_runner(handler):
+        stopped = await client.post(path + "/events", json={"type": "stop_session", "data": {}})
+        assert stopped.status_code == 202, stopped.text
+    assert calls == [("POST", path + "/events"), ("DELETE", path)]
+    snapshot = (await client.get(path)).json()
+    assert snapshot["permission_tier"] == "ask"
+    assert snapshot["permission_tier_revision"] == 5
+    assert snapshot["permission_tier_state"] == "ready"
+
+
 @pytest.mark.parametrize(
     "failure_mode",
     [
@@ -21254,8 +21288,24 @@ async def test_claude_native_with_inert_tier_label_flips_skip_flag(client):
     assert response.json()["terminal_launch_args"] == []
 
 
-@pytest.mark.parametrize("status", [200, 204, 503])
-async def test_antigravity_permission_patch_requires_confirmation(client, status):
+def _agy_permission_ack(event, **changes):
+    return {
+        "committed": True,
+        "permission_tier": event["permission_mode"],
+        "tier_revision": event["revision"],
+        "transaction_id": event["transaction_id"],
+        "permission_tiers_capability": "permission_tiers_v1",
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "status,result,expected_state",
+    [(200, 200, "ready"), (200, 503, "blocked"), (204, 503, "blocked"), (409, 409, "ready")],
+)
+async def test_antigravity_permission_patch_requires_confirmation(
+    client, status, result, expected_state
+):
     created = await _create_agy_controls_session(client)
     events = []
 
@@ -21265,25 +21315,35 @@ async def test_antigravity_permission_patch_requires_confirmation(client, status
         body = json.loads(request.content)
         if body.get("type") == "permission_mode_change":
             events.append(body)
-            return httpx.Response(
-                status,
-                json={"permission_mode": body.get("permission_mode")},
+            payload = (
+                {"error": "session_cold"}
+                if status == 409
+                else _agy_permission_ack(body, tier_revision=1 if result == 503 else 2)
             )
+            return httpx.Response(status, json=payload)
         return httpx.Response(204)
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask"},
+            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
         )
-    assert response.status_code == (200 if status == 200 else 503), response.text
+    assert response.status_code == result, response.text
     snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
     assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == (
-        "ask" if status == 200 else "auto"
+        "ask" if result == 200 else "auto"
     )
     assert snapshot["terminal_launch_args"] == []
-    assert "omnigent.permission_tier.state" not in snapshot["labels"]
-    assert events == [{"type": "permission_mode_change", "permission_mode": "ask"}]
+    assert snapshot["permission_tier_state"] == expected_state
+    assert snapshot["permission_tier_revision"] == (2 if result == 200 else 1)
+    assert len(events) == 1 and events[0]["permission_mode"] == "ask"
+    if expected_state == "blocked":
+        turn = await client.post(
+            f"/v1/sessions/{created['id']}/events",
+            json={"type": "message", "data": {"role": "user", "content": "fixture turn"}},
+        )
+        assert turn.status_code == 409, turn.text
+        assert "permission switching" in turn.text.lower()
 
 
 async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, monkeypatch):
@@ -21305,12 +21365,12 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+        return httpx.Response(200, json=_agy_permission_ack(body))
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "ask"},
+            json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
         )
     assert response.status_code == 200, response.text
     assert timeouts == [routes_core._AGY_PERMISSION_SWITCH_FORWARD_TIMEOUT_S]
@@ -21327,7 +21387,9 @@ async def test_antigravity_permission_patch_forward_uses_switch_timeout(client, 
         ("accept-edits", "ask", []),
     ],
 )
-async def test_antigravity_live_full_is_create_only(client, previous, requested, expected_args):
+async def test_antigravity_live_tier_updates_launch_args(
+    client, previous, requested, expected_args
+):
     """AG permission selector configures AG's own setting across all five tiers."""
     created = await _create_agy_controls_session(client, previous)
 
@@ -21335,18 +21397,18 @@ async def test_antigravity_live_full_is_create_only(client, previous, requested,
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+        return httpx.Response(200, json=_agy_permission_ack(body))
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": requested},
+            json={"permission_mode": requested, "expected_permission_tier_revision": 1},
         )
     assert response.status_code == 200, response.text
     snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
     assert snapshot["labels"]["omnigent.antigravity_native.permission_tier"] == requested
     assert snapshot["terminal_launch_args"] == expected_args
-    assert "omnigent.permission_tier.state" not in snapshot["labels"]
+    assert snapshot["permission_tier_revision"] == 2
 
 
 async def test_antigravity_permission_patch_without_wrapper_label(client):
@@ -21368,12 +21430,12 @@ async def test_antigravity_permission_patch_without_wrapper_label(client):
         if request.method != "POST":
             return httpx.Response(204)
         body = json.loads(request.content)
-        return httpx.Response(200, json={"permission_mode": body.get("permission_mode")})
+        return httpx.Response(200, json=_agy_permission_ack(body))
 
     async with _runtime_runner(handler):
         response = await client.patch(
             f"/v1/sessions/{created['id']}",
-            json={"permission_mode": "auto"},
+            json={"permission_mode": "auto", "expected_permission_tier_revision": 1},
         )
     assert response.status_code == 200, response.text
     snapshot = (await client.get(f"/v1/sessions/{created['id']}")).json()
@@ -21381,14 +21443,15 @@ async def test_antigravity_permission_patch_without_wrapper_label(client):
     assert snapshot["terminal_launch_args"] == []
 
 
-@pytest.mark.parametrize("harness", ["pi", "pi-native"])
+@pytest.mark.parametrize("harness", ["pi", "pi-native", "ag-acp"])
 @pytest.mark.parametrize("previous,requested", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
-async def test_pi_permission_patch_commits_live_tier(client, harness, previous, requested):
+async def test_managed_permission_patch_commits_live_tier(client, harness, previous, requested):
     from omnigent.runtime import get_conversation_store
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,
         ConfirmedPermissionState,
+        tier_label_key,
     )
 
     agent = await create_test_agent(client)
@@ -21420,7 +21483,11 @@ async def test_pi_permission_patch_commits_live_tier(client, harness, previous, 
                     "committed": True,
                     "transaction_id": body.get("transaction_id"),
                     "permission_tier": requested,
-                    "tier_revision": body.get("revision", 1),
+                    "tier_revision": (
+                        body["expected_revision"]
+                        if body["type"] == "permission_tier_prepare"
+                        else body["revision"]
+                    ),
                     "permission_tiers_capability": "permission_tiers_v1",
                 },
             )
@@ -21431,12 +21498,17 @@ async def test_pi_permission_patch_commits_live_tier(client, harness, previous, 
             f"/v1/sessions/{session_id}",
             json={"permission_mode": requested, "expected_permission_tier_revision": 1},
         )
+        stale = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"permission_mode": requested, "expected_permission_tier_revision": 1},
+        )
     assert response.status_code == 200, response.text
     snapshot = response.json()
     state = json.loads(snapshot["labels"]["omnigent.permission_tier.state"])
-    assert snapshot["labels"]["omnigent.pi.permission_tier"] == requested
+    assert snapshot["labels"][tier_label_key(harness)] == requested
     assert (state["revision"], state["status"]) == (2, "ready")
-    assert events == ["permission_tier_update"]
+    assert stale.status_code == 409, stale.text
+    assert events == ["permission_tier_prepare", "permission_tier_commit"]
 
 
 @pytest.mark.parametrize(
@@ -21480,6 +21552,95 @@ async def test_antigravity_combined_settings_forward_and_rollback(client, status
     assert (snapshot["model_override"], snapshot["reasoning_effort"]) == (
         ("claude-sonnet-5-5", "medium") if confirmed else ("claude-opus-5-5", "high")
     )
+
+
+async def test_pi_lost_settings_ack_forwards_the_saved_defaults_to_the_next_turn(
+    client, monkeypatch
+):
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "auto"},
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/sessions/{created.json()['id']}"
+    forwarded = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(request.content)
+        forwarded.append(body)
+        if body["type"] == "pi_settings_change":
+            raise httpx.ReadTimeout("settings reply lost after apply", request=request)
+        return httpx.Response(202, json={})
+
+    async with _runtime_runner(handler) as runner:
+        _route_to_runner(monkeypatch, runner)
+        refused = await client.patch(
+            path, json={"model_override": "new-example-model", "reasoning_effort": "high"}
+        )
+        assert refused.status_code == 503, refused.text
+        snapshot = (await client.get(path)).json()
+        assert (snapshot["model_override"], snapshot["reasoning_effort"]) == (None, None)
+        turn = await client.post(
+            f"{path}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Continue on the confirmed settings."}
+                    ],
+                },
+            },
+        )
+        assert turn.is_success, turn.text
+
+    settings, message = [
+        entry for entry in forwarded if entry["type"] in {"pi_settings_change", "message"}
+    ]
+    assert settings["effort"] == "high"
+    assert message["reasoning"] is None
+    assert message.get("model_override") is None
+
+
+async def test_pi_force_refresh_drops_live_observation_when_host_refresh_fails(
+    client, monkeypatch
+):
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "auto"},
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/sessions/{created.json()['id']}"
+    rows = [
+        {
+            "id": "example/model",
+            "isActive": True,
+            "efforts": ["low"],
+            "piSettings": {"state": "observed", "model": "example/model", "effort": "low"},
+        }
+    ]
+
+    def handler(request):
+        return httpx.Response(200, json={"models": rows})
+
+    async with _runtime_runner(handler) as runner:
+        _route_to_runner(monkeypatch, runner)
+        live = await client.get(f"{path}/model-options?refresh=force")
+        assert live.status_code == 200
+        assert (await client.get(path)).json()["pi_settings"]["effort"] == "low"
+        rows.clear()
+        failed_refresh = await client.get(f"{path}/model-options?refresh=force")
+        assert failed_refresh.status_code == 503
+        snapshot = (await client.get(path)).json()
+    assert snapshot["pi_settings"] is None
+    [row] = snapshot["model_options"]
+    assert row["id"] == "example/model"
+    assert row["efforts"] == ["low"]
+    assert "piSettings" not in row and "isActive" not in row
 
 
 _PI_MODEL_NOT_FOUND = (

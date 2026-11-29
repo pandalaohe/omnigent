@@ -37,6 +37,7 @@ import {
   type PermissionOption,
 } from "@/lib/callingDefaults";
 import type { CallingDefaultsCatalogRow } from "@/lib/callingDefaultsApi";
+import { isAcpHarness } from "@/lib/agentLabels";
 import { nativeModelLabel, normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   agentPresentOnHost,
@@ -116,7 +117,7 @@ export interface AgentDefaultsTableProps {
   agentIds?: Readonly<Record<string, string | undefined>>;
   linkToDetails?: boolean;
   visibleHostId?: string;
-  foldUnconfigured?: boolean;
+  foldUnavailable?: boolean;
   onChange: (table: CallingDefaultsTable) => void;
   onLoadCatalog?: (host: string, harness: string) => void;
 }
@@ -133,6 +134,7 @@ function AgentLayerEditor({
   header,
   acpHarness,
   startOnlyEffort,
+  catalogError,
   hostWins,
   skipped,
   canPromote,
@@ -154,6 +156,7 @@ function AgentLayerEditor({
   header: boolean;
   acpHarness?: boolean;
   startOnlyEffort?: boolean;
+  catalogError?: string | null;
   hostWins?: boolean;
   skipped: (value: string) => string[];
   canPromote: boolean;
@@ -261,6 +264,7 @@ function AgentLayerEditor({
             <ClaudeFastModeHelp />
           )}
         </span>
+        {catalogError && <span className="text-sm text-muted-foreground">{catalogError}</span>}
         {field === "model" && (custom || options.length === 0) ? (
           <Input
             aria-label="Model"
@@ -351,7 +355,7 @@ export function AgentDefaultsTable({
   agentIds,
   linkToDetails = false,
   visibleHostId,
-  foldUnconfigured,
+  foldUnavailable,
   onChange,
   onLoadCatalog,
 }: AgentDefaultsTableProps) {
@@ -565,12 +569,11 @@ export function AgentDefaultsTable({
         }
         options={options}
         header={header}
-        acpHarness={
-          row.startsWith("acp:") || capabilities?.[row]?.integration_mode === "acp-subprocess"
-        }
+        acpHarness={isAcpHarness(row, capabilities)}
+        catalogError={at.level === "cell" ? catalog(row, col)[0]?.error : undefined}
         startOnlyEffort={
           field === "effort" &&
-          (row.startsWith("acp:") || capabilities?.[row]?.integration_mode === "acp-subprocess") &&
+          isAcpHarness(row, capabilities) &&
           models(row, col === "*" ? undefined : col).some(
             (model) => (model.start_efforts?.length ?? 0) > 0 && !model.efforts?.length,
           )
@@ -705,7 +708,7 @@ export function AgentDefaultsTable({
           };
         })}
         detailRows={detailRows}
-        foldUnconfiguredBy={foldUnconfigured ? hostList.map((host) => host.host_id) : undefined}
+        foldUnavailableBy={foldUnavailable ? hostList.map((host) => host.host_id) : undefined}
         columns={hostList
           .filter((host) => !visibleHostId || host.host_id === visibleHostId)
           .map((host) => ({

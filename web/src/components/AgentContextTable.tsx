@@ -1,5 +1,6 @@
 import type { ReactElement, ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { BuiltinPromptEditor } from "@/components/BuiltinPromptEditor";
 import { PromptNotSent } from "@/components/PromptNotSent";
 import {
@@ -67,15 +68,6 @@ function ProviderValue({
   return account.kind === "none" ? "Not signed in" : "Not reported";
 }
 
-/** A gateway, a labelled provider, an API key or a subscription counts as a set provider. */
-function providerReported(harness: string, host: Host, capabilities: HarnessCapabilityMap) {
-  if (host.gateway_inference?.[harness] === true) return true;
-  const account =
-    host.harness_accounts?.[harnessAccountKey(agentProductHarness(harness, capabilities))];
-  if (account?.kind === "providers") return !!account.providers?.some((provider) => provider.label);
-  return ["api_key", "chatgpt", "subscription"].includes(account?.kind ?? "");
-}
-
 export function AgentContextTable({
   field,
   ...props
@@ -88,7 +80,7 @@ export function AgentContextTable({
   capabilities: HarnessCapabilityMap;
   detailRows?: LayeredTableProps["detailRows"];
   visibleHostId?: string;
-  foldUnconfigured?: boolean;
+  foldUnavailable?: boolean;
 }) {
   return field === "prompt" ? (
     <PromptTable {...props} />
@@ -101,7 +93,7 @@ type ContextProps = Parameters<typeof AgentContextTable>[0];
 function PromptTable(props: Omit<ContextProps, "field">) {
   const layers = useInstructionLayers();
   const catalogs = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
   });
   return (
@@ -134,7 +126,7 @@ function ContextTable({
   agentIds,
   capabilities,
   detailRows,
-  foldUnconfigured,
+  foldUnavailable,
   layers,
   loading,
   catalogs,
@@ -185,7 +177,7 @@ function ContextTable({
         };
       })}
       detailRows={detailRows}
-      foldUnconfiguredBy={foldUnconfigured ? hosts.map((host) => host.host_id) : undefined}
+      foldUnavailableBy={foldUnavailable ? hosts.map((host) => host.host_id) : undefined}
       columns={hosts
         .filter((host) => !visibleHostId || host.host_id === visibleHostId)
         .map((host) => ({ id: host.host_id, label: host.name || host.host_id }))}
@@ -201,7 +193,6 @@ function ContextTable({
         if (field === "provider")
           return {
             content: <ProviderValue harness={harness} host={host} capabilities={capabilities} />,
-            configured: providerReported(harness, host, capabilities),
           };
         if (
           catalogs?.some(
@@ -217,7 +208,6 @@ function ContextTable({
             (route) => route.agent_key === agent.key && route.host_id === hostId,
           );
         return {
-          configured: !!agent,
           content: agent ? (
             <Link
               to={startupPromptsPath(agent.key, hostId)}
@@ -253,7 +243,7 @@ export function AgentPromptCard({
 }) {
   const layers = useInstructionLayers();
   const catalogs = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     enabled:
       harness.startsWith("acp:") || capabilities?.[harness]?.integration_mode === "acp-subprocess",

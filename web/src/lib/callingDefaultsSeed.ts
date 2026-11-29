@@ -18,7 +18,7 @@ import {
   type CallingDefaultsResolution,
 } from "./callingDefaultsApi";
 import { readCallingLast, type CallingLastHostEntry } from "./callingDefaults";
-import { effortLevelsFor } from "./modelEffortOptions";
+import { effortLevelsFor, findPiModelRow } from "./modelEffortOptions";
 import { reconcileSpeed } from "./speedTiers";
 
 export interface CallingSeedTouched {
@@ -88,6 +88,7 @@ export function callingLastContext(
  */
 function isModelOffered(catalog: CallingDefaultsCatalogRow | undefined, model: string): boolean {
   if (!catalog || catalog.error || catalog.models.length === 0) return true;
+  if (catalog.harness === "pi") return findPiModelRow(catalog.models, model) !== undefined;
   return catalog.models.some((row) => row.id === model || row.model === model);
 }
 

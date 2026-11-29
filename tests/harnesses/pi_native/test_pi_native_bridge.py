@@ -58,6 +58,8 @@ def test_permission_installation_failure_identifies_field(tmp_path, changed, fie
         {"session_id": "other-session"},
         {"target_tier": "full"},
         {"expected_revision": 1},
+        {"installation_id": "old-launch"},
+        {"revision": 2},
         {"ok": False},
         {"active_tools": ["read", 1]},
     ],
@@ -68,6 +70,8 @@ def test_permission_ack_rejects_replayed_or_mismatched_switch(changed):
         "session_id": "session-1",
         "target_tier": "ask",
         "expected_revision": 2,
+        "installation_id": "this-launch",
+        "revision": 3,
         "ok": True,
         "active_tools": ["read"],
     }
@@ -77,6 +81,8 @@ def test_permission_ack_rejects_replayed_or_mismatched_switch(changed):
         session_id="session-1",
         target_tier="ask",
         revision=2,
+        result_revision=3,
+        installation_id="this-launch",
     )
     assert not pi_native_bridge._pi_permission_ack_matches(
         {**ack, **changed},
@@ -84,33 +90,64 @@ def test_permission_ack_rejects_replayed_or_mismatched_switch(changed):
         session_id="session-1",
         target_tier="ask",
         revision=2,
+        result_revision=3,
+        installation_id="this-launch",
     )
 
 
 @pytest.mark.asyncio
-async def test_permission_switch_enqueues_best_effort_without_ack_stall(
+@pytest.mark.parametrize("harness", ["pi", "pi-native"])
+@pytest.mark.parametrize("reply", ["installed", "wrong_revision", "missing"])
+async def test_permission_switch_requires_matching_resident_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    reply: str,
 ) -> None:
-    """Pi tier switch enqueues the inbox notification best-effort without blocking on ACK."""
-    from omnigent.harnesses.pi_native import bridge as pi_bridge
-
+    pi_bridge = pi_native_bridge
+    extension = tmp_path / "guard.js"
+    extension.write_text("// test extension\n")
+    pi_bridge.prepare_permission_installation(
+        tmp_path, session_id="session-1", harness=harness, extension=extension
+    )
     write_host_permission_state(
         tmp_path / "permission_state.json",
-        HostPermissionState("session-1", "test-host", str(tmp_path), "ask", 2, "ready"),
+        HostPermissionState(
+            "session-1", "test-host", str(tmp_path), "auto", 2, "switching", "test-switch"
+        ),
     )
-    enqueued: list[tuple[tuple[object, ...], dict[str, object]]] = []
     monkeypatch.setattr(pi_bridge, "bridge_dir_for_session_id", lambda _session_id: tmp_path)
-    monkeypatch.setattr(
-        pi_bridge,
-        "enqueue_permission_tier_change",
-        lambda *args, **kwargs: enqueued.append((args, kwargs)) or "switch-1",
-    )
+    monkeypatch.setattr(pi_bridge, "PERMISSION_SWITCH_ACK_TIMEOUT_S", 0.1)
+    enqueue = pi_bridge.enqueue_permission_tier_change
 
-    assert await pi_bridge.apply_pi_permission_tier("session-1", "pi-native", "ask") is True
-    assert len(enqueued) == 1
-    assert enqueued[0][1]["target_tier"] == "ask"
-    assert await pi_bridge.apply_pi_permission_tier("session-1", "pi", "ask") is True
+    def enqueue_and_reply(*args, **kwargs):
+        change_id = enqueue(*args, **kwargs)
+        assert kwargs == {
+            "target_tier": "plan",
+            "expected_revision": 2,
+            "transaction_id": "test-switch",
+        }
+        if reply != "missing":
+            expected = json.loads((tmp_path / "permission_expected.json").read_text())
+            ack = {
+                "id": change_id,
+                "session_id": "session-1",
+                "target_tier": "plan",
+                "expected_revision": 2,
+                "installation_id": expected["installation_id"],
+                "revision": 3 if reply == "installed" else 2,
+                "ok": True,
+                "active_tools": ["read"],
+            }
+            pi_bridge.pi_permission_control_path(tmp_path, "permission_ack.json").write_text(
+                json.dumps(ack)
+            )
+        return change_id
+
+    monkeypatch.setattr(pi_bridge, "enqueue_permission_tier_change", enqueue_and_reply)
+    assert await pi_bridge.apply_pi_permission_tier("session-1", harness, "plan") == (
+        reply == "installed"
+    )
 
 
 @pytest.mark.parametrize("harness", ["pi-native", "pi"])
