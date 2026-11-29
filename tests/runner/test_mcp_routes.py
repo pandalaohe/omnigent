@@ -1035,8 +1035,12 @@ async def test_execute_tool_allows_outside_os_write_without_active_sandbox(
             permission_tiers=runtime,
         )
         payload = json.loads(output)
-        assert "error" not in payload, payload
-        assert outside.read_text(encoding="utf-8") == "ok\n"
+        if tier is not None and state_status == "ready":
+            assert "error" not in payload, payload
+            assert outside.read_text(encoding="utf-8") == "ok\n"
+        else:
+            assert "outside the environment root" in payload.get("error", ""), payload
+            assert not outside.exists()
     finally:
         await resource_registry.cleanup_session(SESSION)
 
