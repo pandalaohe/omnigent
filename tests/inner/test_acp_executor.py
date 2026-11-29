@@ -2330,7 +2330,9 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
     def validation_shape(value):
         if isinstance(value, dict):
             return {
-                key: validation_shape(child)
+                key: child
+                if key in ("const", "default", "enum", "examples")
+                else validation_shape(child)
                 for key, child in value.items()
                 if key != "description" or not isinstance(child, str)
             }
@@ -2358,12 +2360,17 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
     synthetic_schema = {
         "type": "object",
         "required": ["description"],
-        "properties": {"description": {"$ref": "#/$defs/prompt"}},
+        "properties": {
+            "description": {"$ref": "#/$defs/prompt"},
+            "legacy_link": {"$ref": "#/definitions/query"},
+            "literal": {"const": {"description": "Preserve this literal."}},
+        },
+        "definitions": {"query": {"type": "string", "description": "Describe the query. " * 180}},
         "$defs": {
             "prompt": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Explain the input. " * 180,
+                "description": "Explain the input; it is not required for drafts. " * 90,
             },
             "legacy": {
                 "$schema": "http://json-schema.org/draft-07/schema#",
@@ -2407,6 +2414,11 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
             assert len(actual["description"]) < len(image_tools[-1]["description"])
             shortened = actual["inputSchema"]["$defs"]["prompt"].pop("description")
             assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
+            assert shortened.startswith("Explain the input; it is not")
+            legacy = actual["inputSchema"]["definitions"]["query"]
+            legacy_description = synthetic_schema["definitions"]["query"]["description"]
+            assert len(legacy["description"]) < len(legacy_description)
+            legacy["description"] = legacy_description
             assert advertised[-2]["description"] == image_tools[-2]["description"]
             create = next(tool for tool in advertised if tool["name"] == "sys_session_create")
             placement_inputs = create["inputSchema"]["properties"]

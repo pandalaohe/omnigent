@@ -48,7 +48,7 @@ _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 # bytes. Leave room for agy's conversion and tool namespacing.
 _AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
 _MCP_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
-_REQUIRED_CONDITION = re.compile(r"(\s)(required for [^.\n]+\.)", re.IGNORECASE)
+_REQUIRED_CONDITION = re.compile(r"[.;]\s+(required for [^.\n]+\.)", re.IGNORECASE)
 
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -73,6 +73,7 @@ def _schema_description_nodes(schema: object) -> Iterator[_JsonObject]:
         "properties",
         "patternProperties",
         "$defs",
+        "definitions",
         "dependentSchemas",
     ):
         children = schema.get(keyword)
@@ -105,7 +106,9 @@ def _required_condition_first(description: str) -> str:
     match = _REQUIRED_CONDITION.search(description)
     if match is None or description.lower().startswith("required for "):
         return description
-    return match[2] + match[1] + description[: match.start()] + description[match.end() :]
+    start = match.start(1)
+    opening, separator = description[: start - 1], description[start - 1]
+    return f"{match[1]}{separator}{opening}{description[match.end() :]}"
 
 
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
