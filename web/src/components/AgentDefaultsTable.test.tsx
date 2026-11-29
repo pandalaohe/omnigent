@@ -376,4 +376,135 @@ describe("agent layered defaults", () => {
     expect(readCallingDefaults().desktop["claude-native"]).toEqual({ permission: "default" });
     expect(queuePatch).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["model", "effort", "permission", "speed"] as const)(
+    "groups %s rows by host installation rather than whether a default is saved",
+    (field) => {
+      const macHost: Host = {
+        host_id: "mac-host",
+        name: "Workstation Mac",
+        owner: "local",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: {
+          "claude-native": true,
+          "claude-sdk": true,
+          "antigravity-native": true,
+          "ag-acp": true,
+          copilot: true,
+          "devin-native": "binary-missing",
+        },
+      };
+      const winHost: Host = {
+        host_id: "win-host",
+        name: "Workstation Win",
+        owner: "local",
+        status: "online",
+        platform: "win32",
+        configured_harnesses: {
+          "claude-sdk": true,
+          copilot: false,
+          "ag-acp": false,
+          "devin-native": false,
+        },
+      };
+      render(
+        <AgentDefaultsTable
+          hosts={[winHost, macHost]}
+          master={{ "mac-host": { "claude-native": { model: "claude-opus" } } }}
+          field={field}
+          catalogs={[]}
+          harnesses={[
+            "claude-native",
+            "claude-sdk",
+            "antigravity-native",
+            "ag-acp",
+            "copilot",
+            "devin-native",
+          ]}
+          names={{
+            "claude-native": "Claude Code",
+            "claude-sdk": "Claude SDK",
+            "antigravity-native": "AG",
+            "ag-acp": "AG ACP",
+            copilot: "Copilot",
+            "devin-native": "Devin",
+          }}
+          foldUnavailable
+          onChange={vi.fn()}
+        />,
+      );
+
+      // Installed on >=1 host with no explicit default -> stays in main table.
+      expect(screen.getByText("Claude Code")).toBeVisible();
+      expect(screen.getByText("Claude SDK")).toBeVisible();
+      expect(screen.getByText("AG")).toBeVisible();
+      expect(screen.getByText("AG ACP")).toBeVisible();
+      expect(screen.getByText("Copilot")).toBeVisible();
+
+      // Installed nowhere -> folded under "Not installed (1)".
+      expect(screen.queryByText("Devin")).toBeNull();
+      const fold = screen.getByRole("button", { name: "Not installed (1)" });
+      expect(fold).toHaveAttribute("aria-expanded", "false");
+
+      // Installed on one host only -> main table row keeps the other host's unavailable text.
+      const agRow = screen.getByText("AG").closest("tr")!;
+      expect(within(agRow).getByText("Not on Windows")).toBeVisible();
+      const copilotRow = screen.getByText("Copilot").closest("tr")!;
+      expect(within(copilotRow).getByText("Not installed here")).toBeVisible();
+
+      if (field === "model") {
+        // Installed with no explicit default renders the muted harness default without a pink dot.
+        const agMacCell = screen.getByTestId("layered-cell-antigravity-native-mac-host");
+        expect(agMacCell).toHaveTextContent("Agent's default");
+        expect(agMacCell.querySelector(".bg-pink-500")).toBeNull();
+      }
+
+      // Expanding reveals the uninstalled agent with unavailable cells on every host.
+      fireEvent.click(fold);
+      expect(fold).toHaveAttribute("aria-expanded", "true");
+      const devinRow = screen.getByText("Devin").closest("tr")!;
+      expect(within(devinRow).getByText("Not on Windows")).toBeVisible();
+      expect(within(devinRow).getByText("Not installed here")).toBeVisible();
+    },
+  );
+
+  it("keeps a one-host installed agent in the main table on mobile even when viewing the other host", () => {
+    const macHost: Host = {
+      host_id: "mac-host",
+      name: "Workstation Mac",
+      owner: "local",
+      status: "online",
+      platform: "darwin",
+      configured_harnesses: { "ag-acp": true, "devin-native": false },
+    };
+    const winHost: Host = {
+      host_id: "win-host",
+      name: "Workstation Win",
+      owner: "local",
+      status: "online",
+      platform: "win32",
+      configured_harnesses: { "ag-acp": false, "devin-native": false },
+    };
+    render(
+      <AgentDefaultsTable
+        hosts={[winHost, macHost]}
+        visibleHostId="win-host"
+        master={{}}
+        field="model"
+        catalogs={[]}
+        harnesses={["ag-acp", "devin-native"]}
+        names={{ "ag-acp": "AG ACP", "devin-native": "Devin" }}
+        foldUnavailable
+        onChange={vi.fn()}
+      />,
+    );
+    const agAcpRow = screen.getByText("AG ACP").closest("tr")!;
+    expect(within(agAcpRow).getByText("Not installed here")).toBeVisible();
+    expect(screen.queryByText("Devin")).toBeNull();
+    expect(screen.getByRole("button", { name: "Not installed (1)" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
 });

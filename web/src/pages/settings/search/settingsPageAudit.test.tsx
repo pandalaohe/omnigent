@@ -1315,7 +1315,7 @@ async function auditScenario(
     await waitUntilSettled({ client, routes });
     const agentOverview = sectionId === "agents" && path === `/settings/${section}`;
     const fold = agentOverview
-      ? screen.getByRole("button", { name: /^Not configured \(\d+\)$/ })
+      ? screen.getByRole("button", { name: /^Not installed \(\d+\)$/ })
       : null;
     for (const [id, reason] of Object.entries(hides)) {
       if (document.querySelector(rowSelector(id))) {
@@ -1339,7 +1339,7 @@ async function auditScenario(
       Object.entries(states).map(([id, driven]) => [id, new Set(driven)]),
     );
     if (agentOverview) {
-      drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["unconfigured rows"]));
+      drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["uninstalled rows"]));
     }
     let pageFindings = auditSettingsDomFindings({
       roots: [document.body],

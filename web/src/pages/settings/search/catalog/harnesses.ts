@@ -480,10 +480,10 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
   id: "agent-calling-defaults",
   section: "agents",
   label: "Agents",
-  description: "Review agent settings across hosts, including agents without explicit settings.",
-  parts: { fold: "Not configured" },
-  nameTemplates: { fold: { before: "Not configured (", after: ")" } },
-  presence: { fold: { states: ["unconfigured rows"] } },
+  description: "Review agent settings across hosts, including agents installed on no host.",
+  parts: { fold: "Not installed" },
+  nameTemplates: { fold: { before: "Not installed (", after: ")" } },
+  presence: { fold: { states: ["uninstalled rows"] } },
 });
 
 export const HARNESS_SETTINGS: readonly SettingsEntry[] = [
