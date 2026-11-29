@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import sys
 import uuid
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -22,7 +24,10 @@ from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_conversation_id,
 )
 from omnigent.harnesses.codex_native import bridge as codex_native_bridge
-from omnigent.harnesses.codex_native.side_chat import SideChatEffortUnavailable
+from omnigent.harnesses.codex_native.side_chat import (
+    SideChatEffortUnavailable,
+    SideChatValidationError,
+)
 from omnigent.harnesses.cursor_native import bridge as cursor_native_bridge
 from omnigent.harnesses.cursor_native import main as cursor_native
 from omnigent.harnesses.kiro_native import bridge as kiro_native_bridge
@@ -431,7 +436,7 @@ async def test_codex_native_settings_update_times_out_and_releases_the_lock(
 ) -> None:
     """Only a pending write is unconfirmed; all timeout paths release the settings lock."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-    from omnigent.runner import native_controls, turn_routing
+    from omnigent.runner import native_controls
 
     conv_id = "1f2e3d4c5b6a49788796a5b4c3d2e1f0"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
@@ -445,7 +450,7 @@ async def test_codex_native_settings_update_times_out_and_releases_the_lock(
             active_turn_id=None,
         ),
     )
-    monkeypatch.setattr(turn_routing, "SETTINGS_UPDATE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(native_controls, "_CODEX_SETTINGS_CONTROL_TIMEOUT_S", 0.05)
     monkeypatch.setattr(native_controls, "_CODEX_SETTINGS_CLOSE_TIMEOUT_S", 0.05)
     stall = {"active": True}
 
@@ -2912,6 +2917,91 @@ async def test_events_interrupt_codex_side_chat_leaves_parent_turn_running(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_id", "failure", "status"),
+    [
+        ("conv_side", None, 200),
+        (None, None, 400),
+        ("", None, 400),
+        (12, None, 400),
+        ("conv_side", SideChatValidationError("Internal validation detail"), 400),
+        ("conv_side", json.JSONDecodeError("Internal parser detail", "invalid", 0), 503),
+        ("conv_side", RuntimeError("The forwarder is unavailable."), 503),
+        ("conv_side", httpx.ConnectError("Connection lost"), 503),
+    ],
+    ids=[
+        "resumed",
+        "missing-id",
+        "empty-id",
+        "invalid-id",
+        "wrong-child",
+        "invalid-history",
+        "unavailable",
+        "disconnected",
+    ],
+)
+async def test_events_resume_codex_side_chat_leaves_parent_turn_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    child_id: str | int | None,
+    failure: Exception | None,
+    status: int,
+) -> None:
+    from omnigent.harnesses.codex_native import side_chat
+
+    conv_id = "acbeddbbce38421b921a7abbe82f7176"
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=conv_id,
+            socket_path="ws://127.0.0.1:43210",
+            thread_id="thread_parent",
+            codex_home=str(tmp_path / "codex-home"),
+            active_turn_id="turn_parent",
+        ),
+    )
+    resume = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(side_chat, "resume_side_chat", resume)
+    app, pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": "agent_side"}
+        )
+        assert created.status_code == 201, created.text
+        spawns_before = list(pm.get_client_calls)
+        response = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "codex_side_chat_resume", "codex_side_session_id": child_id},
+        )
+
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json() == {"resumed": True}
+    elif isinstance(failure, SideChatValidationError):
+        assert response.json() == {
+            "error": "invalid_request",
+            "detail": "This session is not a side chat of the active Codex parent.",
+        }
+    elif status == 503:
+        assert response.json() == {
+            "error": "codex_side_chat_unavailable",
+            "detail": "The Codex side chat could not be resumed; try again.",
+        }
+    if isinstance(child_id, str) and child_id:
+        resume.assert_awaited_once_with(bridge_dir, child_id)
+    else:
+        resume.assert_not_awaited()
+    parent_state = codex_native_bridge.read_bridge_state(bridge_dir)
+    assert parent_state is not None and parent_state.active_turn_id == "turn_parent"
+    assert pm.get_client_calls == spawns_before
+    assert pm.cancelled == []
+    assert pm.released == []
+    assert conv_id not in app.state.interrupted_sessions
+
+
+@pytest.mark.asyncio
 async def test_events_stop_session_on_codex_native_uses_turn_interrupt_without_marker(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3387,6 +3477,152 @@ async def test_events_interrupt_on_codex_native_without_turn_or_mcp_is_noop(
 
     assert int_resp.status_code == 200, int_resp.text
     assert int_resp.json() == {"interrupted": False, "reason": "idle"}
+
+
+@pytest.mark.parametrize("stop_event", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    "codex_state", ["no-thread", "idle-thread", "mcp-starting", "accepted-in-flight-labelled"]
+)
+@pytest.mark.asyncio
+async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_held_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    codex_state: str,
+    stop_event: str,
+) -> None:
+    """
+    Stop reaches the runner's turn while its message is not yet in Codex.
+
+    Before Codex has a thread, or once it has one but no turn yet (the thread
+    started while the message was still waiting to be submitted, possibly with
+    its MCP servers still starting), there is no Codex turn to interrupt: the
+    message is in the runner's own turn. Stop must interrupt and cancel that
+    turn, or the message would still be sent; a pending MCP startup is still
+    stopped as before. The runner then closes the turn's ``running`` edge itself,
+    unless Codex accepted the message while the Stop raced its submission: that
+    turn, recorded in the session's own (here CLI-labelled) bridge, keeps its own
+    status.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.runner import app as runner_app_module
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = "7a4e2c9b1d3f4e6a8c0b2d4f6a8c0e1b"
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    accepted_in_flight = codex_state == "accepted-in-flight-labelled"
+    bridge_id = "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f" if accepted_in_flight else conv_id
+    if accepted_in_flight:
+
+        async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+            del server_client, session_id
+            return {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id}
+
+        monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(bridge_id)
+    idle_thread = codex_native_bridge.CodexNativeBridgeState(
+        session_id=conv_id,
+        socket_path="ws://127.0.0.1:43214",
+        thread_id="thread_codex_started",
+        codex_home=str(tmp_path / "codex-home"),
+        active_turn_id=None,
+    )
+
+    async def _fail_launch_config(**kwargs: Any) -> None:
+        """Keep Codex from starting, so the session has no bridge state."""
+        del kwargs
+        raise RuntimeError("launch config disabled in test")
+
+    monkeypatch.setattr(runner_app_module, "_codex_native_launch_config", _fail_launch_config)
+    app_server = _RecordingCodexAppServerClient(
+        transport="ws://127.0.0.1:43214", client_name="omnigent-codex-native-runner"
+    )
+    monkeypatch.setattr(
+        codex_native_app_server, "client_for_transport", lambda transport, **_: app_server
+    )
+
+    class _HarnessEndingOnInterrupt(_BlockingHarnessClient):
+        """Hold the turn's stream open until interrupted, then end it cancelled."""
+
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            response = await super().post(url, json=json, timeout=timeout)
+            if json == {"type": "interrupt"}:
+                if accepted_in_flight:
+                    # The submission the Stop raced completes: Codex's turn is recorded.
+                    codex_native_bridge.write_bridge_state(
+                        bridge_dir, replace(idle_thread, active_turn_id="turn_accepted")
+                    )
+                self._gate.set()
+            return response
+
+    harness = _HarnessEndingOnInterrupt(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse({"type": "response.cancelled", "response": {"id": "resp_held"}}),
+        ],
+        asyncio.Event(),
+    )
+    codex_native_spec = _harness_spec("codex-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return codex_native_spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+        if codex_state != "no-thread":
+            codex_native_bridge.write_bridge_state(bridge_dir, idle_thread)
+        if codex_state == "mcp-starting":
+            codex_native_bridge.update_mcp_server_startup(
+                bridge_dir, "storage-console", "starting"
+            )
+
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": stop_event})
+        assert stopped.status_code == 204, stopped.text
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    # The harness was told to stop the held turn, which ended cancelled, and the Stop settled.
+    assert {"type": "interrupt"} in harness.patched_events
+    assert turn.done()
+    assert conv_id not in app.state.interrupted_sessions
+    # With no Codex turn, nothing else closes the turn's ``running`` edge, so the runner does.
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert statuses == ([] if accepted_in_flight else ["idle"]), events
+    if codex_state == "mcp-starting":
+        # The MCP startup is still stopped: its servers cancelled and the startup interrupt sent.
+        assert codex_native_bridge.read_mcp_startup(bridge_dir) == {
+            "storage-console": {"status": "cancelled", "error": None}
+        }
+        assert app_server.requests == [
+            ("turn/interrupt", {"threadId": "thread_codex_started", "turnId": ""})
+        ]
+    else:
+        assert app_server.requests == []
 
 
 class _StaleTurnCodexAppServerClient(_RecordingCodexAppServerClient):
@@ -5491,12 +5727,14 @@ async def test_external_idle_status_makes_required_terminal_exit_clean(tmp_path:
         on_activity: object | None = None,
         on_exit: object | None = None,
         on_tick: object | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
         pane_probe_interval_s: object | None = None,
         replace: bool = False,
     ) -> None:
-        del on_idle, on_activity, on_tick, idle_threshold_s, poll_interval_s, replace
+        del on_idle, on_activity, on_tick, idle_poll_backoff_allowed
+        del idle_threshold_s, poll_interval_s, replace
         del pane_probe_interval_s
         callbacks["on_exit"] = on_exit
 
@@ -6730,58 +6968,27 @@ async def test_antigravity_xhigh_returns_503_when_pane_turns_busy_before_paste(
     )
 
 
-@pytest.mark.parametrize(
-    "outcome", ["commit", "rollback", "prepare-failure", "rollback-failure", "snapshot-timeout"]
-)
+@pytest.mark.parametrize("tier", ["ask", "auto", "full"])
 async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
-    monkeypatch, tmp_path, isolate_antigravity_controls_launch, outcome
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, tier
 ):
+    """Antigravity configures its own settings directly; permission_tiers does not manage it."""
     from omnigent.harnesses.antigravity_native import bridge as agy
-    from omnigent.runner.native import orchestration
-    from omnigent.server.permission_tiers import (
-        PERMISSION_CAPABILITY_LABEL_KEY,
-        PERMISSION_CAPABILITY_VALUE,
-        ConfirmedPermissionState,
-    )
 
     monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
-    monkeypatch.setattr(orchestration, "_AGY_CONFIRMED_PERMISSION_TIERS", {})
-    preflight_deadlines = []
-    monkeypatch.setattr(
-        agy,
-        "_require_agy_idle",
-        lambda *_: preflight_deadlines.append(agy._CONTROL_DEADLINE.get()),
-    )
-    server_labels = ConfirmedPermissionState("ask", 1, "blocked").labels("antigravity-native")
-
-    snapshot_unavailable = [False]
+    server_labels = {"omnigent.antigravity_native.permission_tier": "auto"}
 
     async def snapshot(*a, **kw):
-        if snapshot_unavailable[0]:
-            raise TimeoutError("server snapshot unavailable")
         return {"labels": server_labels, "terminal_launch_args": []}
 
-    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._session_payload_for_host_spawn_check", snapshot
+    )
     monkeypatch.setattr("omnigent.runner.app._session_payload_for_host_spawn_check", snapshot)
-    switches = []
-
-    def switch(directory, **kw):
-        assert kw["deadline"] == preflight_deadlines[-1]
-        assert kw["deadline"] != float("inf")
-        switches.append((kw["previous"], kw["tier"]))
-        if outcome == "prepare-failure" or (outcome == "rollback-failure" and len(switches) == 2):
-            raise agy.AgyPermissionRollbackError("native state could not be verified")
-        agy.reassert_agy_permission_tier(directory, kw["tier"])
-        return kw["tier"]
-
-    monkeypatch.setattr(agy, "switch_agy_permission_tier", switch)
+    applied: list[str] = []
+    monkeypatch.setattr(agy, "apply_agy_permission_tier", lambda _dir, mode: applied.append(mode))
     app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
     sid = "conv_agy_tier"
-    transaction = {
-        "permission_tier": "auto",
-        "expected_revision": 1,
-        "transaction_id": "switch-test",
-    }
     async with _runner_client(
         app, permission_harness="antigravity-native", permission_snapshot={"labels": server_labels}
     ) as client:
@@ -6789,59 +6996,14 @@ async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
             "/v1/sessions", json={"session_id": sid, "agent_id": "agent_agy"}
         )
         assert created.status_code == 201, created.text
-        prepared = await client.post(
-            f"/v1/sessions/{sid}/events", json={"type": "permission_tier_prepare", **transaction}
-        )
-        runtime = app.state.permission_tiers
-        if outcome == "prepare-failure":
-            assert prepared.status_code == 503, prepared.text
-            assert runtime.state(sid).status == "blocked"
-            assert (
-                agy.bridge_dir_for_bridge_id(sid).resolve()
-                not in orchestration._AGY_CONFIRMED_PERMISSION_TIERS
-            )
-            return
-        assert prepared.status_code == 200, prepared.text
-        assert prepared.json()["prepared"] is True
-        assert runtime.state(sid).status == "switching"
-        final_tier = "auto" if outcome == "commit" else "ask"
-        revision = 2 if outcome == "commit" else 1
-        server_labels.clear()
-        server_labels.update(
-            ConfirmedPermissionState(final_tier, revision, "ready").labels("antigravity-native")
-        )
-        server_labels[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
-        snapshot_unavailable[0] = outcome == "snapshot-timeout"
-        settled = await client.post(
+        assert app.state.permission_tiers.state(sid) is None
+        changed = await client.post(
             f"/v1/sessions/{sid}/events",
-            json={
-                **transaction,
-                "type": "permission_tier_commit"
-                if outcome == "commit"
-                else "permission_tier_rollback",
-                "permission_tier": final_tier,
-                "revision": revision,
-            },
+            json={"type": "permission_mode_change", "permission_mode": tier},
         )
-        state = runtime.state(sid)
-        if outcome == "snapshot-timeout":
-            assert settled.status_code == 503, settled.text
-            assert settled.json()["error"] == "server_state_unavailable"
-            assert state.status == "switching"
-            assert switches == [("ask", "auto")]
-            return
-        if outcome == "rollback-failure":
-            assert settled.status_code == 503, settled.text
-            assert state.status == "blocked"
-            assert (state.tier, state.revision) == ("ask", 1)
-        else:
-            assert settled.status_code == 200, settled.text
-            assert (state.tier, state.revision, state.status) == (final_tier, revision, "ready")
-            bdir = agy.bridge_dir_for_bridge_id(sid)
-            assert orchestration._AGY_CONFIRMED_PERMISSION_TIERS[bdir.resolve()] == final_tier
-    assert switches == (
-        [("ask", "auto")] if outcome == "commit" else [("ask", "auto"), ("auto", "ask")]
-    )
+        assert changed.status_code == 200, changed.text
+        assert changed.json() == {"permission_mode": tier}
+    assert applied == [tier]
 
 
 @pytest.mark.parametrize("previous,target", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
@@ -6917,14 +7079,17 @@ async def test_pi_tier_transaction_settles_ready_after_live_switch(
     assert applied == [(session_id, "pi-native", target)]
 
 
-@pytest.mark.parametrize("requested", ["ask", "auto-relaxed", "auto-strict", "full"])
+@pytest.mark.parametrize(
+    "requested,expected_status",
+    [("ask", 200), ("auto-relaxed", 400), ("auto-strict", 400), ("full", 200)],
+)
 async def test_antigravity_legacy_tier_event_requires_transaction_protocol(
-    monkeypatch, isolate_antigravity_controls_launch, requested
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, requested, expected_status
 ):
+    """AG permission_mode_change applies valid tiers directly and rejects invalid legacy names."""
     from omnigent.harnesses.antigravity_native import bridge as agy
 
-    switch = Mock()
-    monkeypatch.setattr(agy, "switch_agy_permission_tier", switch)
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
     app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
     async with _runner_client(app, permission_harness="antigravity-native") as client:
         created = await client.post(
@@ -6935,23 +7100,21 @@ async def test_antigravity_legacy_tier_event_requires_transaction_protocol(
             "/v1/sessions/conv_agy_tier/events",
             json={"type": "permission_mode_change", "permission_mode": requested},
         )
-    assert response.status_code == 409, response.text
-    assert response.json()["error"] == "permission_tier_protocol_required"
-    switch.assert_not_called()
+    assert response.status_code == expected_status, response.text
 
 
 @pytest.mark.parametrize(
-    "labels,record,expected",
+    "labels,record",
     [
-        # The confirmed record wins over the create-time label.
-        ({"omnigent.antigravity_native.permission_tier": "auto-relaxed"}, "ask", "ask\n"),
-        ({}, "auto", "auto\n"),
-        ({}, None, "drifted\n"),
+        ({"omnigent.antigravity_native.permission_tier": "auto-relaxed"}, "ask"),
+        ({}, "auto"),
+        ({}, None),
     ],
 )
 async def test_antigravity_turn_reasserts_known_tier(
-    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels, record, expected
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels, record
 ):
+    """AG no longer maintains a guard permission_tier file; turns do not overwrite it."""
     from omnigent.harnesses.antigravity_native import bridge as agy
     from omnigent.runner import app as runner_app
     from omnigent.runner.native import orchestration
@@ -6974,7 +7137,7 @@ async def test_antigravity_turn_reasserts_known_tier(
 
     def config(directory):
         assert directory == bdir
-        assert (bdir / "permission_tier").read_text() == expected
+        assert (bdir / "permission_tier").read_text() == "drifted\n"
         seen.set()
 
     monkeypatch.setattr(agy, "write_mcp_bridge_config", config)

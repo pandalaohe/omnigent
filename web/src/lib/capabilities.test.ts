@@ -155,6 +155,40 @@ describe("resolveServerInfo sandbox_providers", () => {
     });
   });
 
+  it("keeps each provider's automation notice", async () => {
+    const result = await probe({
+      sandbox_provider_automation_notices: { agent_sandbox: "Keep your laptop signed in." },
+    });
+    expect(result.sandbox_provider_automation_notices).toEqual({
+      agent_sandbox: "Keep your laptop signed in.",
+    });
+  });
+
+  it.each([undefined, null, "invalid", ["note"]])(
+    "reads a missing or malformed notice map as no notices (%j)",
+    async (value) => {
+      expect(
+        (await probe({ sandbox_provider_automation_notices: value }))
+          .sandbox_provider_automation_notices,
+      ).toEqual({});
+    },
+  );
+
+  it("drops notices that aren't non-blank text", async () => {
+    const result = await probe({
+      sandbox_provider_automation_notices: {
+        kept: "Keep your laptop signed in.",
+        empty: "",
+        blank: "   ",
+        number: 42,
+        missing: null,
+      },
+    });
+    expect(result.sandbox_provider_automation_notices).toEqual({
+      kept: "Keep your laptop signed in.",
+    });
+  });
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
@@ -272,8 +306,16 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
+  "scheduled_task_sharing",
+  "scheduled_task_shared_with_me",
+  "scheduled_task_run_pull_requests",
+  "proactive_agent_available",
+  "session_create_workflow_id",
+  "scheduled_task_workflow_id",
+  "workflow_sharing",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -301,6 +343,17 @@ it.each([
   expect(
     (await probe({ automation_trigger_poll_minutes: advertised })).automation_trigger_poll_minutes,
   ).toBe(expected);
+});
+
+it.each([
+  [32000, 32000],
+  [undefined, undefined],
+  [0, undefined],
+  ["32000", undefined],
+])("parses the session message limit %j as %j", async (advertised, expected) => {
+  expect((await probe({ session_message_max_chars: advertised })).session_message_max_chars).toBe(
+    expected,
+  );
 });
 
 describe("resolveServerInfo scheduled_task_session_modes", () => {
@@ -374,17 +427,21 @@ describe("resolveServerInfo session_fork_workspaces", () => {
   });
 });
 
-describe("resolveServerInfo session_claude_sdk_clear", () => {
-  it.each([
-    [true, true],
-    [false, false],
-    [undefined, false],
-    ["true", false],
-  ])("parses %s strictly as %s", async (advertised, expected) => {
-    const parsed = await probe({ session_claude_sdk_clear: advertised });
-    expect(parsed.session_claude_sdk_clear).toBe(expected);
-  });
-});
+describe.each(["session_claude_sdk_clear", "session_rewind"] as const)(
+  "resolveServerInfo %s",
+  (capability) => {
+    it.each([
+      [true, true],
+      [false, false],
+      [undefined, false],
+      ["true", false],
+      [1, false],
+    ])("parses %s strictly as %s", async (advertised, expected) => {
+      const parsed = await probe({ [capability]: advertised });
+      expect(parsed[capability]).toBe(expected);
+    });
+  },
+);
 
 describe("resolveServerInfo session_event_types", () => {
   it.each([
@@ -398,6 +455,17 @@ describe("resolveServerInfo session_event_types", () => {
     expect((await probe({ session_event_types: advertised })).session_event_types).toEqual(
       expected,
     );
+  });
+});
+
+describe("resolveServerInfo move_to_managed_sandbox", () => {
+  it.each([
+    [true, true],
+    [undefined, false],
+    ["true", false],
+  ])("parses %s strictly as %s", async (advertised, expected) => {
+    const parsed = await probe({ move_to_managed_sandbox: advertised });
+    expect(parsed.move_to_managed_sandbox).toBe(expected);
   });
 });
 
@@ -485,6 +553,88 @@ describe("resolveServerInfo attachment_limits", () => {
     const parsed = await probe({ attachment_limits: value });
     expect(parsed.attachment_limits).toBeUndefined();
   });
+
+  it("refreshServerInfo re-fetches /v1/info and notifies subscribers", async () => {
+    const { refreshServerInfo, subscribeServerInfo } = await import("./capabilities");
+    const received: unknown[] = [];
+    const unsubscribe = subscribeServerInfo((next) => received.push(next.attachment_limits));
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            attachment_limits: { file_bytes: 250 * 1024 * 1024, upload_bytes: 2 * 1024 ** 3 },
+          }),
+        }),
+      );
+      const fresh = await refreshServerInfo();
+      expect(fresh?.attachment_limits).toEqual({
+        file_bytes: 250 * 1024 * 1024,
+        upload_bytes: 2 * 1024 ** 3,
+      });
+      expect(received).toEqual([{ file_bytes: 250 * 1024 * 1024, upload_bytes: 2 * 1024 ** 3 }]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("discards a superseded out-of-order refreshServerInfo response", async () => {
+    const { getCachedServerInfo, refreshServerInfo, subscribeServerInfo } =
+      await import("./capabilities");
+    const received: unknown[] = [];
+    const unsubscribe = subscribeServerInfo((next) =>
+      received.push(next.attachment_limits?.file_bytes),
+    );
+    let resolveFirst!: (value: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    const firstResponse = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondResponse = new Promise((resolve) => {
+      resolveSecond = resolve;
+    });
+    const raceFetchMock = vi
+      .fn()
+      .mockReturnValueOnce(firstResponse)
+      .mockReturnValueOnce(secondResponse);
+    vi.stubGlobal("fetch", raceFetchMock);
+    try {
+      const first = refreshServerInfo();
+      const second = refreshServerInfo();
+      resolveSecond({
+        ok: true,
+        json: async () => ({ attachment_limits: { file_bytes: 500 * 1024 * 1024 } }),
+      });
+      await second;
+      resolveFirst({
+        ok: true,
+        json: async () => ({ attachment_limits: { file_bytes: 250 * 1024 * 1024 } }),
+      });
+      expect(await first).toBeNull();
+      expect(received).toEqual([500 * 1024 * 1024]);
+      expect(getCachedServerInfo()?.attachment_limits?.file_bytes).toBe(500 * 1024 * 1024);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("propagates attachment_oversize_to_filesystem into attachment_limits when advertised", async () => {
+    const modern = await probe({
+      attachment_oversize_to_filesystem: true,
+      attachment_limits: { file_bytes: 500 * 1024 * 1024 },
+    });
+    expect(modern.attachment_oversize_to_filesystem).toBe(true);
+    expect(modern.attachment_limits?.oversize_to_filesystem).toBe(true);
+  });
+
+  it("keeps oversize_to_filesystem off when an older server omits attachment_oversize_to_filesystem", async () => {
+    const legacy = await probe({
+      attachment_limits: { file_bytes: 500 * 1024 * 1024 },
+    });
+    expect(legacy.attachment_oversize_to_filesystem).toBe(false);
+    expect(legacy.attachment_limits?.oversize_to_filesystem).toBeUndefined();
+  });
 });
 
 describe("resolveServerInfo branding", () => {
@@ -545,12 +695,18 @@ describe("custom agents settings capability", () => {
   );
 
   it.each([undefined, false, "true", true])(
+    "requires explicit support for PR comment anchors: %s",
+    async (supported) => {
+      expect((await probe({ comment_anchor_metadata: supported })).comment_anchor_metadata).toBe(
+        supported === true,
+      );
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
     "requires a boolean install capability: %s",
     async (install) => {
-      const parsed = await probe({
-        features: { custom_agents_settings_ui: true },
-        agent_install: install,
-      });
+      const parsed = await probe({ agent_install: install });
       const { customAgentsSettingsEnabled } = await import("./capabilities");
       expect(customAgentsSettingsEnabled(parsed)).toBe(install === true);
     },

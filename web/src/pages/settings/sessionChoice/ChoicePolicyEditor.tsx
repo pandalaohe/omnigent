@@ -336,7 +336,7 @@ export function ChoicePolicyEditor({
                     aria-label="Work type definition"
                     className="min-h-14 text-sm"
                     rows={2}
-                    maxLength={160}
+                    aria-invalid={[...(work.definition ?? "")].length > 500}
                     value={work.definition ?? ""}
                     placeholder="Optional, included at session start"
                     onChange={(e) =>
@@ -348,6 +348,11 @@ export function ChoicePolicyEditor({
                       })
                     }
                   />
+                  {[...(work.definition ?? "")].length > 500 && (
+                    <span role="alert" className="text-destructive">
+                      Definition must be at most 500 characters.
+                    </span>
+                  )}
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span>Copy</span>
@@ -536,6 +541,7 @@ export function ChoicePolicyEditor({
                                       {agents.find((a) => a.id === first?.agent)?.display_name ??
                                         first?.agent}
                                       {first?.model ? ` · ${first.model}` : " · default"}
+                                      {first?.permissionTier ? ` · ${first.permissionTier}` : ""}
                                     </span>
                                     {row.links.length > 1 && (
                                       <span className="text-xs text-muted-foreground">

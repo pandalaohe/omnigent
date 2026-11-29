@@ -3,6 +3,8 @@ import { useRef, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 export interface SegmentedProps<T extends string> {
+  "data-settings-control"?: string;
+  "data-settings-row-field"?: string;
   label: string;
   options: readonly {
     value: T;
@@ -22,6 +24,8 @@ export interface SegmentedProps<T extends string> {
    * 24px track (the header Share button's h-6) with an even 4px inset.
    */
   fitHeight?: boolean;
+  /** Compact phone-toolbar sizing that keeps options on one line without overflow. */
+  compact?: boolean;
   className?: string;
 }
 
@@ -35,7 +39,10 @@ export function Segmented<T extends string>({
   stretch,
   quiet,
   fitHeight,
+  compact,
   className,
+  "data-settings-row-field": settingsRowField,
+  "data-settings-control": settingsControl,
 }: SegmentedProps<T>) {
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
   return (
@@ -43,9 +50,11 @@ export function Segmented<T extends string>({
       role="radiogroup"
       aria-label={label}
       aria-disabled={disabled}
+      data-settings-control={settingsControl}
+      data-settings-row-field={settingsRowField}
       className={cn(
         "inline-flex max-w-full rounded-lg bg-muted p-1",
-        quiet && "p-0.5",
+        (quiet || compact) && "p-0.5",
         stretch && "flex w-full",
         fitHeight && "h-6 p-1",
         className,
@@ -70,8 +79,13 @@ export function Segmented<T extends string>({
           aria-label={option.ariaLabel}
           data-testid={option.testId}
           className={cn(
-            "inline-flex min-w-11 items-center justify-center gap-1.5 rounded-md px-2 text-ui whitespace-normal wrap-anywhere outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-60 md:px-3",
-            fitHeight ? "min-h-0" : "min-h-11 md:min-h-8",
+            "inline-flex items-center justify-center gap-1.5 rounded-md outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-60",
+            compact
+              ? "min-h-8 min-w-8 px-1.5 text-xs whitespace-nowrap"
+              : cn(
+                  "min-w-11 px-2 text-ui whitespace-normal wrap-anywhere md:px-3",
+                  fitHeight ? "min-h-0" : "min-h-11 md:min-h-8",
+                ),
             stretch && "flex-1",
             value === option.value
               ? "bg-primary-cta font-semibold text-primary-cta-foreground"

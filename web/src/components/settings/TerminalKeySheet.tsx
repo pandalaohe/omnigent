@@ -58,6 +58,13 @@ const SPECIAL_LABELS: Record<SpecialId, string> = {
 const CLIPBOARD_LABELS: Record<ClipboardOp, string> = {
   copy: "Copy",
   paste: "Paste",
+  pasteBox: "Paste dialog",
+  pasteHost: "Paste from host",
+};
+const CLIPBOARD_DEFAULT_LABELS: Record<ClipboardOp, string> = {
+  copy: "Copy",
+  paste: "Paste",
+  pasteBox: "Paste",
   pasteHost: "Paste from host",
 };
 const selectClass = "min-h-11 w-full rounded-md border border-input bg-background px-2 text-ui";
@@ -98,7 +105,9 @@ function legacySend(action: Extract<KeyAction, { type: "legacy" }>): KeyAction {
 }
 
 function newClipboardAction(op: ClipboardOp): KeyAction {
-  return op === "copy" ? { type: "clipboard", op } : { type: "clipboard", op, autoEnter: true };
+  return op === "copy" || op === "pasteBox"
+    ? { type: "clipboard", op }
+    : { type: "clipboard", op, autoEnter: true };
 }
 
 function KeyPreview({ draft }: { draft: StoredKey }) {
@@ -529,7 +538,7 @@ export function TerminalKeySheet({
                   value={action.op}
                   onChange={(event) => {
                     const op = event.target.value as ClipboardOp;
-                    changeAction(newClipboardAction(op), CLIPBOARD_LABELS[op]);
+                    changeAction(newClipboardAction(op), CLIPBOARD_DEFAULT_LABELS[op]);
                   }}
                 >
                   {clipboardOps.map((op) => (
@@ -539,7 +548,12 @@ export function TerminalKeySheet({
                   ))}
                 </select>
               </label>
-              {action.op !== "copy" ? (
+              {action.op === "pasteBox" ? (
+                <p className="text-sm text-muted-foreground">
+                  Opens a text dialog and sends your input to the terminal cursor without reading
+                  the browser clipboard.
+                </p>
+              ) : action.op !== "copy" ? (
                 <ToggleRow
                   label="Press Enter after one line"
                   checked={action.autoEnter === true}

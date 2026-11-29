@@ -15,13 +15,14 @@ import { QueueFlushProvider } from "./hooks/QueueFlushProvider";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { resolveServerInfo, subscribeServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { installKeepWarmSessionRefresh } from "./lib/keepWarmSessionRefresh";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
+import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
@@ -89,6 +90,8 @@ initNativeInsets();
 
 // Scope the macOS frameless-window CSS from <html> before first paint.
 applyMacElectronShellAttribute();
+// Keep the desktop layout in the desktop app, whatever its window width.
+applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
@@ -147,8 +150,12 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     void bootServerInfo.settled.then((resolved) => {
       if (alive) setInfo(resolved);
     });
+    const unsubscribe = subscribeServerInfo((next) => {
+      if (alive) setInfo(next);
+    });
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, []);
   useEffect(() => {

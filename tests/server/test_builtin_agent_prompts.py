@@ -28,10 +28,22 @@ async def test_session_prompt_create_fork_and_utf8_limit(client, db_uri):
     assert source.session_prompt == "本次会话\n追加"
     fork = store.fork_conversation(source.id)
     assert fork.session_prompt == source.session_prompt
+    at_limit = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480}
+    )
+    assert at_limit.status_code == 201, at_limit.text
+    at_ascii_limit = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61440}
+    )
+    assert at_ascii_limit.status_code == 201, at_ascii_limit.text
     too_big = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 5462}
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480 + "a"}
     )
     assert too_big.status_code == 422
+    too_big_ascii = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61441}
+    )
+    assert too_big_ascii.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -178,7 +190,7 @@ def test_prompt_preferences_allow_large_prompts_without_expanding_other_namespac
     store.patch_namespace("alice", NAMESPACE, {agent_id: saved})
     assert store.get("alice")["settings"][NAMESPACE][agent_id] == saved
     with pytest.raises(UserPreferencesValidationError):
-        store.patch_namespace("alice", "agent_badges", "x" * 65536)
+        store.patch_namespace("alice", "agent_badges", "x" * (256 * 1024))
     with pytest.raises(UserPreferencesValidationError):
         store.patch_namespace("alice", NAMESPACE, {agent_id: {**saved, "text": "x" * 262145}})
 

@@ -10,8 +10,8 @@ import {
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode, RefObject } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { Profiler, type ProfilerOnRenderCallback, type ReactNode, type RefObject } from "react";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import * as sessionsApi from "@/lib/sessionsApi";
@@ -21,6 +21,8 @@ import { workspaceTabAriaShortcut } from "@/components/KeyboardShortcut";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useSessionAgent } from "@/hooks/useAgents";
+import type * as UseIsMobileViewportModule from "@/hooks/useIsMobileViewport";
+import type * as FileViewerModule from "./FileViewer";
 
 const terminalAccess = vi.hoisted(() => ({ canCreateElevated: false }));
 vi.mock("@/hooks/useSessionTerminalAccess", () => ({
@@ -37,6 +39,7 @@ import { subagentTabId } from "@/lib/subagentTabs";
 import type { Session } from "@/lib/types";
 import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import { type FileNavigationGuard, FileViewerContext } from "./FileViewerContext";
+import type { ShellCloseCallbacks } from "./WorkspacePanel";
 import type { ChangedSort } from "./FlatFileList";
 import type { RightRailTab } from "./railTabs";
 import {
@@ -45,6 +48,7 @@ import {
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
+import { clearCommentDraft } from "./commentDrafts";
 import { WorkspacePanel } from "./WorkspacePanel";
 
 // The rail's content children are exercised by their own suites; stub them so
@@ -53,39 +57,96 @@ import { WorkspacePanel } from "./WorkspacePanel";
 // Each stub renders a testid (plus, for FileViewer, the path it was asked to
 // show) so we can prove which child mounted without dragging in Monaco / hook
 // stacks / xterm.
-vi.mock("./FileViewer", () => ({
-  FileViewer: ({
+const paneRenders = vi.hoisted(() => vi.fn());
+const useRealFileViewer = vi.hoisted(() => ({ current: false }));
+vi.mock("./FileViewer", async (importOriginal) => {
+  const { FileViewer: RealFileViewer } = await importOriginal<typeof FileViewerModule>();
+  function StubFileViewer({
     path,
+    conversationId,
     open,
     mediaActive,
+    onExitFullScreen,
   }: {
     path: string;
+    conversationId: string;
     open: boolean;
-    mediaActive: boolean;
+    mediaActive?: boolean;
+    onExitFullScreen?: () => void;
+  }) {
+    paneRenders("file", conversationId);
+    return (
+      <div
+        data-testid="file-viewer-stub"
+        data-session={conversationId}
+        data-open={open}
+        data-media-active={mediaActive}
+      >
+        {path}
+        {onExitFullScreen && (
+          <button type="button" onClick={onExitFullScreen}>
+            Viewer Escape
+          </button>
+        )}
+      </div>
+    );
+  }
+  return {
+    FileViewer: (props: React.ComponentProps<typeof RealFileViewer>) =>
+      useRealFileViewer.current ? <RealFileViewer {...props} /> : <StubFileViewer {...props} />,
+  };
+});
+vi.mock("./CodeViewer", () => ({
+  CodeViewer: ({
+    onDirtyChange,
+    onSetActiveSelection,
+  }: {
+    onDirtyChange?: (dirty: boolean) => void;
+    onSetActiveSelection: (selection: {
+      start_index: number;
+      end_index: number;
+      anchor_content: string;
+    }) => void;
   }) => (
-    <div data-testid="file-viewer-stub" data-open={open} data-media-active={mediaActive}>
-      {path}
-    </div>
+    <>
+      <textarea aria-label="File draft" onChange={() => onDirtyChange?.(true)} />
+      <button
+        type="button"
+        onClick={() =>
+          onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "alpha" })
+        }
+      >
+        Select text
+      </button>
+    </>
   ),
+}));
+vi.mock("./MonacoDiffViewer", () => ({
+  prepareDiffEditor: vi.fn(),
+  MonacoDiffViewer: () => <div data-testid="diff-viewer" />,
 }));
 vi.mock("./FilesPanel", () => ({
   // Echo the fixed scope so tests can prove the Files tab renders the tree
   // (flatView=false) and the Changes tab the changed-only list (flatView=true).
-  FilesPanel: ({ flatView, conversationId }: { flatView: boolean; conversationId: string }) => (
-    <div
-      data-testid="files-panel-stub"
-      data-session={conversationId}
-      data-flat-view={String(flatView)}
-    />
-  ),
+  FilesPanel: ({ flatView, conversationId }: { flatView: boolean; conversationId: string }) => {
+    paneRenders("files");
+    return (
+      <div
+        data-testid="files-panel-stub"
+        data-session={conversationId}
+        data-flat-view={String(flatView)}
+      />
+    );
+  },
 }));
 vi.mock("./SubagentsPanel", () => ({
   SubagentsPanel: () => <div data-testid="subagents-stub" />,
 }));
 vi.mock("./ContentSearchPanel", () => ({
-  ContentSearchPanel: ({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) => (
-    <input data-testid="content-search-stub" ref={inputRef} />
-  ),
+  ContentSearchPanel: ({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) => {
+    paneRenders("search");
+    return <input data-testid="content-search-stub" ref={inputRef} />;
+  },
 }));
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   BrowserPane: ({
@@ -103,7 +164,11 @@ vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   ),
 }));
 vi.mock("@/components/archive/ArchiveLibraryRail", () => ({
-  ArchiveLibraryRail: () => <div data-testid="archive-library-rail-stub" />,
+  ArchiveLibraryRail: ({ activeConversationId }: { activeConversationId?: string }) => (
+    <div data-testid="archive-library-rail-stub" data-session={activeConversationId ?? ""}>
+      <input aria-label="Archive search" />
+    </div>
+  ),
 }));
 // The rail terminal view mounts a real xterm/WebSocket; stub it to a marker
 // echoing the terminal id it was asked to attach so we can prove the right
@@ -165,7 +230,15 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   useCanEdit: () => canEditMock(),
 }));
 const isMobileMock = vi.hoisted(() => vi.fn(() => false));
-vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => isMobileMock() }));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseIsMobileViewportModule>()),
+  useIsMobileViewport: () => isMobileMock(),
+}));
+const floatingPanesMock = vi.hoisted(() => vi.fn(() => false));
+vi.mock("./useFloatingPanes", () => ({
+  useFloatingPanes: () => floatingPanesMock(),
+  useFloatingPanesShown: () => floatingPanesMock(),
+}));
 
 const useTerminalsMock = vi.mocked(useTerminals);
 const useCreateTerminalMock = vi.mocked(useCreateTerminal);
@@ -182,7 +255,9 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
+  floatingPanesMock.mockReturnValue(false);
   canEditMock.mockReturnValue(true);
+  useRealFileViewer.current = false;
   Reflect.deleteProperty(window, "omnigentDesktop");
   useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
   useCreateTerminalMock.mockReturnValue({
@@ -214,10 +289,14 @@ function pressTabNumber(digit: number): boolean {
 }
 
 /** File-viewer context whose guard stands in for the mounted viewer's unsaved-edits check. */
-function fileViewerContextWithGuard(guardFileNavigation: FileNavigationGuard) {
+function fileViewerContextWithGuard(
+  guardFileNavigation: FileNavigationGuard,
+  registerNavigationGuard?: (guard: FileNavigationGuard) => () => void,
+) {
   return {
     openFile: vi.fn(),
     guardFileNavigation,
+    registerNavigationGuard,
     openGithubTab: vi.fn(),
     isChangedPath: () => false,
     conversationId: "conv_ws",
@@ -256,6 +335,8 @@ function renderWorkspace(
     resizing?: boolean;
     inert?: boolean;
     mobileSideChatsOpen?: boolean;
+    mobileFileTarget?: HTMLElement | null;
+    onCommit?: ProfilerOnRenderCallback;
     onWideContentChange?: (wide: boolean) => void;
     onBrowserContentChange?: (browser: {
       viewId: string | null;
@@ -265,6 +346,8 @@ function renderWorkspace(
     }) => void;
     queryClient?: QueryClient;
     initialPath?: string;
+    observeLocation?: boolean;
+    registerNavigationGuard?: (guard: FileNavigationGuard) => () => void;
     withHide?: boolean;
     permissionLevel?: number | null;
     /** Stands in for the mounted viewer's unsaved-edits check. */
@@ -287,13 +370,14 @@ function renderWorkspace(
   const onReveal = vi.fn();
   const openTerminalTab = vi.fn();
   const onCloseTerminal = vi.fn();
+  const onCloseTerminals = vi.fn();
   const onToggleMaximized = vi.fn();
   const onMobileSideChatsOpenChange = vi.fn();
   const queryClient =
     initialOverrides.queryClient ??
     new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onHide = vi.fn();
-  const tree = () => (
+  const panel = () => (
     <TooltipProvider delayDuration={0}>
       <WorkspacePanel
         conversationId={overrides.conversationId ?? "conv_ws"}
@@ -328,6 +412,7 @@ function renderWorkspace(
         agentCount={1}
         rootSessionId={null}
         selectedFilePath={overrides.selectedFilePath ?? null}
+        mobileFileTarget={overrides.mobileFileTarget}
         openFiles={overrides.openFiles ?? []}
         openFileViewer={openFileViewer}
         onCloseFile={onCloseFile}
@@ -337,6 +422,7 @@ function renderWorkspace(
         openTerminals={overrides.openTerminals ?? []}
         selectedTerminalKey={overrides.selectedTerminalKey ?? null}
         onCloseTerminal={onCloseTerminal}
+        onCloseTerminals={onCloseTerminals}
         maximized={overrides.maximized ?? false}
         onToggleMaximized={onToggleMaximized}
         permissionLevel={overrides.permissionLevel ?? null}
@@ -353,12 +439,33 @@ function renderWorkspace(
       />
     </TooltipProvider>
   );
+  const tree = () =>
+    initialOverrides.onCommit ? (
+      <Profiler id="workspace" onRender={initialOverrides.onCommit}>
+        <output data-testid="transcript-session">{overrides.conversationId ?? "conv_ws"}</output>
+        {panel()}
+      </Profiler>
+    ) : (
+      panel()
+    );
   const fileViewerContext =
-    initialOverrides.fileGuard && fileViewerContextWithGuard(initialOverrides.fileGuard);
+    initialOverrides.fileGuard || initialOverrides.registerNavigationGuard
+      ? fileViewerContextWithGuard(
+          initialOverrides.fileGuard ?? ((_path, _options, next) => next()),
+          initialOverrides.registerNavigationGuard,
+        )
+      : null;
+  let navigate: ((path: string) => void) | undefined;
+  function LocationProbe() {
+    navigate = useNavigate();
+    const location = useLocation();
+    return <output data-testid="location">{location.pathname + location.search}</output>;
+  }
   // The panel reads session snapshots and renders router links.
   const Providers = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[initialOverrides.initialPath ?? "/"]}>
+        {initialOverrides.observeLocation && <LocationProbe />}
         {fileViewerContext ? (
           <FileViewerContext.Provider value={fileViewerContext}>
             {children}
@@ -372,6 +479,7 @@ function renderWorkspace(
   const view = render(tree(), { wrapper: Providers });
   return {
     queryClient,
+    navigate: (path: string) => navigate?.(path),
     rerender: (next: typeof overrides) => {
       overrides = { ...overrides, ...next };
       view.rerender(tree());
@@ -385,12 +493,84 @@ function renderWorkspace(
     onReveal,
     openTerminalTab,
     onCloseTerminal,
+    onCloseTerminals,
     onToggleMaximized,
     onMobileSideChatsOpenChange,
     onHide,
     view,
   };
 }
+
+describe("WorkspacePanel render failures", () => {
+  it.each([
+    ["file", { selectedFilePath: "results.csv", openFiles: ["results.csv"] }],
+    ["files", {}],
+    ["search", { rightRailTab: "content-search", showContentSearch: true }],
+    ["files", { selectedFilePath: "results.csv", openFiles: ["results.csv"] }],
+    ["search", { selectedFilePath: "results.csv", showContentSearch: true }],
+  ] satisfies [string, Parameters<typeof renderWorkspace>[0]][])(
+    "contains a %s failure while keeping pane navigation available (%j)",
+    (pane, overrides) => {
+      const error = new Error("Workspace content failed");
+      const suppressExpectedError = (event: ErrorEvent) => {
+        if (event.error === error) event.preventDefault();
+      };
+      window.addEventListener("error", suppressExpectedError);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      paneRenders.mockImplementation((name) => {
+        if (name === pane) throw error;
+      });
+      try {
+        const { rerender, onRightRailTabChange } = renderWorkspace(overrides);
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Unable to display this workspace pane.",
+        );
+        if (pane !== "file" && "selectedFilePath" in overrides) {
+          expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("results.csv");
+        }
+        const changesTab = screen.getByRole("tab", { name: "Changes" });
+        expect(changesTab).toBeEnabled();
+        fireEvent.mouseDown(changesTab, { button: 0, ctrlKey: false });
+        expect(onRightRailTabChange).toHaveBeenCalledWith("changes");
+
+        paneRenders.mockReset();
+        rerender({ rightRailTab: "changes", selectedFilePath: null });
+        expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+        if (pane === "search") rerender({ rightRailTab: "content-search" });
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      } finally {
+        paneRenders.mockReset();
+        window.removeEventListener("error", suppressExpectedError);
+      }
+    },
+  );
+});
+
+describe("WorkspacePanel beside floating panes", () => {
+  const gutter = () => document.querySelector<HTMLElement>("[data-workspace-rail-gutter-handle]");
+
+  it("drags the docked rail from a band in the gutter, with one separator inside the rail", () => {
+    floatingPanesMock.mockReturnValue(true);
+    renderWorkspace({ open: true });
+    const rail = document.querySelector('aside[aria-label="Workspace"]')!;
+    expect(rail.nextElementSibling).toBe(gutter());
+    expect(gutter()).toHaveAttribute("aria-hidden", "true");
+    expect(gutter()!.style.right).toBe("355px");
+    expect(screen.getAllByRole("separator", { name: "Resize panel", hidden: true })).toHaveLength(
+      1,
+    );
+  });
+
+  it.each([
+    ["without floating panes", false, {}],
+    ["full screen", true, { maximized: true }],
+    ["in a grid cell", true, { contained: true }],
+  ])("has no band %s", (_case, floating, overrides) => {
+    floatingPanesMock.mockReturnValue(floating);
+    renderWorkspace({ open: true, ...overrides });
+    expect(gutter()).toBeNull();
+  });
+});
 
 describe("WorkspacePanel surface presentation", () => {
   it("offers unpinned pages in + without requiring shell or browser support", () => {
@@ -428,6 +608,217 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onClosePanel).toHaveBeenCalledWith("changes");
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
     expect(screen.getByRole("menuitem", { name: "Changes" })).toBeInTheDocument();
+  });
+
+  it("closes other tabs or all tabs of every kind from a tab's context menu", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { onClosePanel, onCloseFile, onCloseTerminals, openFileViewer, openTerminalTab } =
+      renderWorkspace({
+        rightRailTab: "changes",
+        openPanels: ["changes"],
+        openFiles: ["README.md", "notes.md"],
+        openTerminals: ["terminal:zsh", "terminal:bash"],
+      });
+
+    fireEvent.contextMenu(screen.getByTitle("notes.md"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    expect(onClosePanel).toHaveBeenCalledWith("changes");
+    expect(onCloseFile.mock.calls).toEqual([["README.md"]]);
+    // Shells close together behind one confirmation.
+    expect(onCloseTerminals.mock.calls.map(([keys]) => keys)).toEqual([
+      ["terminal:zsh", "terminal:bash"],
+    ]);
+    await waitFor(() => expect(openFileViewer).toHaveBeenCalledWith("notes.md"));
+
+    onClosePanel.mockClear();
+    onCloseFile.mockClear();
+    onCloseTerminals.mockClear();
+    // A shell's menu closes the other kinds too, then shows that shell.
+    fireEvent.contextMenu(screen.getByTitle("zsh"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    expect(onClosePanel).toHaveBeenCalledWith("changes");
+    expect(onCloseFile.mock.calls).toEqual([["README.md"], ["notes.md"]]);
+    expect(onCloseTerminals.mock.calls.map(([keys]) => keys)).toEqual([["terminal:bash"]]);
+    await waitFor(() => expect(openTerminalTab).toHaveBeenCalledWith("terminal:zsh"));
+
+    onCloseFile.mockClear();
+    onCloseTerminals.mockClear();
+    fireEvent.contextMenu(screen.getByTitle("bash"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile.mock.calls).toEqual([["README.md"], ["notes.md"]]);
+    expect(onCloseTerminals.mock.calls.map(([keys]) => keys)).toEqual([
+      ["terminal:zsh", "terminal:bash"],
+    ]);
+  });
+
+  it("keeps the rail open when the user closes the last file tab", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, onCloseFile, onCloseTerminals, onHide } = renderWorkspace({
+      selectedFilePath: "README.md",
+      openFiles: ["README.md"],
+    });
+
+    // Tabs leaving without a close, such as on a session switch, keep the rail.
+    rerender({ conversationId: "conv_other", openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+
+    rerender({ openFiles: ["README.md", "notes.md"], selectedFilePath: "README.md" });
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    rerender({ openFiles: ["notes.md"], selectedFilePath: "notes.md" });
+    expect(onHide).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Close notes.md" }));
+    rerender({ openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+
+    // Closing all tabs when only file tabs are open requests both closes and keeps the rail open.
+    onCloseFile.mockClear();
+    rerender({ openFiles: ["README.md", "notes.md"], selectedFilePath: "README.md" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile.mock.calls).toEqual([["README.md"], ["notes.md"]]);
+    rerender({ openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+
+    // Mixed Close all tabs (file + async shell) keeps the rail open after the shell finishes closing.
+    onCloseFile.mockClear();
+    onCloseTerminals.mockClear();
+    rerender({
+      openFiles: ["README.md"],
+      openTerminals: ["terminal:zsh"],
+      selectedFilePath: "README.md",
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile).toHaveBeenCalledWith("README.md");
+    expect(onCloseTerminals).toHaveBeenCalledOnce();
+    const callbacks = onCloseTerminals.mock.calls[0][1] as ShellCloseCallbacks;
+    callbacks.onConfirmed?.();
+    rerender({ openFiles: [], openTerminals: ["terminal:zsh"], selectedFilePath: null });
+    rerender({ openFiles: [], openTerminals: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+  });
+
+  it("keeps the rail open on mixed Close all tabs with a deferred or collapsed-origin browser tab", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    let resolveBrowserClose: () => void = () => {};
+    const browserClose = vi.fn(
+      () =>
+        new Promise<{ ok: true }>((resolve) => {
+          resolveBrowserClose = () => resolve({ ok: true });
+        }),
+    );
+    Object.assign(window, { omnigentDesktop: { browserClose } });
+    try {
+      const { rerender, onCloseFile, onHide } = renderWorkspace({
+        open: false,
+        showBrowserTab: true,
+        openFiles: ["README.md"],
+        selectedFilePath: null,
+      });
+
+      // Opening a browser tab while collapsed sets a returnPoint with railOpen=false.
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new", hidden: true }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Browser" }));
+      rerender({ open: true, rightRailTab: "browser", openFiles: ["README.md"] });
+      expect(screen.getByRole("tab", { name: "Browser 1" })).toBeInTheDocument();
+
+      // Start closing Browser 1 (arming its hide intent), then run Close all tabs while the
+      // close is still pending alongside the open file tab.
+      fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+      expect(onCloseFile).toHaveBeenCalledWith("README.md");
+      rerender({ open: true, rightRailTab: "browser", openFiles: [] });
+
+      await act(async () => resolveBrowserClose());
+      await waitFor(() => expect(screen.queryByRole("tab", { name: "Browser 1" })).toBeNull());
+      expect(onHide).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    }
+  });
+
+  it("keeps the rail when Close other tabs keeps a pinned page", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, onCloseFile, onHide } = renderWorkspace({
+      rightRailTab: "files",
+      openFiles: ["README.md"],
+    });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    expect(onCloseFile).toHaveBeenCalledWith("README.md");
+    rerender({ openFiles: [] });
+    expect(onHide).not.toHaveBeenCalled();
+  });
+
+  it("hides the rail only for shells the user confirmed closing", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, onCloseTerminal, onCloseTerminals, onHide } = renderWorkspace({
+      openTerminals: ["terminal:zsh"],
+    });
+
+    // Cancelled: the shell's later removal by the agent keeps the rail.
+    fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
+    expect(onCloseTerminal).toHaveBeenCalledOnce();
+    rerender({ openTerminals: [] });
+    expect(onHide).not.toHaveBeenCalled();
+
+    // Confirmed but its kill failed: a bulk close may try it again, and its later
+    // removal by the agent still keeps the rail.
+    rerender({ openTerminals: ["terminal:zsh"] });
+    fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
+    const failed = onCloseTerminal.mock.calls[1][1] as ShellCloseCallbacks;
+    failed.onConfirmed?.();
+    failed.onFailed?.("terminal:zsh");
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseTerminals.mock.calls.map(([keys]) => keys)).toEqual([["terminal:zsh"]]);
+    rerender({ openTerminals: [] });
+    expect(onHide).not.toHaveBeenCalled();
+
+    rerender({ openTerminals: ["terminal:zsh"] });
+    fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
+    const confirmed = onCloseTerminal.mock.calls[2][1] as ShellCloseCallbacks;
+    confirmed.onConfirmed?.();
+    rerender({ openTerminals: [] });
+    expect(onHide).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the rail when the last tab leaves after an earlier tab was closed", () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, onHide } = renderWorkspace({
+      openFiles: ["README.md"],
+      openTerminals: ["terminal:zsh"],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    rerender({ openFiles: [] });
+    // The agent closing the remaining shell is not a user close.
+    rerender({ openTerminals: [] });
+    expect(onHide).not.toHaveBeenCalled();
+  });
+
+  it("keeps the active tab's name and close control when other tabs overflow", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(100);
+    const { openTerminalTab } = renderWorkspace({
+      selectedFilePath: "README.md",
+      openFiles: ["README.md", "notes.md"],
+      openTerminals: ["terminal:zsh"],
+    });
+
+    expect(screen.getByTitle("README.md")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Close README.md" })).toBeVisible();
+    expect(screen.getByTitle("notes.md")).not.toBeVisible();
+    expect(screen.getByTitle("zsh")).not.toBeVisible();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    expect(screen.getByRole("menuitem", { name: "notes.md" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "zsh" }));
+    await waitFor(() => expect(openTerminalTab).toHaveBeenCalledWith("terminal:zsh"));
   });
 
   it("keeps + available with no pinned pages and hides unavailable pages", () => {
@@ -940,6 +1331,286 @@ describe("WorkspacePanel open-file tabs", () => {
   });
 });
 
+describe("WorkspacePanel hidden session handoff", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"],
+    });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it.each([
+    ["collapsed", { open: false }, false],
+    ["inert", { open: true, inert: true }, false],
+    ["zero width", { open: true, width: 0 }, false],
+    ["mobile", { open: true }, true],
+  ] as const)(
+    "unmounts %s content in the switch commit and mounts it after paint",
+    (_name, visibility, mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      const commits: (string | null)[][] = [];
+      const { rerender } = renderWorkspace({
+        ...visibility,
+        conversationId: "conv_a",
+        selectedFilePath: "notes.md",
+        onCommit: () =>
+          commits.push([
+            screen.getByTestId("transcript-session").textContent,
+            screen.queryByTestId("file-viewer-stub")?.getAttribute("data-session") ?? null,
+          ]),
+      });
+      commits.length = 0;
+      paneRenders.mockClear();
+      rerender({ conversationId: "conv_b", selectedFilePath: "current.md" });
+      expect(commits[0]).toEqual(["conv_b", null]);
+      expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+      expect(paneRenders).not.toHaveBeenCalledWith("file", "conv_b");
+      act(() => vi.advanceTimersToNextFrame());
+      expect(screen.queryByTestId("file-viewer-stub")).toBeNull();
+      act(() => vi.runOnlyPendingTimers());
+      expect(commits.at(-1)).toEqual(["conv_b", "conv_b"]);
+    },
+  );
+
+  it.each(["conv_c", "conv_a"])("cancels the intermediate handoff when switching to %s", (next) => {
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      selectedFilePath: "notes.md",
+    });
+    paneRenders.mockClear();
+    rerender({ conversationId: "conv_b" });
+    act(() => vi.advanceTimersToNextFrame());
+    rerender({ conversationId: next });
+    expect(screen.queryByTestId("file-viewer-stub")).toBeNull();
+    act(() => vi.advanceTimersToNextFrame());
+    act(() => vi.runOnlyPendingTimers());
+    expect(paneRenders).not.toHaveBeenCalledWith("file", "conv_b");
+    expect(screen.getByTestId("file-viewer-stub")).toHaveAttribute("data-session", next);
+  });
+
+  it.each(["rail", "mobile overlay"])(
+    "reveals the current session synchronously in the %s",
+    (surface) => {
+      const mobile = surface === "mobile overlay";
+      isMobileMock.mockReturnValue(mobile);
+      const target = document.createElement("div");
+      document.body.appendChild(target);
+      try {
+        const commits: (string | null)[][] = [];
+        const { rerender } = renderWorkspace({
+          open: false,
+          conversationId: "conv_a",
+          selectedFilePath: "notes.md",
+          onCommit: () =>
+            commits.push([
+              screen.getByTestId("transcript-session").textContent,
+              screen.queryByTestId("file-viewer-stub")?.getAttribute("data-session") ?? null,
+            ]),
+        });
+        rerender({ conversationId: "conv_b", selectedFilePath: "current.md" });
+        act(() => vi.advanceTimersToNextFrame());
+        commits.length = 0;
+        rerender(mobile ? { mobileFileTarget: target } : { open: true });
+        expect(commits[0]).toEqual(["conv_b", "conv_b"]);
+        expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("current.md");
+        act(() => vi.runOnlyPendingTimers());
+        expect(screen.getByTestId("file-viewer-stub")).toHaveAttribute("data-session", "conv_b");
+      } finally {
+        target.remove();
+      }
+    },
+  );
+
+  it("keeps visible switches and same-session collapse and updates immediate", () => {
+    const { rerender } = renderWorkspace({
+      conversationId: "conv_a",
+      selectedFilePath: "notes.md",
+    });
+    const viewer = screen.getByTestId("file-viewer-stub");
+    viewer.scrollTop = 120;
+    rerender({ open: false });
+    rerender({ open: true });
+    expect(screen.getByTestId("file-viewer-stub")).toBe(viewer);
+    expect(viewer.scrollTop).toBe(120);
+    rerender({ conversationId: "conv_b" });
+    expect(viewer).toHaveAttribute("data-session", "conv_b");
+    rerender({ open: false, selectedFilePath: "current.md" });
+    expect(viewer).toHaveTextContent("current.md");
+  });
+
+  it("removes the previous mobile overlay in the switch commit", () => {
+    isMobileMock.mockReturnValue(true);
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    try {
+      const { rerender } = renderWorkspace({
+        conversationId: "conv_a",
+        selectedFilePath: "notes.md",
+        mobileFileTarget: target,
+      });
+      expect(within(target).getByTestId("file-viewer-stub")).toBeInTheDocument();
+      rerender({ conversationId: "conv_b", selectedFilePath: null });
+      expect(within(target).queryByTestId("file-viewer-stub")).toBeNull();
+    } finally {
+      target.remove();
+    }
+  });
+
+  it("removes the previous viewer's URL and Escape effects during a hidden switch", () => {
+    useRealFileViewer.current = true;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(["workspace-changed-files", "conv_a"], {
+      available: true,
+      data: [{ path: "notes.md", name: "notes.md", status: "modified", bytes: 10 }],
+    });
+    const { rerender, navigate, onCloseFile } = renderWorkspace({
+      queryClient,
+      open: false,
+      conversationId: "conv_a",
+      selectedFilePath: "notes.md",
+      openFiles: ["notes.md"],
+      initialPath: "/c/conv_a?diff=1",
+      observeLocation: true,
+    });
+    expect(screen.getByTestId("file-viewer")).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: "Exit diff view", hidden: true }).length,
+    ).toBeGreaterThan(0);
+    act(() => {
+      navigate("/c/conv_b?keep=1");
+      rerender({
+        conversationId: "conv_b",
+        selectedFilePath: "current.md",
+        openFiles: ["current.md"],
+      });
+    });
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_b?keep=1");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("diff=");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCloseFile).not.toHaveBeenCalled();
+  });
+
+  it("does not defer a dirty viewer or drop its beforeunload and navigation guards", () => {
+    useRealFileViewer.current = true;
+    let guard: FileNavigationGuard | undefined;
+    const registerNavigationGuard = (next: FileNavigationGuard) => {
+      guard = next;
+      return () => {
+        if (guard === next) guard = undefined;
+      };
+    };
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      selectedFilePath: "notes.md",
+      registerNavigationGuard,
+    });
+    const viewer = screen.getByTestId("file-viewer");
+    const draft = screen.getByRole("textbox", { name: "File draft", hidden: true });
+    fireEvent.change(draft, { target: { value: "Unsaved draft" } });
+    const beforeUnload = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(beforeUnload()).toBe(true);
+    rerender({ conversationId: "conv_b" });
+    expect(screen.getByTestId("file-viewer")).toBe(viewer);
+    expect(draft).toHaveValue("Unsaved draft");
+    expect(beforeUnload()).toBe(true);
+    const navigate = vi.fn();
+    act(() => guard!(null, undefined, navigate));
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(draft).toHaveValue("Unsaved draft");
+  });
+
+  it("does not unmount when an edit and session switch are batched", () => {
+    useRealFileViewer.current = true;
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      selectedFilePath: "notes.md",
+    });
+    const draft = screen.getByRole("textbox", { name: "File draft", hidden: true });
+    act(() => {
+      fireEvent.change(draft, { target: { value: "Unsaved draft" } });
+      rerender({ conversationId: "conv_b" });
+    });
+    expect(screen.getByRole("textbox", { name: "File draft", hidden: true })).toBe(draft);
+    expect(draft).toHaveValue("Unsaved draft");
+  });
+
+  it("does not defer an open comment draft", () => {
+    useRealFileViewer.current = true;
+    try {
+      const { rerender } = renderWorkspace({
+        open: false,
+        conversationId: "conv_a",
+        selectedFilePath: "notes.md",
+      });
+      const viewer = screen.getByTestId("file-viewer");
+      fireEvent.click(screen.getByRole("button", { name: "Select text", hidden: true }));
+      const draft = screen.getByPlaceholderText("Add a comment…");
+      fireEvent.change(draft, { target: { value: "Unsent comment" } });
+      rerender({ conversationId: "conv_b" });
+      expect(screen.getByTestId("file-viewer")).toBe(viewer);
+      // Returning to conv_a restores its persisted draft against the same viewer.
+      rerender({ conversationId: "conv_a" });
+      expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Unsent comment");
+      fireEvent.click(screen.getAllByRole("button", { name: "Hide comments", hidden: true })[0]!);
+      rerender({ conversationId: "conv_c" });
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+    } finally {
+      clearCommentDraft("conv_a", "notes.md");
+    }
+  });
+
+  it("preserves ArchiveLibraryRail search state across collapsed session switches", () => {
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      rightRailTab: "archive",
+    });
+    const search = screen.getByRole("textbox", { name: "Archive search", hidden: true });
+    fireEvent.change(search, { target: { value: "release notes" } });
+
+    rerender({ conversationId: "conv_b" });
+    expect(screen.getByRole("textbox", { name: "Archive search", hidden: true })).toBe(search);
+    expect(search).toHaveValue("release notes");
+    expect(screen.getByTestId("archive-library-rail-stub")).toHaveAttribute(
+      "data-session",
+      "conv_b",
+    );
+  });
+
+  it("still defers a collapsed frontmost shell even when rightRailTab is archive", async () => {
+    const term = { id: "terminal_zsh_s1", name: "zsh", session: "u-g9qopr", running: true };
+    const termKey = "terminal:terminal_zsh_s1";
+    useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
+    const { rerender } = renderWorkspace({
+      open: false,
+      conversationId: "conv_a",
+      rightRailTab: "archive",
+      openTerminals: [termKey],
+      selectedTerminalKey: termKey,
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_zsh_s1");
+
+    rerender({ conversationId: "conv_b" });
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+  });
+});
+
 describe("WorkspacePanel content area", () => {
   it("keeps the file editor open while disabling media in the collapsed rail", () => {
     renderWorkspace({ open: false, selectedFilePath: "notes.md" });
@@ -1177,6 +1848,22 @@ describe("WorkspacePanel shell tabs", () => {
     expect(screen.getByTestId("content-search-stub").parentElement).toHaveClass("hidden");
   });
 
+  it("shows a selected shell over an open file, and the file while its terminal is missing", async () => {
+    useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
+    const { rerender } = renderWorkspace({
+      rightRailTab: "files",
+      selectedFilePath: "src/App.tsx",
+      selectedTerminalKey: termKey,
+      openTerminals: [termKey],
+    });
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent("terminal_zsh_s1");
+    expect(screen.queryByTestId("file-viewer-stub")).toBeNull();
+
+    rerender({ openTerminals: [] });
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("src/App.tsx");
+  });
+
   it("keeps the Files tab panel mounted but hidden behind the active shell", async () => {
     useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
     const { rerender } = renderWorkspace({ rightRailTab: "files", openTerminals: [termKey] });
@@ -1207,7 +1894,7 @@ describe("WorkspacePanel shell tabs", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close zsh · u-g9qopr" }));
 
-    expect(onCloseTerminal).toHaveBeenCalledWith(termKey);
+    expect(onCloseTerminal).toHaveBeenCalledWith(termKey, expect.any(Object));
     expect(openTerminalTab).not.toHaveBeenCalled();
   });
 
@@ -1505,8 +2192,52 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     renderWorkspace({ showBrowserTab: false });
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
     expect(await screen.findByRole("menuitem", { name: "Shell (zsh)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Shell options" })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "Options" })).toBeEnabled();
     expect(screen.queryByRole("menuitem", { name: "Admin" })).toBeNull();
+  });
+
+  it("keeps Shell Options open when the pointer returns to the parent menu", async () => {
+    const user = userEvent.setup();
+    declaresShell();
+    renderWorkspace({ showBrowserTab: true });
+
+    await user.click(screen.getByRole("button", { name: "Open new" }));
+    const menu = await screen.findByRole("menu");
+    const browser = within(menu).getByRole("menuitem", { name: "Browser" });
+    const options = within(menu).getByRole("menuitem", { name: "Options" });
+    await user.click(options);
+    const host = await screen.findByRole("combobox", { name: "Host" });
+    expect(host).toHaveFocus();
+
+    await user.hover(browser);
+    expect(browser).toHaveFocus();
+    expect(host).toBeInTheDocument();
+
+    await user.hover(menu);
+    await user.click(menu);
+    expect(host).toBeInTheDocument();
+
+    await user.click(options);
+    expect(host).toBeInTheDocument();
+
+    const shell = within(menu).getByRole("menuitem", { name: /Shell \(zsh\)/ });
+    await user.hover(shell);
+    expect(shell).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(options).toHaveFocus());
+    await user.keyboard("{Enter}");
+    expect(host).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    expect(host).not.toBeInTheDocument();
+    expect(menu).toBeInTheDocument();
+    expect(options).toHaveFocus();
+
+    await user.click(options);
+    const reopenedHost = await screen.findByRole("combobox", { name: "Host" });
+    await user.click(document.documentElement);
+    expect(reopenedHost).not.toBeInTheDocument();
+    expect(menu).not.toBeInTheDocument();
   });
 
   it("keeps Shell enabled on a wakeable session — the server reconnects on create", async () => {
@@ -1597,6 +2328,36 @@ describe("WorkspacePanel maximize", () => {
     const panel = screen.getByRole("complementary", { name: "Workspace" });
     expect(panel).toHaveClass("md:absolute", "md:inset-0", "md:border-l");
     expect(panel).not.toHaveClass("md:shrink-0", "md:m-2", "md:rounded-lg");
+  });
+
+  it("lets Escape in a full-screen file exit full screen rather than close the tab", () => {
+    const { onToggleMaximized, onCloseFile, rerender } = renderWorkspace({
+      selectedFilePath: "docs/README.md",
+      openFiles: ["docs/README.md"],
+      maximized: true,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Viewer Escape" }));
+    expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+    expect(onCloseFile).not.toHaveBeenCalled();
+
+    // Outside full screen the viewer gets no exit-full-screen handler.
+    rerender({ maximized: false });
+    expect(screen.queryByRole("button", { name: "Viewer Escape" })).toBeNull();
+  });
+
+  it.each([
+    { name: "a file", selectedFilePath: "docs/README.md", keys: ["Esc"] },
+    { name: "the Files tab", selectedFilePath: null, keys: [] },
+  ])("lists Esc on Exit full screen only for $name", async ({ selectedFilePath, keys }) => {
+    renderWorkspace({ selectedFilePath, openFiles: ["docs/README.md"], maximized: true });
+    fireEvent.pointerMove(screen.getByRole("button", { name: "Exit full screen" }).parentElement!, {
+      pointerType: "mouse",
+    });
+    const tip = await screen.findByRole("tooltip");
+    expect(tip).toHaveTextContent("Exit full screen");
+    expect(
+      Array.from(tip.querySelectorAll('[data-slot="kbd"]')).map((key) => key.textContent),
+    ).toEqual(keys);
   });
 });
 
@@ -1810,6 +2571,53 @@ describe("WorkspacePanel browser tab", () => {
   });
 });
 
+describe("WorkspacePanel bulk close with browser tabs", () => {
+  it("closes browser tabs with Close other tabs and shows the kept file", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { openFileViewer } = renderWorkspace({ showBrowserTab: true, openFiles: ["README.md"] });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Browser" }));
+    expect(screen.getByRole("tab", { name: "Browser 1" })).toBeInTheDocument();
+
+    const browserClose = vi.fn().mockResolvedValue({ ok: true });
+    Object.assign(window, { omnigentDesktop: { browserClose } });
+    fireEvent.contextMenu(screen.getByTitle("README.md"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "Browser 1" })).toBeNull());
+    expect(browserClose).toHaveBeenCalledOnce();
+    await waitFor(() => expect(openFileViewer).toHaveBeenCalledWith("README.md"));
+  });
+
+  it("keeps the rail and the browser tab when its close fails during Close all tabs", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, onCloseFile, onHide } = renderWorkspace({
+      showBrowserTab: true,
+      openFiles: ["README.md"],
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Browser" }));
+
+    Object.assign(window, {
+      omnigentDesktop: { browserClose: vi.fn().mockRejectedValue(new Error("disconnected")) },
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    expect(onCloseFile).toHaveBeenCalledWith("README.md");
+    rerender({ openFiles: [] });
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Couldn't close browser tab. Try again."),
+    );
+    expect(screen.getByRole("tab", { name: "Browser 1" })).toBeInTheDocument();
+    expect(onHide).not.toHaveBeenCalled();
+  });
+});
+
 describe("WorkspacePanel restored side chats", () => {
   it.each([false, true])("automatically adds saved side-chat tabs (mobile: %s)", async (mobile) => {
     isMobileMock.mockReturnValue(mobile);
@@ -1891,6 +2699,49 @@ describe("WorkspacePanel restored side chats", () => {
       expect(screen.getByTestId("side-chat-pane-stub")).not.toHaveAttribute("data-read-only");
     } finally {
       useChatStore.setState({ sessionHarness: before.sessionHarness });
+    }
+  });
+});
+
+describe("WorkspacePanel side chat start", () => {
+  it("points a pending tab at the server-forked child and seeds its question", async () => {
+    const previousHarness = useChatStore.getState().sessionHarness;
+    useChatStore.setState({
+      sessionHarness: "openai-agents",
+      sideChatComposers: { "pending:one": { text: "question", files: [] } },
+      sideChatDrafts: {},
+    });
+    const create = vi
+      .spyOn(sessionsApi, "createSideChat")
+      .mockResolvedValueOnce({ childSessionId: "conv_fork" } as Awaited<
+        ReturnType<typeof sessionsApi.createSideChat>
+      >);
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      renderWorkspace({ rightRailTab: "sidechat" });
+
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork"),
+      );
+      expect(create).toHaveBeenCalledWith("conv_ws", undefined);
+      expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+      expect(useChatStore.getState().sideChatDrafts.conv_fork).toBe("question");
+      expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+        openSideChats: ["conv_fork"],
+        selectedSideChatId: "conv_fork",
+      });
+    } finally {
+      create.mockRestore();
+      useChatStore.setState({
+        sessionHarness: previousHarness,
+        sideChatComposers: {},
+        sideChatDrafts: {},
+      });
     }
   });
 });
@@ -2079,6 +2930,55 @@ describe("WorkspacePanel sub-agent tabs", () => {
     return queryClient;
   }
 
+  it("bulk closes stop side chats, only hide sub-agent tabs, and ask once about unsaved edits", async () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    writeSessionWorkspaceState("conv_ws", {
+      openSubagentTabs: [SUBAGENT_TAB],
+      openSideChats: ["conv_side"],
+    });
+    const stop = vi.spyOn(sessionsApi, "stopSession").mockResolvedValue(undefined as never);
+    let allowLeave = false;
+    const fileGuard = vi.fn<FileNavigationGuard>((_path, _options, commit) => {
+      if (allowLeave) commit();
+    });
+    const { onCloseFile, onClosePanel } = renderWorkspace({
+      queryClient: clientWithSubagent(),
+      selectedFilePath: "README.md",
+      openFiles: ["README.md", "notes.md"],
+      openPanels: ["changes"],
+      fileGuard,
+    });
+    const rail = screen.getByRole("complementary", { name: "Workspace" });
+    const closeAll = async () => {
+      fireEvent.pointerDown(within(rail).getByRole("button", { name: "Select panel" }), {
+        button: 0,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
+    };
+
+    // Declining the unsaved-edits prompt closes and stops nothing, of any kind.
+    await closeAll();
+    expect(fileGuard).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
+    expect(onCloseFile).not.toHaveBeenCalled();
+    expect(onClosePanel).not.toHaveBeenCalled();
+    expect(within(rail).getByRole("tab", { name: "Research agent" })).toBeInTheDocument();
+
+    allowLeave = true;
+    await closeAll();
+    // One prompt for the whole batch.
+    expect(fileGuard).toHaveBeenCalledTimes(2);
+    expect(onCloseFile.mock.calls).toEqual([["README.md"], ["notes.md"]]);
+    expect(onClosePanel).toHaveBeenCalledWith("changes");
+    // The side chat's session stops; the sub-agent keeps running, only its tab goes.
+    await waitFor(() => expect(stop).toHaveBeenCalledWith("conv_side"));
+    expect(stop).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(within(rail).queryByRole("tab", { name: "Research agent" })).toBeNull(),
+    );
+    expect(within(rail).queryByRole("tab", { name: /^Side chat/ })).toBeNull();
+  });
+
   it("opens a requested sub-agent as a labeled tab without duplicating it", () => {
     const { onRightRailTabChange } = renderWorkspace({ queryClient: clientWithSubagent() });
     const rail = screen.getByRole("complementary", { name: "Workspace" });
@@ -2193,6 +3093,25 @@ describe("WorkspacePanel sub-agent tabs", () => {
 
     expect(screen.getByTestId("side-chat-pane-stub")).toHaveAttribute("data-read-only", "true");
     expect(screen.getByTestId("subagent-tab-read-only")).toHaveTextContent(reason);
+  });
+
+  it("allows a closed Codex side chat to resume in a sub-agent tab", () => {
+    writeSessionWorkspaceState("conv_ws", {
+      openSubagentTabs: [SUBAGENT_TAB],
+      selectedSideChatId: SUBAGENT_TAB,
+    });
+    renderWorkspace({
+      rightRailTab: "sidechat",
+      queryClient: clientWithSubagent("Side chat", {
+        "omnigent.closed": "true",
+        "omnigent.wrapper": "codex-native-ui-subagent",
+        "omnigent.codex_native.agent_nickname": "Side chat",
+        "omnigent.codex_native.side_chat_resume": "true",
+      }),
+    });
+
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveAttribute("data-read-only", "false");
+    expect(screen.queryByTestId("subagent-tab-read-only")).toBeNull();
   });
 
   it("selects a session's open side-chat tab instead of adding a sub-agent tab for it", () => {
@@ -2442,7 +3361,7 @@ describe("WorkspacePanel desktop menu commands", () => {
     });
     focusRail();
     close();
-    expect(onCloseTerminal).toHaveBeenCalledWith("terminal:zsh");
+    expect(onCloseTerminal).toHaveBeenCalledWith("terminal:zsh", expect.any(Object));
   });
 
   it("leaves a shell open for a viewer, who has no close button either", () => {
@@ -2533,7 +3452,7 @@ describe("WorkspacePanel desktop menu commands", () => {
     );
   });
 
-  it("closes an unpinned page tab, and hides the rail on a fixed page", () => {
+  it("closes an unpinned page tab, hiding the rail once it was the last tab", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     const { onClosePanel, onHide, rerender } = renderWorkspace({
       rightRailTab: "changes",
@@ -2545,6 +3464,12 @@ describe("WorkspacePanel desktop menu commands", () => {
     expect(onHide).not.toHaveBeenCalled();
 
     rerender({ rightRailTab: "files", openPanels: [] });
+    expect(onHide).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the rail on Close from a fixed page", () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { onHide } = renderWorkspace({ rightRailTab: "files" });
     focusRail();
     close();
     expect(onHide).toHaveBeenCalledTimes(1);

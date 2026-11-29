@@ -272,6 +272,13 @@ class DrainedInput:
     runner_claim_id: str | None = None
     sending_since_ms: int | None = None
     peer_message_id: str | None = None
+    runtime_notice: bool = False
+    # The persisted mirror is a runtime notice (``MessageData.runtime_notice``).
+    notice_item: bool = False
+    native_harness: str | None = None
+    native_handoff_completed: bool = False
+    dismissed: bool = False
+    agent_received: bool = False
 
 
 @dataclass
@@ -359,8 +366,12 @@ class _Entry:
     auto_retry: AutoRetryMetadata | None = None
     peer_message_id: str | None = None
     runtime_notice: bool = False
+    notice_item: bool = False
     # The claiming attempt's runner confirmed its terminal holds this input.
     agent_received: bool = False
+    native_harness: str | None = None
+    native_handoff_completed: bool = False
+    dismissed: bool = False
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -374,6 +385,15 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 # matching. An empty set blocks text-only attribution for every successor.
 _unconfirmed_input_texts: WorkspaceScopedCache[tuple[str, str], frozenset[str]] = (
     WorkspaceScopedCache(lambda: TTLCache(maxsize=4096, ttl=_TTL_S, timer=_now))
+)
+# Recently retired internal runtime notices, so late or replayed runner
+# failure events (including 24h prompt-wait expiries from older runners)
+# do not fall through into user-facing delivery error cards.
+_RETIRED_RUNTIME_NOTICE_TTL_S = 48 * 60 * 60.0
+_retired_runtime_notices: WorkspaceScopedCache[tuple[str, str, str, str], bool] = (
+    WorkspaceScopedCache(
+        lambda: TTLCache(maxsize=8192, ttl=_RETIRED_RUNTIME_NOTICE_TTL_S, timer=_now)
+    )
 )
 _lock = threading.Lock()
 
@@ -437,8 +457,10 @@ def record(
     injected_prefix: str | None = None,
     auto_retry: AutoRetryMetadata | None = None,
     runner_managed: bool = False,
+    native_harness: str | None = None,
     peer_message_id: str | None = None,
     runtime_notice: bool = False,
+    notice_item: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -464,6 +486,8 @@ def record(
         send one.
     :param auto_retry: Trusted marker from retry admission or a saved input;
         its input id must equal ``stable_id``.
+    :param notice_item: The message is a runtime notice; a text-matched
+        mirror persists with ``MessageData.runtime_notice``.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries without a
@@ -492,8 +516,10 @@ def record(
             injected_prefix=injected_prefix,
             auto_retry=auto_retry,
             last_runner_renewal=_now() if runner_managed else None,
+            native_harness=native_harness,
             peer_message_id=peer_message_id,
             runtime_notice=runtime_notice,
+            notice_item=notice_item,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -576,6 +602,37 @@ def agent_received(conversation_id: str, pending_id: str) -> DrainedInput | None
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
         return _drained_input(entry) if entry is not None and _agent_received(entry) else None
+
+
+def _can_dismiss(entry: _Entry) -> bool:
+    return (
+        (entry.agent_received or entry.native_handoff_completed)
+        and not entry.interrupted
+        and not entry.dismissed
+        and not entry.runtime_notice
+        and entry.auto_retry is None
+        and entry.peer_message_id is None
+    )
+
+
+def dismissible_input(conversation_id: str, pending_id: str) -> DrainedInput | None:
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        return _drained_input(entry) if entry is not None and _can_dismiss(entry) else None
+
+
+def dismiss_from_chat(
+    conversation_id: str, pending_id: str
+) -> Literal["dismissed", "absent", "waiting"]:
+    """Hide a handed-off bubble while retaining its metadata for the native mirror."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        if entry is None or entry.dismissed:
+            return "absent"
+        if not _can_dismiss(entry):
+            return "waiting"
+        entry.dismissed = True
+        return "dismissed"
 
 
 def holds_peer_message(conversation_id: str, peer_message_id: str) -> bool:
@@ -809,8 +866,8 @@ def mark_lifecycle(
     """
     Attach one identity-linked runner lifecycle edge to a queued input.
 
-    ``input_received`` records that the claiming attempt's terminal holds the
-    input; it needs that attempt's id and a live claim.
+    ``input_received`` records a native handoff for the named delivery attempt.
+    Claude's paste receipt also requires a live claim.
     """
     identity = {
         key: value
@@ -866,6 +923,13 @@ def mark_lifecycle(
                 and _now() - entry.last_runner_renewal < _CLAIMED_INPUT_TIMEOUT_S
             ):
                 entry.agent_received = True
+            if (
+                stage == "native_turn_completed"
+                and input_received
+                and delivery_attempt_id is not None
+                and entry.native_harness not in (None, "claude-native")
+            ):
+                entry.native_handoff_completed = True
             return entry.pending_id
     return None
 
@@ -1057,6 +1121,7 @@ def resolve_oldest_for_mirrored_text(
                 for pid, entry in entries.items()
                 if not entry.held
                 and not entry.interrupted
+                and not entry.dismissed
                 and entry.auto_retry is None
                 and entry.last_runner_renewal is None
             ),
@@ -1168,6 +1233,12 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         runner_claim_id=drained.runner_claim_id,
         sending_since_ms=drained.sending_since_ms,
         peer_message_id=drained.peer_message_id,
+        runtime_notice=drained.runtime_notice,
+        notice_item=drained.notice_item,
+        native_harness=drained.native_harness,
+        native_handoff_completed=drained.native_handoff_completed,
+        dismissed=drained.dismissed,
+        agent_received=drained.agent_received,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -1176,6 +1247,35 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             current.held = False
             return
         _pending[conversation_id] = {drained.pending_id: entry, **entries}
+
+
+def _record_retired_runtime_notice_locked(conversation_id: str, entry: _Entry) -> None:
+    if not entry.runtime_notice or entry.peer_message_id is not None:
+        return
+    if entry.delivery_attempt_id is not None:
+        _retired_runtime_notices[
+            (conversation_id, "attempt", entry.pending_id, entry.delivery_attempt_id)
+        ] = True
+    if entry.stable_id is not None:
+        _retired_runtime_notices[(conversation_id, "stable", entry.stable_id, "")] = True
+
+
+def was_retired_runtime_notice(
+    conversation_id: str,
+    *,
+    pending_id: str | None = None,
+    attempt_id: str | None = None,
+    stable_id: str | None = None,
+) -> bool:
+    """Whether this delivery identity belongs to an already-retired runtime notice."""
+    with _lock:
+        if attempt_id is not None:
+            return pending_id is not None and bool(
+                _retired_runtime_notices.get((conversation_id, "attempt", pending_id, attempt_id))
+            )
+        if stable_id is not None:
+            return bool(_retired_runtime_notices.get((conversation_id, "stable", stable_id, "")))
+        return False
 
 
 def _settle_locked(
@@ -1187,8 +1287,10 @@ def _settle_locked(
     source_less_successors: frozenset[str] = frozenset(),
 ) -> None:
     entry = entries.pop(pending_id, None)
-    if entry is not None and not delivery_confirmed:
-        _record_unconfirmed_locked(conversation_id, entry.content, source_less_successors)
+    if entry is not None:
+        _record_retired_runtime_notice_locked(conversation_id, entry)
+        if not delivery_confirmed:
+            _record_unconfirmed_locked(conversation_id, entry.content, source_less_successors)
     if not entries:
         _pending.pop(conversation_id, None)
 
@@ -1256,6 +1358,7 @@ def resolve_matching_text(
     shell_command: bool = False,
     claude_commands: bool = False,
     echo_spellings: tuple[str, ...] = (),
+    expired_receipts: list[list[dict[str, Any]]] | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1282,6 +1385,7 @@ def resolve_matching_text(
         when a later match jumps over them; see :func:`_is_command_entry`.
     :param echo_spellings: Equivalent command lines to check for late-claim
         ambiguity before settling a match for ``text``.
+    :param expired_receipts: Durable content of submissions whose receipts expired.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1300,12 +1404,26 @@ def resolve_matching_text(
     attachment_delivery = (
         attachment_delivery_identity(text) if claude_commands and not shell_command else None
     )
+    bare_needle = exact_needle if shell_command else _bare_text(text)
+    late_claim_needles = [(exact_needle, bare_needle)]
+    late_claim_needles.extend(
+        (_collapse_whitespace(spelling), _bare_text(spelling))
+        for spelling in echo_spellings
+        if spelling != text
+    )
+    expired_echo = any(
+        _matches_late_content(content, exact, bare)
+        for content in (expired_receipts or ())
+        for exact, bare in late_claim_needles
+    )
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
-            return MatchedDrain(matched=None, skipped=[])
+            return MatchedDrain(
+                matched=None, skipped=[], match_method="expired_receipt" if expired_echo else None
+            )
         if attachment_delivery is not None:
             attempt_id, count = attachment_delivery
             for pending_id, entry in entries.items():
@@ -1334,13 +1452,10 @@ def resolve_matching_text(
                         skipped=[],
                         match_method="attachment_attempt",
                     )
-        bare_needle = exact_needle if shell_command else _bare_text(text)
-        late_claim_needles = [(exact_needle, bare_needle)]
-        late_claim_needles.extend(
-            (_collapse_whitespace(spelling), _bare_text(spelling))
-            for spelling in echo_spellings
-            if spelling != text
-        )
+        # This echo may belong to the expired submission. Only the linked
+        # attachment receipt above can prove it belongs to a newer one.
+        if expired_echo:
+            return MatchedDrain(matched=None, skipped=[], match_method="expired_receipt")
         # A late claim can explain the echo. Only a current claim can settle
         # from that text because it has already been admitted to paste.
         late_claim_echo = (
@@ -1439,7 +1554,7 @@ def resolve_matching_text(
             else [
                 (pid, entry)
                 for pid, entry in ordered[:match_index]
-                if entry.runner_claim_id is None
+                if entry.runner_claim_id is None and not entry.dismissed
             ][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
@@ -1474,6 +1589,7 @@ def resolve_matching_text(
             if (
                 entry.uncertain
                 or entry.interrupted
+                or (entry.runtime_notice and entry.peer_message_id is None)
                 or _is_command_entry(entry, claude_commands=claude_commands)
             ):
                 uncertain.append(_drained_input(entry))
@@ -1555,6 +1671,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                     else {}
                 ),
                 **({"received": True} if _agent_received(entry) else {}),
+                **({"can_dismiss": True} if _can_dismiss(entry) else {}),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
                 **(
                     {"auto_retry": entry.auto_retry.model_dump(mode="json")}
@@ -1563,7 +1680,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 ),
             }
             for entry in entries.values()
-            if not entry.interrupted
+            if not entry.interrupted and not entry.dismissed
         ]
 
 
@@ -1573,6 +1690,10 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         last_runner_renewal=entry.last_runner_renewal,
         runner_claim_id=entry.runner_claim_id,
         sending_since_ms=entry.sending_since_ms,
+        native_harness=entry.native_harness,
+        native_handoff_completed=entry.native_handoff_completed,
+        dismissed=entry.dismissed,
+        agent_received=entry.agent_received,
         pending_id=entry.pending_id,
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
@@ -1591,6 +1712,8 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         injected_prefix=entry.injected_prefix,
         auto_retry=entry.auto_retry,
         peer_message_id=entry.peer_message_id,
+        runtime_notice=entry.runtime_notice,
+        notice_item=entry.notice_item,
     )
 
 
@@ -1609,14 +1732,21 @@ def _content_text(content: list[dict[str, Any]]) -> str:
 
 
 def _matches_late_claim_text(entry: _Entry, exact_needle: str, bare_needle: str) -> bool:
+    return _matches_late_content(
+        entry.content, exact_needle, bare_needle
+    ) or _matches_injected_prefix(entry, exact_needle)
+
+
+def _matches_late_content(
+    content: list[dict[str, Any]], exact_needle: str, bare_needle: str
+) -> bool:
     """Check the raw text when an echo consists entirely of attachment markers."""
-    queued_text = _content_text(entry.content)
-    matches_text = (
+    queued_text = _content_text(content)
+    return (
         _bare_text(queued_text) == bare_needle
         if bare_needle
         else _collapse_whitespace(queued_text) == exact_needle
     )
-    return matches_text or _matches_injected_prefix(entry, exact_needle)
 
 
 def _matches_injected_prefix(entry: _Entry, mirror: str) -> bool:
@@ -1798,3 +1928,4 @@ def reset_for_tests() -> None:
     with _lock:
         _pending.clear()
         _unconfirmed_input_texts.clear()
+        _retired_runtime_notices.clear()

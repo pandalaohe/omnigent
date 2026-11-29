@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -23,11 +24,12 @@ from omnigent.calling_defaults import (
 )
 from omnigent.entities.conversation import Conversation
 from omnigent.entities.project import Project
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.feature_flags import FeatureFlags
+from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.project_placement import (
     checkout_on_host,
     default_host,
@@ -62,19 +64,22 @@ def session_acp_harness(
     conversation: Conversation, agent_store: AgentStore | None, agent_cache: AgentCache | None
 ) -> str | None:
     """Keep the configured ACP namespace when selecting a host-owned catalog."""
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
     harness = _resolve_harness_impl(
         conversation, agent_store=agent_store, agent_cache=agent_cache, preserve_acp_namespace=True
     )
-    return harness if harness and (harness == "acp" or harness.startswith("acp:")) else None
+    return harness if is_acp_harness(harness) else None
 
 
 async def cached_acp_permission_options(
     request: Request | None, host_id: str | None, harness: str | None
 ) -> list[dict[str, str]]:
     """Read only the selected host's advertisement; an older host offers no modes."""
-    if not harness or not (harness == "acp" or harness.startswith("acp:")) or not host_id:
+    from omnigent.acp_cli_harnesses import is_acp_harness
+
+    if not is_acp_harness(harness) or not host_id:
         return []
     state = getattr(getattr(request, "app", None), "state", None)
     store = getattr(state, "host_model_catalog_cache_store", None)
@@ -459,6 +464,16 @@ async def resolve_create_calling_stores(
     return resolution
 
 
+def server_sandbox_providers(request: Any) -> tuple[str, ...]:
+    """The sandbox providers this server can launch, to check a saved provider against.
+
+    :param request: The create request, whose app carries ``sandbox_config``.
+    :returns: Launchable provider names; empty when managed sandboxes are off.
+    """
+    sandbox_config = getattr(request.app.state, "sandbox_config", None)
+    return sandbox_config.launchable_providers() if sandbox_config is not None else ()
+
+
 async def resolve_project_session_create(
     *,
     body: Any,
@@ -470,10 +485,14 @@ async def resolve_project_session_create(
     fill_host: bool = False,
     request: Request | None = None,
     apply_calling_defaults: bool = False,
+    apply_project_calling_defaults: bool = True,
+    apply_project_placement_defaults: bool | None = None,
     parent_project: Project | None = None,
+    calling_project: Project | None = None,
     parent_host_id: str | None = None,
     calling_path_label: str = "POST /v1/sessions",
     warnings: list[str] | None = None,
+    launchable_sandbox_providers: Collection[str] = (),
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -486,6 +505,9 @@ async def resolve_project_session_create(
     :func:`resolve_create_calling`; only omitted fields are filled. A child
     with no ``project_id`` uses *parent_project* for the chain and
     *parent_host_id* as its host when the request names none.
+    Independent worker filing can skip the project layers of this chain.
+    A saved sandbox provider is inherited only when it is in
+    ``launchable_sandbox_providers``; an unconfigured one is ignored.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
@@ -507,15 +529,43 @@ async def resolve_project_session_create(
 
     if parent_project is not None and parent_project.archived_at is not None:
         parent_project = None
+    if calling_project is not None and calling_project.archived_at is not None:
+        calling_project = None
 
+    placement_defaults = (
+        apply_project_calling_defaults
+        if apply_project_placement_defaults is None
+        else apply_project_placement_defaults
+    )
     updates: dict[str, Any] = {}
     bindings: Any = []
     entries: Any = []
     if project is not None:
         config = {} if getattr(body, "sibling_source_id", None) else project.config
+        managed_target = (
+            placement_defaults
+            and getattr(body, "host_type", None) == "managed"
+            and getattr(body, "parent_session_id", None) is None
+        )
+        repository = _saved_managed_repository(config) if managed_target else None
+        if repository is not None and not {"workspace", "workspaces"} & fields_set:
+            updates["workspaces"] = [repository]
+        saved_provider = config.get("sandbox_provider")
+        if (
+            managed_target
+            and "sandbox_provider" not in fields_set
+            and isinstance(saved_provider, str)
+            and saved_provider in launchable_sandbox_providers
+        ):
+            updates["sandbox_provider"] = saved_provider
         # The legacy agent_id fill moved into the calling chain below; config
         # keeps supplying git, whose semantics have no chain.
-        if "git" not in fields_set and "git" in config and "git" in body.__class__.model_fields:
+        if (
+            repository is None
+            and "git" not in fields_set
+            and "git" in config
+            and "git" in body.__class__.model_fields
+        ):
             updates["git"] = config["git"]
         bindings = await load_bindings(binding_store, project.id)
         entries = await load_entries(binding_store, project.id)
@@ -553,11 +603,20 @@ async def resolve_project_session_create(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 updates["workspace"] = root.workspace
-            elif "workspace" in config and "workspace" in body.__class__.model_fields:
+            elif (
+                repository is None
+                and "workspace" in config
+                and "workspace" in body.__class__.model_fields
+            ):
                 updates["workspace"] = config["workspace"]
 
     speed = permission = None
     if apply_calling_defaults:
+        resolved_calling_project = (
+            project
+            if project is not None
+            else (parent_project if parent_project is not None else calling_project)
+        )
         calling_host_id = updates.get("host_id", getattr(body, "host_id", None)) or parent_host_id
         explicit = body.model_dump()
         labels = getattr(body, "labels", None)
@@ -567,7 +626,7 @@ async def resolve_project_session_create(
         resolution = await resolve_create_calling(
             request=request,
             user_id=user_id,
-            project=project if project is not None else parent_project,
+            project=resolved_calling_project if apply_project_calling_defaults else None,
             host_id=calling_host_id,
             explicit=explicit,
             explicit_fields=explicit_fields,
@@ -618,6 +677,10 @@ async def resolve_project_session_create(
 
     if getattr(resolved, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
         raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+    if "agent_id" in updates:
+        # The request's own agent_id was checked by its route; a project's saved
+        # agent is the caller's to edit, so it must not name the hidden agent either.
+        reject_proactive_agent_id(resolved.agent_id)
     if getattr(resolved, "git", None) is not None and getattr(resolved, "host_id", None) is None:
         raise OmnigentError(
             "git worktree creation requires host_id",
@@ -770,6 +833,26 @@ def validate_session_permission_mode(permission_mode: str | None) -> str | None:
     return permission_mode
 
 
+def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+    """The project's saved repository as a managed workspace, or ``None``.
+
+    A malformed saved value is ignored rather than failing the create, since
+    config is opaque client JSON.
+
+    :param config: The project's opaque config object.
+    :returns: ``url`` or ``url#branch``, e.g. ``"https://git.example.com/team/app.git#main"``.
+    """
+    from omnigent.server.managed_hosts import parse_project_repository
+
+    if "repository" not in config:
+        return None
+    try:
+        parsed = parse_project_repository(config["repository"])
+    except ValueError:
+        return None
+    return parsed.url if parsed.branch is None else f"{parsed.url}#{parsed.branch}"
+
+
 def validate_session_model_metadata(
     *,
     model_override: str | None,
@@ -797,13 +880,13 @@ def validate_session_model_metadata(
     # metadata create path.
     validated_effort: str | None = None
     if reasoning_effort is not None:
+        from omnigent.acp_cli_harnesses import is_acp_harness
+
         try:
             validated_effort = validate_effort(
                 reasoning_effort,
                 "session metadata",
-                None
-                if harness == "acp" or (harness and harness.startswith("acp:"))
-                else EFFORT_VALUES,
+                None if is_acp_harness(harness) else EFFORT_VALUES,
             )
         except ValueError as exc:
             raise OmnigentError(
@@ -953,8 +1036,8 @@ async def _authorize_host_for_workspace(
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
     :returns: The host's display name for error messages, or ``None``.
-    :raises OmnigentError: ``WRONG_REPLICA`` when the host is live but
-        its tunnel is on another replica.
+    :raises WrongReplicaError: When the host is live but its tunnel is on
+        another replica.
     """
     from omnigent.server.routes._host_launch import resolve_host_owner
 
@@ -971,15 +1054,14 @@ async def _authorize_host_for_workspace(
     # → "host is offline" (invalid_input), which the client can't recover
     # from. If the host is live per the store but its tunnel isn't on this
     # replica, the create landed on the wrong replica — surface WRONG_REPLICA
-    # so the client re-addresses WITHOUT the key. A genuinely offline host
+    # naming the slice key that re-addresses it. A genuinely offline host
     # falls through to the invalid_input case. Both are 400; the distinct
     # code, not the status, is what tells the client to re-address rather
     # than give up. Safe to raise here: workspace validation runs BEFORE
     # create_conversation, so no orphan row is left.
     if host_registry is not None and host_registry.get(host_id) is None and host_is_live(host):
-        raise OmnigentError(
-            f"host {host.name or host_id!r} is on another replica; retry",
-            code=ErrorCode.WRONG_REPLICA,
+        raise WrongReplicaError(
+            f"host {host.name or host_id!r} is on another replica", host_id=host_id
         )
     return host.name
 
@@ -1057,6 +1139,7 @@ async def validate_existing_host_workspace(
                 agent_cache.load,
                 agent.id,
                 agent.bundle_location,
+                expand_env=agent.operator_authored,
             )
             os_env = getattr(loaded.spec, "os_env", None)
             spec_cwd = getattr(os_env, "cwd", None) if os_env is not None else None

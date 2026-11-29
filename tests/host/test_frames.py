@@ -14,6 +14,8 @@ from omnigent.host.frames import (
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     SERVER_CAP_TMUX_READINESS,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostCloneRepositoryFrame,
+    HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
@@ -65,6 +67,7 @@ from omnigent.host.frames import (
     HostPostBindHookResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -893,6 +896,8 @@ def test_hello_frame_round_trip() -> None:
         filesystem_roots=True,
         interactive_shells=["zsh", "bash"],
         connection_id="host-connection-1",
+        workspace_socket="/tmp/omnigent-workspace-x/workspace.sock",
+        workspace_token_key="key-abc",
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostHelloFrame)
@@ -903,6 +908,10 @@ def test_hello_frame_round_trip() -> None:
     assert decoded.filesystem_roots is True
     assert decoded.interactive_shells == ["zsh", "bash"]
     assert decoded.connection_id == "host-connection-1"
+    assert decoded.workspace_socket == "/tmp/omnigent-workspace-x/workspace.sock"
+    assert decoded.workspace_token_key == "key-abc"
+    # The signing key must never reach a log line through the frame's repr.
+    assert "key-abc" not in repr(decoded)
 
 
 def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None:
@@ -923,6 +932,8 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     # empty set (feature unsupported), not choke on the missing key.
     assert decoded.capabilities == []
     assert decoded.connection_id is None
+    assert decoded.workspace_socket is None
+    assert decoded.workspace_token_key is None
 
 
 def test_hello_frame_preserves_acp_permission_tier_defaults() -> None:
@@ -930,24 +941,30 @@ def test_hello_frame_preserves_acp_permission_tier_defaults() -> None:
         version="0.1.0",
         frame_protocol_version=1,
         name="test-host",
-        acp_permission_tiers={"acp:example": "auto"},
+        acp_permission_tiers={"acp:example": "auto", "acp:full-agent": "full"},
     )
     assert decode_host_frame(encode_host_frame(hello)) == hello
 
 
 def test_hello_frame_capabilities_round_trip() -> None:
     """Advertised capability tokens survive encode → decode."""
-    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT
+    from omnigent.host.frames import (
+        CAP_CODEX_SIDE_CHAT,
+        CAP_CODEX_SIDE_CHAT_RESUME,
+        HOST_CAPABILITIES,
+    )
+
+    assert CAP_CODEX_SIDE_CHAT_RESUME in HOST_CAPABILITIES
 
     original = HostHelloFrame(
         version="0.1.0",
         frame_protocol_version=1,
         name="new-host",
-        capabilities=[CAP_CODEX_SIDE_CHAT],
+        capabilities=[CAP_CODEX_SIDE_CHAT, CAP_CODEX_SIDE_CHAT_RESUME],
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostHelloFrame)
-    assert decoded.capabilities == [CAP_CODEX_SIDE_CHAT]
+    assert decoded.capabilities == [CAP_CODEX_SIDE_CHAT, CAP_CODEX_SIDE_CHAT_RESUME]
 
 
 def test_hello_frame_empty_runners() -> None:
@@ -986,7 +1003,8 @@ def test_hello_frame_omitted_filesystem_roots_is_legacy_false() -> None:
 
 
 @pytest.mark.parametrize("retained", [None, [], ["runner_shared"]])
-def test_launch_runner_frame_round_trip(retained: list[str] | None) -> None:
+@pytest.mark.parametrize("recovery", [False, True])
+def test_launch_runner_frame_round_trip(retained: list[str] | None, recovery: bool) -> None:
     """
     Verify HostLaunchRunnerFrame survives encode → decode.
 
@@ -998,6 +1016,7 @@ def test_launch_runner_frame_round_trip(retained: list[str] | None) -> None:
         binding_token="secret_token_xyz",
         workspace="/opt/work/app",
         session_id="conv_abc123",
+        recovery=recovery,
     )
     if retained is not None:
         original.retain_runner_ids = retained
@@ -1007,6 +1026,7 @@ def test_launch_runner_frame_round_trip(retained: list[str] | None) -> None:
     assert decoded.binding_token == "secret_token_xyz"
     assert decoded.workspace == "/opt/work/app"
     assert decoded.session_id == "conv_abc123"
+    assert decoded.recovery is recovery
     assert getattr(decoded, "retain_runner_ids", None) == retained
 
 
@@ -2770,6 +2790,55 @@ def test_list_worktrees_result_frame_rejects_non_list() -> None:
         decode_host_frame(bad)
 
 
+# ── host.clone_repository frames ────────────────────────
+
+
+def test_clone_repository_frame_round_trip() -> None:
+    """Request frames keep the URL, destination and optional branch verbatim."""
+    original = HostCloneRepositoryFrame(
+        request_id="req_clone_1",
+        url="https://git.example.com/team/app.git",
+        path="~/code/app",
+        branch="release",
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert isinstance(decoded, HostCloneRepositoryFrame)
+    assert decoded == original
+
+
+def test_clone_repository_frame_defaults_branch_to_none() -> None:
+    """A request without a branch decodes to the remote default (``None``)."""
+    decoded = decode_host_frame(
+        '{"kind": "host.clone_repository", "request_id": "r", '
+        '"url": "https://git.example.com/team/app.git", "path": "/tmp/app"}'
+    )
+    assert isinstance(decoded, HostCloneRepositoryFrame)
+    assert decoded.branch is None
+
+
+def test_clone_repository_result_round_trip_keeps_error_code() -> None:
+    """The error class survives the wire so the route can pick the HTTP status."""
+    original = HostCloneRepositoryResultFrame(
+        request_id="req_clone_2",
+        status="failed",
+        error="The clone took too long and was stopped",
+        error_code="clone_timeout",
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert isinstance(decoded, HostCloneRepositoryResultFrame)
+    assert decoded == original
+
+
+def test_clone_repository_result_success_round_trip() -> None:
+    """A successful result carries the checkout path and no error."""
+    original = HostCloneRepositoryResultFrame(
+        request_id="req_clone_3", status="ok", path="/home/alice/code/app"
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert isinstance(decoded, HostCloneRepositoryResultFrame)
+    assert decoded == original
+
+
 # ── host.create_dir frames ──────────────────────────────
 
 
@@ -3806,3 +3875,98 @@ def test_enablement_fields_survive_inventory_allow_list():
     assert decoded.mcp_servers[0]["enabled"] == "false"
     assert decoded.mcp_servers[0]["locked"] == "true"
     assert "command" not in decoded.mcp_servers[0]
+
+
+def test_workspace_call_and_reply_frames_round_trip_bytes() -> None:
+    """Request and response messages are raw protobuf bytes; base64 must carry them intact."""
+    from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceReplyFrame
+
+    call = HostWorkspaceCallFrame("req1", "~/project", "ReadFile", b"\x00\xff\n")
+    reply = HostWorkspaceReplyFrame("req1", message=b"\x00\xff\n")
+    end = HostWorkspaceReplyFrame("req1", done=True, error_code="not_found", error_message="gone")
+
+    assert decode_host_frame(encode_host_frame(call)) == call
+    assert decode_host_frame(encode_host_frame(reply)) == reply
+    assert decode_host_frame(encode_host_frame(end)) == end
+
+
+def test_a_pull_request_call_carries_its_session_and_the_servers_vouch() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame, PullRequestVouch
+
+    vouch = PullRequestVouch(server_tracked=True, default_pr_url="https://example.com/a/b/pull/7")
+    call = HostWorkspaceCallFrame("req1", "~/project", "GetPullRequest", b"", "conv_1", vouch)
+    assert decode_host_frame(encode_host_frame(call)) == call
+    # A call without them encodes as before, so an older host reads it unchanged.
+    plain = json.loads(encode_host_frame(HostWorkspaceCallFrame("req1", "~/p", "ReadFile")))
+    assert "session_id" not in plain and "vouch" not in plain
+
+
+def test_a_workspace_call_from_an_older_server_has_no_session_or_vouch() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    decoded = decode_host_frame(
+        json.dumps(
+            {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+        )
+    )
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.session_id is None and decoded.vouch is None
+
+
+@pytest.mark.parametrize(
+    "vouch",
+    [
+        "server_tracked",
+        ["server_tracked"],
+        {"server_tracked": "1"},
+        {"server_tracked": "true"},
+        {"server_tracked": 1},
+        {"server_tracked": True, "default_pr_url": 7},
+    ],
+)
+def test_a_workspace_call_whose_vouch_is_mistyped_is_refused(vouch: object) -> None:
+    """Only a boolean tracks a PR the host never recorded; the REST query strings don't."""
+    frame = {
+        "kind": "host.workspace_call",
+        "request_id": "r",
+        "workspace": "~/p",
+        "method": "GetPullRequest",
+        "session_id": "conv_1",
+        "vouch": vouch,
+    }
+    with pytest.raises(ValueError, match="vouch"):
+        decode_host_frame(json.dumps(frame))
+
+
+def test_a_workspace_calls_vouch_ignores_keys_it_does_not_know() -> None:
+    from omnigent.host.frames import PullRequestVouch
+
+    frame = {
+        "kind": "host.workspace_call",
+        "request_id": "r",
+        "workspace": "~/p",
+        "method": "GetPullRequest",
+        "session_id": "conv_1",
+        "vouch": {"server_tracked": True, "later": ["x"]},
+    }
+    decoded = decode_host_frame(json.dumps(frame))
+    assert decoded.vouch == PullRequestVouch(server_tracked=True)
+
+
+def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
+    frame = HostRecoverSessionsFrame(runners=["alive-runner"])
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    hello = decode_host_frame(
+        json.dumps(
+            {
+                "kind": "host.hello",
+                "version": "test",
+                "frame_protocol_version": 1,
+                "name": "sandbox",
+            }
+        )
+    )
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.recover_interrupted_sessions is False
+    hello.recover_interrupted_sessions = True
+    assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True

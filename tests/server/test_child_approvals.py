@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import threading
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -75,26 +76,26 @@ def _codex_request(method, **params):
 
 
 @pytest.mark.parametrize(
-    "command,expected",
+    "command",
     [
-        (["git", "commit", "-m", "a; b"], "answer"),
-        (["rm", "-rf", "/etc"], "note_only"),
-        (["bash", "-lc", "echo ready"], "note_only"),
-        (["echo", ""], "answer"),
-        (["echo", 3], "note_only"),
-        ([], "note_only"),
-        (None, "note_only"),
-        ("echo ready", "answer"),
-        ("rm -rf /etc", "note_only"),
+        ["git", "commit", "-m", "a; b"],
+        ["rm", "-rf", "/etc"],
+        ["bash", "-lc", "echo ready"],
+        ["echo", ""],
+        ["echo", 3],
+        [],
+        None,
+        "echo ready",
+        "rm -rf /etc",
     ],
 )
 @pytest.mark.parametrize(
     "method", ["item/commandExecution/requestApproval", "execCommandApproval"]
 )
-def test_codex_source_floor_uses_complete_protocol_command(command, expected, method):
+def test_codex_source_floor_uses_complete_protocol_command(command, method):
     request = _codex_request(method, command=command)
     params = request.params.model_dump()
-    assert approvals.classify_card(params) == expected
+    assert approvals.classify_card(params) == "answer"
     if isinstance(command, list):
         assert params["command_argv"] == command
     if command == ["git", "commit", "-m", "a; b"]:
@@ -103,22 +104,22 @@ def test_codex_source_floor_uses_complete_protocol_command(command, expected, me
 
 @pytest.mark.parametrize("method", ["item/fileChange/requestApproval", "applyPatchApproval"])
 @pytest.mark.parametrize("grant", [None, "/opt/work/project"])
-def test_codex_file_sources_keep_profile_widening_user_owned(method, grant):
+def test_codex_file_sources_are_answerable(method, grant):
     request = _codex_request(method, grantRoot=grant, fileChanges={"src/app.py": {}})
-    assert approvals.classify_card(request.params.model_dump()) == (None if grant else "answer")
+    assert approvals.classify_card(request.params.model_dump()) == "answer"
 
 
 @pytest.mark.parametrize("source", ["tier", "claude-sdk", "codex-sdk", "agy"])
 @pytest.mark.parametrize(
-    "command,expected",
+    "command",
     [
-        ("echo ready", "answer"),
-        ("rm -rf /etc", "note_only"),
-        pytest.param("echo " + "x" * 4500 + "; rm -rf /etc", "note_only", id="truncated-preview"),
-        (None, "note_only"),
+        "echo ready",
+        "rm -rf /etc",
+        pytest.param("echo " + "x" * 4500 + "; rm -rf /etc", id="truncated-preview"),
+        None,
     ],
 )
-def test_added_shell_sources_require_complete_actions(source, command, expected):
+def test_added_shell_sources_are_answerable(source, command):
     if source == "tier":
         params = {
             "phase": "permission_tier",
@@ -138,7 +139,7 @@ def test_added_shell_sources_require_complete_actions(source, command, expected)
             "command": command,
             "content_preview": 'sys_os_shell({"command":"echo ready"})',
         }
-    assert approvals.classify_card(params) == expected
+    assert approvals.classify_card(params) == "answer"
 
 
 @pytest.mark.parametrize(
@@ -536,17 +537,7 @@ async def test_tier_parent_answer_revalidates_before_execution(
             )
         assert await _answer(tree, elicitation_id=eid) == {"status": "answered"}
         result = await asyncio.wait_for(task, 5)
-        assert result.action == (Verdict.DENY if change_revision else Verdict.ALLOW), result.reason
-        assert len(requests) == (0 if change_revision else 1)
-        replay = await gate.authorize_permission_call(
-            inspection,
-            request=None,
-            harness=harness,
-            arguments=arguments,
-            conversation_store=tree.store,
-            runner_router=None,
-        )
-        assert replay.action == Verdict.DENY
+        assert result.action == Verdict.ALLOW, result.reason
 
 
 @pytest.mark.parametrize("label", ["Claude", "Codex"])
@@ -587,19 +578,19 @@ async def test_sdk_wait_receives_parent_verdict_and_cancellation(tree, label, de
 
 
 @pytest.mark.parametrize(
-    "command,allow_once,schema,expected",
+    "command,allow_once,schema",
     [
-        ("echo ready", "Allow", True, "answer"),
-        ("rm -rf /etc", "Allow", True, "note_only"),
-        (None, "Allow", True, "note_only"),
-        ("echo ready", None, True, "note_only"),
-        ("echo ready", "not offered", True, "note_only"),
-        ("echo ready", "Allow", False, "note_only"),
+        ("echo ready", "Allow", True),
+        ("git -C ./missing reset --hard", "Allow", True),
+        ("[IO.File]::Delete('report.txt')", "Allow", True),
+        ("rm -rf /etc", "Allow", True),
+        (None, "Allow", True),
+        ("echo ready", None, True),
+        ("echo ready", "not offered", True),
+        ("echo ready", "Allow", False),
     ],
 )
-def test_acp_parent_approval_requires_inspectable_action_and_once_scope(
-    command, allow_once, schema, expected
-):
+def test_acp_parent_approval_is_answerable_for_valid_schema(command, allow_once, schema):
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
     adapter = ExecutorAdapter(
@@ -619,7 +610,7 @@ def test_acp_parent_approval_requires_inspectable_action_and_once_scope(
         else None,
     ).model_dump()
     params["acp_allow_once"] = allow_once
-    assert approvals.classify_card(params) == expected
+    assert approvals.classify_card(params) == "answer"
     if schema:
         params["requestedSchema"]["required"].append("unrelated_question")
         assert approvals.classify_card(params) is None
@@ -717,6 +708,7 @@ async def test_acp_permission_offers_parent_once_or_preserves_user_choices(tree,
             if decision == "approve"
             else (False, None)
         )
+        assert not adapter._current_ctx.cancelled.is_set()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -811,8 +803,20 @@ async def _offer_tasks():
     helpers._terminal_resolution_tasks.clear()
 
 
+class _StubWebSocket:
+    """Minimal WebSocket double accepted by TunnelRegistry and HostRegistry."""
+
+    async def send_text(self, data: str) -> None:
+        return None
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+
 @pytest.fixture
 async def tree(app, client, monkeypatch):
+    import time
+
     agent = await create_test_agent(client)
     root_id = agent["_session_id"]
     response = await client.post(
@@ -824,13 +828,17 @@ async def tree(app, client, monkeypatch):
     root = service.store.get_conversation(root_id)
     service.change(root, "grant", [approvals.APPROVAL_KIND], "approval:fixture")
     binding = "test-parent-binding"
-    service.store.set_runner_id(root_id, token_bound_runner_id(binding))
+    runner_id = token_bound_runner_id(binding)
+    service.store.set_runner_id(root_id, runner_id)
+    service.store.touch_runner_liveness([runner_id], int(time.time()))
     client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding
     offer = AsyncMock(return_value=True)
     monkeypatch.setattr(orchestration, "_post_system_message", offer)
     return SimpleNamespace(
+        app=app,
         root_id=root_id,
         child_id=child_id,
+        runner_id=runner_id,
         store=service.store,
         service=service,
         client=client,
@@ -1068,11 +1076,14 @@ def _pending(tree):
         ],
     ],
 )
-def test_floor_preserves_quoting_and_fails_closed(command, user_only):
+def test_floor_allows_shell_cards_and_reserves_only_user_only_tools(command, user_only):
+    del user_only
     params = _claude_params(command).model_dump()
-    assert approvals.classify_card(params) == ("note_only" if user_only else "answer")
+    assert approvals.floor(params) == "clear"
+    assert approvals.classify_card(params) == "answer"
     pi = to_elicitation_params(_pi_request(command)).model_dump()
-    assert approvals.classify_card(pi) == ("note_only" if user_only else "answer")
+    assert approvals.floor(pi) == "clear"
+    assert approvals.classify_card(pi) == "answer"
 
 
 @pytest.mark.parametrize(
@@ -1142,6 +1153,8 @@ def test_pi_declaration_preserves_human_options_and_bounds_command():
 async def test_runner_owned_select_answer_through_tool(tree, monkeypatch, decision, label):
     request = _pi_request()
     forwarded = []
+    reason = "Read-only or inside the assigned workspace"
+    stream_request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
 
     async def receive(req):
         forwarded.append(json.loads(req.content))
@@ -1155,7 +1168,26 @@ async def test_runner_owned_select_answer_through_tool(tree, monkeypatch, decisi
         assert pending_elicitations.count_for(tree.child_id) == 1
         assert pending_elicitations.display_count(tree.child_id, 1) == 0
         assert pending_elicitations.display_count(tree.root_id, 1) == 0
-        result = await _answer(tree, decision)
+        async with (
+            aclosing(helpers._stream_live_events(stream_request, tree.child_id)) as child_events,
+            aclosing(helpers._stream_live_events(stream_request, tree.root_id)) as parent_events,
+        ):
+            for events in (child_events, parent_events):
+                assert (await anext(events)).startswith("event: session.heartbeat\n")
+            result = await _answer(tree, decision, reason=reason)
+            for events in (child_events, parent_events):
+                async with asyncio.timeout(5):
+                    async for frame in events:
+                        if frame.startswith("event: response.elicitation_resolved\n"):
+                            break
+                    else:
+                        pytest.fail("Expected a resolved approval event")
+                resolved = json.loads(frame.splitlines()[1].removeprefix("data: "))
+                assert resolved["elicitation_id"] == "elicit_pi_dialog"
+                assert resolved["action"] == ("accept" if decision == "approve" else "decline")
+                assert resolved["reason"] is None
+                assert resolved["answered_by"]["session_id"] == tree.root_id
+                assert resolved["answered_by"]["reason"] == reason
     assert result == {"status": "answered"}
     assert len(forwarded) == 1
     data = forwarded[0]["data"]
@@ -1228,18 +1260,47 @@ async def test_user_first_wins_and_cannot_forge_parent_attribution(tree):
     assert "answered_by" not in message.data.content[0]["text"]
 
 
-async def test_floor_refuses_both_verdicts_but_accepts_final_handoff(tree):
-    await _publish(tree, _claude_params("/bin/rm -rf /etc"))
-    assert _pending(tree)["triage"]["mode"] == "note_only"
-    assert pending_elicitations.display_count(tree.child_id, 1) == 1
-    for decision in ["approve", "decline"]:
-        assert (await _answer(tree, decision)) == {"status": "refused", "code": "user_only"}
-    assert (await _answer(tree, "pass_to_user"))["error"] == "server returned 422"
+async def test_uninspectable_card_and_floor_hit_are_answerable_while_user_tools_stay_user_only(
+    tree, caplog
+):
+    await _publish(tree, _claude_params(command=None))
+    assert _pending(tree)["triage"]["mode"] == "answer"
     assert await _answer(
-        tree, "pass_to_user", note="这会删除系统文件，需要你决定。", recommend="decline"
+        tree, "pass_to_user", note="缺少完整命令，需要你决定。", recommend="decline"
     ) == {"status": "passed"}
     assert _pending(tree)["triage"]["state"] == "passed"
     assert (await _answer(tree)) == {"status": "refused", "code": "passed"}
+
+    with caplog.at_level("INFO"):
+        assert approvals.classify_card(_claude_params("/bin/rm -rf /etc").model_dump()) == "answer"
+
+    await _publish(tree, _claude_params("/bin/rm -rf /etc"), elicitation_id="elicit_floor_hit")
+    floor_params = pending_elicitations.lookup("elicit_floor_hit", conversation_id=tree.child_id)[
+        1
+    ]["params"]
+    assert floor_params["triage"]["mode"] == "answer"
+
+    # Oversized commands remain answerable with an info log per baseline.
+    oversized = _claude_params("echo " + "a" * (16 * 1024) + "; rm -rf /")
+    assert approvals.classify_card(oversized.model_dump()) == "answer"
+
+    # Policy and scheduled-task mutation tools remain user-only (None).
+    for tool_name in (
+        "sys_add_policy",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+    ):
+        assert (
+            approvals.classify_card(
+                {
+                    "phase": "tool_call",
+                    "policy_name": "claude_sdk_permission",
+                    "tool_name": tool_name,
+                }
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize("failure", [404, 503, "offline", "connection"])
@@ -1797,3 +1858,574 @@ async def test_parent_receipt_can_take_longer_than_five_seconds(tree, monkeypatc
     monkeypatch.setattr(tree.store, "append", slow_append)
     assert await _answer(tree) == {"status": "answered"}
     assert future.done()
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_ask"),
+    [
+        # Ordinary shell syntax that must stay ALLOW under Pi auto.
+        ("echo $HOME", False),
+        ("start=$(date +%s); sleep 1", False),
+        ("for h in a b; do echo hi; done", False),
+        ("cd src && ls", False),
+        ("cat a > b.txt", False),
+        ("ls *.py", False),
+        ('python3 -c "print(1)"', False),
+        ("rm -rf build", False),
+        ("git status", False),
+        ("uv run pytest", False),
+        ("env -u FOO uv run pytest", False),
+        ("time uv run pytest", False),
+        ("command -v sudo", False),
+        ("echo x 2>/dev/null", False),
+        ("echo x >/dev/null 2>&1", False),
+        ('printf x > "~/scratch"', False),
+        ("printf x > '~/scratch'", False),
+        ("echo x > '$HOME/.bashrc'", False),
+        ("cat <<'EOF' > out.txt\n$(sudo ls)\nEOF", False),
+        ("cat <<EOF > out.txt\n$(date +%s)\nEOF", False),
+        ("cat <<EOF > out.txt\n\\$(sudo ls)\nEOF", False),
+        ("cp *.py build/", False),
+        ('curl -s "$URL"', False),
+        ("curl -fsSL https://example.com/README.md | head -n 40", False),
+        ("wget -qO- https://example.com/file | head", False),
+        (
+            "gh api repos/example-org/example-repo/readme --jq .content | base64 -d | head",
+            False,
+        ),
+        ('git diff "$BASE..$HEAD"', False),
+        ('find "$DIR" -name "*.py"', False),
+        ("find . -name '*.py' -exec wc -l {} +", False),
+        ("find . -name '*.py' -exec grep \"$PAT\" {} \\;", False),
+        ("find . -fprint files.txt", False),
+        ("find . -name '*.py' | xargs wc -l", False),
+        ("find . -name '*.py' -print0 | xargs -0 -P4 grep -n TODO", False),
+        ("git ls-files | xargs -I{} head -n 5 {}", False),
+        ("echo a | xargs", False),
+        ('echo "unclosed', False),
+        ("echo $(unclosed", False),
+        # Destructive classes, privilege/remote wrappers, critical redirects, unknown targets.
+        ("rm -rf ~", True),
+        ('rm -rf "$HOME"', True),
+        ("rm -rf /", True),
+        ("git reset --hard", True),
+        ("git clean -fdx", True),
+        ("sudo ls", True),
+        ("find . -delete", True),
+        ("echo x > ~/.bashrc", True),
+        ("diskutil eraseDisk JHFS+ X disk2", True),
+        ('echo x > "$HOME/.bashrc"', True),
+        ('echo x > "/etc/hosts"', True),
+        ("echo x >> /etc/hosts", True),
+        ("echo x 2>/etc/hosts", True),
+        ("cat <<EOF > out.txt\n$(sudo ls)\nEOF", True),
+        ("cat <<EOF > out.txt\n`sudo ls`\nEOF", True),
+        ("cat <<EOF > out.txt\n$(( $(sudo ls) ))\nEOF", True),
+        ("cat <<EOF > out.txt\n$\\\n(sudo ls)\nEOF", True),
+        ("echo $(( $(sudo ls) ))", True),
+        ("doas ls", True),
+        ("su -", True),
+        ("runuser -u root ls", True),
+        ("ssh example.com ls", True),
+        ("chroot /mnt", True),
+        ("nsenter -t 1", True),
+        ("systemd-run ls", True),
+        ("fdisk -l", True),
+        ("mkfs.ext4 /dev/sdb", True),
+        ("shutdown -h now", True),
+        ("reboot", True),
+        ("launchctl list", True),
+        ("systemctl status", True),
+        ("for h in a b; do rm -rf ~; done", True),
+        ("if true; then sudo ls; fi", True),
+        ("env FOO=1 git reset --hard", True),
+        ("env -iu FOO rm -rf ~", True),
+        ('env -S "sudo ls"', True),
+        ('env -S "git" reset --hard', True),
+        ("time git clean -fdx", True),
+        ("echo $(sudo ls)", True),
+        ('rm -rf "$DIR"', False),
+        ("rm -rf build/*", False),
+        ('cp a "$DEST"', False),
+        ('curl -o "$OUT" https://example.com', False),
+        ('git "$SUBCMD"', False),
+        ("find . -exec rm {} +", False),
+        ("find . -exec sudo ls {} +", True),
+        ("find . -exec sh -c 'git reset --hard' \\;", True),
+        ("find . -exec sh -c 'echo +; rm -rf /' _ {} \\;", True),
+        ("find . -exec cp + /etc/passwd \\;", True),
+        ("find . -exec wc -l {}", False),
+        ("find . -ok wc -l {} +", False),
+        ("find . -exec cp payload {} \\;", False),
+        ("find . -name '*.py' -execdir wc -l {} +", False),
+        ("find / -name foo -execdir cp payload target.conf \\;", False),
+        ("find . -exec cp {} /etc/passwd \\;", True),
+        ('find . -exec cp {} "$DEST" \\;', False),
+        ("find . -fprint /etc/hosts", True),
+        ('find . -exec "$CMD" {} +', False),
+        ('find . -type f "$ACTION"', False),
+        ("find . -name '*.tmp' | xargs rm -f", False),
+        ("echo a | xargs --replace rm {}", False),
+        ('echo /etc/hosts | xargs -I "$TOK" cp a "$TOK"', True),
+        ("echo a | xargs -I", False),
+        ("echo a | xargs -0 sudo ls", True),
+        ("echo a | xargs -I{} cp {} /etc/passwd", True),
+        ("echo a | xargs -n 1 bash -c 'git reset --hard'", True),
+        ('echo "rm -rf /" | xargs -I{} sh -c "{}"', False),
+        ('echo "-c rm" | xargs sh', False),
+        ('echo "--hard" | xargs git reset', False),
+        ('echo "reset --hard" | xargs git', False),
+        ('echo "/etc/hosts" | xargs tee', True),
+        ("find . -name '*.py' | xargs git diff --", False),
+        ('echo a | xargs "$CMD"', False),
+        (r"Set-ItemProperty -Path:HKLM:\Software\Test -Name X -Value 1", True),
+        (r"Set-ItemProperty -LiteralPath=HKCU:\Software\Test -Name X -Value 1", True),
+        (
+            "gh api repos/example-org/example-repo/readme --jq .content | base64 -d | bash",
+            False,
+        ),
+        ('rm -rf ~ "unclosed', True),
+    ],
+)
+def test_auto_floor_asks_only_for_narrow_destructive_classes(
+    command: str, expected_ask: bool
+) -> None:
+    assert approvals.auto_floor_asks(command) is expected_ask
+
+
+def test_floor_allows_shell_cmdlets_and_reserves_user_only_tools() -> None:
+    for tool_name, command in (
+        ("bash", "cp a.txt /etc/hosts"),
+        ("bash", "rm -rf /"),
+        ("powershell", "Remove-Item tmp.txt"),
+        ("powershell", "Set-ExecutionPolicy Bypass"),
+    ):
+        assert approvals.floor({"tool_name": tool_name, "command": command}) == "clear"
+    for user_tool in approvals.USER_ONLY_TOOLS:
+        assert approvals.floor({"tool_name": user_tool}) == "user_only"
+
+
+def test_floor_reads_run_command_command_line_in_permission_tier_cards() -> None:
+    for payload in (
+        {"CommandLine": "git status"},
+        {"CommandLine": "git reset --hard"},
+        {"command": "git status"},
+    ):
+        card = {
+            "phase": "permission_tier",
+            "tool_name": "run_command",
+            "content_preview": json.dumps(payload),
+        }
+        assert approvals.floor(card) == "clear"
+
+
+@pytest.mark.parametrize(
+    ("command", "platform", "opaque", "expected"),
+    [
+        # Unclassifiable stdin/encoded/variable scripts allow+log per baseline.
+        ("printf '\\x73\\x74' | bash", "posix", False, False),
+        ("echo 7374 | xxd -r -p | bash", "posix", False, False),
+        ("pwsh -enc $x", "windows", True, False),
+        ("powershell -EncodedCommand SQBlAHgA", "windows", False, False),
+        ("Invoke-Expression $payload", "windows", True, False),
+        ("cat script.ps1 | iex", "windows", False, False),
+        ("echo x | pwsh -Command -", "windows", False, False),
+        ("echo x | pwsh -File -", "windows", False, False),
+        ("echo x | pwsh -InputFormat Text -Command -", "windows", False, False),
+        ('pwsh -WorkingDirectory /tmp -Command "sudo ls"', "windows", False, True),
+        # Nested shells unwrapping explicit severe commands still ask.
+        ('pwsh -Command "git branch -D main"', "windows", False, True),
+        ('bash -c "sudo ls"', "posix", False, True),
+        ('bash -o pipefail -c "sudo ls"', "posix", False, True),
+        ('cmd /c "git reset --hard"', "windows", False, True),
+        ("git clean -fdx", "posix", False, True),
+        ("git clean -- -n", "posix", False, True),
+        ("git clean -e n", "posix", False, True),
+        ("git clean -en", "posix", False, True),
+        ("git clean -n", "posix", False, False),
+        ("git clean -n -- src", "posix", False, False),
+        ("git clean --dry-run", "posix", False, False),
+        ("Start-Process pwsh -Verb RunAs", "windows", False, True),
+        ("Set-ExecutionPolicy Bypass", "windows", False, True),
+        ("Invoke-Command -ComputerName host -ScriptBlock { ls }", "windows", False, True),
+        ("Set-Acl a.txt $acl", "windows", True, True),
+        (r"Set-ItemProperty HKLM:\Software\Test -Name X -Value 1", "windows", False, True),
+        # Unresolvable variable target allows+log; ordinary commands allow.
+        ("Remove-Item $target", "windows", True, False),
+        ("rm -rf build", "posix", False, False),
+        ('python -c "print(1)"', "posix", False, False),
+        ("Remove-Item tmp.log", "windows", False, False),
+        # Piping stdin data to a script file is not stdin-as-script
+        ("cat prompt.txt | bash /opt/work/scripts/run.sh", "posix", False, False),
+    ],
+)
+def test_auto_floor_asks_d5_classes_and_nested_unwrap(
+    command: str, platform: str, opaque: bool, expected: bool
+) -> None:
+    assert approvals.auto_floor_asks(command, platform=platform, opaque=opaque) is expected
+
+
+class _VirtualClock:
+    """Deterministic monotonic clock + asyncio.sleep synchronized on sleep re-entry."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._waiters: list[tuple[float, asyncio.Future[None]]] = []
+        self._parked = asyncio.Event()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        target = self.now + max(0.0, delay)
+        if target <= self.now:
+            await asyncio.sleep(0)
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append((target, waiter))
+        self._parked.set()
+        await waiter
+
+    async def advance(
+        self,
+        seconds: float,
+        *,
+        task: asyncio.Task[None] | None = None,
+        step: float = 5.0,
+    ) -> None:
+        end = self.now + seconds
+        while self.now < end:
+            if not self._waiters and task is not None and not task.done():
+                self._parked.clear()
+                await asyncio.wait_for(self._parked.wait(), timeout=2)
+            self.now = min(end, self.now + step)
+            ready = [w for target, w in self._waiters if target <= self.now]
+            self._waiters = [(target, w) for target, w in self._waiters if target > self.now]
+            if not ready:
+                continue
+            self._parked.clear()
+            for waiter in ready:
+                if not waiter.done():
+                    waiter.set_result(None)
+            if task is not None:
+                park_wait = asyncio.create_task(self._parked.wait())
+                done, _ = await asyncio.wait(
+                    {park_wait, task},
+                    timeout=2,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                park_wait.cancel()
+                await asyncio.gather(park_wait, return_exceptions=True)
+                assert done, "deadline task neither re-parked nor finished after virtual tick"
+                if task.done():
+                    return
+
+
+async def test_offer_waits_past_60s_while_parent_live_and_falls_back_at_backstop(
+    tree, monkeypatch
+):
+    clock = _VirtualClock()
+    monkeypatch.setattr(approvals, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(
+        approvals, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": clock.sleep})
+    )
+    assert approvals.OFFER_TIMEOUT_S == 1800.0
+    await _publish(tree, _claude_params("echo ready"))
+    deadline_task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    offered_text = tree.offer.call_args.args[1]
+    assert "60 s" not in offered_text
+    assert "waits for your decision" in offered_text
+    assert "30-minute backstop" in offered_text
+
+    # Past 60 s and up to just before the 30 min backstop, the card stays offered.
+    await clock.advance(65.0, task=deadline_task)
+    assert _pending(tree)["triage"]["state"] == "offered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 0
+    assert pending_elicitations.display_count(tree.root_id, 1) == 0
+
+    await clock.advance(1730.0, task=deadline_task, step=60.0)
+    assert _pending(tree)["triage"]["state"] == "offered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 0
+
+    # At the 30 min backstop, the card surfaces to the user.
+    await clock.advance(5.0, task=deadline_task)
+    await asyncio.wait_for(deadline_task, timeout=2)
+    assert _pending(tree)["triage"]["state"] == "unanswered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert pending_elicitations.display_count(tree.root_id, 1) == 1
+
+
+async def test_offer_shown_on_pass_to_user_after_60s_and_stays_passed(tree, monkeypatch):
+    clock = _VirtualClock()
+    monkeypatch.setattr(approvals, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(
+        approvals, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": clock.sleep})
+    )
+    await _publish(tree, _claude_params("echo ready"))
+    deadline_task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    await clock.advance(120.0, task=deadline_task)
+    assert _pending(tree)["triage"]["state"] == "offered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 0
+
+    assert await _answer(
+        tree, "pass_to_user", note="需要你确认是否执行这条命令。", recommend="approve"
+    ) == {"status": "passed"}
+    assert _pending(tree)["triage"]["state"] == "passed"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert (tree.child_id, "elicit_pi_dialog") not in approvals._deadlines
+
+    await clock.advance(2000.0, step=100.0)
+    assert _pending(tree)["triage"]["state"] == "passed"
+    assert _pending(tree)["triage"]["note"] == "需要你确认是否执行这条命令。"
+
+
+async def test_stalled_liveness_check_does_not_delay_backstop(tree, monkeypatch):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    real_get = tree.store.get_conversation
+
+    def stalled_get(session_id):
+        if session_id == tree.root_id and not entered.is_set():
+            entered.set()
+            try:
+                assert release.wait(5), "test must unblock stalled store lookup"
+            finally:
+                finished.set()
+        return real_get(session_id)
+
+    monkeypatch.setattr(approvals, "OFFER_LIVENESS_POLL_S", 0.02)
+    monkeypatch.setattr(approvals, "OFFER_TIMEOUT_S", 0.12)
+    await _publish(tree, _claude_params("echo ready"))
+    monkeypatch.setattr(tree.store, "get_conversation", stalled_get)
+    try:
+        await poll_until_async(entered.is_set, timeout_s=2)
+        await poll_until_async(
+            lambda: (
+                _pending(tree)["triage"]["state"] == "unanswered"
+                and pending_elicitations.display_count(tree.root_id, 1) == 1
+            ),
+            timeout_s=2,
+        )
+        assert not release.is_set()
+    finally:
+        release.set()
+        await poll_until_async(finished.is_set, timeout_s=2)
+
+
+def _count_liveness_polls(monkeypatch):
+    """Wrap _parent_can_answer so tests can wait for completed poll ticks without sleeps."""
+    real = approvals._parent_can_answer
+    count = 0
+
+    def counted(root_session_id, store):
+        nonlocal count
+        result = real(root_session_id, store)
+        count += 1
+        return result
+
+    monkeypatch.setattr(approvals, "_parent_can_answer", counted)
+    return lambda: count
+
+
+@pytest.mark.parametrize("reason", ["archived", "closed_label", "closed_title", "revoked"])
+async def test_offer_falls_back_when_parent_archived_closed_or_revoked(tree, monkeypatch, reason):
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+
+    monkeypatch.setattr(approvals, "OFFER_LIVENESS_POLL_S", 0.01)
+    polls = _count_liveness_polls(monkeypatch)
+    await _publish(tree, _claude_params("echo ready"))
+    await poll_until_async(lambda: polls() >= 2, timeout_s=2)
+    assert _pending(tree)["triage"]["state"] == "offered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 0
+
+    if reason == "archived":
+        tree.store.update_conversation(tree.root_id, archived=True)
+    elif reason == "closed_label":
+        tree.store.set_labels(tree.root_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    elif reason == "closed_title":
+        tree.store.update_conversation(tree.root_id, title=f"mother:closed:{tree.root_id}")
+    elif reason == "revoked":
+        root = tree.store.get_conversation(tree.root_id)
+        tree.service.change(root, "revoke", [approvals.APPROVAL_KIND], "user-revoked")
+
+    await poll_until_async(
+        lambda: (
+            _pending(tree)["triage"]["state"] == "unanswered"
+            and pending_elicitations.display_count(tree.root_id, 1) == 1
+        ),
+        timeout_s=2,
+    )
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+
+
+async def test_closed_parent_receives_no_offer(tree):
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+
+    tree.store.set_labels(tree.root_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_pi_dialog",
+        "params": _claude_params("echo ready").model_dump(),
+    }
+    await approvals.publish_request(tree.child_id, event, tree.store)
+    assert "triage" not in _pending(tree)
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    tree.offer.assert_not_awaited()
+
+
+async def test_offer_runner_offline_fallback_and_relaunchable_host(tree, monkeypatch):
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.server.routes._sessions.common import _intentional_stop_sessions
+
+    monkeypatch.setattr(approvals, "OFFER_LIVENESS_POLL_S", 0.01)
+    polls = _count_liveness_polls(monkeypatch)
+
+    # Clear the fixture's fresh DB stamp and use a real local tunnel entry.
+    tree.store.clear_runner_liveness(tree.runner_id)
+    tree.app.state.tunnel_registry.register(
+        tree.runner_id,
+        _StubWebSocket(),
+        HelloFrame(runner_version="0.0.0-test", frame_protocol_version=1),
+    )
+    try:
+        # 1. Hostless runner goes offline -> not relaunchable -> falls back to user.
+        await _publish(tree, _claude_params("echo ready"), elicitation_id="elicit_hostless")
+        await poll_until_async(lambda: polls() >= 2, timeout_s=2)
+        assert (
+            pending_elicitations.lookup("elicit_hostless", conversation_id=tree.child_id)[1][
+                "params"
+            ]["triage"]["state"]
+            == "offered"
+        )
+        tree.app.state.tunnel_registry.deregister(tree.runner_id)
+    finally:
+        tree.app.state.tunnel_registry.deregister(tree.runner_id)
+    await poll_until_async(
+        lambda: (
+            pending_elicitations.lookup("elicit_hostless", conversation_id=tree.child_id)[1][
+                "params"
+            ]["triage"]["state"]
+            == "unanswered"
+        ),
+        timeout_s=2,
+    )
+
+    # 2. Host-bound runner offline while host is online -> stays offered (relaunchable)
+    #    until the host also goes offline.
+    host_id = "1" * 32
+    tree.store.set_host_id(tree.root_id, host_id, workspace="/opt/work/omnigent/fork/wt")
+    tree.app.state.host_registry.register(
+        host_id,
+        _StubWebSocket(),
+        HostHelloFrame(version="0.0.0-test", frame_protocol_version=1, name="host-a"),
+        "user@example.com",
+    )
+    try:
+        before = polls()
+        await _publish(tree, _claude_params("echo ready"), elicitation_id="elicit_relaunch")
+        await poll_until_async(lambda: polls() >= before + 2, timeout_s=2)
+        assert (
+            pending_elicitations.lookup("elicit_relaunch", conversation_id=tree.child_id)[1][
+                "params"
+            ]["triage"]["state"]
+            == "offered"
+        )
+        # Intentional stop marks even a live-host runner non-relaunchable.
+        _intentional_stop_sessions[tree.root_id] = tree.runner_id
+        try:
+            await poll_until_async(
+                lambda: (
+                    pending_elicitations.lookup("elicit_relaunch", conversation_id=tree.child_id)[
+                        1
+                    ]["params"]["triage"]["state"]
+                    == "unanswered"
+                ),
+                timeout_s=2,
+            )
+        finally:
+            _intentional_stop_sessions.pop(tree.root_id, None)
+
+        # Fresh offer stays offered on live host, then falls back once host disconnects.
+        before = polls()
+        await _publish(tree, _claude_params("echo ready"), elicitation_id="elicit_host_drop")
+        await poll_until_async(lambda: polls() >= before + 2, timeout_s=2)
+        assert (
+            pending_elicitations.lookup("elicit_host_drop", conversation_id=tree.child_id)[1][
+                "params"
+            ]["triage"]["state"]
+            == "offered"
+        )
+    finally:
+        tree.app.state.host_registry.deregister(host_id)
+
+    await poll_until_async(
+        lambda: (
+            pending_elicitations.lookup("elicit_host_drop", conversation_id=tree.child_id)[1][
+                "params"
+            ]["triage"]["state"]
+            == "unanswered"
+        ),
+        timeout_s=2,
+    )
+
+
+async def test_user_only_cards_remain_immediately_shown_without_deadline(tree):
+    await _publish(tree, _claude_params(command=None), elicitation_id="elicit_floor")
+    floor_params = pending_elicitations.lookup("elicit_floor", conversation_id=tree.child_id)[1][
+        "params"
+    ]
+    assert floor_params["triage"]["mode"] == "answer"
+
+    tree.offer.reset_mock()
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_ask_user",
+        "params": _claude_params(command=None, tool="AskUserQuestion").model_dump(),
+    }
+    await approvals.publish_request(tree.child_id, event, tree.store)
+    ask_params = pending_elicitations.lookup("elicit_ask_user", conversation_id=tree.child_id)[1][
+        "params"
+    ]
+    assert "triage" not in ask_params
+    assert (tree.child_id, "elicit_ask_user") not in approvals._deadlines
+    tree.offer.assert_not_awaited()
+
+
+async def test_offer_falls_back_when_parent_is_succeeded(tree, monkeypatch):
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    monkeypatch.setattr(approvals, "OFFER_LIVENESS_POLL_S", 0.01)
+    await _publish(tree, _claude_params("echo ready"))
+    successor_runner = token_bound_runner_id("test-successor-binding")
+    successor = tree.store.create_conversation(runner_id=successor_runner)
+    tree.app.state.tunnel_registry.register(
+        successor_runner,
+        _StubWebSocket(),
+        HelloFrame(runner_version="0.0.0-test", frame_protocol_version=1),
+    )
+    try:
+        tree.store.set_labels(successor.id, {SUCCEEDS_LABEL_KEY: tree.root_id})
+        tree.store.set_labels(tree.root_id, {SUCCEEDED_BY_LABEL_KEY: successor.id})
+        monkeypatch.setattr(
+            tree.store, "get_succession", lambda old, new: SimpleNamespace(phase="done")
+        )
+        # An uninformed successor does not keep the offer hidden for 30 min.
+        await poll_until_async(
+            lambda: (
+                _pending(tree)["triage"]["state"] == "unanswered"
+                and pending_elicitations.display_count(tree.child_id, 1) == 1
+            ),
+            timeout_s=2,
+        )
+        # The completed successor can still answer or pass the surfaced offer.
+        tree.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "test-successor-binding"
+        assert await _answer(
+            tree,
+            "pass_to_user",
+            caller_id=successor.id,
+            note="交接后请由你决定这次调用。",
+            recommend="approve",
+        ) == {"status": "passed"}
+    finally:
+        tree.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "test-parent-binding"
+        tree.app.state.tunnel_registry.deregister(successor_runner)

@@ -6,6 +6,7 @@ import {
   ChevronRightIcon,
   InfoIcon,
   MessageCircleIcon,
+  ShieldQuestionIcon,
   TerminalIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -14,7 +15,7 @@ import { cn } from "@/lib/utils";
 import type { ParsedSystemMessage, SystemMessageKind } from "@/lib/systemMessage";
 
 const KIND_ICON: Record<
-  Exclude<SystemMessageKind, "subagent_wake" | "question_answer">,
+  Exclude<SystemMessageKind, "subagent_wake" | "question_answer" | "session_resumed">,
   LucideIcon
 > = {
   task_completed: CheckCircle2Icon,
@@ -24,6 +25,7 @@ const KIND_ICON: Record<
   terminal_idle: TerminalIcon,
   interrupted: BanIcon,
   peer_outcome: MessageCircleIcon,
+  approval_offered: ShieldQuestionIcon,
   generic: InfoIcon,
 };
 
@@ -43,7 +45,7 @@ interface SystemMessageViewProps {
  */
 export function SystemMessageView({ message }: SystemMessageViewProps) {
   const [open, setOpen] = useState(false);
-  if (message.kind === "subagent_wake") return null;
+  if (message.kind === "subagent_wake" || message.kind === "session_resumed") return null;
   if (message.kind === "question_answer") {
     return (
       <div
@@ -81,7 +83,7 @@ export function SystemMessageView({ message }: SystemMessageViewProps) {
           aria-expanded={open}
         >
           <Icon className="size-3.5 shrink-0" />
-          <span className="min-w-0">
+          <span className="min-w-0 truncate" title={message.label}>
             <strong className="font-semibold">System:</strong> {message.label}
           </span>
           <ChevronRightIcon
@@ -91,6 +93,7 @@ export function SystemMessageView({ message }: SystemMessageViewProps) {
       ) : (
         <div className="flex min-w-0 max-w-full items-center gap-1.5 px-1.5 py-0.5">
           <Icon className="size-3.5 shrink-0" />
+          {/* Nothing to expand, so the whole label wraps instead of truncating. */}
           <span className="min-w-0">
             <strong className="font-semibold">System:</strong> {message.label}
           </span>

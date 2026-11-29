@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-import { hasCommandModifier, isMacPlatform } from "@/lib/hotkeys";
+import { isMacPlatform } from "@/lib/hotkeys";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
 import { useNavigate } from "@/lib/routing";
 import {
@@ -9,6 +9,8 @@ import {
   isShortcutActionEnabled,
   isShortcutRecordingActive,
 } from "@/lib/keyboardShortcutPreferences";
+
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 
 /**
  * True for Cmd+Alt+, on Apple platforms or Ctrl+Alt+, elsewhere. Never in the
@@ -24,9 +26,7 @@ export function isSettingsHotkey(
   }
   if (isShortcutRecordingActive() || !isShortcutActionEnabled("openSettings")) return false;
   if (!hasCustomShortcutBindings("openSettings")) {
-    if (desktopMenu) return false;
-    if (!hasCommandModifier(event, isMac) || !event.altKey || event.shiftKey) return false;
-    return event.code === "Comma";
+    return matchesShortcut(event, "settings.open", { mac: isMac, desktopMenu });
   }
   return eventMatchesShortcutAction(event, "openSettings");
 }

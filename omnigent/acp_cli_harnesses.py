@@ -24,13 +24,11 @@ spawn-env builder. Rows own their auth and model selection (``OWN_AUTH``): no
 Omnigent credential or model override is wired, so a ``/model`` pick is
 rejected up front rather than silently dropped.
 
-One consequence worth knowing before adding a row: the generic ACP spawn env is
-deny-by-default and a row has no ``env_passthrough`` of its own (only a
-user-configured ``acp:<slug>`` agent can declare one), so a row's CLI reaches the
-agent with the base environment only. A vendor that configures or authenticates
-*solely* from an environment variable therefore needs a user-configured agent
-rather than a row here; a vendor that reads stored credentials from disk (Devin,
-Grok's OAuth login) works as a row.
+The generic ACP spawn env is deny-by-default. Each row declares the variable
+names its CLI needs in ``env_passthrough``. Spec declarations and the host owner's
+``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` can also grant specific names; unrelated
+provider variables stay filtered. Vendors that read stored credentials from
+disk (Devin, Grok's OAuth login) need no environment grant.
 
 This module stays import-light (stdlib + :mod:`omnigent.harness_install_spec`)
 so the registry, onboarding, and runner layers can all read it without cycles.
@@ -39,22 +37,33 @@ so the registry, onboarding, and runner layers can all read it without cycles.
 from __future__ import annotations
 
 import shlex
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 
+from omnigent import _platform
+from omnigent._windows_launcher import split_command_argv
 from omnigent.harness_install_spec import HarnessInstallSpec
 
 
 def is_antigravity_acp_command(command: str) -> bool:
     """Recognize the direct launch whose tool calls use Antigravity's schema."""
     try:
-        argv = shlex.split(command)
+        argv = split_command_argv(command)
     except ValueError:
         return False
+    accepted = (
+        {"agy", "agy.exe", "agy.cmd", "agy.bat"} if _platform.IS_WINDOWS else {"agy", "agy.exe"}
+    )
     return (
-        len(argv) >= 2
-        and PureWindowsPath(argv[0]).name.lower() in {"agy", "agy.exe"}
-        and argv[1] == "acp"
+        len(argv) >= 2 and PureWindowsPath(argv[0]).name.lower() in accepted and argv[1] == "acp"
+    )
+
+
+def is_acp_harness(harness: str | None) -> bool:
+    """Return whether *harness* runs through the generic ACP executor."""
+    return harness is not None and (
+        harness == "acp" or harness.startswith("acp:") or harness in ACP_CLI_HARNESSES
     )
 
 
@@ -73,12 +82,26 @@ class AcpCliHarness:
         MCP and ignore ``mcpServers``, configuring MCP out of band instead
         (e.g. jcode reads ``~/.jcode/mcp.json``); set ``False`` for those so
         the server isn't advertised.
+    :param env_passthrough: Environment variable *names* the vendor CLI reads
+        for its own auth, e.g. ``("XAI_API_KEY",)``. The ACP spawn env is
+        deny-by-default, so a key the row's ``auth_hint`` advertises is
+        dropped before the CLI starts unless it is named here.
+    :param spawn: Whether the seeded built-in agent opts into child-session
+        spawn tools (``spawn: true`` in its bundle spec).
+    :param init_timeout_s: Optional positive finite seconds for ACP
+        initialization/session setup; ``None`` leaves the wrap's default.
+    :param permission_concepts: Optional owner-declared mapping from vendor ACP
+        mode ids to Omnigent permission concepts (e.g. ``{"default": "manual"}``).
     """
 
     install: HarnessInstallSpec
     args: tuple[str, ...]
     aliases: tuple[str, ...] = ()
     omnigent_mcp: bool = True
+    env_passthrough: tuple[str, ...] = ()
+    spawn: bool = False
+    init_timeout_s: float | None = None
+    permission_concepts: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -101,6 +124,25 @@ class AcpCliHarness:
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations
 # derive from here (see the module docstring for the full list).
 ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
+    # Antigravity (``agy`` CLI) over ACP stdio. Works cross-platform (including
+    # Windows where the native PTY wrapper is unavailable), keeps managed-agy
+    # permission matching via ``is_antigravity_acp_command``, and grants child
+    # spawn access with an extended cold-start init deadline.
+    "ag-acp": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "AG ACP",
+            "agy",
+            None,
+            login_args=(),
+            status_args=("models",),
+            install_hint="curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            auth_hint="run `agy` and complete the browser sign-in",
+        ),
+        args=("acp", "--stdio"),
+        spawn=True,
+        init_timeout_s=120.0,
+        permission_concepts={"default": "manual", "auto_edit": "edit-automatic"},
+    ),
     # Grok Build (xAI's ``grok`` CLI) drives ``grok agent stdio``. Ships via a
     # curl installer (not npm) and authenticates through its own ``grok login``
     # (xAI OAuth, device-code capable) or ``XAI_API_KEY``; Omnigent stores no
@@ -112,10 +154,14 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
             None,
             login_args=("login", "--device-auth"),
             install_hint="curl -fsSL https://x.ai/cli/install.sh | bash",
-            auth_hint="run `grok login --device-auth` (xAI OAuth) or set XAI_API_KEY",
+            auth_hint=(
+                "run `grok login --device-auth` (xAI OAuth) or forward XAI_API_KEY "
+                "with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=XAI_API_KEY`"
+            ),
         ),
         args=("agent", "stdio"),
         aliases=("grok-build",),
+        env_passthrough=("XAI_API_KEY",),
     ),
     # jcode (https://jcode.sh) drives ``jcode acp``. Ships via a curl
     # installer (not npm) and owns its provider/model config in

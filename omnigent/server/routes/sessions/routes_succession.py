@@ -47,7 +47,12 @@ from omnigent.server.auto_rotation import (
 from omnigent.server.child_cap import CHILD_CAP_LABEL_KEY
 from omnigent.server.handover_notes import handover_stable_id
 from omnigent.server.managed_hosts import managed_repo_labels, read_managed_repo_workspaces
-from omnigent.server.permission_tiers import ConfirmedPermissionState, read_permission_state
+from omnigent.server.permission_tiers import (
+    AGY_PERMISSION_TIER_LABEL_KEY,
+    TIER_HARNESSES,
+    ConfirmedPermissionState,
+    read_permission_state,
+)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -155,7 +160,10 @@ def _successor_labels(
                 retained[key] = source.labels[key]
         retained.update(managed_repo_labels(read_managed_repo_workspaces(source.labels)))
     if tier is not None:
-        retained.update(ConfirmedPermissionState(tier, 1, "blocked").labels(harness))
+        if harness in TIER_HARNESSES:
+            retained.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        elif harness == "antigravity-native":
+            retained[AGY_PERMISSION_TIER_LABEL_KEY] = tier
     return retained
 
 

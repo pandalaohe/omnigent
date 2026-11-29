@@ -14,6 +14,11 @@ from __future__ import annotations
 import dataclasses
 import re
 from collections.abc import Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from omnigent.inner.sandbox import SandboxPolicy
 
 _MAX_ORIGINAL_BYTES = 1_048_576
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:.*)\n?$")
@@ -217,3 +222,28 @@ def _reverse_unified_diff(current: str, patch: str) -> str | None:
         cursor = position + new_count
         hunks += 1
     return _bounded_original("".join(original)) if hunks and cursor == len(current_lines) else None
+
+
+def observer_path_within_reach(
+    cwd: Path,
+    sandbox: SandboxPolicy | None,
+    path: str,
+) -> bool:
+    """Keep native file observer reads confined to workspace and declared sandbox grants."""
+    from omnigent.inner.os_env import _resolve_path
+    from omnigent.inner.sandbox import SandboxPolicy, reachable_roots
+
+    policy = (
+        sandbox
+        if isinstance(sandbox, SandboxPolicy)
+        else SandboxPolicy(
+            backend_type="none",
+            active=False,
+            read_roots=None,
+            write_roots=[],
+            write_files=[],
+            allow_network=True,
+        )
+    )
+    resolved = _resolve_path(cwd, path)
+    return any(root.contains(resolved) for root in reachable_roots(cwd, policy))

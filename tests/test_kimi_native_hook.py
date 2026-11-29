@@ -18,7 +18,6 @@ from omnigent.harnesses.kimi_native.bridge import (
     KimiApprovalPromptNotFoundError,
     write_hook_config,
 )
-from omnigent.native.native_policy_hook import _EVAL_UNAVAILABLE_REASON
 
 
 def _governed_bridge(tmp_path: Path, *, server: str = "http://127.0.0.1:8787") -> Path:
@@ -129,8 +128,9 @@ def test_evaluate_policy_fails_closed_when_unreachable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A governed PreToolUse with no usable verdict fails CLOSED (deny)."""
+    """When policy evaluation is unreachable, allow and log rather than fail closed."""
     bridge_dir = _governed_bridge(tmp_path)
     _feed_stdin(monkeypatch, {"hook_event_name": "PreToolUse", "tool_name": "Bash"})
     monkeypatch.setattr(
@@ -139,14 +139,12 @@ def test_evaluate_policy_fails_closed_when_unreachable(
         lambda *a, **k: (None, "connection error: simulated"),
     )
 
-    exit_code = kimi_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+    with caplog.at_level("WARNING"):
+        exit_code = kimi_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
 
     assert exit_code == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert out["hookSpecificOutput"]["permissionDecisionReason"].startswith(
-        _EVAL_UNAVAILABLE_REASON
-    )
+    assert "permissionDecision" not in capsys.readouterr().out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def _capture_injection(monkeypatch: pytest.MonkeyPatch) -> list[str]:

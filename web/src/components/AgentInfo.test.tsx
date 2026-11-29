@@ -81,11 +81,13 @@ const versionEnv = vi.hoisted(() => ({
   enabledConnections: [] as string[],
   serverVersion: null as string | null,
   hostVersion: undefined as string | null | undefined,
+  features: {} as Record<string, boolean>,
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({
     server_version: versionEnv.serverVersion,
     enabled_connections: versionEnv.enabledConnections,
+    features: versionEnv.features,
   }),
 }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -103,6 +105,7 @@ import {
 afterEach(() => {
   cleanup();
   versionEnv.enabledConnections = [];
+  versionEnv.features = {};
   copyTextMock.mockClear();
   createMcpMutate.mockClear();
   updateMcpMutate.mockClear();
@@ -242,8 +245,12 @@ describe("AgentInfoButton hover behavior", () => {
     mousePointerEnter(screen.getByTestId("agent-info-trigger"));
 
     // The panel is now open — the agent name proves the content mounted.
+    // The height cap + overflow keep a tall panel (many models in the usage
+    // breakdown) scrollable instead of clipped past the viewport bottom.
     expect(screen.getByTestId("agent-info-panel")).toHaveClass(
       "menu-surface",
+      "max-h-[var(--radix-popover-content-available-height)]",
+      "overflow-y-auto",
       "rounded-[12px]",
       "ring-0",
     );
@@ -422,7 +429,7 @@ describe("AgentInfoButton session cost row", () => {
   // composer status line). It reads from the shared chat store, so reset
   // the field between cases to keep them independent.
   beforeEach(() => {
-    useChatStore.setState({ sessionCostUsd: null });
+    useChatStore.setState({ sessionCostUsd: null, sessionUsageByModel: null });
   });
 
   it("shows the formatted session cost in the popover when priced", () => {
@@ -452,6 +459,33 @@ describe("AgentInfoButton session cost row", () => {
     // The rest of the popover still renders (agent name proves it opened).
     expect(screen.getByText("Databricks_coding_agent")).toBeInTheDocument();
     expect(screen.queryByTestId("agent-info-session-cost")).toBeNull();
+  });
+
+  it("leaves desktop cost to the session overview but keeps it in the mobile dialog", () => {
+    versionEnv.features = { session_overview: true };
+    useChatStore.setState({
+      sessionCostUsd: 1.234,
+      sessionUsageByModel: {
+        "model-a": {
+          inputTokens: 1,
+          outputTokens: null,
+          totalTokens: 1,
+          cacheReadInputTokens: null,
+          cacheCreationInputTokens: null,
+          totalCostUsd: 1.234,
+        },
+      },
+    });
+    renderButtonWithSession(AGENT_WITH_BOTH, "conv_cost");
+    fireEvent.click(screen.getByTestId("agent-info-trigger"));
+    expect(screen.getByText("Databricks_coding_agent")).toBeInTheDocument();
+    expect(screen.queryByTestId("agent-info-session-cost")).toBeNull();
+    expect(screen.queryByTestId("agent-info-usage-by-model")).toBeNull();
+    cleanup();
+
+    renderContent("conv_cost");
+    expect(screen.getByTestId("agent-info-session-cost")).toHaveTextContent("$1.23");
+    expect(screen.getByTestId("agent-info-usage-by-model")).toBeInTheDocument();
   });
 });
 
@@ -800,6 +834,26 @@ describe("AgentInfoContent keep-warm block", () => {
     renderContent("conv_keep_warm", LEVEL_OWNER, qc);
 
     expect(screen.queryByTestId("agent-info-keep-warm")).toBeNull();
+  });
+
+  it("renders without crashing when list rows omit null keep-warm fields", () => {
+    // GET /v1/sessions serializes SessionListItem with exclude_none=True, so
+    // absent nullable keep-warm fields arrive as undefined rather than null.
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wireKeepWarm: KeepWarmStatus = {
+      state: "on",
+      episode: { pings: 0, cost_usd: 0, estimated: false },
+      total: { pings: 0, cost_usd: 0, estimated: false },
+    };
+    seedListCache(qc, { keep_warm: wireKeepWarm, warm_state: "warm" });
+    renderContent("conv_keep_warm", LEVEL_OWNER, qc);
+
+    const block = screen.getByTestId("agent-info-keep-warm");
+    expect(within(block).getByText("Cache").parentElement).toHaveTextContent("warm");
+    expect(within(block).getByText("State").parentElement).toHaveTextContent("on");
+    expect(block).toHaveTextContent("0 pings $0.00");
+    expect(within(block).queryByText("Stop reason")).toBeNull();
+    expect(within(block).queryByText("Last return")).toBeNull();
   });
 
   it("re-renders when the stream patches the cached row's keep-warm counters", () => {
