@@ -96,8 +96,18 @@ def created_session_launch_args(
         is_approval_skipping_entry,
     )
 
-    controls = effective_controls(harness or "", controls_doc) if harness else None
-    entry = controls.entry_for(mode) if controls is not None else None
+    if not harness or harness not in PERMISSION_LAUNCH_ARGS:
+        if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise ValueError(
+                f"permission_mode {mode!r} skips approval, which a created session can't use; "
+                "choose a mode that asks for approval or uses the harness's reviewer"
+            )
+        raise ValueError(
+            f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; omit it"
+        )
+
+    controls = effective_controls(harness, controls_doc)
+    entry = controls.entry_for(mode)
     if entry is not None:
         if is_approval_skipping_entry(entry):
             raise ValueError(
@@ -110,10 +120,8 @@ def created_session_launch_args(
             if mode == "default" and entry.source == "builtin":
                 return None
             return agy_native_args_for_entry(entry) or None
-        if harness in {"pi", "pi-native"}:
-            return None
         resolved_mode = entry.mode or entry.id
-        modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+        modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
         if resolved_mode in modes:
             return list(modes[resolved_mode]) or None
         if harness == "claude-native":
@@ -169,7 +177,7 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
 # A child spawned to do work inherits these. A planning or read-only parent's
 # child would stop to ask before its first edit, so those modes stay with the parent.
 _INHERITED_PERMISSION_CONCEPTS: frozenset[str] = frozenset(
-    {"manual", "automatic", "edit-automatic"}
+    {"manual", "automatic", "omni-automatic", "edit-automatic"}
 )
 
 
@@ -210,11 +218,14 @@ def inherited_permission_mode(
         return None
     if child_harness == parent_harness:
         return parent_mode
-    if not child_harness:
+    if not child_harness or (
+        child_harness not in PERMISSION_MODE_CONCEPTS and child_harness not in {"pi", "pi-native"}
+    ):
         return None
     child_controls = effective_controls(child_harness, controls_doc)
     if child_controls.entries:
-        matched = child_controls.mode_for_concept(concept)
+        lookup_concept = "automatic" if concept == "omni-automatic" else concept
+        matched = child_controls.mode_for_concept(lookup_concept)
         if matched and matched != "default":
             return matched
     matches = [

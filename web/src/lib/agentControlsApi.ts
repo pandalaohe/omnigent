@@ -106,17 +106,35 @@ export const AGY_FALLBACK_OMNI_AUTO_OPTION: EffectivePermissionOption = {
   source: "composite",
 };
 
+function isAgentControlsSnapshot(data: unknown): data is AgentControlsSnapshot {
+  if (!data || typeof data !== "object") return false;
+  const obj = data as Record<string, unknown>;
+  return (
+    typeof obj.version === "number" &&
+    typeof obj.unreadable === "boolean" &&
+    Array.isArray(obj.warnings) &&
+    obj.document !== null &&
+    typeof obj.document === "object" &&
+    obj.tiers !== null &&
+    typeof obj.tiers === "object" &&
+    obj.agents !== null &&
+    typeof obj.agents === "object"
+  );
+}
+
 export async function fetchAgentControls(): Promise<AgentControlsSnapshot | null> {
-  try {
-    const response = await authenticatedFetch("/v1/agent-controls", { method: "GET" });
-    if (response.status === 404 || response.status === 405) return null;
-    if (!response.ok) return null;
-    const data: unknown = await response.json();
-    if (!data || typeof data !== "object" || !("agents" in data)) return null;
-    return data as AgentControlsSnapshot;
-  } catch {
+  const response = await authenticatedFetch("/v1/agent-controls", { method: "GET" });
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
     return null;
   }
+  if (!response.ok) {
+    throw new Error(`Failed to load agent controls (HTTP ${response.status})`);
+  }
+  const data: unknown = await response.json();
+  if (!isAgentControlsSnapshot(data)) {
+    throw new Error("Invalid agent controls response payload");
+  }
+  return data;
 }
 
 export function useAgentControls() {
@@ -209,21 +227,20 @@ export function effectivePermissionOptions(
     }));
   }
   if (canonical === "antigravity-native") {
-    const base =
-      fallbackOptions.length > 0
-        ? fallbackOptions.map((option) => ({
-            ...option,
-            concept: option.concept ?? permissionModeConcept(canonical, option.value),
-          }))
-        : AGY_NATIVE_PERMISSION_TIERS.map((option) => ({
-            value: option.value,
-            label: option.label,
-            description: option.description,
-            concept: permissionModeConcept(canonical, option.value),
-            liveSwitch: true,
-          }));
-    if (base.some((option) => option.value === "omni-auto")) return base;
-    return [...base, AGY_FALLBACK_OMNI_AUTO_OPTION];
+    // Old servers without GET /v1/agent-controls cannot apply omni-auto; keep their exact options.
+    if (fallbackOptions.length > 0) {
+      return fallbackOptions.map((option) => ({
+        ...option,
+        concept: option.concept ?? permissionModeConcept(canonical, option.value),
+      }));
+    }
+    return AGY_NATIVE_PERMISSION_TIERS.map((option) => ({
+      value: option.value,
+      label: option.label,
+      description: option.description,
+      concept: permissionModeConcept(canonical, option.value),
+      liveSwitch: true,
+    }));
   }
   return [...fallbackOptions];
 }

@@ -1168,13 +1168,62 @@ async def _launch_and_record(
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
-    from omnigent.agent_controls import agy_launch_args_for_session
-
-    agy_tier_args = agy_launch_args_for_session(
-        labels if isinstance(labels, dict) else None,
-        launch_args,
-        supports_auto=supports_auto,
+    from omnigent.agent_controls import (
+        agy_launch_args_for_session,
+        decode_launch_fallback_plan,
+        decode_permission_entry_label,
     )
+
+    label_map = labels if isinstance(labels, dict) else {}
+    agy_tier_args: list[str] | None = None
+    if resume:
+        # On restart/resume, re-resolve against the owner's latest agent_controls when reachable.
+        try:
+            controls_resp = await client.get("/v1/agent-controls", timeout=5.0)
+            if controls_resp.status_code == 200:
+                controls_body = controls_resp.json()
+                ag_agent = (
+                    controls_body.get("agents", {}).get("antigravity-native")
+                    if isinstance(controls_body, dict)
+                    else None
+                )
+                entry_binding = decode_permission_entry_label(
+                    label_map.get("omnigent.permission.entry")
+                )
+                desired_id = entry_binding["tier"] if entry_binding is not None else tier
+                if isinstance(ag_agent, dict) and isinstance(ag_agent.get("entries"), list):
+                    matched_entry = next(
+                        (
+                            item
+                            for item in ag_agent["entries"]
+                            if isinstance(item, dict) and item.get("id") == desired_id
+                        ),
+                        None,
+                    )
+                    if isinstance(matched_entry, dict):
+                        raw_args = matched_entry.get("launch_args")
+                        if isinstance(raw_args, list) and all(
+                            isinstance(a, str) for a in raw_args
+                        ):
+                            agy_tier_args = list(raw_args)
+                        else:
+                            mode_val = matched_entry.get("mode")
+                            if isinstance(mode_val, str) and mode_val:
+                                if mode_val == "full":
+                                    agy_tier_args = ["--dangerously-skip-permissions"]
+                                elif mode_val in {"default", "ask"}:
+                                    agy_tier_args = []
+                                else:
+                                    agy_tier_args = ["--mode", mode_val]
+        except Exception:
+            agy_tier_args = None
+    if agy_tier_args is None:
+        agy_tier_args = agy_launch_args_for_session(
+            label_map or None,
+            launch_args,
+            supports_auto=supports_auto,
+        )
+    fallback_plan = decode_launch_fallback_plan(label_map or None)
     launch = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=conversation_id if resume else None,
@@ -1211,13 +1260,78 @@ async def _launch_and_record(
 
     argv = wrap_agy_gateway_launch(argv, env_overrides)
     _update_progress(startup_progress, "Starting Antigravity terminal...")
-    launched = await _launch_antigravity_terminal(
-        client,
-        session_id,
-        argv=argv,
-        env=env_overrides,
-        command=argv[0],
-    )
+    try:
+        launched = await _launch_antigravity_terminal(
+            client,
+            session_id,
+            argv=argv,
+            env=env_overrides,
+            command=argv[0],
+        )
+    except Exception as launch_exc:
+        if fallback_plan is None:
+            raise
+        fallback_tier = str(fallback_plan.get("fallback_tier") or "ask")
+        fallback_args = [
+            str(arg) for arg in (fallback_plan.get("fallback_args") or ()) if isinstance(arg, str)
+        ]
+        try:
+            await asyncio.to_thread(
+                apply_agy_permission_tier, bridge_dir, fallback_tier, supports_auto=supports_auto
+            )
+            fallback_launch = await asyncio.to_thread(
+                build_agy_launch,
+                conversation_id=conversation_id if resume else None,
+                model=model,
+                resume=resume,
+                extra_args=replace_agy_tier_launch_args(antigravity_args, fallback_args),
+                effort=effort if isinstance(effort, str) and effort else None,
+                log_dir=bridge_dir,
+                command=command,
+                catalog_models=catalog_models,
+            )
+            fallback_argv = wrap_agy_gateway_launch(
+                [
+                    *cmd_argv,
+                    f"--gemini_dir={agy_gemini_dir(bridge_dir)}",
+                    *fallback_launch.argv[1:],
+                ],
+                env_overrides,
+            )
+            launched = await _launch_antigravity_terminal(
+                client,
+                session_id,
+                argv=fallback_argv,
+                env=env_overrides,
+                command=fallback_argv[0],
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                await client.post(
+                    f"/v1/sessions/{session_id}/hooks/agent-control-fallback",
+                    json={
+                        "message": str(launch_exc)[:512],
+                        "retry_succeeded": False,
+                    },
+                    timeout=10.0,
+                )
+            raise
+        tier = fallback_tier
+        with contextlib.suppress(Exception):
+            await client.post(
+                f"/v1/sessions/{session_id}/hooks/agent-control-fallback",
+                json={
+                    "message": str(launch_exc)[:512],
+                    "retry_succeeded": True,
+                },
+                timeout=10.0,
+            )
+    with contextlib.suppress(Exception):
+        await client.post(
+            f"/v1/sessions/{session_id}/hooks/agent-control-launch-confirm",
+            json={"tier": tier},
+            timeout=10.0,
+        )
     # Advertise the tmux pane so a web turn to this CLI-launched session can be
     # bootstrapped into the idle agy TUI by the executor (agy mints its
     # conversation only after it processes a turn; until then connect-RPC has

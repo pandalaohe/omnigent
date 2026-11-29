@@ -648,23 +648,17 @@ export function ForkRunConfig({
     }
     if (hasPermission) {
       if (touched.permission || reportAll) {
-        value.terminalLaunchArgs =
-          permission === CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-            ? []
-            : ["--permission-mode", permission];
+        value.permissionMode = permission;
       }
     } else if (hasApproval && (touched.mode || reportAll)) {
       if (isCodex && mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE) {
-        // Bypass is a LABEL, not launch args: clear any preset flags and set
-        // the dedicated opt-in the server turns into the bypass label.
         value.terminalLaunchArgs = [];
         value.codexBypassSandbox = true;
       } else {
-        value.terminalLaunchArgs =
-          CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === mode)?.args ?? [];
+        value.permissionMode = mode;
       }
     } else if (hasCursor && (touched.mode || reportAll)) {
-      value.terminalLaunchArgs = CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === mode)?.args ?? [];
+      value.permissionMode = mode;
     }
     if (hasAgyPermissionTier && (touched.mode || reportAll || sourceSession !== null))
       value.permissionTier = mode;

@@ -256,8 +256,25 @@ def test_launch_fallback_authority_comparison() -> None:
     assert is_builtin_not_wider("automatic", "automatic") is True
     assert is_builtin_not_wider("automatic", "read-only") is False
 
-    # Scenario 5: Claude default (manual) overridden to unknown mode -> built-in is not wider
-    doc_claude = {
+    # Scenario 5a: Claude default (manual) overridden to proven wider mode (acceptEdits) -> builtin
+    doc_claude_known = {
+        "version": 1,
+        "agents": {
+            "claude-native": {
+                "permission": {"entries": {"default": {"native": {"mode": "acceptEdits"}}}}
+            }
+        },
+    }
+    entry_claude_known = effective_controls("claude-native", doc_claude_known).entry_for("default")
+    assert entry_claude_known is not None
+    assert entry_claude_known.stance == "edit-automatic"
+    plan_claude_known = build_launch_fallback_plan("claude-native", entry_claude_known)
+    assert plan_claude_known is not None
+    assert plan_claude_known["strategy"] == "builtin"
+    assert plan_claude_known["fallback_args"] == ["--permission-mode", "default"]
+
+    # Scenario 5b: Unknown mode has unproven stance -> default_stance (never risks widening)
+    doc_claude_unknown = {
         "version": 1,
         "agents": {
             "claude-native": {
@@ -265,12 +282,15 @@ def test_launch_fallback_authority_comparison() -> None:
             }
         },
     }
-    entry_claude = effective_controls("claude-native", doc_claude).entry_for("default")
-    assert entry_claude is not None
-    plan_claude = build_launch_fallback_plan("claude-native", entry_claude)
-    assert plan_claude is not None
-    assert plan_claude["strategy"] == "builtin"
-    assert plan_claude["fallback_args"] == ["--permission-mode", "default"]
+    entry_claude_unknown = effective_controls("claude-native", doc_claude_unknown).entry_for(
+        "default"
+    )
+    assert entry_claude_unknown is not None
+    assert entry_claude_unknown.stance == "unknown"
+    plan_claude_unknown = build_launch_fallback_plan("claude-native", entry_claude_unknown)
+    assert plan_claude_unknown is not None
+    assert plan_claude_unknown["strategy"] == "default_stance"
+    assert plan_claude_unknown["fallback_args"] == []
 
     # Scenario 6: Codex approve-for-me overridden to read-only args -> built-in is wider!
     doc_codex = {
@@ -279,9 +299,7 @@ def test_launch_fallback_authority_comparison() -> None:
             "codex-native": {
                 "permission": {
                     "entries": {
-                        "approve-for-me": {
-                            "native": {"launch_args": ["--sandbox", "read-only", "--bad-flag"]}
-                        }
+                        "approve-for-me": {"native": {"launch_args": ["--sandbox", "read-only"]}}
                     }
                 }
             }
@@ -337,18 +355,25 @@ def test_inherited_permission_mode_respects_concepts() -> None:
 
 
 def test_answer_native_permission_omni_auto_rules() -> None:
+    from omnigent.server.permission_tiers import ConfirmedPermissionState
+
     ag = effective_controls("antigravity-native", None)
     omni = ag.entry_for("omni-auto")
     assert omni is not None
+    ready_labels = ConfirmedPermissionState("accept-edits", 1, "ready").labels(
+        "antigravity-native"
+    )
     conv = SimpleNamespace(
+        id="conv_test_ag",
         labels={
+            **ready_labels,
             "omnigent.antigravity_native.permission_tier": "accept-edits",
             PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
         },
         terminal_launch_args=["--mode", "accept-edits"],
     )
 
-    # 1. Normal workspace command -> allow_once
+    # 0. Unconfirmed or switching/blocked base -> ask_user
     benign_params = to_elicitation_params(
         {
             "kind": "permission",
@@ -362,8 +387,51 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             },
         }
     )
+    unconfirmed_conv = SimpleNamespace(
+        id="conv_unconfirmed",
+        labels={
+            "omnigent.antigravity_native.permission_tier": "accept-edits",
+            PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
+        },
+        terminal_launch_args=["--mode", "accept-edits"],
+    )
+    decision, reason = answer_native_permission(unconfirmed_conv, None, benign_params)
+    assert decision == "ask_user" and reason == "base_not_confirmed"
+
+    switching_labels = ConfirmedPermissionState("accept-edits", 1, "switching", "tx1").labels(
+        "antigravity-native"
+    )
+    switching_conv = SimpleNamespace(
+        id="conv_switching",
+        labels={
+            **switching_labels,
+            "omnigent.antigravity_native.permission_tier": "accept-edits",
+            PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
+        },
+        terminal_launch_args=["--mode", "accept-edits"],
+    )
+    decision, reason = answer_native_permission(switching_conv, None, benign_params)
+    assert decision == "ask_user" and reason == "base_not_confirmed"
+
+    # 1. Normal workspace command on confirmed ready base -> allow_once
     decision, reason = answer_native_permission(conv, None, benign_params)
     assert decision == "allow_once", reason
+
+    # 1b. URL-mode or non-empty requestedSchema elicitation -> ask_user
+    url_params = {
+        **benign_params.model_dump(),
+        "mode": "url",
+        "url": "https://example.com/auth",
+    }
+    decision, reason = answer_native_permission(conv, None, url_params)
+    assert decision == "ask_user" and reason == "non_form_elicitation"
+
+    schema_params = {
+        **benign_params.model_dump(),
+        "requestedSchema": {"type": "object", "properties": {"a": {"type": "string"}}},
+    }
+    decision, reason = answer_native_permission(conv, None, schema_params)
+    assert decision == "ask_user" and reason == "structured_schema"
 
     # 2. Severe floor-matched command -> ask_user
     severe_params = to_elicitation_params(
@@ -445,10 +513,105 @@ def test_answer_native_permission_omni_auto_rules() -> None:
     assert decision == "ask_user"
 
 
-def test_agent_controls_size_constant() -> None:
-    assert AGENT_CONTROLS_MAX_BYTES == 16 * 1024
-    raw = json.dumps({"version": 1, "tiers": {}, "agents": {}}).encode("utf-8")
-    assert len(raw) < AGENT_CONTROLS_MAX_BYTES
+def test_agent_controls_utf8_size_boundary_and_malformed_answerer() -> None:
+    # Malformed non-string answerer (list) warns without TypeError
+    parsed, warnings = parse_agent_controls_lenient({"tiers": {"omni-auto": {"answerer": []}}})
+    assert "answerer" not in parsed["tiers"]["omni-auto"]
+    assert any("answerer" in w for w in warnings)
+
+    # Codex equals-form read-only arg is classified accurately (never widens fallback)
+    codex_ro = {
+        "version": 1,
+        "agents": {
+            "codex-native": {
+                "permission": {
+                    "entries": {
+                        "approve-for-me": {"native": {"launch_args": ["--sandbox=read-only"]}}
+                    }
+                }
+            }
+        },
+    }
+    entry = effective_controls("codex-native", codex_ro).entry_for("approve-for-me")
+    assert entry is not None
+    assert entry.stance == "read-only"
+    plan = build_launch_fallback_plan("codex-native", entry)
+    assert plan is not None and plan["strategy"] == "default_stance"
+
+    # Unrecognized launch flag gets unknown stance -> refused for delegated create
+    unknown_flag_doc = {
+        "version": 1,
+        "agents": {
+            "codex-native": {
+                "permission": {
+                    "entries": {"approve-for-me": {"native": {"launch_args": ["--custom-flag=1"]}}}
+                }
+            }
+        },
+    }
+    unknown_entry = effective_controls("codex-native", unknown_flag_doc).entry_for(
+        "approve-for-me"
+    )
+    assert unknown_entry is not None and unknown_entry.stance == "unknown"
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args(
+            "codex-native", "approve-for-me", controls_doc=unknown_flag_doc
+        )
+
+    # Composite over mode-overridden base uses the overridden mode in launch args & fallback plan
+    overridden_base_doc = {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {
+                "permission": {"entries": {"accept-edits": {"native": {"mode": "plan"}}}}
+            }
+        },
+    }
+    omni_custom = effective_controls("antigravity-native", overridden_base_doc).entry_for(
+        "omni-auto"
+    )
+    assert omni_custom is not None
+    from omnigent.agent_controls import agy_native_args_for_entry
+
+    assert omni_custom.mode == "plan"
+    assert omni_custom.live_switch is False
+    assert agy_native_args_for_entry(omni_custom) == ["--mode", "plan"]
+    assert build_launch_fallback_plan("antigravity-native", omni_custom) is not None
+
+    # Encoded UTF-8 boundary check: 16 KiB exact fits; 16 KiB + 1 byte fails
+    pad_len = AGENT_CONTROLS_MAX_BYTES - len(
+        json.dumps(
+            {
+                "agents": {
+                    "claude-native": {
+                        "permission": {"entries": {"auto": {"native": {"mode": ""}}}}
+                    }
+                },
+                "version": 1,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    fitting = {
+        "version": 1,
+        "agents": {
+            "claude-native": {
+                "permission": {"entries": {"auto": {"native": {"mode": "a" * pad_len}}}}
+            }
+        },
+    }
+    validate_agent_controls(fitting)
+    too_big = {
+        "version": 1,
+        "agents": {
+            "claude-native": {
+                "permission": {"entries": {"auto": {"native": {"mode": "a" * (pad_len + 1)}}}}
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="16 KiB"):
+        validate_agent_controls(too_big)
 
 
 def test_replace_claude_permission_args() -> None:

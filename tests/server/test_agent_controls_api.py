@@ -152,7 +152,7 @@ def test_corrupt_agent_controls_row_isolated_and_resettable(tmp_path: Path, db_u
                 .values(value="{not-valid-json")
             )
 
-        # Other preferences still read normally
+        # Other preferences still read and patch normally
         me = client.get("/v1/me")
         assert me.status_code == 200
         assert me.json()["preferences"]["settings"]["context_indicator"] == "always"
@@ -170,6 +170,40 @@ def test_corrupt_agent_controls_row_isolated_and_resettable(tmp_path: Path, db_u
         assert reset.status_code == 200
         after_reset = client.get("/v1/agent-controls").json()
         assert after_reset["unreadable"] is False
+
+        # Valid JSON with malformed fields in DB still keeps /v1/me & sibling writes healthy
+        with prefs._write_session("malformed_field_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.context_indicator",
+                )
+                .values(value='"always"')
+            )
+        client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1}},
+        )
+        with prefs._write_session("malformed_field_row_write") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(value='{"version":1,"tiers":{"omni-auto":{"answerer":["bad"]}}}')
+            )
+        assert client.get("/v1/me").status_code == 200
+        assert (
+            client.patch(
+                "/v1/me/preferences/context_indicator", json={"value": "auto"}
+            ).status_code
+            == 200
+        )
+        lenient_snap = client.get("/v1/agent-controls").json()
+        assert lenient_snap["unreadable"] is False
+        assert any("answerer" in w for w in lenient_snap["warnings"])
 
 
 def test_session_create_permission_mode_and_ag_omni_auto(tmp_path: Path, db_uri: str) -> None:
@@ -268,7 +302,7 @@ async def test_ag_omni_auto_elicitation_hook_allows_benign_and_escalates_severe(
         assert created.status_code == 201
         session_id = created.json()["id"]
 
-        # 1. Benign command is answered once immediately by rules without creating a user card
+        # 0. Before runner launch-confirm, benign command MUST park (not auto-accept)
         benign_params = to_elicitation_params(
             {
                 "kind": "permission",
@@ -280,6 +314,46 @@ async def test_ag_omni_auto_elicitation_hook_allows_benign_and_escalates_severe(
                 },
             }
         )
+        unconfirmed_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+                json={
+                    "elicitation_id": "elicit_agy_before_confirm",
+                    "params": benign_params.model_dump(mode="json"),
+                },
+            )
+        )
+        deadline_pre = time.monotonic() + 3.0
+        while (
+            not any(
+                ev.get("elicitation_id") == "elicit_agy_before_confirm"
+                for ev in pending_elicitations.snapshot_for(session_id)
+            )
+            and time.monotonic() < deadline_pre
+        ):
+            await asyncio.sleep(0.02)
+        assert any(
+            ev.get("elicitation_id") == "elicit_agy_before_confirm"
+            for ev in pending_elicitations.snapshot_for(session_id)
+        )
+        await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "approval",
+                "data": {"elicitation_id": "elicit_agy_before_confirm", "action": "accept"},
+            },
+        )
+        pre_resp = await asyncio.wait_for(unconfirmed_task, timeout=5.0)
+        assert pre_resp.status_code == 200
+
+        # Confirm AG's launched base tier as ready
+        confirm = await client.post(
+            f"/v1/sessions/{session_id}/hooks/agent-control-launch-confirm",
+            json={"tier": "accept-edits"},
+        )
+        assert confirm.status_code == 200, confirm.text
+
+        # 1. After confirmation, benign command is answered once immediately by rules
         res = await client.post(
             f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
             json={
@@ -418,6 +492,36 @@ def test_agent_control_fallback_hook_records_failure_and_notice(
     app, _prefs, convs = _make_app(tmp_path, db_uri)
     with TestClient(app) as client:
         ag_id = builtin_agent_id("antigravity-native-ui")
+
+        # Unstamped built-in session cannot record a fallback failure (tampering boundary)
+        unstamped = client.post(
+            "/v1/sessions",
+            json={"agent_id": ag_id, "permission_tier": "auto"},
+        )
+        assert unstamped.status_code == 201
+        rejected = client.post(
+            f"/v1/sessions/{unstamped.json()['id']}/hooks/agent-control-fallback",
+            json={"host": "workstation-01", "message": "spoofed"},
+        )
+        assert rejected.status_code == 400
+
+        # Customised entry stamps a fallback plan -> fallback hook derives entry from stamp
+        patch_r = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "antigravity-native": {
+                            "permission": {
+                                "entries": {"auto": {"native": {"mode": "future-auto"}}}
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        assert patch_r.status_code == 200
         created = client.post(
             "/v1/sessions",
             json={"agent_id": ag_id, "permission_tier": "auto"},
@@ -428,11 +532,9 @@ def test_agent_control_fallback_hook_records_failure_and_notice(
         hook = client.post(
             f"/v1/sessions/{session_id}/hooks/agent-control-fallback",
             json={
-                "harness": "antigravity-native",
-                "entry": "auto",
                 "host": "workstation-01",
                 "message": "unknown mode 'future-auto'",
-                "strategy": "builtin",
+                "retry_succeeded": True,
             },
         )
         assert hook.status_code == 200, hook.text

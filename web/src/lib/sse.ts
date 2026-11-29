@@ -814,6 +814,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(typeof data.permission_tiers_capability === "boolean"
         ? { permissionTiersCapability: data.permission_tiers_capability }
         : {}),
+      ...(typeof data.permission_entry === "string"
+        ? { permissionEntry: data.permission_entry || null }
+        : {}),
     } satisfies SessionPermissionModeEvent;
   }
   if (eventType === "session.background_tasks") {

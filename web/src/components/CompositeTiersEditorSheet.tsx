@@ -230,7 +230,9 @@ export function CompositeTiersEditorSheet({
                   </label>
                   {!allAgents && (
                     <div className="flex flex-wrap gap-3 pt-1">
-                      {SUPPORTED_AGENT_LABELS.map((agentItem) => {
+                      {SUPPORTED_AGENT_LABELS.filter((agentItem) =>
+                        tier.supported_agents.includes(agentItem.id),
+                      ).map((agentItem) => {
                         const checked = selectedAgents.includes(agentItem.id);
                         return (
                           <label

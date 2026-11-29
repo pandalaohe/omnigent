@@ -4366,6 +4366,7 @@ async def _post_agent_control_fallback(
     server_client: httpx.AsyncClient | None,
     plan: Mapping[str, Any],
     message: str,
+    retry_succeeded: bool = True,
 ) -> None:
     """Record a custom-control launch failure and notify the session transcript."""
     if server_client is None:
@@ -4387,6 +4388,7 @@ async def _post_agent_control_fallback(
                 "host": host_name,
                 "message": message[:512],
                 "strategy": plan.get("strategy", "default_stance"),
+                "retry_succeeded": retry_succeeded,
             },
             timeout=15.0,
         )
@@ -4394,6 +4396,31 @@ async def _post_agent_control_fallback(
     except (httpx.HTTPError, RuntimeError):
         _logger.warning(
             "agent-control fallback hook failed for session %s",
+            session_id,
+            exc_info=True,
+        )
+
+
+async def _post_agent_control_launch_confirm(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    tier: str,
+) -> None:
+    """Confirm Antigravity native's launched permission tier as ready on the server."""
+    if server_client is None:
+        return
+    quoted_id = urllib.parse.quote(session_id, safe="")
+    try:
+        resp = await server_client.post(
+            f"/v1/sessions/{quoted_id}/hooks/agent-control-launch-confirm",
+            json={"tier": tier},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+    except (httpx.HTTPError, RuntimeError):
+        _logger.warning(
+            "agent-control launch-confirm hook failed for session %s",
             session_id,
             exc_info=True,
         )
@@ -6668,6 +6695,7 @@ async def _auto_create_codex_terminal(
     ensure_comment_relay: _EnsureCommentRelay | None = None,
     global_instructions: str | None = None,
     startup_required: bool = False,
+    fallback_permission_args: Sequence[str] | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Codex terminal for a codex-native session.
@@ -6804,7 +6832,13 @@ async def _auto_create_codex_terminal(
     # Thread the spec so its executor.auth / legacy profile win over
     # machine-level config, parity with the in-process harness (#2744).
     _launch_spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
-    _codex_terminal_args = launch_config.terminal_launch_args or ()
+    _codex_terminal_args: Sequence[str] = launch_config.terminal_launch_args or ()
+    if fallback_permission_args is not None:
+        from omnigent.agent_controls import replace_codex_permission_args
+
+        _codex_terminal_args = replace_codex_permission_args(
+            _codex_terminal_args, fallback_permission_args
+        )
     _codex_launch = await asyncio.to_thread(
         resolve_native_codex_launch,
         model=default_model,
@@ -8941,44 +8975,64 @@ async def _auto_create_antigravity_terminal(
         fallback_args = tuple(
             str(arg) for arg in (fallback_plan.get("fallback_args") or ()) if isinstance(arg, str)
         )
-        await asyncio.to_thread(
-            apply_agy_permission_tier, bridge_dir, fallback_tier, supports_auto=supports_auto
-        )
-        fallback_launch = await asyncio.to_thread(
-            build_agy_launch,
-            conversation_id=external_session_id if resume else None,
-            model=model,
-            resume=resume,
-            extra_args=replace_agy_tier_launch_args(terminal_launch_args, fallback_args),
-            effort=effort if isinstance(effort, str) and effort else None,
-            log_dir=bridge_dir,
-            catalog_models=catalog_models,
-            **launch_kwargs,
-        )
-        fallback_argv = wrap_agy_gateway_launch(
-            [*cmd_argv, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *fallback_launch.argv[1:]],
-            env_overrides,
-        )
-        terminal_view = await resource_registry.launch_required_terminal(
-            session_id=session_id,
-            terminal_name="antigravity",
-            session_key="main",
-            resource_role=ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
-            spec=dataclasses.replace(
-                agy_terminal_spec,
-                command=fallback_argv[0],
-                args=list(fallback_argv[1:]),
-            ),
-        )
+        try:
+            await asyncio.to_thread(
+                apply_agy_permission_tier, bridge_dir, fallback_tier, supports_auto=supports_auto
+            )
+            fallback_launch = await asyncio.to_thread(
+                build_agy_launch,
+                conversation_id=external_session_id if resume else None,
+                model=model,
+                resume=resume,
+                extra_args=replace_agy_tier_launch_args(terminal_launch_args, fallback_args),
+                effort=effort if isinstance(effort, str) and effort else None,
+                log_dir=bridge_dir,
+                catalog_models=catalog_models,
+                **launch_kwargs,
+            )
+            fallback_argv = wrap_agy_gateway_launch(
+                [
+                    *cmd_argv,
+                    f"--gemini_dir={agy_gemini_dir(bridge_dir)}",
+                    *fallback_launch.argv[1:],
+                ],
+                env_overrides,
+            )
+            terminal_view = await resource_registry.launch_required_terminal(
+                session_id=session_id,
+                terminal_name="antigravity",
+                session_key="main",
+                resource_role=ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
+                spec=dataclasses.replace(
+                    agy_terminal_spec,
+                    command=fallback_argv[0],
+                    args=list(fallback_argv[1:]),
+                ),
+            )
+        except Exception:
+            await _post_agent_control_fallback(
+                session_id=session_id,
+                server_client=server_client,
+                plan=fallback_plan,
+                message=str(launch_error),
+                retry_succeeded=False,
+            )
+            raise
         tier = fallback_tier
         await _post_agent_control_fallback(
             session_id=session_id,
             server_client=server_client,
             plan=fallback_plan,
             message=str(launch_error),
+            retry_succeeded=True,
         )
 
     _AGY_CONFIRMED_PERMISSION_TIERS[bridge_dir.resolve()] = tier
+    await _post_agent_control_launch_confirm(
+        session_id=session_id,
+        server_client=server_client,
+        tier=tier,
+    )
 
     # Resolve THIS session's own agy tmux pane (socket + target). Used to scope
     # the cold-start's ``StartCascade`` port to the agy running under this
@@ -12200,19 +12254,30 @@ async def _auto_create_claude_terminal(
                 env_spec,
                 args=replace_claude_permission_args(env_spec.args, fallback_args),
             )
-            terminal_view = await resource_registry.launch_required_terminal(
-                session_id=session_id,
-                terminal_name="claude",
-                session_key="main",
-                spec=fallback_spec,
-                parent_os_env=agent_os_env,
-                resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
-            )
+            try:
+                terminal_view = await resource_registry.launch_required_terminal(
+                    session_id=session_id,
+                    terminal_name="claude",
+                    session_key="main",
+                    spec=fallback_spec,
+                    parent_os_env=agent_os_env,
+                    resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+                )
+            except Exception:
+                await _post_agent_control_fallback(
+                    session_id=session_id,
+                    server_client=server_client,
+                    plan=claude_fallback_plan,
+                    message=str(first_launch_error),
+                    retry_succeeded=False,
+                )
+                raise
             await _post_agent_control_fallback(
                 session_id=session_id,
                 server_client=server_client,
                 plan=claude_fallback_plan,
                 message=str(first_launch_error),
+                retry_succeeded=True,
             )
     except (Exception, asyncio.CancelledError) as launch_error:
         release_offer()
@@ -13152,7 +13217,9 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
     """
     from omnigent.harnesses.codex_native.app_server import is_active_writer_error
 
-    async def launch() -> SessionResourceView:
+    async def launch(
+        *, fallback_permission_args: Sequence[str] | None = None
+    ) -> SessionResourceView:
         return await _auto_create_codex_terminal(
             ctx.session_id,
             ctx.resource_registry,
@@ -13165,18 +13232,52 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             ensure_comment_relay=ctx.ensure_comment_relay,
             global_instructions=ctx.global_instructions,
             startup_required=ctx.startup_required,
+            fallback_permission_args=fallback_permission_args,
         )
 
     try:
         return await launch()
     except Exception as exc:
-        if not is_active_writer_error(exc):
-            raise
-        _logger.warning(
-            "Codex thread for session=%s still has another writer; reaping it and retrying",
-            ctx.session_id,
+        if is_active_writer_error(exc):
+            _logger.warning(
+                "Codex thread for session=%s still has another writer; reaping it and retrying",
+                ctx.session_id,
+            )
+            return await launch()
+        from omnigent.agent_controls import decode_launch_fallback_plan
+
+        init_labels = (
+            getattr(ctx.session_init, "labels", None) if ctx.session_init is not None else None
         )
-        return await launch()
+        codex_fallback_plan = decode_launch_fallback_plan(
+            init_labels if isinstance(init_labels, Mapping) else None
+        )
+        if codex_fallback_plan is None:
+            raise
+        fallback_args = [
+            str(arg)
+            for arg in (codex_fallback_plan.get("fallback_args") or ())
+            if isinstance(arg, str)
+        ]
+        try:
+            view = await launch(fallback_permission_args=fallback_args)
+        except Exception:
+            await _post_agent_control_fallback(
+                session_id=ctx.session_id,
+                server_client=ctx.server_client,
+                plan=codex_fallback_plan,
+                message=str(exc),
+                retry_succeeded=False,
+            )
+            raise
+        await _post_agent_control_fallback(
+            session_id=ctx.session_id,
+            server_client=ctx.server_client,
+            plan=codex_fallback_plan,
+            message=str(exc),
+            retry_succeeded=True,
+        )
+        return view
 
 
 async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:

@@ -1603,6 +1603,7 @@ def register_hooks_routes(
     permission_store: PermissionStore | None = None,
     agent_cache: AgentCache | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
+    runner_tunnel_tokens: frozenset[str] | None = None,
 ) -> None:
     """Register the hooks routes on router."""
 
@@ -3422,6 +3423,94 @@ def register_hooks_routes(
             media_type="application/json",
         )
 
+    def _require_bound_runner_or_local_owner(
+        request: Request,
+        conv: Conversation,
+        caller_user_id: str | None,
+    ) -> None:
+        from omnigent.server.routes.sessions.routes_peer import _runner_authorized_for_sender
+
+        if _runner_authorized_for_sender(request, conv, runner_tunnel_tokens):
+            return
+        if auth_provider is None and runner_tunnel_tokens is None:
+            return
+        raise OmnigentError(
+            "Only the session's bound runner may report permission launch status.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+    @router.post(
+        "/sessions/{session_id}/hooks/agent-control-launch-confirm",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def agent_control_launch_confirm_hook(
+        request: Request,
+        session_id: str,
+    ) -> Response:
+        """Confirm Antigravity native's launched permission tier as ready on the server."""
+        from omnigent.permission_tiers import normalize_permission_tier
+        from omnigent.server.permission_tiers import (
+            PERMISSION_CAPABILITY_LABEL_KEY,
+            PERMISSION_CAPABILITY_VALUE,
+            ConfirmedPermissionState,
+            publish_permission_tier_state,
+            read_permission_state,
+            tier_label_key,
+        )
+        from omnigent.server.routes._errors import session_not_found as _session_not_found
+
+        user_id = _get_user_id(request, auth_provider)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        _require_bound_runner_or_local_owner(request, conv, user_id)
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                f"Invalid JSON in agent-control launch-confirm body: {exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("tier"), str):
+            raise OmnigentError(
+                "agent-control launch-confirm requires a 'tier' string.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        try:
+            tier = normalize_permission_tier(
+                payload["tier"], harness="antigravity-native", legacy=True
+            )
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        current = read_permission_state(conv.labels, harness="antigravity-native")
+        confirmed = ConfirmedPermissionState(tier, max(1, current.revision), "ready")
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            session_id,
+            {
+                **confirmed.labels("antigravity-native"),
+                tier_label_key("antigravity-native"): tier,
+                PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+            },
+        )
+        from omnigent.agent_controls import (
+            PERMISSION_ENTRY_LABEL_KEY,
+            decode_permission_entry_label,
+        )
+
+        binding = decode_permission_entry_label(conv.labels.get(PERMISSION_ENTRY_LABEL_KEY))
+        publish_permission_tier_state(
+            session_id,
+            confirmed,
+            permission_entry=binding["tier"] if binding is not None else "",
+        )
+        return Response(
+            content=json.dumps({"confirmed": True, "tier": tier, "revision": confirmed.revision}),
+            media_type="application/json",
+        )
+
     @router.post(
         "/sessions/{session_id}/hooks/agent-control-fallback",
         include_in_schema=False,
@@ -3432,11 +3521,26 @@ def register_hooks_routes(
         request: Request,
         session_id: str,
     ) -> Response:
-        """Record a customised permission launch/switch failure and notify the session."""
-        user_id = _get_user_id(request, auth_provider)
-        await _require_access(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        """Record a customised permission launch failure from the bound runner and notify."""
+        from omnigent.agent_controls import (
+            AGY_STAMPED_SETTING_LABEL_KEY,
+            PERMISSION_ENTRY_LABEL_KEY,
+            decode_launch_fallback_plan,
         )
+        from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.routes._errors import session_not_found as _session_not_found
+        from omnigent.server.routes._sessions.orchestration import (
+            _persist_external_conversation_item,
+        )
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.session_collab import collab_owner_for
+
+        user_id = _get_user_id(request, auth_provider)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        _require_bound_runner_or_local_owner(request, conv, user_id)
         try:
             payload = await request.json()
         except json.JSONDecodeError as exc:
@@ -3449,54 +3553,69 @@ def register_hooks_routes(
                 "agent-control fallback hook body must be a JSON object.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        harness = payload.get("harness")
-        entry_id = payload.get("entry")
-        host = payload.get("host") or "host"
-        message = payload.get("message") or "Agent rejected the customised permission setting."
-        strategy = payload.get("strategy") or "default_stance"
-        if (
-            not isinstance(harness, str)
-            or not harness
-            or not isinstance(entry_id, str)
-            or not entry_id
-        ):
+        # Derive harness, entry, and recovery strategy strictly from the session's stamped plan.
+        stamped_plan = decode_launch_fallback_plan(conv.labels)
+        if stamped_plan is None:
             raise OmnigentError(
-                "agent-control fallback requires 'harness' and 'entry'.",
+                "Session has no stamped custom permission fallback plan.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        from omnigent.server.auth import RESERVED_USER_LOCAL
-        from omnigent.server.routes._errors import session_not_found as _session_not_found
-        from omnigent.server.routes._sessions.orchestration import (
-            _persist_external_conversation_item,
-        )
-        from omnigent.server.schemas import SessionEventInput
-        from omnigent.server.session_collab import collab_owner_for
+        harness = str(stamped_plan.get("harness") or "")
+        entry_id = str(stamped_plan.get("entry") or "")
+        strategy = str(stamped_plan.get("strategy") or "default_stance")
+        if not harness or not entry_id:
+            raise OmnigentError(
+                "Stamped permission fallback plan is incomplete.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        host = str(payload.get("host") or "host")[:128]
+        message = str(
+            payload.get("message") or "Agent rejected the customised permission setting."
+        )[:512]
+        retry_succeeded = payload.get("retry_succeeded") is not False
 
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None:
-            raise _session_not_found()
-        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        prefs_store = user_preferences_store or getattr(
+            request.app.state, "user_preferences_store", None
+        )
         if prefs_store is not None:
             owner_id = await asyncio.to_thread(
                 collab_owner_for, conv, conversation_store, permission_store
             )
             await asyncio.to_thread(
                 prefs_store.record_agent_control_failure,
-                owner_id or user_id or RESERVED_USER_LOCAL,
+                owner_id or RESERVED_USER_LOCAL,
                 harness=harness,
                 entry_id=entry_id,
-                host=str(host),
-                message=str(message),
+                host=host,
+                message=message,
             )
-        fallback_note = (
-            "restarted with the built-in setting"
-            if strategy == "builtin"
-            else "restarted with the agent's default stance (asks for approval)"
-        )
-        notice_text = (
-            f"Custom permission setting {entry_id!r} failed on {host}: {message} "
-            f"Omnigent {fallback_note}."
-        )
+
+        # Persist recovered setting on the session when the fallback retry succeeded.
+        if retry_succeeded and harness == "antigravity-native":
+            fallback_tier = str(stamped_plan.get("fallback_tier") or "ask")
+            label_updates: dict[str, str] = {
+                AGY_PERMISSION_TIER_LABEL_KEY: fallback_tier,
+                AGY_STAMPED_SETTING_LABEL_KEY: "",
+            }
+            if PERMISSION_ENTRY_LABEL_KEY in (conv.labels or {}):
+                label_updates[PERMISSION_ENTRY_LABEL_KEY] = ""
+            await asyncio.to_thread(conversation_store.set_labels, session_id, label_updates)
+
+        if retry_succeeded:
+            fallback_note = (
+                "restarted with the built-in setting"
+                if strategy == "builtin"
+                else "restarted with the agent's default stance (asks for approval)"
+            )
+            notice_text = (
+                f"Custom permission setting {entry_id!r} failed on {host}: {message} "
+                f"Omnigent {fallback_note}."
+            )
+        else:
+            notice_text = (
+                f"Custom permission setting {entry_id!r} failed on {host}: {message} "
+                "The fallback retry also failed."
+            )
         await _persist_external_conversation_item(
             session_id,
             conv,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDownIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -36,30 +36,53 @@ const CUSTOM_MODE_SENTINEL = "__custom_mode__";
 function splitLaunchArgs(raw: string): string[] {
   const args: string[] = [];
   let current = "";
+  let inToken = false;
   let quote: '"' | "'" | null = null;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\")) {
+        current += raw[i + 1]!;
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
       else current += ch;
+    } else if (ch === "\\" && i + 1 < raw.length) {
+      current += raw[i + 1]!;
+      inToken = true;
+      i += 1;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+      inToken = true;
     } else if (/\s/.test(ch)) {
-      if (current) {
+      if (inToken) {
         args.push(current);
         current = "";
+        inToken = false;
       }
     } else {
       current += ch;
+      inToken = true;
     }
   }
-  if (current) args.push(current);
+  if (inToken) args.push(current);
   return args;
 }
 
 function formatLaunchArgs(args: readonly string[] | null | undefined): string {
   if (!args || args.length === 0) return "";
-  return args.map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg)).join(" ");
+  return args
+    .map((arg) =>
+      /[\s"'\\]/.test(arg) || arg === ""
+        ? `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+        : arg,
+    )
+    .join(" ");
 }
 
 interface EntryRowProps {
@@ -68,7 +91,9 @@ interface EntryRowProps {
   knownModes: readonly { value: string; label: string }[];
   baseOptions: readonly { value: string; label: string }[];
   document: AgentControlsDocument;
-  onSaveDocument: (next: AgentControlsDocument) => Promise<void>;
+  onUpdateDocument: (
+    updater: (doc: AgentControlsDocument) => AgentControlsDocument,
+  ) => Promise<void>;
 }
 
 function PermissionEntryRow({
@@ -77,11 +102,14 @@ function PermissionEntryRow({
   knownModes,
   baseOptions,
   document,
-  onSaveDocument,
+  onUpdateDocument,
 }: EntryRowProps) {
+  const usesEditableCombobox = knownModes.length > COMBOBOX_OPTION_THRESHOLD;
   const isKnownMode =
     entry.mode !== null && knownModes.some((option) => option.value === entry.mode);
-  const [manualMode, setManualMode] = useState(!isKnownMode && entry.mode !== null);
+  const [manualMode, setManualMode] = useState(
+    !usesEditableCombobox && !isKnownMode && entry.mode !== null,
+  );
   const [modeDraft, setModeDraft] = useState(entry.mode ?? "");
   const [showAdvanced, setShowAdvanced] = useState(entry.launch_args !== null);
   const [argsDraft, setArgsDraft] = useState(formatLaunchArgs(entry.launch_args));
@@ -92,17 +120,20 @@ function PermissionEntryRow({
 
   useEffect(() => {
     setModeDraft(entry.mode ?? "");
-    setManualMode(entry.mode !== null && !knownModes.some((option) => option.value === entry.mode));
+    setManualMode(
+      !usesEditableCombobox &&
+        entry.mode !== null &&
+        !knownModes.some((option) => option.value === entry.mode),
+    );
     setArgsDraft(formatLaunchArgs(entry.launch_args));
     if (entry.launch_args !== null) setShowAdvanced(true);
-  }, [entry.mode, entry.launch_args, knownModes]);
+  }, [entry.mode, entry.launch_args, knownModes, usesEditableCombobox]);
 
   const commit = async (updater: (doc: AgentControlsDocument) => AgentControlsDocument) => {
     setSaving(true);
     setRowStatus(null);
     try {
-      const next = cleanAgentControlsDocument(updater(structuredClone(document)));
-      await onSaveDocument(next);
+      await onUpdateDocument(updater);
       setRowStatus({ kind: "saved", text: interfaceText("agentControlsSaved") });
     } catch (error) {
       setRowStatus({
@@ -313,7 +344,21 @@ function PermissionEntryRow({
                 </span>
               )}
             </div>
-            {manualMode ? (
+            {usesEditableCombobox ? (
+              <Combobox
+                mode="editable"
+                options={modeEditableOptions}
+                value={entry.mode ?? ""}
+                onValueChange={(next) => {
+                  const trimmed = next.trim();
+                  if (trimmed && trimmed !== (entry.mode ?? "")) {
+                    void updateNative({ mode: trimmed });
+                  }
+                }}
+                aria-label={`${interfaceText("agentControlsAgentSetting")}: ${entry.label}`}
+                className="h-auto rounded-none! bg-transparent p-0"
+              />
+            ) : manualMode ? (
               <div className="flex gap-1.5">
                 <Input
                   aria-label={`${interfaceText("agentControlsAgentSetting")}: ${entry.label}`}
@@ -350,20 +395,6 @@ function PermissionEntryRow({
                   List
                 </Button>
               </div>
-            ) : knownModes.length > COMBOBOX_OPTION_THRESHOLD ? (
-              <Combobox
-                mode="editable"
-                options={modeEditableOptions}
-                value={entry.mode ?? ""}
-                onValueChange={(next) => {
-                  const trimmed = next.trim();
-                  if (trimmed && trimmed !== (entry.mode ?? "")) {
-                    void updateNative({ mode: trimmed });
-                  }
-                }}
-                aria-label={`${interfaceText("agentControlsAgentSetting")}: ${entry.label}`}
-                className="h-auto rounded-none! bg-transparent p-0"
-              />
             ) : (
               <Select
                 value={entry.mode ?? ""}
@@ -486,22 +517,42 @@ export function AgentPermissionEditorSheet({
       .filter((entry) => entry.source !== "composite")
       .map((entry) => ({ value: entry.id, label: entry.label })) ?? [];
 
+  const latestDocRef = useRef(document);
+  useEffect(() => {
+    latestDocRef.current = document;
+  }, [document]);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueDocumentUpdate = useCallback(
+    (updater: (doc: AgentControlsDocument) => AgentControlsDocument): Promise<void> => {
+      const run = saveQueueRef.current.then(async () => {
+        const next = cleanAgentControlsDocument(updater(structuredClone(latestDocRef.current)));
+        await onSaveDocument(next);
+        latestDocRef.current = next;
+      });
+      saveQueueRef.current = run.catch(() => undefined);
+      return run;
+    },
+    [onSaveDocument],
+  );
+
   const handleResetAgent = async () => {
     setResetting(true);
     setSheetError(null);
     try {
-      const next = structuredClone(document);
-      if (next.agents) {
-        next.agents = Object.fromEntries(
-          Object.entries(next.agents).filter(([k]) => k !== harness),
-        );
-      }
-      if (next.failures) {
-        next.failures = Object.fromEntries(
-          Object.entries(next.failures).filter(([k]) => k !== harness),
-        );
-      }
-      await onSaveDocument(cleanAgentControlsDocument(next));
+      await enqueueDocumentUpdate((next) => {
+        if (next.agents) {
+          next.agents = Object.fromEntries(
+            Object.entries(next.agents).filter(([k]) => k !== harness),
+          );
+        }
+        if (next.failures) {
+          next.failures = Object.fromEntries(
+            Object.entries(next.failures).filter(([k]) => k !== harness),
+          );
+        }
+        return next;
+      });
     } catch (error) {
       setSheetError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -538,7 +589,7 @@ export function AgentPermissionEditorSheet({
               knownModes={agent.known_modes}
               baseOptions={baseOptions}
               document={document}
-              onSaveDocument={onSaveDocument}
+              onUpdateDocument={enqueueDocumentUpdate}
             />
           ))}
         </div>

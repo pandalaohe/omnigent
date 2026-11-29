@@ -2120,10 +2120,7 @@ def validate_preferences_envelope(
             VoiceInputSettings.model_validate(settings["voice_input"])
         except ValueError as exc:
             raise UserPreferencesValidationError("Invalid voice input settings") from exc
-    from omnigent.agent_controls import (
-        AGENT_CONTROLS_NAMESPACE,
-        validate_agent_controls,
-    )
+    from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
     from omnigent.server.builtin_agent_prompts import NAMESPACE, validate_prompt_preferences
 
     if NAMESPACE in settings:
@@ -2131,20 +2128,11 @@ def validate_preferences_envelope(
             validate_prompt_preferences(settings[NAMESPACE])
         except ValueError as exc:
             raise UserPreferencesValidationError(str(exc)) from exc
-    if AGENT_CONTROLS_NAMESPACE in settings:
-        try:
-            validate_agent_controls(settings[AGENT_CONTROLS_NAMESPACE])
-        except ValueError as exc:
-            raise UserPreferencesValidationError(str(exc)) from exc
 
     copied: PreferencesEnvelope = {
         "version": USER_PREFERENCE_VERSION,
         "settings": deepcopy(settings),
     }
-    if AGENT_CONTROLS_NAMESPACE in copied["settings"]:
-        copied["settings"][AGENT_CONTROLS_NAMESPACE] = validate_agent_controls(
-            copied["settings"][AGENT_CONTROLS_NAMESPACE]
-        )
     if SESSION_COLLAB_NAMESPACE in copied["settings"]:
         copied["settings"][SESSION_COLLAB_NAMESPACE] = _approval_preference(
             copied["settings"][SESSION_COLLAB_NAMESPACE]
@@ -2232,13 +2220,15 @@ def _read_settings(
     user_id: str,
     *,
     unreadable_namespaces: set[str] | None = None,
+    skip_namespaces: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], bool]:
     """Read the user's namespace rows and whether an envelope was initialized.
 
     Values are decoded from raw bytes so a corrupt compression frame raises the
     store's own validation error instead of failing inside the ORM result
     processor. Decode errors on ``agent_controls`` are isolated so other
-    preferences remain readable and Reset can delete the corrupt row.
+    preferences remain readable and Reset can delete the corrupt row without
+    decoding it.
     """
     from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
 
@@ -2255,6 +2245,8 @@ def _read_settings(
     settings: dict[str, Any] = {}
     for key, raw in rows:
         namespace = key[len(_SETTINGS_KEY_PREFIX) :]
+        if namespace in skip_namespaces:
+            continue
         try:
             text = decode(
                 raw,
@@ -2653,6 +2645,13 @@ class SqlAlchemyUserPreferencesStore:
                 _validate_worktree_location(value)
             if namespace == WORKTREE_ARCHIVE_NAMESPACE:
                 _validate_worktree_archive(value)
+            if namespace == "agent_controls":
+                from omnigent.agent_controls import validate_agent_controls
+
+                try:
+                    value = validate_agent_controls(value)
+                except ValueError as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
 
         def write(session: Session) -> PreferencesEnvelope:
             _require_user_row(session, user_id, create_if_missing)
@@ -2666,7 +2665,12 @@ class SqlAlchemyUserPreferencesStore:
                 key=_ENVELOPE_VERSION_KEY,
                 value=_encode_value(USER_PREFERENCE_VERSION),
             )
-            settings, _initialized = _read_settings(session, user_id)
+            skip = (
+                frozenset({"agent_controls"})
+                if namespace == "agent_controls" and value is None
+                else frozenset()
+            )
+            settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
             existing = settings.get(namespace)
             if (
                 namespace == KEEP_WARM_NAMESPACE

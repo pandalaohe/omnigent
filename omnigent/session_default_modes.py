@@ -13,6 +13,7 @@ from omnigent.agent_controls import (
     AGY_STAMPED_SETTING_LABEL_KEY,
     PERMISSION_ENTRY_LABEL_KEY,
     PERMISSION_FALLBACK_LABEL_KEY,
+    EffectiveEntry,
     agy_native_args_for_entry,
     build_launch_fallback_plan,
     effective_controls,
@@ -234,6 +235,11 @@ def mode_values(
         raise ValueError(f"unknown mode context: {context!r}")
     if field == "permission" and is_acp_harness(harness):
         reported = frozenset(row["value"] for row in (acp_options or []) if row.get("value"))
+        if controls_doc is not None and harness is not None:
+            controls = effective_controls(harness, controls_doc, acp_options=acp_options)
+            reported = frozenset(
+                entry.id for entry in controls.entries if context in entry.contexts
+            )
         return reported | ACP_HOST_TIER_VALUES if context == "default" else reported
     if field == "permission" and harness is not None:
         controls = effective_controls(harness, controls_doc)
@@ -346,26 +352,53 @@ def apply_mode(
         host_tier = parse_acp_host_tier(value)
         if host_tier is not None:
             return ModeApplication(tier=host_tier)
+        resolved_mode = value
+        extra_args: tuple[str, ...] = ()
+        extra_labels: dict[str, str] = {}
+        if controls_doc is not None and harness is not None:
+            acp_entry = effective_controls(
+                harness, controls_doc, acp_options=acp_options
+            ).entry_for(value)
+            if acp_entry is not None:
+                if acp_entry.mode:
+                    resolved_mode = acp_entry.mode
+                if acp_entry.launch_args is not None:
+                    extra_args = tuple(acp_entry.launch_args)
+                fallback_plan = build_launch_fallback_plan(harness, acp_entry)
+                if fallback_plan is not None:
+                    extra_labels[PERMISSION_FALLBACK_LABEL_KEY] = json.dumps(
+                        fallback_plan, sort_keys=True, separators=(",", ":")
+                    )
         return ModeApplication(
+            args=extra_args,
             labels={
-                ACP_SESSION_MODE_LABEL_KEY: value,
+                ACP_SESSION_MODE_LABEL_KEY: resolved_mode,
                 ACP_SESSION_MODE_SELECTION_LABEL_KEY: secrets.token_hex(16),
-            }
+                **extra_labels,
+            },
         )
     normalized = _normalized_mode(value, harness, field)
+    declared = mode_set(harness, field)
     if field == "permission" and harness is not None:
         controls = effective_controls(harness, controls_doc)
         entry = controls.entry_for(normalized)
         if entry is not None:
+            if (
+                entry.source == "builtin"
+                and declared is not None
+                and harness not in {"antigravity-native", "pi", "pi-native"}
+            ):
+                from omnigent.harness_plugins import mode_handlers
+
+                return mode_handlers()[declared.handler](harness, normalized)
             return _apply_permission_entry(harness, entry)
-    declared = mode_set(harness, field)
     assert declared is not None and harness is not None
     from omnigent.harness_plugins import mode_handlers
 
     return mode_handlers()[declared.handler](harness, normalized)
 
 
-def _apply_permission_entry(harness: str, entry: Any) -> ModeApplication:
+def _apply_permission_entry(harness: str, entry: EffectiveEntry) -> ModeApplication:
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
     from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
     from omnigent.server.permission_tiers import ConfirmedPermissionState

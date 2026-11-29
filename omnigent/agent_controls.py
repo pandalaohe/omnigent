@@ -135,10 +135,6 @@ class EffectiveControls:
     customized: bool
     known_modes: tuple[dict[str, str], ...]
 
-    @property
-    def picker_entries(self) -> tuple[EffectiveEntry, ...]:
-        return tuple(entry for entry in self.entries if not entry.hidden)
-
     def entry_for(self, value: str) -> EffectiveEntry | None:
         if not isinstance(value, str) or not value:
             return None
@@ -506,8 +502,9 @@ def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]
                 parsed_spec: dict[str, Any] = {}
                 if isinstance(spec.get("label"), str) and spec["label"].strip():
                     parsed_spec["label"] = spec["label"].strip()[:64]
-                if spec.get("answerer") in _ALLOWED_ANSWERERS:
-                    parsed_spec["answerer"] = spec["answerer"]
+                raw_answerer = spec.get("answerer")
+                if isinstance(raw_answerer, str) and raw_answerer in _ALLOWED_ANSWERERS:
+                    parsed_spec["answerer"] = raw_answerer
                 elif "answerer" in spec:
                     warnings.append(f"Ignored unsupported answerer on tier {tier_id!r}.")
                 agents_val = spec.get("agents")
@@ -605,55 +602,176 @@ def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]
     }, warnings
 
 
-def _infer_stance_from_launch_args(args: Sequence[str], fallback: str) -> str:
-    """Infer permission stance from explicit CLI launch arguments."""
+def _split_flag_token(arg: str, next_arg: str | None) -> tuple[str, str | None, int]:
+    """Split ``--flag=value`` or ``--flag value`` into ``(flag, value, consumed_count)``."""
+    if "=" in arg:
+        flag, val = arg.split("=", 1)
+        return flag, val, 1
+    return arg, next_arg, 2 if next_arg is not None else 1
+
+
+def _infer_stance_from_launch_args(
+    args: Sequence[str], fallback: str, *, harness: str = ""
+) -> str:
+    """Infer permission stance from explicit CLI launch arguments.
+
+    Scans every argument (including ``--flag=value``, short aliases, and Codex
+    ``-c``/``--config`` overrides) and returns the widest proven stance. Returns
+    ``"unknown"`` whenever an argument's permission effect cannot be proven so
+    neither automatic fallback nor delegated creates can assume a narrower stance.
+    """
     arg_list = list(args)
-    for idx, arg in enumerate(arg_list):
+    if not arg_list:
+        return fallback
+
+    if harness in {"codex-native", "codex"}:
+        stances: list[str] = []
+        idx = 0
+        while idx < len(arg_list):
+            arg = arg_list[idx]
+            next_arg = arg_list[idx + 1] if idx + 1 < len(arg_list) else None
+            if arg in {"--dangerously-bypass-approvals-and-sandbox", "--yolo"}:
+                stances.append("full-access")
+                idx += 1
+                continue
+            if arg == "--approve-for-me":
+                stances.append("automatic")
+                idx += 1
+                continue
+            if arg in {"--sandbox", "-s"} or arg.startswith(("--sandbox=", "-s=")):
+                _flag, val, step = _split_flag_token(arg, next_arg)
+                if val == "danger-full-access":
+                    stances.append("full-access")
+                elif val == "read-only":
+                    stances.append("read-only")
+                elif val == "workspace-write":
+                    stances.append("manual")
+                else:
+                    return "unknown"
+                idx += step
+                continue
+            if arg in {"--ask-for-approval", "-a"} or arg.startswith(
+                ("--ask-for-approval=", "-a=")
+            ):
+                _flag, val, step = _split_flag_token(arg, next_arg)
+                if val == "never":
+                    stances.append("full-access")
+                elif val in {"untrusted", "on-request", "on-failure"}:
+                    stances.append("manual")
+                else:
+                    return "unknown"
+                idx += step
+                continue
+            if arg in {"--config", "-c"} or arg.startswith(("--config=", "-c=")):
+                _flag, val, step = _split_flag_token(arg, next_arg)
+                if not isinstance(val, str) or "=" not in val:
+                    return "unknown"
+                key, _, cfg_val = val.partition("=")
+                cfg_val = cfg_val.strip().strip('"').strip("'")
+                if key == "approval_policy":
+                    if cfg_val == "never":
+                        stances.append("full-access")
+                    elif cfg_val in {"untrusted", "on-request", "on-failure"}:
+                        stances.append("manual")
+                    else:
+                        return "unknown"
+                elif key == "sandbox_mode":
+                    if cfg_val == "danger-full-access":
+                        stances.append("full-access")
+                    elif cfg_val == "read-only":
+                        stances.append("read-only")
+                    elif cfg_val == "workspace-write":
+                        stances.append("manual")
+                    else:
+                        return "unknown"
+                elif key == "approvals_reviewer" and cfg_val == "auto_review":
+                    stances.append("automatic")
+                else:
+                    return "unknown"
+                idx += step
+                continue
+            return "unknown"
+        if not stances:
+            return "unknown"
+        return max(stances, key=lambda item: CONCEPT_ORDER.get(item, 99))
+
+    stances = []
+    idx = 0
+    while idx < len(arg_list):
+        arg = arg_list[idx]
+        next_arg = arg_list[idx + 1] if idx + 1 < len(arg_list) else None
         if arg in {
             "--dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
             "--yolo",
         }:
-            return "full-access"
-        if arg == "--sandbox" and idx + 1 < len(arg_list):
-            val = arg_list[idx + 1]
-            if val == "danger-full-access":
-                return "full-access"
-            if val == "read-only":
-                return "read-only"
-        if (
-            arg == "--ask-for-approval"
-            and idx + 1 < len(arg_list)
-            and arg_list[idx + 1] == "never"
-        ):
-            return "full-access"
-        if arg == "--permission-mode" and idx + 1 < len(arg_list):
-            val = arg_list[idx + 1]
-            if val in {"bypassPermissions", "dangerous"}:
-                return "full-access"
-            if val == "dontAsk":
-                return "deny"
-            if val == "plan":
-                return "read-only"
-            if val == "default":
-                return "manual"
-            if val in {"acceptEdits", "accept-edits"}:
-                return "edit-automatic"
-            if val in {"auto", "smart"}:
-                return "automatic"
-        if arg == "--mode" and idx + 1 < len(arg_list):
-            val = arg_list[idx + 1]
-            if val in {"plan", "ask"}:
-                return "read-only"
-            if val == "accept-edits":
-                return "edit-automatic"
-            if val == "auto":
-                return "automatic"
-            if val == "default":
-                return "manual"
+            stances.append("full-access")
+            idx += 1
+            continue
         if arg in {"--approve-for-me", "--auto-review"}:
-            return "automatic"
-    return fallback
+            stances.append("automatic")
+            idx += 1
+            continue
+        if arg == "--permission-mode" or arg.startswith("--permission-mode="):
+            _flag, val, step = _split_flag_token(arg, next_arg)
+            if val in {"bypassPermissions", "dangerous"}:
+                stances.append("full-access")
+            elif val == "dontAsk":
+                stances.append("deny")
+            elif val == "plan":
+                stances.append("read-only")
+            elif val in {"default", "normal"}:
+                stances.append("manual")
+            elif val in {"acceptEdits", "accept-edits"}:
+                stances.append("edit-automatic")
+            elif val in {"auto", "smart"}:
+                stances.append("automatic")
+            else:
+                return "unknown"
+            idx += step
+            continue
+        if arg == "--mode" or arg.startswith("--mode="):
+            _flag, val, step = _split_flag_token(arg, next_arg)
+            if val in {"plan", "ask"}:
+                stances.append("read-only")
+            elif val == "accept-edits":
+                stances.append("edit-automatic")
+            elif val == "auto":
+                stances.append("automatic")
+            elif val == "default":
+                stances.append("manual")
+            elif val == "full":
+                stances.append("full-access")
+            else:
+                return "unknown"
+            idx += step
+            continue
+        if arg in {"--sandbox", "-s"} or arg.startswith(("--sandbox=", "-s=")):
+            _flag, val, step = _split_flag_token(arg, next_arg)
+            if val == "danger-full-access":
+                stances.append("full-access")
+            elif val == "read-only":
+                stances.append("read-only")
+            elif val == "workspace-write":
+                stances.append("manual")
+            else:
+                return "unknown"
+            idx += step
+            continue
+        if arg in {"--ask-for-approval", "-a"} or arg.startswith(("--ask-for-approval=", "-a=")):
+            _flag, val, step = _split_flag_token(arg, next_arg)
+            if val == "never":
+                stances.append("full-access")
+            elif val in {"untrusted", "on-request", "on-failure"}:
+                stances.append("manual")
+            else:
+                return "unknown"
+            idx += step
+            continue
+        return "unknown"
+    if not stances:
+        return "unknown"
+    return max(stances, key=lambda item: CONCEPT_ORDER.get(item, 99))
 
 
 def is_builtin_not_wider(builtin_stance: str, custom_stance: str) -> bool:
@@ -665,7 +783,7 @@ def is_approval_skipping_entry(entry: EffectiveEntry) -> bool:
     """Authority check on the resolved stance so overrides cannot launder a skip mode."""
     from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 
-    if entry.stance in {"full-access", "deny"}:
+    if entry.stance in {"full-access", "deny", "unknown"}:
         return True
     if entry.mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return True
@@ -895,7 +1013,9 @@ def _can_live_switch(
     if harness in {"pi", "pi-native"}:
         return True
     if harness == "antigravity-native":
-        if entry_id == "full" and not is_custom:
+        if is_custom:
+            return False
+        if entry_id == "full":
             return True
         return effective_mode in _AGY_LIVE_MODES
     if harness == "claude-native":
@@ -911,12 +1031,14 @@ def _can_live_switch(
     return False
 
 
-def effective_tiers(document: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """Return all active composite tier definitions (built-in ``omni-auto`` + user tiers)."""
-    parsed, _ = parse_agent_controls_lenient(document)
+def _effective_tiers_from_parsed(parsed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw_tiers = parsed.get("tiers")
+    parsed_tiers: Mapping[str, Any] = raw_tiers if isinstance(raw_tiers, Mapping) else {}
     merged: dict[str, dict[str, Any]] = {}
     for tier_id, defaults in BUILTIN_COMPOSITE_TIERS.items():
-        override = parsed["tiers"].get(tier_id, {})
+        override = parsed_tiers.get(tier_id, {})
+        if not isinstance(override, Mapping):
+            override = {}
         merged[tier_id] = {
             "id": tier_id,
             "label": override.get("label", defaults["label"]),
@@ -924,8 +1046,8 @@ def effective_tiers(document: Mapping[str, Any] | None) -> dict[str, dict[str, A
             "agents": override.get("agents", defaults["agents"]),
             "builtin": True,
         }
-    for tier_id, spec in parsed["tiers"].items():
-        if tier_id in merged:
+    for tier_id, spec in parsed_tiers.items():
+        if tier_id in merged or not isinstance(spec, Mapping):
             continue
         merged[tier_id] = {
             "id": tier_id,
@@ -937,29 +1059,36 @@ def effective_tiers(document: Mapping[str, Any] | None) -> dict[str, dict[str, A
     return merged
 
 
+def effective_tiers(document: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Return all active composite tier definitions (built-in ``omni-auto`` + user tiers)."""
+    parsed, _ = parse_agent_controls_lenient(document)
+    return _effective_tiers_from_parsed(parsed)
+
+
 def _tier_includes_harness(tier: Mapping[str, Any], harness: str) -> bool:
     if harness not in COMPOSITE_SUPPORTED_HARNESSES:
         return False
     agents = tier.get("agents", "all")
     if agents == "all":
         return True
-    return isinstance(agents, list) and harness in agents
+    if not isinstance(agents, list):
+        return False
+    if harness in agents:
+        return True
+    if harness == "pi" and "pi-native" in agents:
+        return True
+    if harness == "pi-native" and "pi" in agents:
+        return True
+    return False
 
 
-def effective_controls(
+def _effective_controls_from_parsed(
     harness: str,
-    document: Mapping[str, Any] | None = None,
+    parsed: Mapping[str, Any],
     *,
     acp_options: Sequence[Mapping[str, str]] | None = None,
-    builtin_only: bool = False,
 ) -> EffectiveControls:
-    """Resolve effective permission entries for *harness* by overlaying *document* on built-ins."""
-    parsed: dict[str, Any]
-    if builtin_only:
-        parsed = {"version": AGENT_CONTROLS_VERSION, "tiers": {}, "agents": {}, "failures": {}}
-    else:
-        parsed, _ = parse_agent_controls_lenient(document)
-    tiers = effective_tiers(None if builtin_only else document)
+    tiers = _effective_tiers_from_parsed(parsed)
     agents_map = parsed.get("agents")
     agent_perm = (
         agents_map.get(harness, {}).get("permission", {})
@@ -1014,9 +1143,9 @@ def effective_controls(
 
         effective_mode = custom_mode if custom_mode is not None else default_mode
         if custom_args is not None:
-            stance = _infer_stance_from_launch_args(custom_args, row_concept)
+            stance = _infer_stance_from_launch_args(custom_args, row_concept, harness=harness)
         elif custom_mode is not None:
-            stance = known_mode_concepts.get(custom_mode, row_concept)
+            stance = known_mode_concepts.get(custom_mode, "unknown")
         else:
             stance = row_concept
 
@@ -1025,7 +1154,11 @@ def effective_controls(
         )
 
         # Pi D4: built-in "auto" entry is displayed as "Omni auto" with id unchanged.
-        is_pi_omni = harness in PI_COMPOSITE_ALIAS_HARNESSES and row_id == "auto"
+        is_pi_omni = (
+            harness in PI_COMPOSITE_ALIAS_HARNESSES
+            and row_id == "auto"
+            and _tier_includes_harness(omni_tier, harness)
+        )
         label = omni_tier["label"] if is_pi_omni else row_label
         concept = "omni-automatic" if is_pi_omni else row_concept
         answerer: Literal["user", "rules"] = "rules" if is_pi_omni else "user"
@@ -1089,13 +1222,18 @@ def effective_controls(
                 base_mode=base_entry.mode,
                 base_launch_args=base_entry.launch_args,
             )
-            # Stance is omni-automatic unless the chosen base is wider (e.g. full-access).
-            composite_stance = (
-                base_entry.stance
-                if CONCEPT_ORDER.get(base_entry.stance, 0) > CONCEPT_ORDER["omni-automatic"]
-                else "omni-automatic"
+            # Stance is omni-automatic unless the chosen base is wider or unproven.
+            if base_entry.stance == "unknown":
+                composite_stance = "unknown"
+            elif CONCEPT_ORDER.get(base_entry.stance, 0) > CONCEPT_ORDER["omni-automatic"]:
+                composite_stance = base_entry.stance
+            else:
+                composite_stance = "omni-automatic"
+            composite_live = (
+                base_entry.live_switch
+                and base_entry.source != "custom"
+                and base_entry.id != "full"
             )
-            composite_live = base_entry.live_switch and base_entry.id != "full"
             c_marks: list[str] = []
             failure_info = harness_failures.get(tier_id)
             if failure_info is not None:
@@ -1136,6 +1274,26 @@ def effective_controls(
     )
 
 
+def effective_controls(
+    harness: str,
+    document: Mapping[str, Any] | None = None,
+    *,
+    acp_options: Sequence[Mapping[str, str]] | None = None,
+    builtin_only: bool = False,
+) -> EffectiveControls:
+    """Resolve effective permission entries for *harness* by overlaying *document* on built-ins."""
+    if builtin_only:
+        parsed: dict[str, Any] = {
+            "version": AGENT_CONTROLS_VERSION,
+            "tiers": {},
+            "agents": {},
+            "failures": {},
+        }
+    else:
+        parsed, _ = parse_agent_controls_lenient(document)
+    return _effective_controls_from_parsed(harness, parsed, acp_options=acp_options)
+
+
 def agy_native_args_for_entry(
     entry: EffectiveEntry, *, supports_auto: bool | None = None
 ) -> list[str]:
@@ -1145,7 +1303,7 @@ def agy_native_args_for_entry(
     if entry.launch_args is not None:
         return list(entry.launch_args)
     target_tier = entry.base if entry.source == "composite" and entry.base else entry.id
-    if entry.source == "custom" and entry.mode is not None:
+    if entry.mode is not None and entry.mode != entry.default_mode:
         if entry.mode == "full":
             return ["--dangerously-skip-permissions"]
         if entry.mode in {"default", "ask"}:
@@ -1218,15 +1376,21 @@ def agy_launch_args_for_session(
 
 
 def build_launch_fallback_plan(harness: str, entry: EffectiveEntry) -> dict[str, Any] | None:
-    """Build the single-retry fallback plan when a customised row is in effect.
+    """Build the single-retry fallback plan when a customised setting is in effect.
 
+    Covers both directly customised entries and composites over a customised base.
     Retries with the built-in value only when the built-in stance is no wider
-    than the custom row's stance; otherwise falls back to the agent's own
+    than the custom row's proven stance; otherwise falls back to the agent's own
     default stance (no permission flags), which asks.
     """
-    if entry.source != "custom":
+    is_custom_composite = entry.source == "composite" and (
+        entry.launch_args is not None
+        or (entry.mode is not None and entry.mode != entry.default_mode)
+    )
+    if entry.source != "custom" and not is_custom_composite:
         return None
-    builtin_entry = effective_controls(harness, None, builtin_only=True).entry_for(entry.id)
+    lookup_id = entry.base if is_custom_composite and entry.base else entry.id
+    builtin_entry = effective_controls(harness, None, builtin_only=True).entry_for(lookup_id)
     if builtin_entry is None:
         return {
             "harness": harness,
@@ -1292,6 +1456,30 @@ def replace_claude_permission_args(
     return cleaned
 
 
+def replace_codex_permission_args(
+    args: Sequence[str],
+    replacement: Sequence[str],
+) -> list[str]:
+    """Strip Codex permission/sandbox CLI flags from *args* and append *replacement*."""
+    cleaned: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token in {"--dangerously-bypass-approvals-and-sandbox", "--yolo", "--approve-for-me"}:
+            idx += 1
+            continue
+        if token in {"--sandbox", "-s", "--ask-for-approval", "-a"}:
+            idx += 2
+            continue
+        if token.startswith(("--sandbox=", "-s=", "--ask-for-approval=", "-a=")):
+            idx += 1
+            continue
+        cleaned.append(token)
+        idx += 1
+    cleaned.extend(replacement)
+    return cleaned
+
+
 def answer_native_permission(
     conversation: Any,
     owner_document: Mapping[str, Any] | None,
@@ -1303,12 +1491,19 @@ def answer_native_permission(
     - session carries a valid ``omnigent.permission.entry`` composite label;
     - owner's current ``agent_controls`` has that composite with ``answerer == "rules"``,
       same ``base``, and matching ``recipe_digest``;
-    - session's last confirmed native mode equals ``base``;
-    - the prompt is on AG native's positive list (``agy_permission`` command run,
-      not ``ask_question``, no schema, once-only reply);
+    - session has a confirmed ``ready`` native permission state matching ``base``
+      (never answering before launch confirmation or during ``switching``/``blocked``);
+    - the prompt matches AG native's strict positive list (form-mode, no url, no
+      ``ask_user_question``, empty/absent ``requestedSchema``, ``agy_permission``
+      command run with string target);
     - Omnigent's fixed risk rules with the narrow severe floor do not flag it
-      (unclassifiable commands are allowed once and logged per the permission baseline).
+      (unclassifiable commands are allowed once and logged without raw command text).
     """
+    from omnigent.server.permission_tiers import (
+        PERMISSION_STATE_LABEL_KEY,
+        read_permission_state,
+    )
+
     labels: Mapping[str, str] = getattr(conversation, "labels", None) or {}
     entry_binding = decode_permission_entry_label(labels.get(PERMISSION_ENTRY_LABEL_KEY))
     if entry_binding is None:
@@ -1330,23 +1525,38 @@ def answer_native_permission(
     if not bound_digest or entry.recipe_digest != bound_digest:
         return "ask_user", "recipe_digest_mismatch"
 
-    from omnigent.harnesses.antigravity_native.bridge import resolve_agy_permission_tier
-
-    confirmed_tier = resolve_agy_permission_tier(
-        labels, getattr(conversation, "terminal_launch_args", None) or ()
-    )
-    if confirmed_tier != bound_base:
+    raw_state_label = labels.get(PERMISSION_STATE_LABEL_KEY)
+    if not isinstance(raw_state_label, str) or not raw_state_label:
+        return "ask_user", "base_not_confirmed"
+    try:
+        parsed_state_obj = json.loads(raw_state_label)
+    except ValueError:
+        return "ask_user", "base_not_confirmed"
+    if not isinstance(parsed_state_obj, dict) or parsed_state_obj.get("status") != "ready":
+        return "ask_user", "base_not_confirmed"
+    confirmed_state = read_permission_state(labels, harness="antigravity-native")
+    if confirmed_state.status != "ready":
+        return "ask_user", "base_not_confirmed"
+    if confirmed_state.tier != bound_base:
         return "ask_user", "confirmed_base_mismatch"
 
-    # Positive list: AG native command permission requests only.
+    # Strict positive list: AG native command permission requests only.
     params_dict = params.model_dump() if hasattr(params, "model_dump") else dict(params)
+    mode = params_dict.get("mode")
+    if mode is not None and mode != "form":
+        return "ask_user", "non_form_elicitation"
+    if params_dict.get("url"):
+        return "ask_user", "url_elicitation"
+    if params_dict.get("ask_user_question"):
+        return "ask_user", "structured_question"
+    schema = params_dict.get("requestedSchema")
+    if schema is not None and (not isinstance(schema, Mapping) or len(schema) > 0):
+        return "ask_user", "structured_schema"
     if (
         params_dict.get("phase") != "agy_permission"
         or params_dict.get("policy_name") != "agy_native_permission"
     ):
         return "ask_user", "not_agy_permission"
-    if params_dict.get("ask_user_question") or params_dict.get("requestedSchema"):
-        return "ask_user", "structured_question"
 
     spec = params_dict.get("permission_spec")
     if not isinstance(spec, Mapping):
@@ -1359,7 +1569,7 @@ def answer_native_permission(
         command = params_dict.get("command")
     if not isinstance(command, str) or not command.strip():
         _logger.info(
-            "omni-auto allowed once (unclassifiable empty command target) session=%s tier=%s",
+            "omni-auto decision=allow_once reason=unclassifiable_allowed_once session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
@@ -1370,19 +1580,17 @@ def answer_native_permission(
     asks, relaxed = auto_floor_decision(command)
     if asks:
         _logger.info(
-            "omni-auto escalated severe command to user card session=%s tier=%s command=%r",
+            "omni-auto decision=ask_user reason=severe_floor_match session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
-            command[:200],
         )
         return "ask_user", "severe_floor_match"
 
     _logger.info(
-        "omni-auto allowed command once session=%s tier=%s relaxed=%r command=%r",
+        "omni-auto decision=allow_once reason=rules_allowed_once session=%s tier=%s relaxed=%r",
         getattr(conversation, "id", ""),
         tier_id,
         relaxed,
-        command[:200],
     )
     return "allow_once", "rules_allowed_once"
 
@@ -1391,32 +1599,28 @@ def agent_controls_snapshot(
     document: Mapping[str, Any] | None,
     *,
     unreadable: bool = False,
-    harnesses: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON response payload for ``GET /v1/agent-controls``."""
     parsed, warnings = parse_agent_controls_lenient(None if unreadable else document)
-    tiers = effective_tiers(None if unreadable else document)
-    target_harnesses = list(
-        harnesses
-        or (
-            "antigravity-native",
-            "pi-native",
-            "pi",
-            "claude-native",
-            "claude-sdk",
-            "codex-native",
-            "codex",
-            "cursor-native",
-            "devin-native",
-        )
-    )
+    tiers = _effective_tiers_from_parsed(parsed)
+    target_harnesses = [
+        "antigravity-native",
+        "pi-native",
+        "pi",
+        "claude-native",
+        "claude-sdk",
+        "codex-native",
+        "codex",
+        "cursor-native",
+        "devin-native",
+    ]
     for harness in parsed["agents"]:
         if harness not in target_harnesses:
             target_harnesses.append(harness)
 
     agents_payload: dict[str, Any] = {}
     for harness in target_harnesses:
-        eff = effective_controls(harness, None if unreadable else document)
+        eff = _effective_controls_from_parsed(harness, parsed)
         agents_payload[harness] = {
             "harness": harness,
             "customized": eff.customized,
@@ -1429,7 +1633,11 @@ def agent_controls_snapshot(
     tiers_payload = {
         tier_id: {
             **spec,
-            "supported_agents": sorted(COMPOSITE_SUPPORTED_HARNESSES),
+            "supported_agents": (
+                sorted(COMPOSITE_SUPPORTED_HARNESSES)
+                if tier_id == "omni-auto"
+                else ["antigravity-native"]
+            ),
         }
         for tier_id, spec in tiers.items()
     }

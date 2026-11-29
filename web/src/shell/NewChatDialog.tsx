@@ -5909,6 +5909,9 @@ function NewChatLandingContent({
             ...declaredPermissionOptions,
             ...(declaredPermissionOptions.some(
               (option) => option.value === CODEX_NATIVE_BYPASS_APPROVAL_OPTION.value,
+            ) ||
+            agentControls?.agents?.["codex-native"]?.entries.some(
+              (entry) => entry.id === CODEX_NATIVE_BYPASS_APPROVAL_OPTION.value && entry.hidden,
             )
               ? []
               : [CODEX_NATIVE_BYPASS_APPROVAL_OPTION]),

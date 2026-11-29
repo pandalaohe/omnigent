@@ -1118,7 +1118,7 @@ describe("ForkSessionDialog", () => {
       title: undefined,
       agentId: "ag_claude_native",
       upToResponseId: undefined,
-      config: { terminalLaunchArgs: ["--permission-mode", "plan"] },
+      config: { permissionMode: "plan" },
       sandbox: undefined,
     });
   });
@@ -3595,7 +3595,7 @@ describe("ForkSessionDialog", () => {
 
         await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
         expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({
-          terminalLaunchArgs: ["--permission-mode", "plan"],
+          permissionMode: "plan",
         });
       });
 

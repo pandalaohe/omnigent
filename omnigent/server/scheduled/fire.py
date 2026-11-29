@@ -2005,8 +2005,13 @@ async def _permission_mode_launch_options(
     mode = task.permission_mode
     if harness == "antigravity-native":
         mode = {"skip": "full", "default": "auto"}.get(mode, mode)
-    if valid_mode(mode, harness, "permission", "create"):
-        applied = apply_mode(harness, "permission", mode)
+    owner_controls_doc: dict[str, Any] | None = None
+    prefs_store = getattr(deps, "preferences_store", None)
+    owner_id = getattr(task, "user_id", None) or getattr(deps, "single_user_owner", None)
+    if prefs_store is not None and owner_id:
+        owner_controls_doc, _ = await asyncio.to_thread(prefs_store.read_agent_controls, owner_id)
+    if valid_mode(mode, harness, "permission", "create", controls_doc=owner_controls_doc):
+        applied = apply_mode(harness, "permission", mode, controls_doc=owner_controls_doc)
         return list(applied.args) or None, applied.labels
 
     try:
