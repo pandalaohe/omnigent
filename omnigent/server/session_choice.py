@@ -20,6 +20,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StrictStr,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -39,7 +40,7 @@ from omnigent.server.session_choice_external import ExternalAdmission, ExternalA
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
-    from omnigent.usage.contract import UsageAccountView
+    from omnigent.usage.contract import UsageAccountView, UsageWindowView
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
@@ -90,6 +91,8 @@ PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=32)]
 RoutePrefix = Annotated[StrictStr, Field(pattern=r"^[^/\s]+$")]
 PoolName = Annotated[StrictStr, Field(min_length=1)]
+LinkPermissionTier = Literal["ask", "plan", "accept-edits", "auto"]
+PermissionTierSource = Literal["explicit", "link", "host_default"]
 
 
 class ChoiceRevisionConflict(ValueError):
@@ -110,6 +113,7 @@ class Link(_DocumentModel):
     meter: StrictStr | None = None
     max_running: PositiveInt | None = None
     fallback_mode: Literal["drain", "return"] | None = None
+    permission_tier: LinkPermissionTier | None = None
 
     @field_validator("fallback_mode")
     @classmethod
@@ -139,10 +143,13 @@ class Row(_DocumentModel):
     adjusted: StrictBool = False
 
 
+WORK_TYPE_DEFINITION_MAX_CHARS = 500
+
+
 class WorkType(_DocumentModel):
     id: Identifier
     label: Annotated[StrictStr, Field(min_length=1)]
-    definition: Annotated[StrictStr, Field(max_length=160)] = ""
+    definition: Annotated[StrictStr, Field(max_length=WORK_TYPE_DEFINITION_MAX_CHARS)] = ""
     aliases: tuple[Identifier, ...] = ()
     if_full: Literal["queue", "ask"] = "queue"
 
@@ -211,8 +218,30 @@ class LimitScope(_DocumentModel):
         )
 
 
-class LimitRule(LimitScope):
+def _scope_matches(
+    scope: LimitScope,
+    *,
+    agent: str,
+    host: str | None,
+    model: str | None,
+    groups: ProviderGroups | None = None,
+) -> bool:
+    matched_model = (
+        scope.model
+        if scope.model is not None
+        and model is not None
+        and canonical_model(scope.model, groups or {}) == canonical_model(model, groups or {})
+        else model
+    )
+    return scope.matches(agent=agent, host=host, model=matched_model)
+
+
+class LimitRule(_DocumentModel):
     id: Identifier
+    agent: Annotated[StrictStr, Field(min_length=1)] | None = None
+    host: Annotated[StrictStr, Field(min_length=1)] | None = None
+    model: Annotated[StrictStr, Field(min_length=1)] | None = None
+    members: Annotated[tuple[LimitScope, ...], Field(min_length=1)] | None = None
     max_running: PositiveInt | None = None
     reserve: ReservePatch | None = None
     reserve_exempt: tuple[Identifier, ...] = ()
@@ -221,8 +250,109 @@ class LimitRule(LimitScope):
     @classmethod
     def expand_reserve_cancellation(cls, value: Any) -> Any:
         if isinstance(value, dict) and "reserve" in value and value["reserve"] is None:
+            members = value.get("members")
+            if isinstance(members, (list, tuple)) and len(members) > 1:
+                return value
             return {**value, "reserve": {"pct": None, "stopPct": None}}
         return value
+
+    @model_validator(mode="after")
+    def validate_shape(self) -> Self:
+        if self.members is not None:
+            if (
+                any(name in self.model_fields_set for name in ("agent", "host", "model"))
+                or self.agent is not None
+                or self.host is not None
+                or self.model is not None
+            ):
+                raise ValueError("limit rule must specify either agent or members, not both")
+            if len(self.members) > 1 and (
+                "reserve" in self.model_fields_set or "reserve_exempt" in self.model_fields_set
+            ):
+                raise ValueError("reserve and reserveExempt are not allowed on multi-member rules")
+            return self
+        if self.agent is None:
+            raise ValueError("limit rule requires agent or members")
+        if any(value == "*" for value in (self.agent, self.host, self.model)):
+            raise ValueError("selectors must be exact identities, not wildcards")
+        return self
+
+    @property
+    def is_multi_member(self) -> bool:
+        return self.members is not None and len(self.members) > 1
+
+    @property
+    def scopes(self) -> tuple[LimitScope, ...]:
+        if self.members is not None:
+            return self.members
+        assert self.agent is not None
+        return (LimitScope(agent=self.agent, host=self.host, model=self.model),)
+
+    @property
+    def specificity(self) -> int:
+        return self.scopes[0].specificity
+
+    def matches(
+        self,
+        *,
+        agent: str,
+        host: str | None,
+        model: str | None,
+        groups: ProviderGroups | None = None,
+    ) -> bool:
+        return any(
+            _scope_matches(scope, agent=agent, host=host, model=model, groups=groups)
+            for scope in self.scopes
+        )
+
+    def unresolved_for_missing_model(self, agent: str, host: str | None) -> bool:
+        """True when a model-less candidate has unresolved membership in this rule."""
+        if self.members is not None and any(
+            scope.agent == agent
+            and (scope.host is None or scope.host == host)
+            and scope.model is None
+            for scope in self.members
+        ):
+            return False
+        return any(
+            scope.agent == agent
+            and (scope.host is None or scope.host == host)
+            and scope.model is not None
+            for scope in self.scopes
+        )
+
+
+@dataclass(frozen=True)
+class BindingCap:
+    rule_id: str
+    max_running: int
+    scopes: tuple[LimitScope, ...]
+    specificity: int | None = None
+    is_members_rule: bool = False
+
+
+@dataclass(frozen=True)
+class EvaluatedBindingCap:
+    cap: BindingCap
+    running_ids: tuple[str, ...] | None
+
+    @property
+    def remaining(self) -> int | None:
+        return None if self.running_ids is None else self.cap.max_running - len(self.running_ids)
+
+    @property
+    def blocked(self) -> bool:
+        return self.running_ids is not None and len(self.running_ids) >= self.cap.max_running
+
+
+def _cap_tightness_key(item: EvaluatedBindingCap) -> tuple[int, int, int, str]:
+    if item.blocked:
+        assert item.remaining is not None
+        return (0, item.remaining, item.cap.max_running, item.cap.rule_id)
+    if item.running_ids is None:
+        return (1, 0, item.cap.max_running, item.cap.rule_id)
+    assert item.remaining is not None
+    return (2, item.remaining, item.cap.max_running, item.cap.rule_id)
 
 
 @dataclass(frozen=True)
@@ -251,7 +381,7 @@ def resolve_limit_rules(
     model: str | None,
     groups: ProviderGroups | None = None,
 ) -> dict[str, ResolvedLimitField]:
-    """Resolve each field independently; stable sorting preserves visible tie order."""
+    """Resolve single-scope fields by specificity; stable sorting preserves visible tie order."""
     resolved = {
         name: ResolvedLimitField()
         for name in (
@@ -267,24 +397,17 @@ def resolve_limit_rules(
         (
             rule
             for rule in rules
-            if rule.matches(
-                agent=agent,
-                host=host,
-                model=rule.model
-                if rule.model is not None
-                and model is not None
-                and canonical_model(rule.model, groups or {})
-                == canonical_model(model, groups or {})
-                else model,
-            )
+            if not rule.is_multi_member
+            and _scope_matches(rule.scopes[0], agent=agent, host=host, model=model, groups=groups)
         ),
         key=lambda rule: -rule.specificity,
     )
     for rule in matching:
-        scope = LimitScope(agent=rule.agent, host=rule.host, model=rule.model)
+        scope = rule.scopes[0]
+        names = ("max_running", "reserve_exempt") if rule.members is None else ("reserve_exempt",)
         patches: list[tuple[str, Any]] = [
             (to_camel(name), getattr(rule, name))
-            for name in ("max_running", "reserve_exempt")
+            for name in names
             if name in rule.model_fields_set
         ]
         if rule.reserve is not None:
@@ -302,12 +425,103 @@ def resolve_limit_rules(
     return resolved
 
 
+def resolve_binding_caps(
+    rules: Sequence[LimitRule],
+    *,
+    agent: str,
+    host: str | None,
+    model: str | None,
+    groups: ProviderGroups | None = None,
+) -> tuple[BindingCap, ...]:
+    """Return every cap binding this candidate.
+
+    Compatibility boundary: legacy single-scope rules (``members is None``) keep specificity-then-
+    order field resolution (including explicit ``maxRunning: null`` overrides). Every matching
+    ``members``-form cap is additive and evaluated alongside the resolved single-scope cap so
+    tightest wins independent of rule order.
+    """
+    fields = resolve_limit_rules(rules, agent=agent, host=host, model=model, groups=groups)
+    caps: list[BindingCap] = []
+    single_cap = fields["maxRunning"]
+    if (
+        single_cap.defined
+        and isinstance(single_cap.value, int)
+        and single_cap.source_rule_id is not None
+        and single_cap.scope is not None
+    ):
+        caps.append(
+            BindingCap(
+                rule_id=single_cap.source_rule_id,
+                max_running=single_cap.value,
+                scopes=(single_cap.scope,),
+                specificity=single_cap.specificity,
+                is_members_rule=False,
+            )
+        )
+    for rule in rules:
+        if (
+            rule.members is not None
+            and rule.max_running is not None
+            and rule.matches(agent=agent, host=host, model=model, groups=groups)
+        ):
+            caps.append(
+                BindingCap(
+                    rule_id=rule.id,
+                    max_running=rule.max_running,
+                    scopes=rule.members,
+                    specificity=None,
+                    is_members_rule=True,
+                )
+            )
+    return tuple(caps)
+
+
+def evaluate_binding_caps(
+    caps: Sequence[BindingCap],
+    running: Mapping[str, tuple[str, ...]],
+    groups: ProviderGroups | None = None,
+) -> tuple[EvaluatedBindingCap, ...]:
+    """Count running sessions per cap and order tightest-first independent of rule list order."""
+    evaluated = [
+        EvaluatedBindingCap(
+            cap=cap,
+            running_ids=(
+                running.scoped_many(cap.scopes, groups)
+                if isinstance(running, RunningSnapshot)
+                else None
+            ),
+        )
+        for cap in caps
+    ]
+    return tuple(sorted(evaluated, key=_cap_tightness_key))
+
+
+SESSION_CHOICE_MAX_LIMIT_RULES = 256
+SESSION_CHOICE_MAX_INTERSECTION_CELLS = 4096
+
+
 def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
     """Check every selector equivalence cell, including unlisted host/model identities."""
-    for agent in dict.fromkeys(rule.agent for rule in rules):
-        agent_rules = [rule for rule in rules if rule.agent == agent]
-        hosts = list(dict.fromkeys(rule.host for rule in agent_rules if rule.host is not None))
-        models = list(dict.fromkeys(rule.model for rule in agent_rules if rule.model is not None))
+    single_rules = [rule for rule in rules if not rule.is_multi_member]
+    total_cells = 0
+    for agent in dict.fromkeys(rule.scopes[0].agent for rule in single_rules):
+        agent_rules = [rule for rule in single_rules if rule.scopes[0].agent == agent]
+        hosts = list(
+            dict.fromkeys(
+                rule.scopes[0].host for rule in agent_rules if rule.scopes[0].host is not None
+            )
+        )
+        models = list(
+            dict.fromkeys(
+                rule.scopes[0].model for rule in agent_rules if rule.scopes[0].model is not None
+            )
+        )
+        total_cells += (len(hosts) + 1) * (len(models) + 1)
+        if total_cells > SESSION_CHOICE_MAX_INTERSECTION_CELLS:
+            raise ValueError(
+                "limitRules exceed the "
+                f"{SESSION_CHOICE_MAX_INTERSECTION_CELLS} intersection cell limit"
+            )
         for host in [*hosts, None]:
             for model in [*models, None]:
                 fields = resolve_limit_rules(agent_rules, agent=agent, host=host, model=model)
@@ -346,7 +560,9 @@ def validate_limit_rule_intersections(rules: Sequence[LimitRule]) -> None:
 
 class SessionChoice(_DocumentModel):
     schema_version: Annotated[int, Field(strict=True, ge=1, le=2)] = 1
-    limit_rules: tuple[LimitRule, ...] = ()
+    limit_rules: Annotated[
+        tuple[LimitRule, ...], Field(max_length=SESSION_CHOICE_MAX_LIMIT_RULES)
+    ] = ()
     enabled: StrictBool = False
     strategy: Literal["drain", "balance"] = "drain"
     default_work_type: Identifier | None = None
@@ -412,9 +628,75 @@ class SessionChoice(_DocumentModel):
         return self
 
 
+SESSION_CHOICE_MAX_BYTES = 256 * 1024
+# Raw pre-parse ceiling so an oversized document is rejected before Pydantic / intersection work.
+_SESSION_CHOICE_RAW_MAX_BYTES = SESSION_CHOICE_MAX_BYTES * 2
+_SESSION_CHOICE_UPDATE_KEYS = frozenset({"settings", "expected_revision", "conversion_proof"})
+
+
 def parse_session_choice(value: object) -> SessionChoice:
     """Validate the same document at the write and runtime boundaries."""
     return SessionChoice.model_validate(value)
+
+
+def validate_session_choice_size(
+    value: object, *, max_bytes: int = SESSION_CHOICE_MAX_BYTES
+) -> None:
+    """Validate compact UTF-8 JSON size of a session choice document against its own budget."""
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError("sessionChoice must be valid UTF-8 JSON") from exc
+    if len(serialized) > max_bytes:
+        raise ValueError(f"sessionChoice exceeds the {SESSION_CHOICE_MAX_BYTES // 1024} KiB limit")
+
+
+def session_choice_update_error(args: Any) -> str | None:
+    """Return a validation error for sys_session_choice_update arguments, or None when valid."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return "malformed JSON arguments"
+    if not isinstance(args, Mapping):
+        return "arguments must be an object"
+    extra = sorted(set(args) - _SESSION_CHOICE_UPDATE_KEYS)
+    if extra:
+        return f"Extra inputs are not permitted: {', '.join(extra)}"
+    if "settings" not in args:
+        return "settings is required (pass a session choice document or null to clear)"
+    if "expected_revision" not in args:
+        return "expected_revision is required"
+    if not isinstance(args["expected_revision"], str):
+        return "expected_revision must be a string"
+    conversion_proof = args.get("conversion_proof")
+    if conversion_proof is not None:
+        from omnigent.server.user_preferences_store import ChoiceConversionProof
+
+        try:
+            ChoiceConversionProof.model_validate(conversion_proof)
+        except ValidationError as exc:
+            return str(exc)
+    settings = args["settings"]
+    if settings is None:
+        if conversion_proof is not None:
+            return "A conversion cannot clear the choice document."
+        return None
+    if not isinstance(settings, dict):
+        return "settings must be an object or null"
+    try:
+        validate_session_choice_size(settings, max_bytes=_SESSION_CHOICE_RAW_MAX_BYTES)
+        parsed = parse_session_choice(settings)
+        validate_session_choice_size(choice_document(parsed))
+    except (ValidationError, ValueError) as exc:
+        return str(exc)
+    return None
 
 
 def choice_document(settings: SessionChoice) -> dict[str, object]:
@@ -427,11 +709,20 @@ def choice_document(settings: SessionChoice) -> dict[str, object]:
         rules = []
         for rule in settings.limit_rules:
             patch = rule.model_dump(mode="json", by_alias=True, exclude_unset=True)
+            if rule.members is not None:
+                patch["members"] = [
+                    scope.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    for scope in rule.members
+                ]
+                for selector in ("agent", "host", "model"):
+                    patch.pop(selector, None)
+            else:
+                for selector in ("host", "model"):
+                    if patch.get(selector) is None:
+                        patch.pop(selector, None)
+                patch.pop("members", None)
             if patch.get("reserve", {}) is None:
                 patch["reserve"] = {"pct": None, "stopPct": None}
-            for selector in ("host", "model"):
-                if patch.get(selector) is None:
-                    patch.pop(selector, None)
             rules.append(patch)
         result["limitRules"] = rules
     return result
@@ -747,7 +1038,7 @@ def tile_line(
     floor_off: FloorOff | None,
     now: float,
 ) -> TileLine:
-    """Evaluate fresh window and balance sections without retaining enforcement state."""
+    """Evaluate fresh window and balance sections, retaining reserve state until reset."""
     reserve = limits.reserve
     health = (reading.mark or {}).get("provider_refusal") if reading is not None else None
     if reading is not None and reading.state == "stopped" and isinstance(health, dict):
@@ -768,53 +1059,113 @@ def tile_line(
         if reading
         else None,
     )
-    if reading is None or (
+    if reading is None:
+        return result
+
+    def usable_window(candidate: UsageWindowView | None) -> bool:
+        return bool(
+            reserve
+            and candidate
+            and not candidate.past_reset
+            and candidate.remaining_pct is not None
+            and (candidate.resets_at is None or candidate.resets_at > now)
+            and (
+                reserve.mode == "total"
+                or (candidate.resets_at is not None and (candidate.window_minutes or 0) >= 1440)
+            )
+        )
+
+    def evaluate_reserve(
+        candidate: UsageWindowView,
+        base: TileLine,
+        *,
+        released_flag: bool,
+        stale_reason: str | None = None,
+    ) -> TileLine:
+        assert reserve is not None and candidate.remaining_pct is not None
+        warn_line = (
+            reserve_now(reserve.mode, reserve.pct, candidate.resets_at or now, now)
+            if reserve.pct is not None
+            else None
+        )
+        stop_line = (
+            reserve_now(reserve.mode, reserve.stop_pct, candidate.resets_at or now, now)
+            if reserve.stop_pct is not None
+            else None
+        )
+        enriched = replace(
+            base,
+            remaining_pct=candidate.remaining_pct,
+            resets_at=candidate.resets_at,
+            warn_line_pct=warn_line,
+            stop_line_pct=stop_line,
+            reason=stale_reason if stale_reason is not None else base.reason,
+        )
+
+        def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
+            assert candidate.remaining_pct is not None and reserve is not None
+            clears = candidate.resets_at
+            if clears is not None and reserve.mode == "daily" and pct > 0:
+                clears = min(
+                    clears,
+                    max(now, clears - (math.ceil(candidate.remaining_pct / pct) - 1) * 86400),
+                )
+            return replace(enriched, state=state, clears_at=clears)
+
+        if not released_flag and stop_line is not None and candidate.remaining_pct <= stop_line:
+            assert reserve.stop_pct is not None
+            return reached("stop", reserve.stop_pct)
+        if not released_flag and warn_line is not None and candidate.remaining_pct <= warn_line:
+            assert reserve.pct is not None
+            return reached("warn", reserve.pct)
+        return replace(enriched, released=released_flag)
+
+    released = floor_off is not None and floor_off_active(floor_off, reading, now)
+    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
+    usable = usable_window(window)
+    retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
+    window_reset = window is not None and (
+        window.past_reset or (window.resets_at is not None and window.resets_at <= now)
+    )
+    retained_usable = (
+        retained
+        if retained is not None
+        and usable_window(retained[0])
+        and (not window_reset or retained[0].resets_at is not None)
+        else None
+    )
+    is_stale = (
         reading.freshness != "fresh"
         if reading.windows
         else reading.balance_freshness != "fresh" or not reading.balances
-    ):
-        return result
-    window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
-    usable = bool(
-        reserve
-        and window
-        and not window.past_reset
-        and window.remaining_pct is not None
-        and (window.resets_at is None or window.resets_at > now)
-        and (
-            reserve.mode == "total"
-            or (window.resets_at is not None and (window.window_minutes or 0) >= 1440)
-        )
     )
-    released = floor_off is not None and floor_off_active(floor_off, reading, now)
-    if usable:
-        assert reserve is not None and window is not None
-        result = replace(
-            result,
-            remaining_pct=window.remaining_pct,
-            resets_at=window.resets_at,
-            warn_line_pct=reserve_now(reserve.mode, reserve.pct, window.resets_at or now, now)
-            if reserve.pct is not None
-            else None,
-            stop_line_pct=reserve_now(reserve.mode, reserve.stop_pct, window.resets_at or now, now)
-            if reserve.stop_pct is not None
-            else None,
+
+    effective_line: TileLine | None = None
+    if usable and not is_stale:
+        assert window is not None
+        effective_line = evaluate_reserve(window, result, released_flag=released)
+    elif usable:
+        assert window is not None
+        effective_line = evaluate_reserve(
+            window,
+            replace(result, read_at=reading.read_at),
+            released_flag=released,
+            stale_reason=reading.reason or "stale_report",
+        )
+    elif retained_usable is not None:
+        effective_line = evaluate_reserve(
+            retained_usable[0],
+            replace(result, read_at=retained_usable[1]),
+            released_flag=released,
+            stale_reason=reading.reason or "stale_report",
         )
 
-    def reached(state: Literal["stop", "warn"], pct: float) -> TileLine:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        clears = window.resets_at
-        if clears is not None and reserve.mode == "daily" and pct > 0:
-            clears = min(
-                clears, max(now, clears - (math.ceil(window.remaining_pct / pct) - 1) * 86400)
-            )
-        return replace(result, state=state, clears_at=clears)
+    if is_stale:
+        return effective_line if effective_line is not None else result
 
-    if usable and not released and result.stop_line_pct is not None:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        if window.remaining_pct <= result.stop_line_pct:
-            assert reserve.stop_pct is not None
-            return reached("stop", reserve.stop_pct)
+    if effective_line is not None and effective_line.state == "stop":
+        return effective_line
+
     live_balance = reading.balance_freshness == "fresh" and any(
         b.remaining > 0 and (b.expires_at is None or b.expires_at > now) for b in reading.balances
     )
@@ -827,21 +1178,29 @@ def tile_line(
         and w.remaining_pct <= 0
     ]
     if not live_balance and (full or not reading.windows):
+        base = effective_line if usable and effective_line is not None else result
         return replace(
-            result,
+            base,
             state="exhausted",
             clears_at=max((w.resets_at for w in full if w.resets_at is not None), default=None),
         )
     if not usable:
-        return replace(result, state="ok")
-    if released:
-        return replace(result, state="ok", released=True)
-    if result.warn_line_pct is not None:
-        assert window is not None and window.remaining_pct is not None and reserve is not None
-        if window.remaining_pct <= result.warn_line_pct:
-            assert reserve.pct is not None
-            return reached("warn", reserve.pct)
-    return replace(result, state="ok")
+        if effective_line is not None:
+            return effective_line
+        if reserve is None:
+            return replace(result, state="ok")
+        if (
+            reserve.mode == "daily"
+            and window is not None
+            and not window_reset
+            and window.remaining_pct is not None
+        ):
+            return replace(result, state="ok")
+        return replace(result, state="unknown")
+    assert effective_line is not None
+    if effective_line.state == "warn":
+        return effective_line
+    return replace(effective_line, state="ok", released=released)
 
 
 @dataclass(frozen=True)
@@ -867,6 +1226,7 @@ class ChoiceRequest:
     quota_periods: Mapping[tuple[str, str | None], str] = field(default_factory=dict)
     link_exclusions: Mapping[str, float] | None = None
     required_model: str | None = None
+    blocked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -904,30 +1264,43 @@ class RunningSnapshot(Mapping[str, tuple[str, ...]]):
             identities=tuple(row for row in self.identities if row.session_id != session_id),
         )
 
+    @staticmethod
+    def _match_row(
+        scope: LimitScope, row: RunningIdentity, groups: ProviderGroups | None
+    ) -> Literal["match", "miss", "unknown"]:
+        dimensions = (
+            (scope.agent, row.agent),
+            (scope.host, row.host),
+            (
+                canonical_model(scope.model, groups or {}) if scope.model else None,
+                canonical_model(row.model, groups or {}) if row.model else None,
+            ),
+        )
+        if any(want is not None and got is not None and want != got for want, got in dimensions):
+            return "miss"
+        if any(want is not None and got is None for want, got in dimensions):
+            return "unknown"
+        if not row.owner_known:
+            return "unknown"
+        return "match"
+
     def scoped(
         self, scope: LimitScope, groups: ProviderGroups | None = None
     ) -> tuple[str, ...] | None:
+        return self.scoped_many((scope,), groups)
+
+    def scoped_many(
+        self, scopes: Sequence[LimitScope], groups: ProviderGroups | None = None
+    ) -> tuple[str, ...] | None:
         if not self.available:
             return None
-        ids = set()
+        ids: set[str] = set()
         for row in self.identities:
-            dimensions = (
-                (scope.agent, row.agent),
-                (scope.host, row.host),
-                (
-                    canonical_model(scope.model, groups or {}) if scope.model else None,
-                    canonical_model(row.model, groups or {}) if row.model else None,
-                ),
-            )
-            if any(
-                want is not None and got is not None and want != got for want, got in dimensions
-            ):
-                continue
-            if any(want is not None and got is None for want, got in dimensions):
+            states = tuple(self._match_row(scope, row, groups) for scope in scopes)
+            if "match" in states:
+                ids.add(row.session_id)
+            elif "unknown" in states:
                 return None
-            if not row.owner_known:
-                return None
-            ids.add(row.session_id)
         return tuple(sorted(ids))
 
 
@@ -995,9 +1368,7 @@ def check_candidate_limits(
         settings.schema_version == 2
         and link.model is None
         and any(
-            rule.agent == link.agent_id
-            and (rule.host is None or rule.host == request.host)
-            and rule.model is not None
+            rule.unresolved_for_missing_model(link.agent_id, request.host)
             and (
                 bool(rule.model_fields_set & {"max_running", "reserve_exempt"})
                 or (rule.reserve is not None and bool(rule.reserve.model_fields_set))
@@ -1053,20 +1424,26 @@ def check_candidate_limits(
         if len(ids) >= cap:
             return Skipped(link, "busy", now, ids)
     if settings.schema_version == 2:
-        limits, fields = rule_limits(
-            settings, link.agent_id, request.host, link.model, request.provider_groups
+        caps = resolve_binding_caps(
+            settings.limit_rules,
+            agent=link.agent_id,
+            host=request.host,
+            model=link.model,
+            groups=request.provider_groups,
         )
-        scope = fields["maxRunning"].scope
-        if limits.max_running is not None and scope is not None:
-            ids = (
-                running.scoped(scope, request.provider_groups)
-                if isinstance(running, RunningSnapshot)
-                else None
-            )
-            if ids is None:
-                return Skipped(link, "count_unavailable")
-            if len(ids) >= limits.max_running:
-                return Skipped(link, "busy", now, ids)
+        evaluated = evaluate_binding_caps(caps, running, request.provider_groups)
+        if evaluated:
+            tightest = evaluated[0]
+            if tightest.blocked:
+                return Skipped(
+                    link,
+                    "busy",
+                    now,
+                    tightest.running_ids or (),
+                    rule_id=tightest.cap.rule_id,
+                )
+            if tightest.running_ids is None:
+                return Skipped(link, "count_unavailable", rule_id=tightest.cap.rule_id)
     return None
 
 
@@ -1207,6 +1584,8 @@ class Skipped:
     why: str
     until: float | None = None
     running: tuple[str, ...] = ()
+    rule_id: str | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -1214,6 +1593,7 @@ class Skipped:
             "why": self.why,
             "until": self.until,
             "running": list(self.running),
+            **({"ruleId": self.rule_id} if self.rule_id is not None else {}),
         }
 
 
@@ -1234,14 +1614,32 @@ class Choice:
     effective_limits: dict[str, Any] | None = None
     legacy_checks: dict[str, Any] | None = None
     notes: tuple[dict[str, str], ...] = ()
+    permission_tier: str | None = None
+    permission_tier_source: PermissionTierSource | None = None
+    effort_source: Literal["explicit", "link", "project_host"] | None = None
+    model_was_omitted: bool = field(default=False, compare=False)
 
     def payload(self) -> dict[str, Any]:
+        link_payload = (
+            self.link.model_dump(mode="json", by_alias=True, exclude_none=True)
+            if self.link is not None
+            else {}
+        )
+        if self.permission_tier_source is not None:
+            link_payload.pop("permissionTier", None)
         return {
             "outcome": self.outcome,
             "work_type": self.work_type,
+            **link_payload,
+            **({"effortSource": self.effort_source} if self.effort_source is not None else {}),
             **(
-                self.link.model_dump(mode="json", by_alias=True, exclude_none=True)
-                if self.link is not None
+                {"permissionTier": self.permission_tier}
+                if self.permission_tier is not None
+                else {}
+            ),
+            **(
+                {"permissionTierSource": self.permission_tier_source}
+                if self.permission_tier_source is not None
                 else {}
             ),
             "tier": self.tier,
@@ -1332,6 +1730,10 @@ def _filter_link(
     link = resolved_link(settings, link, request)
     product = request.products.get(link.agent_id, link.agent_id)
     pool = pool_of(settings, link, product, request.provider_groups)
+    from omnigent.project_agent_blocks import normalize_block_id
+
+    if link.agent_id in request.blocked or normalize_block_id(link.agent_id) in request.blocked:
+        return Skipped(link, "blocked_for_project")
     if link.agent_id in request.unavailable:
         return Skipped(link, "unavailable")
     required_model = request.required_model
@@ -1493,7 +1895,9 @@ def plan_choice(
                     settings, work, link, request, readings, running, floor_off, cooldowns, now
                 )
                 if failure is not None:
-                    skipped.append(failure)
+                    skipped.append(
+                        replace(failure, model_was_omitted=row.links[slot].model is None)
+                    )
                 else:
                     survivors.append((index, position, row, link, len(tier) - position))
                     winner_slots[key] = slot
@@ -1615,6 +2019,7 @@ def plan_choice(
                 warnings,
                 notes=model_notes(link, request),
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=saved_link.model is None,
             ),
             credits,
             tuple(drops),
@@ -1653,6 +2058,7 @@ def plan_choice(
                 notes=model_notes(first.link, request),
                 clears_at=first.until,
                 work_types=tuple(w.id for w in settings.work_types),
+                model_was_omitted=first.model_was_omitted,
             ),
             drops=tuple(drops),
         )

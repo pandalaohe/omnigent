@@ -330,6 +330,21 @@ def _waiting_step_at(
     return None
 
 
+async def _can_check_for_legacy_menu(get_steps: GetSteps, interaction: PendingInteraction) -> bool:
+    """Permit the pane check when no different prompt has replaced the answered one."""
+    try:
+        steps = await get_steps()
+    except Exception as exc:
+        _logger.warning(
+            "agy step %d state unreadable after RPC delivery; not typing into the pane: %r",
+            interaction["step_index"],
+            exc,
+        )
+        return False
+    waiting = [pending for step in steps if (pending := pending_interaction(step)) is not None]
+    return all(pending == interaction for pending in waiting)
+
+
 async def bridge_interaction(
     cascade_id: str,
     pending: PendingInteraction,
@@ -384,44 +399,11 @@ async def bridge_interaction(
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
+    del get_permission_state
     current: PendingInteraction = pending
     for attempt in range(max_retries):
-        permission_state = None
-        if get_permission_state is not None:
-            try:
-                permission_state = await get_permission_state()
-                if permission_state.status != "ready":
-                    return
-            except (OSError, ValueError, RuntimeError):
-                _logger.warning("Permission confirmation unavailable; not delivering interaction")
-                return
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
-        managed_permission = (
-            permission_state is not None
-            and permission_state.tier != "full"
-            and current["kind"] == "permission"
-        )
-        pending_params = dict(current)
-        if managed_permission:
-            assert permission_state is not None
-            eid = (
-                "elicit_agy_"
-                + hashlib.sha256(
-                    json.dumps(
-                        [
-                            eid,
-                            permission_state.session_id,
-                            permission_state.host_id,
-                            permission_state.revision,
-                            current["spec"],
-                        ],
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode()
-                ).hexdigest()[:32]
-            )
-            pending_params["permission_tier_revision"] = permission_state.revision
-        params = to_elicitation_params(pending_params)
+        params = to_elicitation_params(dict(current))
 
         result = await request_elicitation(eid, params)
         if result is None:
@@ -441,16 +423,6 @@ async def bridge_interaction(
             )
             return
 
-        if permission_state is not None:
-            assert get_permission_state is not None
-            try:
-                if await get_permission_state() != permission_state:
-                    return
-            except (OSError, ValueError, RuntimeError):
-                return
-        if managed_permission:
-            result = result.model_copy(update={"meta": None})
-
         # Prefer the surfaced step. A timed-out step may have a newer retry,
         # but being the same kind alone does not make it the same prompt.
         steps = await get_steps()
@@ -468,17 +440,7 @@ async def bridge_interaction(
             )
             return
 
-        if (
-            fresh["kind"] != current["kind"]
-            or fresh["spec"] != current["spec"]
-            or (
-                managed_permission
-                and (
-                    fresh["trajectory_id"] != current["trajectory_id"]
-                    or fresh["step_index"] != current["step_index"]
-                )
-            )
-        ):
+        if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
             if (fresh["trajectory_id"], fresh["step_index"]) == (
                 current["trajectory_id"],
                 current["step_index"],
@@ -528,11 +490,10 @@ async def bridge_interaction(
                 step_index=fresh["step_index"],
                 payload=payload,
             )
-            # Older agy versions can leave the attended prompt open after RPC.
-            keys = to_tui_selection_keys(current["kind"], result, current["spec"])
-            if keys:
+            # Older builds leave a matching menu open even after the RPC marks it done.
+            if keys and await _can_check_for_legacy_menu(get_steps, fresh):
                 try:
-                    await inject_tui(keys, current)
+                    await inject_tui(keys, fresh)
                 except Exception as tui_exc:
                     # Best-effort TUI dismissal — the backend step is already
                     # answered, so never undo a delivered verdict over a flaky pane.
@@ -540,7 +501,7 @@ async def bridge_interaction(
                         "agy interaction delivered over RPC but TUI dismissal failed "
                         "(cascade=%s, kind=%s, step=%d, keys=%r): %r",
                         cascade_id,
-                        current["kind"],
+                        fresh["kind"],
                         fresh["step_index"],
                         keys,
                         tui_exc,

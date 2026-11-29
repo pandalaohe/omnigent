@@ -16,9 +16,10 @@ import logging
 import re
 import secrets
 import time
+import traceback
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Literal
 
 from fastapi import Response
@@ -27,6 +28,7 @@ from fastapi.responses import JSONResponse
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CompactionComplete,
     CompactionStarted,
@@ -36,7 +38,10 @@ from omnigent.inner.executor import (
     ExecutorEvent,
     ExecutorResidentInventory,
     ExecutorThreadInventorySnapshot,
+    ExecutorWait,
     InjectionDeliveryAmbiguous,
+    LiveMcpHarnessNotRunning,
+    LiveMcpServerStatus,
     Message,
     ReasoningChunk,
     SessionModeChanged,
@@ -65,7 +70,7 @@ from omnigent.native.input_diagnostics import (
     log_input_event,
 )
 from omnigent.policies.builtins._shell import SHELL_TOOLS
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES  # noqa: F401
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -112,6 +117,10 @@ _MCP_TOOL_NAME_PREFIX = "mcp__"
 # _INTERRUPT_SLICE_S must exceed _PiRpcSession.close()'s inner 2.0s process.wait() so the
 # slice never fires first and inject a CancelledError that bypasses the SIGKILL fallback.
 _INTERRUPT_SLICE_S = 3.0
+
+# How long a harness that keeps its native session may take to end an interrupted turn.
+# Stays under the runner's 3s interrupt POST so the clean stop lands before it cancels the turn.
+_INTERRUPT_SETTLE_TIMEOUT_S = 2.0
 
 # Interrupting an executor abandoned by an abnormal exit usually fails because the
 # harness is already gone -- that absence is what abandoned it. Its socket refuses or
@@ -176,6 +185,21 @@ def _is_host_tool(tool_name: str) -> bool:
     return _strip_mcp_tool_prefix(tool_name).startswith(_HOST_TOOL_PREFIX)
 
 
+def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
+    """
+    Keep the usage that an interrupted turn's event reports, for its terminal event.
+
+    An interrupted executor can still end its turn with the usage of the model
+    calls it made, such as the Claude CLI's final result. The server counts the
+    usage on ``response.cancelled`` too, so the session's cost includes them.
+
+    :param event: An event of the interrupted turn.
+    :param ctx: The turn's context, whose ``provider_usage`` the terminal event reads.
+    """
+    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)) and event.usage is not None:
+        ctx.provider_usage = event.usage
+
+
 class InnerExecutorError(RuntimeError):
     """
     An executor-reported failure with a code or explicit delivery evidence.
@@ -221,12 +245,16 @@ class ExecutorAdapter(HarnessApp):
         executor_factory: Callable[[], Executor],
         session_key: str | None = None,
         harness_label: str = "Claude",
+        executor_factory_on_thread: bool = False,
         *,
         startup_source: Literal["codex", "claude-sdk", "native", "acp"] | None = None,
     ) -> None:
         super().__init__()
         self._executor_factory = executor_factory
         self._startup_source = startup_source
+        self._executor_factory_on_thread = executor_factory_on_thread
+        self._executor_factory_lock = asyncio.Lock()
+        self._shutdown_started = False
         self._session_key = session_key or uuid.uuid4().hex
         # Harness label used in elicitation messages, e.g. "Claude wants to call **Bash**".
         self._harness_label = harness_label
@@ -251,6 +279,9 @@ class ExecutorAdapter(HarnessApp):
         self._abandoned_executor_cleanup: asyncio.Task[bool] | None = None
         # Cleanup cannot prove complete coverage of owners left outside the current executor.
         self._resident_inventory_detached = False
+        # Set when the latest run_turn has unwound, so an interrupt can confirm the stop.
+        self._turn_finished = asyncio.Event()
+        self._turn_finished.set()
         # Consecutive orphaned-callback counter and reset guard for the Tier-1 SDK watchdog.
         self._orphan_callback_count = 0
         self._resyncing = False
@@ -299,7 +330,7 @@ class ExecutorAdapter(HarnessApp):
                     startup_attempt, "executor_construct"
                 ):
                     raise RuntimeError("Startup permission unavailable")
-        executor = self._ensure_executor()
+        executor = await self._ensure_executor_for_turn()
         native_retry_guard = None
         if request.retry_guard is not None and self._startup_source == "native":
             retry = request.retry_guard
@@ -342,6 +373,10 @@ class ExecutorAdapter(HarnessApp):
         if request.session_mode is not None:
             extra["session_mode"] = request.session_mode
             extra["session_mode_selection"] = request.session_mode_selection
+        if request.permission_tier is not None:
+            extra["permission_tier"] = request.permission_tier
+        if request.host_permission_full:
+            extra["host_permission_full"] = True
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,
@@ -477,6 +512,8 @@ class ExecutorAdapter(HarnessApp):
                 initial_peer_receipt(outcome.outcome, outcome.proof_source)
 
         explicit_initial_receipt = False
+        turn_finished = asyncio.Event()
+        self._turn_finished = turn_finished
         # Watcher forwards mid-turn steering injections into the in-flight executor session.
         injection_watcher = asyncio.create_task(
             self._watch_injections(ctx, executor),
@@ -519,6 +556,18 @@ class ExecutorAdapter(HarnessApp):
                 log_input_event(
                     _logger, "native_input_execution_started", session_id=turn_session_id
                 )
+                if ctx.cancelled.is_set() and executor.resumes_after_interrupt():
+                    # Its interrupt arrived before this turn began, so nothing waited for it.
+                    log_input_event(
+                        _logger,
+                        "native_input_execution_finished",
+                        session_id=turn_session_id,
+                        outcome="cancelled",
+                    )
+                    input_outcome_logged = True
+                    _turn_outcome = "cancelled"
+                    clean_exit = True
+                    return
                 if tctx is not None:
                     agent_span = tctx.start_agent_span(
                         agent_name=request.model or "unknown",
@@ -531,12 +580,13 @@ class ExecutorAdapter(HarnessApp):
                         self._session_key, initial_peer, report_initial_peer
                     )
                 response_text: str | None = None
-                async for event in executor.run_turn(
+                turn_events = executor.run_turn(
                     messages=messages,
                     tools=tools,
                     system_prompt=system_prompt,
                     config=config,
-                ):
+                )
+                async for event in turn_events:
                     if isinstance(
                         event, (TextChunk, ReasoningChunk, ToolCallRequest, TurnComplete)
                     ):
@@ -570,7 +620,12 @@ class ExecutorAdapter(HarnessApp):
                         # the finally's _safe_interrupt fallback still fires.
                         await executor.interrupt_session(self._session_key)
                         _turn_outcome = "cancelled"
-                        clean_exit = True
+                        _keep_turn_usage(event, ctx)
+                        clean_exit = (
+                            await self._settle_interrupted_turn(event, turn_events, ctx)
+                            if executor.resumes_after_interrupt()
+                            else True
+                        )
                         return
                     # --- Tracing: emit spans per event ---
                     if tctx is not None:
@@ -637,6 +692,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, TurnCancelled):
+                        _keep_turn_usage(event, ctx)
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
@@ -692,13 +748,20 @@ class ExecutorAdapter(HarnessApp):
                                 undelivered=event.undelivered,
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
+                # A kept native session can end its interrupted turn without another event.
+                interrupted_turn_ended = (
+                    ctx.cancelled.is_set() and executor.resumes_after_interrupt()
+                )
                 log_input_event(
                     _logger,
                     "native_input_execution_finished",
                     session_id=turn_session_id,
-                    outcome="executor_stream_ended",
+                    outcome="cancelled" if interrupted_turn_ended else "executor_stream_ended",
                 )
                 input_outcome_logged = True
+                if interrupted_turn_ended:
+                    _turn_outcome = "cancelled"
+                    clean_exit = True
         except ElicitationDeclinedError:
             if input_identity and not input_outcome_logged:
                 log_input_event(
@@ -746,60 +809,130 @@ class ExecutorAdapter(HarnessApp):
                 agent_span = None
             raise
         finally:
-            executor_turn_context.reset(turn_context_token)
-            initial_peer_receipt("unknown", "sdk_turn_ended_without_receipt")
-            # Cancel the injection watcher (long-polls a queue; cancellation is the only way out).
-            injection_watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await injection_watcher
-            await executor.finish_peer_messages(self._session_key)
-            # Record each skill call (count + call-to-turn-end duration), then clear
-            # the active skill so it can't leak into the next turn.
-            _turn_end = time.monotonic()
-            for _skill, _start in _skill_calls:
-                skill_metrics.record_skill_invocation(_skill, _turn_outcome or "unknown")
-                skill_metrics.record_skill_execution_duration(
-                    _skill, (_turn_end - _start) * 1000.0
-                )
-            if _active_skill_token is not None:
-                with contextlib.suppress(Exception):
-                    reset_active_skill(_active_skill_token)
-            if tctx is not None:
-                try:
-                    from opentelemetry import trace as otel_trace
+            try:
+                executor_turn_context.reset(turn_context_token)
+                initial_peer_receipt("unknown", "sdk_turn_ended_without_receipt")
+                # Cancel the injection watcher so its queue wait ends.
+                injection_watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await injection_watcher
+                await executor.finish_peer_messages(self._session_key)
+                # Record each skill call (count + call-to-turn-end duration), then clear
+                # the active skill so it can't leak into the next turn.
+                _turn_end = time.monotonic()
+                for _skill, _start in _skill_calls:
+                    skill_metrics.record_skill_invocation(_skill, _turn_outcome or "unknown")
+                    skill_metrics.record_skill_execution_duration(
+                        _skill, (_turn_end - _start) * 1000.0
+                    )
+                if _active_skill_token is not None:
+                    with contextlib.suppress(Exception):
+                        reset_active_skill(_active_skill_token)
+                if tctx is not None:
+                    try:
+                        from opentelemetry import trace as otel_trace
 
-                    provider = otel_trace.get_tracer_provider()
-                    if hasattr(provider, "force_flush"):
-                        provider.force_flush(timeout_millis=5000)
-                except Exception:
-                    pass
-            # Compare-and-clear: only null the slot when it still points at THIS turn's ctx
-            # so a late-unwinding finally doesn't clobber a newer turn's binding.
-            if self._current_ctx is ctx:
-                self._current_ctx = None
-                self._current_agent = None
-            # Detach before background cleanup so a continuation cannot reuse this executor.
-            if not clean_exit:
-                abandoned_executor = self._executor
-                if abandoned_executor is not None:
-                    self._resident_inventory_detached = True
-                self._executor = None
-                interrupt_task = asyncio.create_task(
-                    self._safe_interrupt(abandoned_executor, self._session_key)
-                )
-                self._abandoned_executor_cleanup = interrupt_task
-                self._bg_tasks.add(interrupt_task)
-                interrupt_task.add_done_callback(self._bg_tasks.discard)
+                        provider = otel_trace.get_tracer_provider()
+                        if hasattr(provider, "force_flush"):
+                            provider.force_flush(timeout_millis=5000)
+                    except Exception:
+                        pass
+                # Compare-and-clear: only null the slot when it still points at THIS turn's ctx
+                # so a late-unwinding finally doesn't clobber a newer turn's binding.
+                if self._current_ctx is ctx:
+                    self._current_ctx = None
+                    self._current_agent = None
+            finally:
+                if not clean_exit:
+                    self._abandon_executor(executor)
+                turn_finished.set()
+
+    def _abandon_executor(
+        self, executor: Executor, pending_interrupt: asyncio.Task[bool] | None = None
+    ) -> None:
+        """Detach *executor* and reap it in the background so no later turn can reuse it.
+
+        No-op once *executor* is detached: whoever detached it owns its teardown, and a
+        late-ending turn must not reap the executor that replaced it. The reap finishes
+        *pending_interrupt* instead of starting another interrupt.
+        """
+        if self._executor is not executor:
+            return
+        self._resident_inventory_detached = True
+        self._executor = None
+        cleanup = asyncio.create_task(
+            self._safe_interrupt(executor, self._session_key, pending_interrupt)
+        )
+        self._abandoned_executor_cleanup = cleanup
+        self._bg_tasks.add(cleanup)
+        cleanup.add_done_callback(self._bg_tasks.discard)
+
+    async def _settle_interrupted_turn(
+        self, event: ExecutorEvent, turn_events: AsyncIterator[ExecutorEvent], ctx: TurnContext
+    ) -> bool:
+        """Discard an interrupted turn's events, from *event* on, until its harness ends it.
+
+        Keeps the usage that the turn reports as it ends, as its model calls were spent.
+        Returns ``False`` when the turn does not end in time or reports a session-ending
+        error, so the caller drops the executor instead of resuming its native session.
+        """
+        try:
+            async with asyncio.timeout(_INTERRUPT_SETTLE_TIMEOUT_S):
+                while True:
+                    _keep_turn_usage(event, ctx)
+                    if isinstance(event, ExecutorError) and not event.preserve_session:
+                        _logger.warning(
+                            "interrupted turn of inner session %s ended with an error: %s",
+                            self._session_key,
+                            event.message,
+                        )
+                        return False
+                    event = await anext(turn_events)
+        except StopAsyncIteration:
+            return True
+        except Exception:
+            _logger.warning(
+                "interrupted turn of inner session %s did not end cleanly",
+                self._session_key,
+                exc_info=True,
+            )
+            return False
 
     async def _handle_interrupt_event(self) -> Response:
-        """Cancel the turn and drop the inner executor session synchronously.
+        """Cancel the turn and stop the inner executor's in-flight generation.
 
         Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
-        generation stops even when the run loop is blocked awaiting the first token.
+        generation stops even when the run loop is blocked awaiting the first token. When the
+        executor keeps its native session, waits for the turn to end so the next turn cannot
+        reach a session that is still running; an unconfirmed stop drops the executor at once
+        and reaps it in the background, so the response stays within the runner's deadline.
         """
         response = await super()._handle_interrupt_event()
-        if self._executor is not None:
-            await self._executor.interrupt_session(self._session_key)
+        executor = self._executor
+        if executor is None:
+            return response
+        if not executor.resumes_after_interrupt():
+            await executor.interrupt_session(self._session_key)
+            return response
+        turn_finished = self._turn_finished
+        # The deadline bounds only this response: cancelling the executor's fallback cleanup
+        # could skip its process kill, so a late interrupt keeps running for the reap.
+        interrupt = asyncio.create_task(executor.interrupt_session(self._session_key))
+        self._bg_tasks.add(interrupt)
+        interrupt.add_done_callback(self._bg_tasks.discard)
+        try:
+            async with asyncio.timeout(_INTERRUPT_SETTLE_TIMEOUT_S):
+                await asyncio.shield(interrupt)
+                await turn_finished.wait()
+        except Exception:
+            if interrupt.done() and turn_finished.is_set():
+                return response
+            _logger.warning(
+                "inner session %s did not confirm the interrupt; dropping it",
+                self._session_key,
+                exc_info=True,
+            )
+            self._abandon_executor(executor, interrupt)
         return response
 
     async def _handle_codex_approval_mode_event(self, mode: str) -> Response:
@@ -881,12 +1014,18 @@ class ExecutorAdapter(HarnessApp):
         cleanup = self._abandoned_executor_cleanup
         return cleanup is not None and await asyncio.shield(cleanup)
 
-    async def _safe_interrupt(self, executor: Executor | None, session_key: str) -> bool:
+    async def _safe_interrupt(
+        self,
+        executor: Executor | None,
+        session_key: str,
+        pending_interrupt: asyncio.Task[bool] | None = None,
+    ) -> bool:
         """Best-effort bounded interrupt + close of a detached abandoned executor.
 
         Scheduled from run_turn's finally and awaited before any recovery retry. The interrupt
         gets a short slice; the reap (close_session + close) always runs under its own budget so
-        a wedged interrupt can never starve the subprocess reap.
+        a wedged interrupt can never starve the subprocess reap. A *pending_interrupt* already
+        started by the interrupt handler is awaited in place of a new one, and never cancelled.
 
         An interrupt that only proves the harness is already gone
         (:data:`_HARNESS_ALREADY_GONE_ERRORS`) logs a warning naming the cause; every other
@@ -896,7 +1035,10 @@ class ExecutorAdapter(HarnessApp):
             return True
         try:
             await asyncio.wait_for(
-                executor.interrupt_session(session_key), timeout=_INTERRUPT_SLICE_S
+                executor.interrupt_session(session_key)
+                if pending_interrupt is None
+                else asyncio.shield(pending_interrupt),
+                timeout=_INTERRUPT_SLICE_S,
             )
         except _HARNESS_ALREADY_GONE_ERRORS as exc:
             _logger.warning(
@@ -1001,8 +1143,9 @@ class ExecutorAdapter(HarnessApp):
             if injection is None:
                 # None signals a sentinel or protocol change; bail to avoid spinning.
                 return
-            text = _extract_user_text(injection.input)
             if injection.peer_delivery is not None:
+                text = _extract_injection_content(injection.input, preserve_content_blocks=False)
+                assert isinstance(text, str)
                 delivery = SDKPeerInput.from_metadata(injection.peer_delivery, text)
 
                 async def report_peer(outcome: SDKPeerOutcome) -> None:
@@ -1033,10 +1176,9 @@ class ExecutorAdapter(HarnessApp):
                         SDKPeerOutcome.for_input(delivery, "unknown", "submission_failed")
                     )
                 continue
-            content = (
-                _normalize_message_content(injection.input, preserve_content_blocks=True)
-                if executor.preserves_message_content_blocks()
-                else _extract_user_text(injection.input)
+            content = _extract_injection_content(
+                injection.input,
+                preserve_content_blocks=executor.preserves_message_content_blocks(),
             )
             if not content:
                 _logger.warning(
@@ -1218,7 +1360,7 @@ class ExecutorAdapter(HarnessApp):
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
         params = self._permission_card(tool_name, tool_input, phase=phase)
         result = await ctx.elicit(elicitation_id, params)
-        if result.action == "decline":
+        if result.action == "decline" and self._startup_source != "acp":
             # Signal via ctx.cancelled (the SDK swallows exceptions from control-request tasks).
             ctx.cancelled.set()
         return result.action == "accept"
@@ -1226,6 +1368,13 @@ class ExecutorAdapter(HarnessApp):
     async def _stable_policy_elicitation_handler(
         self, tool_name: str, tool_input: dict[str, Any]
     ) -> bool:
+        if self._current_ctx is None:
+            _logger.warning(
+                "policy elicitation callback fired with no active turn context "
+                "(tool=%s); allowing per baseline",
+                tool_name,
+            )
+            return True
         return await self._stable_elicitation_handler(tool_name, tool_input, phase="policy_ask")
 
     def _permission_card(
@@ -1320,7 +1469,7 @@ class ExecutorAdapter(HarnessApp):
             params = params.model_copy(update={"acp_allow_once": allow_once})
         result = await ctx.elicit(elicitation_id, params)
         if result.action != "accept":
-            if result.action == "decline":
+            if result.action == "decline" and self._startup_source != "acp":
                 ctx.cancelled.set()
             return None
         answer = (result.content or {}).get("answer")
@@ -1436,26 +1585,38 @@ class ExecutorAdapter(HarnessApp):
         """
         ctx = self._current_ctx
         if ctx is None:
-            # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
-            action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(
                 "runner_turn_context_desync: policy evaluator fired with no active "
-                "turn context (phase=%s, consecutive_orphans=%d); defaulting to %s",
+                "turn context (phase=%s, consecutive_orphans=%d); "
+                "defaulting to POLICY_ACTION_ALLOW",
                 phase,
                 self._orphan_callback_count,
-                action,
             )
             await self._maybe_resync_on_orphan()
-            return PolicyVerdictPayload(
-                action=action,
-                reason=(
-                    f"No active turn context; failing closed for {phase}." if fail_closed else None
-                ),
-            )
+            return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW", reason=None)
         evaluation_id = f"poleval_{secrets.token_hex(16)}"
         return await ctx.evaluate_policy(evaluation_id, phase, data)
+
+    def supports_live_mcp_control(self) -> bool:
+        """Whether the inner executor reports its MCP connections.
+
+        Before the first turn builds the executor, nothing is connected yet, so
+        the harness answers as not running rather than unsupported.
+        """
+        return self._executor is None or self._executor.supports_live_mcp_control()
+
+    async def live_mcp_statuses(self) -> list[LiveMcpServerStatus] | None:
+        """The inner executor's MCP connections for this conversation."""
+        if self._executor is None:
+            return None
+        return await self._executor.live_mcp_statuses(self._session_key)
+
+    async def reconnect_live_mcp_server(self, name: str) -> None:
+        """Reconnect one of the inner executor's MCP servers for this conversation."""
+        if self._executor is None:
+            raise LiveMcpHarnessNotRunning
+        await self._executor.reconnect_live_mcp_server(self._session_key, name)
 
     def _ensure_executor(self) -> Executor:
         """
@@ -1464,13 +1625,54 @@ class ExecutorAdapter(HarnessApp):
 
         :returns: The per-conversation inner :class:`Executor`.
         """
+        if self._shutdown_started:
+            raise RuntimeError("Executor adapter is shutting down")
         if self._executor is None:
             self._executor = self._executor_factory()
         return self._executor
 
+    async def _ensure_executor_for_turn(self) -> Executor:
+        if self._shutdown_started:
+            raise RuntimeError("Executor adapter is shutting down")
+        if not self._executor_factory_on_thread:
+            return self._ensure_executor()
+        async with self._executor_factory_lock:
+            if self._shutdown_started:
+                raise RuntimeError("Executor adapter is shutting down")
+            if self._executor is not None:
+                return self._executor
+            build_task = asyncio.create_task(asyncio.to_thread(self._executor_factory))
+            try:
+                executor = await asyncio.shield(build_task)
+            except BaseException:
+                # A cancelled turn still owns any proxy and launcher the factory created.
+                try:
+                    await await_cleanup_task(build_task)
+                except BaseException:
+                    pass
+                else:
+                    cleanup_task = asyncio.create_task(build_task.result().close())
+                    try:
+                        await await_cleanup_task(cleanup_task)
+                    except BaseException:
+                        _logger.exception("Failed to close executor built for a cancelled turn")
+                raise
+            if self._shutdown_started:
+                cleanup_task = asyncio.create_task(executor.close())
+                try:
+                    await await_cleanup_task(cleanup_task)
+                except BaseException:
+                    _logger.exception("Failed to close executor built during shutdown")
+                raise RuntimeError("Executor adapter is shutting down")
+            self._executor = executor
+            return executor
+
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
-        if isinstance(event, SessionModeChanged):
+        if isinstance(event, ExecutorWait):
+            if ctx._hold_idle_watchdog is not None:
+                ctx._hold_idle_watchdog()
+        elif isinstance(event, SessionModeChanged):
             ctx.emit(
                 SessionPermissionModeEvent(
                     type="session.permission_mode",
@@ -1623,6 +1825,7 @@ class ExecutorAdapter(HarnessApp):
                 ctx.provider_usage = event.usage
             if event.input_received:
                 ctx.input_received = True
+            ctx.native_acceptance = event.native_acceptance
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 
@@ -1689,12 +1892,22 @@ class ExecutorAdapter(HarnessApp):
         """
         from omnigent.errors import OmnigentError
         from omnigent.inner.model_auth import ProviderAuthRequired
+        from omnigent.inner.sandbox import (
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+        )
         from omnigent.runner.launch_failure import (
             diagnose_client_update_required,
             diagnose_model_unavailable,
         )
         from omnigent.server.schemas import ErrorDetail
 
+        if isinstance(exception, (HarnessSandboxPreparationError, HarnessSandboxValidationError)):
+            # Launcher task frames can retain the entire worker state; omit locals.
+            _logger.warning(
+                "Harness sandbox setup failed:\n%s", "".join(traceback.format_exception(exception))
+            )
+            return ErrorDetail(code=type(exception).__name__, message=exception.client_message)
         if isinstance(exception, ProviderAuthRequired):
             return ErrorDetail(
                 code=exception.code,
@@ -1745,14 +1958,43 @@ class ExecutorAdapter(HarnessApp):
 
     async def on_shutdown(self) -> None:
         """Drain background interrupt tasks, then close the executor session and executor."""
-        if self._bg_tasks:
-            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
-            self._bg_tasks.clear()
-        if self._executor is not None:
-            self._resident_inventory_detached = True
-            await self._executor.close_session(self._session_key)
-            await self._executor.close()
-            self._executor = None
+        self._shutdown_started = True
+
+        async def release_owned_resources() -> None:
+            first_error: BaseException | None = None
+            if self._bg_tasks:
+                try:
+                    await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+                except BaseException as exc:
+                    first_error = exc
+                finally:
+                    self._bg_tasks.clear()
+            async with self._executor_factory_lock:
+                executor, self._executor = self._executor, None
+            if executor is not None:
+                self._resident_inventory_detached = True
+                try:
+                    await executor.close_session(self._session_key)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                try:
+                    await executor.close()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+
+        cleanup_task = asyncio.create_task(release_owned_resources())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await await_cleanup_task(cleanup_task)
+            except BaseException:
+                _logger.warning("Executor adapter cleanup failed after cancellation")
+            raise
 
 
 def _classify_openai_exception(exception: BaseException) -> str | None:
@@ -1973,18 +2215,29 @@ def _emit_injection_unconfirmed(ctx: TurnContext, injection: CreateResponseReque
         ctx.emit(InjectionUnconfirmedEvent(injection_id=injection.injection_id))
 
 
-def _extract_user_text(
+def _extract_injection_content(
     input_value: str | list[dict[str, Any]],
-) -> str:
-    """Extract concatenated text from an injection input for ``enqueue_session_message``."""
-    if isinstance(input_value, str):
-        return input_value
-    parts: list[str] = []
-    for block in input_value:
-        text_value = block.get("text")
-        if isinstance(text_value, str):
-            parts.append(text_value)
-    return "\n".join(parts)
+    *,
+    preserve_content_blocks: bool,
+) -> str | list[dict[str, Any]]:
+    """Extract only the newest user input, preserving blocks for capable executors."""
+    content: Any = input_value
+    if isinstance(input_value, list) and any(_is_role_keyed_message(item) for item in input_value):
+        newest_user = next(
+            (
+                item
+                for item in reversed(input_value)
+                if _is_role_keyed_message(item) and item.get("role") == "user"
+            ),
+            None,
+        )
+        # A textless newest message must never replay an older user request.
+        content = newest_user.get("content") if newest_user is not None else None
+    if preserve_content_blocks:
+        return _normalize_message_content(content, preserve_content_blocks=True)
+    if isinstance(content, str):
+        return content
+    return _join_text_blocks(content) if isinstance(content, list) else ""
 
 
 def _translate_input_to_messages(
@@ -2052,7 +2305,7 @@ def _extract_role_keyed_messages(
         if include_tool_history and item_type == "function_call_output":
             messages.append(_tool_result_message(item))
             continue
-        if item_type != "message" or "role" not in item:
+        if not _is_role_keyed_message(item):
             continue
         role = item["role"]
         content = _normalize_message_content(
@@ -2139,9 +2392,18 @@ def _normalize_message_content(
     )
     if has_multimodal:
         return content
+    return _join_text_blocks(content)
 
+
+def _is_role_keyed_message(item: Any) -> bool:
+    """Whether *item* is a conversation-shaped ``message`` item that carries a ``role``."""
+    return isinstance(item, dict) and item.get("type") == "message" and "role" in item
+
+
+def _join_text_blocks(blocks: list[Any]) -> str:
+    """Join the ``text`` of dict content blocks with newlines, skipping non-text blocks."""
     parts: list[str] = []
-    for block in content:
+    for block in blocks:
         if not isinstance(block, dict):
             continue
         text_value = block.get("text")

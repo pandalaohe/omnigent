@@ -7,11 +7,9 @@ const os = require("node:os");
 const path = require("node:path");
 const { describe, it } = require("node:test");
 const { JSDOM } = require("jsdom");
-const { buildBrowserActionScript } = require("../src/browserActionScript.mjs");
 const {
   cleanupExtraActionState,
   isBlockedUploadPath,
-  parseKeyCombo,
   performExtraBrowserAction,
   resolveViewportSpec,
   validateUploadPaths,
@@ -335,20 +333,25 @@ describe("browserExtraActions — dialog", () => {
   });
 
   it("keeps debugger attached during overlapping CDP commands and preserves pending dialog on handle failure", async () => {
-    let releaseFirstKey;
+    let releaseFirstEval;
     let failNextDialog = true;
     let pageEnableCount = 0;
     const dbg = makeFakeDebugger({
-      onCommand: (method) => {
+      onCommand: (method, params) => {
         if (method === "Page.enable") {
           pageEnableCount += 1;
           return new Promise((resolve) => {
             setTimeout(resolve, 15);
           });
         }
-        if (method === "Input.dispatchKeyEvent" && !releaseFirstKey) {
+        if (
+          method === "Emulation.setEmulatedMedia" &&
+          Array.isArray(params?.features) &&
+          params.features.length > 0 &&
+          !releaseFirstEval
+        ) {
           return new Promise((resolve) => {
-            releaseFirstKey = () => resolve({});
+            releaseFirstEval = () => resolve({});
           });
         }
         if (method === "Page.handleJavaScriptDialog" && failNextDialog) {
@@ -383,17 +386,18 @@ describe("browserExtraActions — dialog", () => {
       assert.equal(recovered.ok, true);
       assert.equal(ctx.entry.pendingDialog, null);
 
-      // Overlapping press_key finishing does not detach debugger while another command is in-flight.
-      const slowKey = performExtraBrowserAction(ctx.entry, ctx.registry, "press_key", {
-        key: "Enter",
+      // Overlapping CDP commands do not detach debugger while another command is in-flight.
+      const slowTheme = performExtraBrowserAction(ctx.entry, ctx.registry, "set_theme", {
+        theme: "dark",
       });
-      const fastKey = performExtraBrowserAction(ctx.entry, ctx.registry, "press_key", {
-        key: "Tab",
+      const resetTheme = performExtraBrowserAction(ctx.entry, ctx.registry, "set_theme", {
+        theme: "system",
       });
-      await fastKey;
-      assert.equal(dbg.isAttached(), true, "must stay attached while slowKey is in-flight");
-      releaseFirstKey();
-      await slowKey;
+      await resetTheme;
+      assert.equal(dbg.isAttached(), true, "must stay attached while slowTheme is in-flight");
+      releaseFirstEval();
+      await slowTheme;
+      await performExtraBrowserAction(ctx.entry, ctx.registry, "set_theme", { theme: "system" });
       assert.equal(dbg.isAttached(), false, "detaches once all in-flight actions finish");
 
       // External detach unregisters both message and detach listeners so re-attach does not stack them.
@@ -415,132 +419,6 @@ describe("browserExtraActions — dialog", () => {
         (c) => c.method === "Page.handleJavaScriptDialog",
       ).length;
       assert.equal(afterHandleCount - beforeHandleCount, 1);
-    } finally {
-      ctx.close();
-    }
-  });
-});
-
-describe("browserExtraActions — press_key", () => {
-  it("parses key combos including ControlOrMeta and plus signs", () => {
-    assert.deepEqual(parseKeyCombo("ControlOrMeta+k", "darwin"), {
-      modifiers: ["Meta"],
-      modifierMask: 4,
-      key: "k",
-      code: "KeyK",
-      keyCode: 75,
-      text: "k",
-    });
-    assert.deepEqual(parseKeyCombo("ControlOrMeta+k", "linux"), {
-      modifiers: ["Control"],
-      modifierMask: 2,
-      key: "k",
-      code: "KeyK",
-      keyCode: 75,
-      text: "k",
-    });
-    assert.equal(parseKeyCombo("Shift++").key, "+");
-    assert.equal(parseKeyCombo("Shift+Tab").modifierMask, 8);
-    assert.throws(() => parseKeyCombo("Bogus+a"), /unknown modifier/);
-  });
-
-  it("focuses target element, sends CDP key sequence, and releases modifiers", async () => {
-    const ctx = makeDomEntry('<input id="search" type="text">');
-    try {
-      const res = await performExtraBrowserAction(ctx.entry, ctx.registry, "press_key", {
-        selector: "#search",
-        key: "Shift+Enter",
-      });
-      assert.equal(res.ok, true);
-      assert.equal(ctx.window.document.activeElement.id, "search");
-      assert.deepEqual(
-        ctx.dbg.commands.map((c) => [c.method, c.params.type, c.params.key, c.params.modifiers]),
-        [
-          ["Input.dispatchKeyEvent", "rawKeyDown", "Shift", 8],
-          ["Input.dispatchKeyEvent", "keyDown", "Enter", 8],
-          ["Input.dispatchKeyEvent", "keyUp", "Enter", 8],
-          ["Input.dispatchKeyEvent", "keyUp", "Shift", 0],
-        ],
-      );
-      assert.equal(ctx.dbg.isAttached(), false);
-    } finally {
-      ctx.close();
-    }
-  });
-});
-
-describe("browserExtraActions — select_option", () => {
-  it("selects single and multiple options by value or label and fires input/change", async () => {
-    const ctx = makeDomEntry(`
-      <select id="color">
-        <option value="r">Red</option>
-        <option value="g">Forest Green</option>
-        <option value="b" disabled>Blue</option>
-      </select>
-      <select id="tags" multiple>
-        <option value="a">Alpha</option>
-        <option value="b">Beta</option>
-        <option value="c">Gamma</option>
-      </select>
-    `);
-    try {
-      const snap = JSON.parse(ctx.window.eval(buildBrowserActionScript("snapshot")));
-      const colorEl = ctx.window.document.getElementById("color");
-      const events = [];
-      colorEl.addEventListener("input", () => events.push("input"));
-      colorEl.addEventListener("change", () => events.push("change"));
-
-      const single = await performExtraBrowserAction(ctx.entry, ctx.registry, "select_option", {
-        ref: 1,
-        snapshot_id: snap.snapshot_id,
-        values: ["Forest Green"],
-      });
-      assert.equal(single.ok, true);
-      assert.deepEqual(JSON.parse(single.result), { selected: ["g"] });
-      assert.equal(colorEl.value, "g");
-      assert.deepEqual(events, ["input", "change"]);
-
-      const multi = await performExtraBrowserAction(ctx.entry, ctx.registry, "select_option", {
-        selector: "#tags",
-        values: ["a", "Gamma"],
-      });
-      assert.equal(multi.ok, true);
-      assert.deepEqual(JSON.parse(multi.result), { selected: ["a", "c"] });
-
-      const disabledErr = await performExtraBrowserAction(
-        ctx.entry,
-        ctx.registry,
-        "select_option",
-        { selector: "#color", values: ["b"] },
-      );
-      assert.equal(disabledErr.ok, false);
-      assert.match(disabledErr.error, /disabled/);
-
-      const multiOnSingle = await performExtraBrowserAction(
-        ctx.entry,
-        ctx.registry,
-        "select_option",
-        { selector: "#color", values: ["r", "g"] },
-      );
-      assert.equal(multiOnSingle.ok, false);
-      assert.match(multiOnSingle.error, /only one value/);
-
-      // Native validator requires snapshot_id whenever ref is provided.
-      const missingSnapSelect = await performExtraBrowserAction(
-        ctx.entry,
-        ctx.registry,
-        "select_option",
-        { ref: 1, values: ["r"] },
-      );
-      assert.equal(missingSnapSelect.ok, false);
-      assert.match(missingSnapSelect.error, /snapshot_id is required/);
-
-      const missingSnapKey = await performExtraBrowserAction(ctx.entry, ctx.registry, "press_key", {
-        ref: 1,
-        key: "Enter",
-      });
-      assert.equal(missingSnapKey.ok, false);
-      assert.match(missingSnapKey.error, /snapshot_id is required/);
     } finally {
       ctx.close();
     }

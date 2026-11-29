@@ -124,8 +124,13 @@ class BrowserSnapshotTool(Tool):
             "A loaded page also returns a snapshot_id, current URL, "
             "document.title, and a YAML-shaped tree of every "
             "interactive / text-bearing / landmark element on the "
-            "page, each tagged with [ref=N]. Hand the refs (along with "
-            "the snapshot_id) to browser_click / browser_type so the "
+            "page, each tagged with [ref=N]. In current "
+            "desktop apps the first line says which part of the page is on "
+            "screen (viewport: 0–900 of 10430px); a line marked [above], "
+            "[below], [left] or [right] is off screen that way, and a very "
+            "long tree is cut, keeping what's on screen, and ends with "
+            "'… N more'. Older apps return the plain tree without these. "
+            "Hand the refs (along with the snapshot_id) to browser_click / browser_type so the "
             "renderer can detect when the snapshot has been superseded "
             "by a newer one or invalidated by navigation. Refs are "
             "dramatically more stable than CSS selectors against "
@@ -533,90 +538,6 @@ class BrowserDialogTool(Tool):
         }
 
 
-class BrowserPressKeyTool(Tool):
-    """Press a keyboard key or shortcut in the embedded browser (schema only)."""
-
-    @classmethod
-    def name(cls) -> str:
-        return "browser_press_key"
-
-    @classmethod
-    def description(cls) -> str:
-        return (
-            "Press a key or key combination in the embedded browser with real "
-            "keyboard input, such as Enter, Escape, Tab, ArrowDown, Backspace, "
-            "Shift+Tab, Control+a, or ControlOrMeta+k. Optionally focuses an "
-            "element via ref (+ snapshot_id) or selector first."
-        )
-
-    def get_schema(self) -> dict[str, Any]:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name(),
-                "description": self.description(),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "key": {
-                            "type": "string",
-                            "description": (
-                                "Key name or single character, with optional "
-                                "Shift+, Control+, Alt+, Meta+, or ControlOrMeta+ modifiers."
-                            ),
-                        },
-                        **_target_props("element to focus first"),
-                        "tab_id": _TAB_ID_PROP,
-                    },
-                    "required": ["key"],
-                    "additionalProperties": False,
-                },
-            },
-        }
-
-
-class BrowserSelectOptionTool(Tool):
-    """Select one or more options in a native <select> element (schema only)."""
-
-    @classmethod
-    def name(cls) -> str:
-        return "browser_select_option"
-
-    @classmethod
-    def description(cls) -> str:
-        return (
-            "Choose options in a native <select> dropdown in the embedded "
-            "browser. Each entry in values matches an option's value or visible "
-            "label; pass multiple values for a multi-select. Fires input and "
-            "change events. For custom dropdowns, use browser_click instead."
-        )
-
-    def get_schema(self) -> dict[str, Any]:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name(),
-                "description": self.description(),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        **_target_props("select element"),
-                        "values": {
-                            "type": "array",
-                            "items": {"type": "string", "maxLength": 4096},
-                            "minItems": 1,
-                            "maxItems": 100,
-                            "description": "Option values or visible labels to select (1-100).",
-                        },
-                        "tab_id": _TAB_ID_PROP,
-                    },
-                    "required": ["values"],
-                    "additionalProperties": False,
-                },
-            },
-        }
-
-
 class BrowserUploadTool(Tool):
     """Attach local files to an <input type='file'> element (schema only)."""
 
@@ -771,8 +692,6 @@ BROWSER_TOOL_CLASSES: tuple[type[Tool], ...] = (
     BrowserFillSavedLoginTool,
     BrowserWaitForTool,
     BrowserDialogTool,
-    BrowserPressKeyTool,
-    BrowserSelectOptionTool,
     BrowserUploadTool,
     BrowserSetViewportTool,
     BrowserSetThemeTool,

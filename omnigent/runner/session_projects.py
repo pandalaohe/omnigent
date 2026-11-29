@@ -1,18 +1,28 @@
-"""List projects and update the owner's existing sessions via the session APIs."""
+"""Organize the owner's projects and existing sessions via the sidebar's APIs."""
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
 
+from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.runner.session_requests import normalize_session_id
 from omnigent.server.auth import LEVEL_OWNER
-from omnigent.stores.conversation_store import PROJECT_LABEL_KEY
+from omnigent.server.session_collab import AGENT_SESSION_HEADER
+from omnigent.session_host import normalize_session_id
+from omnigent.stores.conversation_store import PINNED_LABEL_KEY, PROJECT_LABEL_KEY
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
+    MAX_PROJECT_ICON_LENGTH,
     MAX_PROJECT_NAME_LENGTH,
+    MAX_SEARCH_LENGTH,
+)
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    CLOSED_LABEL_VALUE,
+    closed_title,
 )
 
 _DEFAULT_LISTED_SESSIONS = 50
@@ -23,10 +33,20 @@ _SNAPSHOT_PARAMS = {
     "include_usage": "false",
 }
 _CONCURRENT_NAME_READS = 8
+_SESSION_SETTING_FIELDS = {"model": "model_override", "reasoning_effort": "reasoning_effort"}
+_SESSION_UPDATE_FIELDS = ("project", "title", "pinned", "archived", *_SESSION_SETTING_FIELDS)
+# Upper bound on pages walked when resolving a project or listing its members.
+_MAX_LOOKUP_PAGES = 20
+# /v1/info flags: the first covers only project filing, the second every other
+# organizing write (session title/pin/archive, project rename/icon/delete).
+_MOVE_SOURCE_CHECKS = "session_move_source_checks"
+_ORGANIZE_SOURCE_CHECKS = "session_organize_source_checks"
+_SETTINGS_SOURCE_CHECKS = "session_settings_source_checks"
 _UPDATE_PREFLIGHT_TIMEOUT_S = 120.0
 # A combined update can perform two 310s native Codex forwards with older runners.
 # Leave room for the session lock and response work after those forwards.
 _SETTINGS_PATCH_TIMEOUT_S = 720.0
+_ARCHIVE_RUNNER_CHECKS = "session_archive_runner_checks"
 
 
 async def resolve_project_id(
@@ -68,6 +88,103 @@ async def resolve_project_id(
     if racer is not None:
         return racer, False
     raise ValueError(f"could not create project {trimmed!r}: {created.text[:200]}")
+
+
+async def _find_project(client: httpx.AsyncClient, name: str) -> dict[str, Any] | None:
+    """Return the caller's project named exactly *name*, or ``None``, reading bounded pages."""
+    after: str | None = None
+    for _ in range(_MAX_LOOKUP_PAGES):
+        params: dict[str, str | int] = {"limit": MAX_LISTED_SESSIONS}
+        if after:
+            params["after"] = after
+        resp = await client.get("/v1/projects", params=params, timeout=30.0)
+        if resp.status_code >= 400:
+            raise ValueError(f"could not list projects: {resp.text[:200]}")
+        page = resp.json()
+        match = next(
+            (p for p in page.get("data", []) if p.get("name") == name and p.get("id")), None
+        )
+        if match is not None:
+            return match
+        after = page.get("last_id")
+        if not page.get("has_more") or not after:
+            return None
+    raise ValueError("could not list projects: too many to search")
+
+
+async def _project_members(
+    client: httpx.AsyncClient, name: str
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Return the owner's sessions filed under *name*, archived included, and whether
+    the walk finished.
+
+    The sessions route drops rows (side chats) after paging, so an empty page
+    with ``has_more`` proves nothing; the walk follows the cursor to the end.
+    """
+    members: dict[str, dict[str, Any]] = {}
+    after: str | None = None
+    for _ in range(_MAX_LOOKUP_PAGES):
+        params: dict[str, str | int] = {
+            "visibility": "mine",
+            "include_archived": "true",
+            "project": name,
+            "limit": MAX_LISTED_SESSIONS,
+        }
+        if after:
+            params["after"] = after
+        resp = await client.get("/v1/sessions", params=params, timeout=30.0)
+        if resp.is_error:
+            raise ValueError(f"could not list the project's sessions: HTTP {resp.status_code}")
+        page = resp.json()
+        for row in page.get("data", []):
+            if isinstance(row.get("id"), str):
+                members[row["id"]] = row
+        after = page.get("last_id")
+        if not page.get("has_more") or not after:
+            return list(members.values()), True
+    return list(members.values()), False
+
+
+async def _refile_members(
+    client: httpx.AsyncClient,
+    members: list[dict[str, Any]],
+    *,
+    project_id: str,
+    headers: dict[str, str],
+) -> tuple[int, list[str]]:
+    """
+    File each member into *project_id* (``""`` unfiles) and clear its legacy label.
+
+    Matches the sidebar's rename and delete sweeps: only family representatives
+    are patched, since the rest of a family follows them.
+
+    :returns: ``(moved, failed)``: how many sessions were patched, and the ids
+        that could not be.
+    """
+    moved = 0
+    failed: list[str] = []
+    for member in members:
+        representative = (member.get("family") or {}).get("representative_id")
+        if representative and representative != member["id"]:
+            continue
+        labels = member.get("labels") or {}
+        if (member.get("project_id") or "") == project_id and not labels.get(PROJECT_LABEL_KEY):
+            continue
+        try:
+            response = await client.patch(
+                f"/v1/sessions/{member['id']}",
+                json={"project_id": project_id, "labels": {PROJECT_LABEL_KEY: ""}},
+                headers=headers,
+                timeout=30.0,
+            )
+            if response.is_error:
+                failed.append(member["id"])
+            else:
+                moved += 1
+        except httpx.HTTPError:
+            failed.append(member["id"])
+    return moved, failed
 
 
 def _same_session(left: str | None, right: str | None) -> bool:
@@ -119,7 +236,8 @@ async def execute_project_list(
     """
     List a page of the caller's projects and a page of their sessions with each one's project.
 
-    :param args: Tool arguments: optional ``project``, ``limit``, ``after`` and ``projects_after``.
+    :param args: Tool arguments: optional ``project``, ``search``, ``pinned``,
+        ``include_archived``, ``limit``, ``after`` and ``projects_after``.
     :param client: HTTP client pointed at the Omnigent server.
     :param source_id: The calling session, marked ``this_session`` in the output.
     :returns: JSON with ``projects``, ``projects_next_cursor``, ``sessions`` and ``next_cursor``.
@@ -131,6 +249,14 @@ async def execute_project_list(
         not isinstance(project, str) or len(project) > MAX_PROJECT_NAME_LENGTH
     ):
         return json.dumps({"error": "project must be a name of at most 100 characters"})
+    search = args.get("search")
+    if search is not None and (not isinstance(search, str) or len(search) > MAX_SEARCH_LENGTH):
+        return json.dumps(
+            {"error": f"search must be text of at most {MAX_SEARCH_LENGTH} characters"}
+        )
+    flags = {key: args.get(key) for key in ("pinned", "include_archived")}
+    if any(value is not None and not isinstance(value, bool) for value in flags.values()):
+        return json.dumps({"error": "pinned and include_archived must be true or false"})
     limit = args.get("limit", _DEFAULT_LISTED_SESSIONS)
     if isinstance(limit, bool) or not isinstance(limit, int) or not limit >= 1:
         return json.dumps({"error": f"limit must be an integer from 1 to {MAX_LISTED_SESSIONS}"})
@@ -146,6 +272,12 @@ async def execute_project_list(
     }
     if project is not None:
         session_params["project"] = project.strip()
+    if search and search.strip():
+        session_params["search_query"] = search.strip()
+    if flags["pinned"]:
+        session_params["pinned"] = "true"
+    if flags["include_archived"]:
+        session_params["include_archived"] = "true"
     if cursors["after"]:
         session_params["after"] = cursors["after"]
     project_params: dict[str, str | int] = {"limit": limit}
@@ -185,6 +317,10 @@ async def execute_project_list(
         representative = family.get("representative_id")
         if representative and representative != session.get("id"):
             entry["moves_with"] = representative
+        if (session.get("labels") or {}).get(PINNED_LABEL_KEY):
+            entry["pinned"] = True
+        if session.get("archived") is True:
+            entry["archived"] = True
         if _same_session(session.get("id"), source_id):
             entry["this_session"] = True
         sessions.append(entry)
@@ -210,6 +346,8 @@ def _refusal(response: httpx.Response) -> str:
         detail = None
     if not isinstance(detail, str) or not detail:
         detail = response.text[:300]
+    if response.status_code == 404 and detail == "Project not found":
+        return "the project no longer exists; nothing was changed"
     if response.status_code == 404:
         return f"session not found or not visible to you ({detail})"
     if response.status_code == 409 and "representative" in detail:
@@ -231,10 +369,15 @@ async def _update_request(
         raise httpx.ReadTimeout(f"no complete response within {wait_s:g}s") from exc
 
 
-async def _update_snapshot(
-    client: httpx.AsyncClient, session_id: str
+async def _updatable_snapshot(
+    client: httpx.AsyncClient, session_id: str, *, set_project: bool, allow_child: bool
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Read the target fields needed for update validation."""
+    """
+    Return ``(snapshot, None)`` for a session this tool may update, else ``(None, error)``.
+
+    A sub-agent may change its settings or be archived. Project, title and pin
+    changes go through the parent.
+    """
     try:
         snapshot = await _update_request(
             client,
@@ -250,46 +393,116 @@ async def _update_snapshot(
             raise ValueError("expected a session object")
     except (httpx.HTTPError, ValueError) as exc:
         return None, f"session could not be read: {str(exc) or type(exc).__name__}"
+    level = current.get("permission_level")
+    # Refuse here so a readable foreign session is never "unchanged".
+    if isinstance(level, int) and level < LEVEL_OWNER:
+        if set_project:
+            return None, "only the session's owner can change its project"
+        return None, "only the session's owner can update it"
+    parent = current.get("parent_session_id")
+    if parent and not allow_child:
+        if set_project:
+            return (
+                None,
+                f"sub-agent sessions follow their parent's project; update {parent} instead",
+            )
+        return None, (
+            "sub-agent sessions only accept settings or archived: true; "
+            f"update {parent} for listing changes"
+        )
+    representative = (current.get("family") or {}).get("representative_id")
+    if set_project and representative and representative != current.get("id"):
+        return None, f"this session shares its family's project; update {representative} instead"
     return current, None
 
 
-def _move_refusal(current: dict[str, Any]) -> str | None:
-    parent = current.get("parent_session_id")
-    if parent:
-        return f"sub-agent sessions follow their parent's project; update {parent} instead"
-    representative = (current.get("family") or {}).get("representative_id")
-    if representative and representative != current.get("id"):
-        return f"this session shares its family's project; update {representative} instead"
-    return None
-
-
-async def _set_project(
-    client: httpx.AsyncClient,
-    current: dict[str, Any],
-    session_id: str,
-    *,
-    project_id: str,
-    headers: dict[str, str],
-) -> tuple[str, str | None]:
-    """Return ``(status, error)`` after filing the session into *project_id*."""
+def _session_changes(
+    current: dict[str, Any], changes: dict[str, Any], project_id: str | None
+) -> dict[str, Any]:
+    """Build the sidebar PATCH body for the requested fields that differ from *current*."""
     labels = current.get("labels") or {}
-    if (current.get("project_id") or "") == project_id and not labels.get(PROJECT_LABEL_KEY):
-        return "unchanged", None
-    payload = {"project_id": project_id, "labels": {PROJECT_LABEL_KEY: ""}}
+    payload: dict[str, Any] = {}
+    patch_labels: dict[str, str] = {}
+    if project_id is not None and (
+        (current.get("project_id") or "") != project_id or labels.get(PROJECT_LABEL_KEY)
+    ):
+        payload["project_id"] = project_id
+        patch_labels[PROJECT_LABEL_KEY] = ""
+    if "title" in changes and current.get("title") != changes["title"]:
+        payload["title"] = changes["title"]
+    if "pinned" in changes and bool(labels.get(PINNED_LABEL_KEY)) != changes["pinned"]:
+        # The sidebar stores the pin time, which orders the pinned section.
+        patch_labels[PINNED_LABEL_KEY] = str(int(time.time() * 1000)) if changes["pinned"] else ""
+    if "archived" in changes and (current.get("archived") is True) != changes["archived"]:
+        payload["archived"] = changes["archived"]
+    if patch_labels:
+        payload["labels"] = patch_labels
+    return payload
+
+
+def _close_sub_agent(current: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Add the close markers to a sub-agent archive *payload*, as ``sys_session_close`` does.
+
+    An archived child keeps its title, which holds its parent's unique
+    ``(parent, title)`` slot, so the parent could neither resume nor recreate
+    it. Marking it closed and tombstoning the title frees that name.
+    """
+    # Snapshots hide title tombstones, and a closed label alone does not free the name.
+    closed = {
+        **payload,
+        # Repeated closes still need the server's archive guards and teardown.
+        "archived": True,
+        "labels": {**payload.get("labels", {}), CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
+    }
+    title = current.get("title")
+    session_id = current.get("id")
+    if isinstance(title, str) and title and isinstance(session_id, str) and session_id:
+        closed["title"] = closed_title(title, session_id, USER_SESSION_TITLE_MAX_CHARS)
+    return closed
+
+
+async def _patch_session(
+    client: httpx.AsyncClient,
+    session_id: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    read_settings: bool,
+) -> tuple[str, str | None, dict[str, Any]]:
+    """Apply changes and read settings back when the runner may have adjusted them."""
+    if not payload:
+        return "unchanged", None, {}
+    path = f"/v1/sessions/{session_id}"
     try:
-        updated = await client.patch(
-            f"/v1/sessions/{session_id}", json=payload, headers=headers, timeout=30.0
-        )
-    except httpx.HTTPError as exc:
-        return "error", f"update could not be confirmed: {exc}"
-    if updated.is_error:
-        return "error", _refusal(updated)
-    return "updated", None
+        if read_settings:
+            updated = await _update_request(
+                client,
+                "PATCH",
+                path,
+                json=payload,
+                headers=headers,
+                params={"include_usage": "false"},
+                wait_s=_SETTINGS_PATCH_TIMEOUT_S,
+            )
+        else:
+            updated = await client.patch(path, json=payload, headers=headers, timeout=30.0)
+        if updated.is_error:
+            return "error", _refusal(updated), {}
+        applied = updated.json() if read_settings else {}
+        if not isinstance(applied, dict):
+            raise ValueError("expected a session object")
+    except (httpx.HTTPError, ValueError) as exc:
+        detail = str(exc) or type(exc).__name__
+        return "error", f"update could not be confirmed: PATCH {path}: {detail}", {}
+    return "updated", None, applied
 
 
-async def _source_check_refusal(client: httpx.AsyncClient, *, settings: bool) -> str | None:
-    """Require a positive server capability before any update or project creation."""
-    probe = "sys_session_update: GET /v1/info"
+async def _source_check_refusal(
+    client: httpx.AsyncClient, tool: str, where: str, *flags: str
+) -> str | None:
+    """Require server-side source session validation before a tool mutates state."""
+    probe = f"{tool}: GET /v1/info"
     try:
         info = await _update_request(client, "GET", "/v1/info", wait_s=_UPDATE_PREFLIGHT_TIMEOUT_S)
     except httpx.HTTPError as exc:
@@ -302,60 +515,103 @@ async def _source_check_refusal(client: httpx.AsyncClient, *, settings: bool) ->
         body = None
     if not isinstance(body, dict):
         return f"{probe} returned an invalid capability response"
-    flags = (
-        ("session_settings_source_checks", "session_organize_source_checks")
-        if settings
-        else ("session_move_source_checks",)
-    )
     if any(body.get(flag) is True for flag in flags):
         return None
     return (
-        "sys_session_update: this Omnigent server cannot check the calling "
-        "session's sharing before this update; upgrade the server or use the Web controls"
+        f"{tool}: this Omnigent server cannot check the calling "
+        f"session's sharing before changing {where}; upgrade the server or use the sidebar"
     )
+
+
+async def _shares_runner(
+    client: httpx.AsyncClient, target: dict[str, Any], source_id: str
+) -> bool:
+    """Whether archiving *target* would stop the calling session's runner too.
+
+    A side chat can run on its parent's runner, so the archive stop of one
+    tears down the other. An unreadable caller counts as shared.
+    """
+    runner_id = target.get("runner_id")
+    if not runner_id:
+        return False
+    try:
+        response = await client.get(
+            f"/v1/sessions/{source_id}", params=_SNAPSHOT_PARAMS, timeout=30.0
+        )
+        if response.is_error:
+            return True
+        return response.json().get("runner_id") == runner_id
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return True
+
+
+def _validated_session_changes(args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Return the requested ``title``/``pinned``/``archived`` values, or an error."""
+    changes: dict[str, Any] = {}
+    if "title" in args:
+        title = args["title"]
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or len(title.strip()) > USER_SESSION_TITLE_MAX_CHARS
+        ):
+            return {}, (
+                f"title must be non-blank text of at most {USER_SESSION_TITLE_MAX_CHARS} "
+                "characters"
+            )
+        changes["title"] = title.strip()
+    for key in ("pinned", "archived"):
+        if key in args:
+            if not isinstance(args[key], bool):
+                return {}, f"{key} must be true or false"
+            changes[key] = args[key]
+    if changes.get("archived") is True and changes.get("pinned") is True:
+        return {}, "an archived session cannot be pinned; pass only archived"
+    return changes, None
 
 
 async def execute_session_update(
     args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
 ) -> str:
     """
-    Update one of the owner's sessions through the Web settings API.
+    Update one of the owner's sessions and its next-turn settings.
 
-    Filing is the sidebar's ``PATCH /v1/sessions/{id}``, which only changes
-    folder membership, so a running session keeps its turn. The calling session
-    is sent as the orchestration source on every write, so the server refuses
-    both the update and any project creation from a session shared with edit
-    access. A project is created only after the session is known to be movable.
+    Every field goes through the sidebar's ``PATCH /v1/sessions/{id}`` in one
+    request. Filing, renaming and pinning only change how the session is listed,
+    so a running session keeps its turn; archiving stops its runner. The calling
+    session may archive itself, which the server tears down only after this turn
+    ends, but not another session whose teardown would stop its runner mid-turn.
+    An archive closes an owned sub-agent like ``sys_session_close`` so its parent can
+    reuse its name. An independent settings update keeps the child running.
+    The calling session is sent as the orchestration source on every write, so
+    the server refuses both the update and any project creation from a session
+    shared with edit access. A project is created only after the session is
+    known to be updatable.
 
-    :param args: Session ID and optional project, model and reasoning effort.
+    :param args: Tool arguments: ``session_id`` plus any of ``project``
+        (``""`` unfiles), ``title``, ``pinned``, ``archived``, ``model`` and
+        ``reasoning_effort``.
     :param client: HTTP client pointed at the Omnigent server.
     :param source_id: The calling session.
-    :returns: JSON with ``session_id``, ``status``, ``project`` and ``project_created``,
-        or ``session_id`` and ``error``.
+    :returns: JSON with ``session_id``, ``status`` and each requested field
+        (``project`` adds ``project_created``; a sub-agent archive adds
+        ``closed``), or ``session_id`` and ``error``.
     """
     session_id = args.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return json.dumps({"error": "session_id must be a session ID"})
-    settings = {key: args[key] for key in ("model", "reasoning_effort") if key in args}
-    if "project" not in args and not settings:
+    requested = [key for key in _SESSION_UPDATE_FIELDS if key in args]
+    if not requested:
         return json.dumps(
             {
                 "session_id": session_id,
-                "error": "nothing to update: pass project, model or reasoning_effort",
+                "error": "nothing to update: pass " + ", ".join(_SESSION_UPDATE_FIELDS),
             }
         )
-    if "model" in settings and (
-        not isinstance(settings["model"], str) or not settings["model"].strip()
-    ):
-        return json.dumps({"session_id": session_id, "error": "model must be a non-empty string"})
-    effort = settings.get("reasoning_effort")
-    if effort is not None and not isinstance(effort, str):
-        return json.dumps(
-            {"session_id": session_id, "error": "reasoning_effort must be a string or null"}
-        )
-    project = args.get("project", "")
+    set_project = "project" in args
+    project = args.get("project")
     # Only an exact "" unfiles; a blank-looking name must not unfile the session.
-    if (
+    if set_project and (
         not isinstance(project, str)
         or len(project) > MAX_PROJECT_NAME_LENGTH
         or (project and not project.strip())
@@ -366,91 +622,356 @@ async def execute_session_update(
                 "error": 'project must be a name of at most 100 characters, or "" to unfile',
             }
         )
+    changes, invalid = _validated_session_changes(args)
+    if invalid is not None:
+        return json.dumps({"session_id": session_id, "error": invalid})
+    settings = {field: args[field] for field in _SESSION_SETTING_FIELDS if field in args}
+    if "model" in settings and (
+        not isinstance(settings["model"], str) or not settings["model"].strip()
+    ):
+        return json.dumps({"session_id": session_id, "error": "model must be a non-empty string"})
+    effort = settings.get("reasoning_effort")
+    if effort is not None and not isinstance(effort, str):
+        return json.dumps(
+            {"session_id": session_id, "error": "reasoning_effort must be a string or null"}
+        )
     try:
         canonical = normalize_session_id(session_id)
     except ValueError:
         return json.dumps({"session_id": session_id, "error": "invalid session ID"})
     if client is None or source_id is None:
         return json.dumps({"error": "sys_session_update requires an authenticated runner"})
-    if (error := await _source_check_refusal(client, settings=bool(settings))) is not None:
+    archives_itself = changes.get("archived") is True and _same_session(canonical, source_id)
+    archive_only = not (set_project or settings) and changes == {"archived": True}
+    if changes:
+        flags = (_ORGANIZE_SOURCE_CHECKS,)
+    elif settings:
+        flags = (_SETTINGS_SOURCE_CHECKS, _ORGANIZE_SOURCE_CHECKS)
+    else:
+        flags = (_MOVE_SOURCE_CHECKS,)
+    if error := await _source_check_refusal(client, "sys_session_update", "a session", *flags):
         return json.dumps({"error": error})
-    current, error = await _update_snapshot(client, canonical)
+    current, error = await _updatable_snapshot(
+        client,
+        canonical,
+        set_project=set_project,
+        allow_child=archive_only or (bool(settings) and not (set_project or changes)),
+    )
     if current is None:
         return json.dumps({"session_id": session_id, "error": error})
-    level = current.get("permission_level")
-    if isinstance(level, int) and level < LEVEL_OWNER:
-        field = "settings" if settings else "project"
-        return json.dumps(
-            {"session_id": session_id, "error": f"only the session's owner can change its {field}"}
-        )
-    if "project" in args and (error := _move_refusal(current)) is not None:
-        return json.dumps({"session_id": session_id, "error": error})
-    headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
-    name = project.strip()
-    project_id, created = "", False
-    if name:
-        try:
-            project_id, created = await resolve_project_id(client, name, headers=headers)
-        except (httpx.HTTPError, ValueError) as exc:
-            return json.dumps(
-                {
-                    "session_id": session_id,
-                    "error": f"project could not be resolved: {str(exc) or type(exc).__name__}",
-                }
-            )
-    if settings:
-        payload = {
-            "model_override" if key == "model" else key: value for key, value in settings.items()
-        }
-        project_result = {}
-        if "project" in args:
-            payload.update({"project_id": project_id, "labels": {PROJECT_LABEL_KEY: ""}})
-            project_result = {"project": name or None, "project_created": created}
-        path = f"/v1/sessions/{canonical}"
-        try:
-            updated = await _update_request(
-                client,
-                "PATCH",
-                path,
-                json=payload,
-                headers=headers,
-                params={"include_usage": "false"},
-                wait_s=_SETTINGS_PATCH_TIMEOUT_S,
-            )
-            if updated.is_error:
-                return json.dumps({"session_id": session_id, "error": _refusal(updated)})
-            applied = updated.json()
-            if not isinstance(applied, dict):
-                raise ValueError("expected a session object")
-        except (httpx.HTTPError, ValueError) as exc:
-            detail = str(exc) or type(exc).__name__
-            return json.dumps(
-                {
-                    "session_id": session_id,
-                    "error": f"update could not be confirmed: PATCH {path}: {detail}",
-                }
-            )
+    sub_agent = bool(current.get("parent_session_id"))
+    if sub_agent and archives_itself:
         return json.dumps(
             {
                 "session_id": session_id,
-                "status": "updated",
-                **project_result,
-                **{
-                    key: applied.get("model_override" if key == "model" else key)
-                    for key in settings
-                },
+                "error": "a sub-agent session cannot archive itself; the session that "
+                "runs it closes it",
             }
         )
-    status, error = await _set_project(
-        client, current, canonical, project_id=project_id, headers=headers
+    # Sub-agent archives need both runner ownership checks and inherited-host routing.
+    sub_agent_archive = sub_agent and archive_only
+    if sub_agent_archive and await _source_check_refusal(
+        client, "sys_session_update", "a sub-agent session", _ARCHIVE_RUNNER_CHECKS
+    ):
+        return json.dumps(
+            {
+                "session_id": session_id,
+                "error": "this Omnigent server cannot safely archive sub-agent sessions; "
+                "upgrade the server",
+            }
+        )
+    if (
+        changes.get("archived") is True
+        and not archives_itself
+        and not sub_agent
+        and await _shares_runner(client, current, source_id)
+    ):
+        return json.dumps(
+            {
+                "session_id": session_id,
+                "error": "this session shares the calling session's runner; archiving it "
+                "would stop this session too",
+            }
+        )
+    headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
+    name = project.strip() if isinstance(project, str) else ""
+    project_id: str | None = None
+    created = False
+    if set_project:
+        project_id = ""
+        if name and changes.get("archived") is True:
+            # The server can still refuse the archive (its lineage guard), and a
+            # project created before that refusal would be left behind empty.
+            try:
+                existing = await _find_project(client, name)
+            except (httpx.HTTPError, ValueError) as exc:
+                return json.dumps(
+                    {
+                        "session_id": session_id,
+                        "error": f"sys_session_update: {str(exc) or type(exc).__name__}",
+                    }
+                )
+            if existing is None:
+                return json.dumps(
+                    {
+                        "session_id": session_id,
+                        "error": f"no project named {name!r}; archive the session and "
+                        "file it into a new project in separate calls",
+                    }
+                )
+            # Never fall through to create-if-missing: a project deleted after
+            # this read must fail the PATCH, not be recreated.
+            project_id = str(existing["id"])
+        elif name:
+            try:
+                project_id, created = await resolve_project_id(client, name, headers=headers)
+            except (httpx.HTTPError, ValueError) as exc:
+                return json.dumps(
+                    {
+                        "session_id": session_id,
+                        "error": f"sys_session_update: {str(exc) or type(exc).__name__}",
+                    }
+                )
+    payload = _session_changes(current, changes, project_id)
+    if settings and project_id is not None:
+        # Preserve explicit filing even when the preflight already shows that project.
+        payload["project_id"] = project_id
+        payload.setdefault("labels", {})[PROJECT_LABEL_KEY] = ""
+    payload.update({_SESSION_SETTING_FIELDS[field]: value for field, value in settings.items()})
+    if sub_agent_archive:
+        payload = _close_sub_agent(current, payload)
+    if "archived" in payload:
+        headers[AGENT_SESSION_HEADER] = source_id
+    status, error, applied = await _patch_session(
+        client, canonical, payload, headers=headers, read_settings=bool(settings)
     )
     if error is not None:
-        return json.dumps({"session_id": session_id, "error": error})
-    return json.dumps(
-        {
-            "session_id": session_id,
-            "status": status,
-            "project": name or None,
-            "project_created": created,
-        }
+        failed: dict[str, Any] = {"session_id": session_id, "error": error}
+        if created:
+            # The project was created before the refused PATCH and still exists.
+            failed.update(project=name, project_created=True)
+        return json.dumps(failed)
+    result: dict[str, Any] = {"session_id": session_id, "status": status}
+    if set_project:
+        result["project"] = name or None
+        result["project_created"] = created
+    result.update(changes)
+    result.update({field: applied.get(_SESSION_SETTING_FIELDS[field]) for field in settings})
+    if sub_agent_archive:
+        result["closed"] = True
+    if archives_itself and status == "updated":
+        result["note"] = (
+            "this session is archived; its runner stops once this turn ends, so finish "
+            "the turn now"
+        )
+    return json.dumps(result)
+
+
+def _project_name_arg(value: Any) -> str | None:
+    """Return the trimmed project name in *value*, or ``None`` when it is invalid."""
+    if not isinstance(value, str) or len(value) > MAX_PROJECT_NAME_LENGTH:
+        return None
+    trimmed = value.strip()
+    return trimmed or None
+
+
+def _project_refusal(response: httpx.Response, name: str | None) -> str:
+    if response.status_code == 404:
+        return "project not found"
+    if response.status_code == 409 and name is not None:
+        return f"a project named {name!r} already exists"
+    try:
+        body = response.json()
+        error = body.get("error") if isinstance(body, dict) else None
+        detail = error.get("message") if isinstance(error, dict) else body.get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    return f"HTTP {response.status_code}: {detail or response.text[:300]}"
+
+
+async def _promote_label_folder(
+    client: httpx.AsyncClient,
+    name: str,
+    config: dict[str, Any],
+    *,
+    reuse_existing: bool,
+    headers: dict[str, str],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Create the project row a label-only folder becomes, or return the error.
+
+    A 409 means the name is taken. Without a rename that is a concurrent
+    promotion of this same folder, whose row is reused; with one, the name
+    belongs to another project, and reusing it would merge the two folders.
+    """
+    created = await client.post(
+        "/v1/projects", json={"name": name, "config": config}, headers=headers, timeout=30.0
     )
+    if created.status_code < 400:
+        return created.json(), None
+    if created.status_code == 409:
+        existing = await _find_project(client, name) if reuse_existing else None
+        if existing is not None:
+            return existing, None
+        return None, f"a project named {name!r} already exists"
+    return None, _project_refusal(created, name)
+
+
+_NO_SUCH_PROJECT = "no project named {name!r}; sys_project_list shows the user's projects"
+
+
+async def execute_project_update(
+    args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
+) -> str:
+    """
+    Rename one of the owner's projects or change its emoji icon.
+
+    Uses the sidebar's ``PATCH /v1/projects/{id}``. The icon lives in the
+    project's ``config``, which that PATCH replaces whole, so the other stored
+    defaults are carried over.
+
+    :param args: Tool arguments: ``project`` (current name), optional ``name``
+        and ``icon`` (``""`` removes it).
+    :param client: HTTP client pointed at the Omnigent server.
+    :param source_id: The calling session, sent as the orchestration source.
+    :returns: JSON with ``project``, ``status`` and each requested field, or ``error``.
+    """
+    current_name = _project_name_arg(args.get("project"))
+    if current_name is None:
+        return json.dumps({"error": "project must be a project name of at most 100 characters"})
+    if "name" not in args and "icon" not in args:
+        return json.dumps(
+            {"project": current_name, "error": "nothing to update: pass name or icon"}
+        )
+    new_name = None
+    if "name" in args:
+        new_name = _project_name_arg(args["name"])
+        if new_name is None:
+            return json.dumps(
+                {
+                    "project": current_name,
+                    "error": "name must be non-blank text of at most 100 characters",
+                }
+            )
+    icon = args.get("icon")
+    if "icon" in args:
+        if not isinstance(icon, str) or len(icon.strip()) > MAX_PROJECT_ICON_LENGTH:
+            return json.dumps(
+                {
+                    "project": current_name,
+                    "error": f"icon must be one emoji of at most {MAX_PROJECT_ICON_LENGTH} "
+                    'characters, or "" to remove it',
+                }
+            )
+        icon = icon.strip()
+    if client is None or source_id is None:
+        return json.dumps({"error": "sys_project_update requires an authenticated runner"})
+    if error := await _source_check_refusal(
+        client, "sys_project_update", "a project", _ORGANIZE_SOURCE_CHECKS
+    ):
+        return json.dumps({"error": error})
+    headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
+    try:
+        project = await _find_project(client, current_name)
+    except (httpx.HTTPError, ValueError) as exc:
+        # Only a lookup that finished may conclude the project is missing; a
+        # failed one must not promote a label folder over a real project.
+        return json.dumps({"project": current_name, "error": f"sys_project_update: {exc}"})
+    error = _NO_SUCH_PROJECT.format(name=current_name)
+    promoted = False
+    if project is None:
+        # A folder can exist only through its sessions' legacy label. Like the
+        # sidebar, promote it by creating the row under its final name and icon,
+        # so a refused create leaves nothing behind.
+        try:
+            members, _ = await _project_members(client, current_name)
+            if not members:
+                return json.dumps({"project": current_name, "error": error})
+            project, error = await _promote_label_folder(
+                client,
+                new_name or current_name,
+                {"icon": icon} if icon else {},
+                reuse_existing=new_name is None or new_name == current_name,
+                headers=headers,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            return json.dumps({"project": current_name, "error": f"sys_project_update: {exc}"})
+        if project is None:
+            return json.dumps({"project": current_name, "error": error})
+        promoted = True
+    payload: dict[str, Any] = {}
+    if new_name is not None and new_name != project.get("name"):
+        payload["name"] = new_name
+    if "icon" in args:
+        stored = project.get("config") if isinstance(project.get("config"), dict) else {}
+        config = {key: value for key, value in stored.items() if key != "icon"}
+        if icon:
+            config["icon"] = icon
+        if config != stored:
+            payload["config"] = config
+    status = "updated" if promoted else "unchanged"
+    if payload:
+        try:
+            response = await client.patch(
+                f"/v1/projects/{project['id']}",
+                json=payload,
+                headers=headers,
+                timeout=30.0,
+            )
+        except httpx.HTTPError as exc:
+            return json.dumps(
+                {"project": current_name, "error": f"update could not be confirmed: {exc}"}
+            )
+        if response.is_error:
+            return json.dumps(
+                {"project": current_name, "error": _project_refusal(response, new_name)}
+            )
+        status = "updated"
+    renamed = new_name is not None and new_name != current_name
+    if not (renamed or promoted):
+        # The name is unchanged, so label members still match this folder.
+        result: dict[str, Any] = {"project": current_name, "status": status}
+        if "icon" in args:
+            result["icon"] = icon or None
+        return json.dumps(result)
+    # Sessions that still belong through the legacy label would stay behind in a
+    # folder under the old name, so file them into this project's row.
+    project_id = str(project["id"])
+    try:
+        listed, complete = await _project_members(client, current_name)
+    except (httpx.HTTPError, ValueError) as exc:
+        return json.dumps(
+            {
+                "project": new_name or current_name,
+                "status": "partial",
+                "error": f"project updated, but its sessions could not be checked: {exc}",
+            }
+        )
+    # The old name can already belong to another project, whose sessions the
+    # listing also returns; only label members not filed elsewhere move.
+    stragglers = [
+        member
+        for member in listed
+        if (member.get("labels") or {}).get(PROJECT_LABEL_KEY) == current_name
+        and (member.get("project_id") or "") in ("", project_id)
+    ]
+    moved, not_moved = await _refile_members(
+        client, stragglers, project_id=project_id, headers=headers
+    )
+    if moved:
+        status = "updated"
+    if not_moved or not complete:
+        status = "partial"
+    result = {"project": new_name or current_name, "status": status}
+    if not_moved:
+        result["sessions_not_moved"] = not_moved
+    if not complete:
+        result["warning"] = (
+            "the project has too many sessions to check them all; list the rest with "
+            f"sys_project_list project={current_name!r} and move each with sys_session_update"
+        )
+    if new_name is not None and new_name != current_name:
+        result["previous_name"] = current_name
+    if "icon" in args:
+        result["icon"] = icon or None
+    return json.dumps(result)

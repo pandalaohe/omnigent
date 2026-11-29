@@ -8,6 +8,8 @@ export const SESSION_COLLAB_STORAGE_KEY = "omnigent:session-collab";
 export const SESSION_COLLAB_CHANGED_EVENT = "omnigent:session-collab-changed";
 export const USER_PREFERENCES_DIRTY_STORAGE_KEY = "omnigent:user-preferences-dirty";
 export const QUOTA_PERIOD_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+export const STANDING_APPROVAL_ITEM_MAX_CHARS = 240;
+export const STANDING_APPROVAL_MAX_KINDS = 32;
 
 /** Field names are the stored JSON keys the server accessor reads. */
 export interface SessionCollabPreferences {
@@ -194,10 +196,12 @@ function normalizePreferences(value: unknown): SessionCollabPreferences {
         : null,
     standingPassDefault:
       Array.isArray(standingPassDefault) &&
-      standingPassDefault.length <= 32 &&
+      standingPassDefault.length <= STANDING_APPROVAL_MAX_KINDS &&
       standingPassDefault.every(
         (kind: unknown) =>
-          typeof kind === "string" && kind.trim().length > 0 && [...kind].length <= 120,
+          typeof kind === "string" &&
+          kind.trim().length > 0 &&
+          [...kind].length <= STANDING_APPROVAL_ITEM_MAX_CHARS,
       )
         ? [
             ...new Set(

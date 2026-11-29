@@ -1,5 +1,6 @@
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import type * as WorktreeStatusMarkModule from "@/components/WorktreeStatusMark";
+import type * as UseWorktreeStatusModule from "@/hooks/useWorktreeStatus";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -10,7 +11,8 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import * as identity from "@/lib/identity";
 import { ARCHIVE_SESSION_ACTION_EVENT } from "@/hooks/useSessionPollingHotkeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -37,23 +39,41 @@ vi.mock("@/hooks/useConversations", async () => {
   };
 });
 
-vi.mock("@/components/WorktreeStatusMark", async (original) => ({
-  ...(await original<typeof WorktreeStatusMarkModule>()),
-  WorktreeStatusMark: () => null,
-}));
+const useRealWorktreeMark = vi.hoisted(() => ({ current: false }));
+
+vi.mock("@/components/WorktreeStatusMark", async (original) => {
+  const actual = await original<typeof WorktreeStatusMarkModule>();
+  return {
+    ...actual,
+    WorktreeStatusMark: (props: {
+      sessionId: string | null | undefined;
+      className?: string;
+      enabled?: boolean;
+    }) => (useRealWorktreeMark.current ? <actual.WorktreeStatusMark {...props} /> : null),
+  };
+});
 vi.mock("@/lib/archiveWorktreePreferences", () => ({
   fetchArchiveWorktreePreference: mocks.preference,
   saveArchiveWorktreePreference: mocks.savePreference,
 }));
-vi.mock("@/hooks/useWorktreeStatus", () => ({
-  fetchSessionWorktreeStatus: mocks.status,
-  useWorktreeStatus: () => ({ data: null, supported: false, isError: false, isFetching: false }),
-}));
+vi.mock("@/hooks/useWorktreeStatus", async (original) => {
+  const actual = await original<typeof UseWorktreeStatusModule>();
+  return {
+    ...actual,
+    fetchSessionWorktreeStatus: mocks.status,
+    useWorktreeStatus: (sessionId: string | null | undefined, options?: { enabled?: boolean }) =>
+      useRealWorktreeMark.current
+        ? actual.useWorktreeStatus(sessionId, options)
+        : { data: null, supported: false, isError: false, isFetching: false },
+  };
+});
 
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
 
 import { type Conversation, useConversations } from "@/hooks/useConversations";
+import { useWorktreeStatus } from "@/hooks/useWorktreeStatus";
 import { Toaster } from "@/components/ui/sonner";
+import { useChatStore } from "@/store/chatStore";
 import { Sidebar } from "./Sidebar";
 
 const useConvMock = vi.mocked(useConversations);
@@ -135,6 +155,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  useRealWorktreeMark.current = false;
+  vi.restoreAllMocks();
 });
 
 describe("archive flow", () => {
@@ -482,5 +504,169 @@ describe("session row quick actions setting", () => {
     expect(screen.getByTestId("archive-conversation")).toBeInTheDocument();
     // Desktop hides the menu's Pin only while the hover button stands in for it.
     expect(screen.getByTestId("pin-conversation")).not.toHaveClass("md:hidden");
+  });
+});
+
+describe("sidebar worktree status deferral", () => {
+  it("defers real row worktree-status HTTP requests until paint, resets synchronously on switch, and keeps sibling enabled observers working", async () => {
+    vi.useFakeTimers();
+    useRealWorktreeMark.current = true;
+    const prevState = useChatStore.getState();
+    const requestedUrls: string[] = [];
+    const worktreeResponse = {
+      own: {
+        state: "clean",
+        reason: null,
+        path: "/opt/work/sample-app/feature-x",
+        branch: "feature/x",
+        merged: false,
+        merge_target: "main",
+        files: [],
+      },
+      aggregate: { state: "clean", reason: null },
+      blockers: [],
+      session_count: 1,
+    };
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/worktree-status")) {
+          requestedUrls.push(url);
+          return Promise.resolve(
+            new Response(JSON.stringify(worktreeResponse), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+      });
+
+    const conv2: Conversation = { ...CONV, id: "conv_2", title: "Second Session" };
+    const conv3: Conversation = { ...CONV, id: "conv_3", title: "Third Session" };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let navigateTo!: (to: string) => void;
+    function RouteDriver() {
+      navigateTo = useNavigate();
+      return null;
+    }
+    function LiveObserver({ sessionId }: { sessionId: string }) {
+      const status = useWorktreeStatus(sessionId, { enabled: true });
+      return (
+        <output data-testid="live-worktree-observer">
+          {status.isError ? "error" : (status.data?.own.state ?? "pending")}
+        </output>
+      );
+    }
+
+    try {
+      useChatStore.setState({ conversationId: null, loadingConversation: false });
+      mockConversations([CONV, conv2]);
+      const renderTree = () => (
+        <QueryClientProvider client={qc}>
+          <CapabilitiesProvider info={CLEANUP_SERVER}>
+            <SidebarDataProvider>
+              <TooltipProvider>
+                <MemoryRouter initialEntries={["/c/conv_1"]}>
+                  <Routes>
+                    <Route
+                      path="/c/:conversationId"
+                      element={<Sidebar open={true} onClose={vi.fn()} />}
+                    />
+                    <Route path="*" element={<Sidebar open={true} onClose={vi.fn()} />} />
+                  </Routes>
+                  <RouteDriver />
+                  <LiveObserver sessionId="conv_1" />
+                </MemoryRouter>
+              </TooltipProvider>
+            </SidebarDataProvider>
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(renderTree());
+
+      // Flush TanStack Query notifications + microtasks without advancing the 16 ms rAF boundary.
+      const flushZero = async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      await act(flushZero);
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_1/worktree-status")),
+      ).toHaveLength(1);
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_2/worktree-status")),
+      ).toHaveLength(0);
+      expect(screen.getByTestId("live-worktree-observer")).toHaveTextContent("clean");
+
+      // Invalidating while Sidebar's deferred observer shares conv_1's key must keep LiveObserver working.
+      await act(async () => {
+        await qc.invalidateQueries({ queryKey: ["session-worktree-status"] });
+        await flushZero();
+      });
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_1/worktree-status")),
+      ).toHaveLength(2);
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_2/worktree-status")),
+      ).toHaveLength(0);
+      expect(screen.getByTestId("live-worktree-observer")).toHaveTextContent("clean");
+
+      // Hydrate conv_1 -> still deferred until post-paint frame + task.
+      act(() => {
+        useChatStore.setState({ conversationId: "conv_1", loadingConversation: false });
+      });
+      await act(flushZero);
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_2/worktree-status")),
+      ).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_2/worktree-status")),
+      ).toHaveLength(1);
+
+      // Switch from an already-hydrated session (conv_1) to conv_2 with a fresh uncached row (conv_3):
+      // the very first hydrating commit must NOT fire conv_3's worktree-status request.
+      mockConversations([CONV, conv2, conv3]);
+      await act(async () => {
+        useChatStore.setState({ conversationId: "conv_2", loadingConversation: true });
+        navigateTo("/c/conv_2");
+        rerender(renderTree());
+        await flushZero();
+      });
+      expect(screen.getByText("Third Session")).toBeInTheDocument();
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_3/worktree-status")),
+      ).toHaveLength(0);
+
+      // Even advancing timers while conv_2 is still hydrating keeps conv_3 deferred.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_3/worktree-status")),
+      ).toHaveLength(0);
+
+      // Once conv_2 finishes hydrating and paints, conv_3 polls.
+      act(() => {
+        useChatStore.setState({ conversationId: "conv_2", loadingConversation: false });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(
+        requestedUrls.filter((u) => u.includes("/v1/sessions/conv_3/worktree-status")),
+      ).toHaveLength(1);
+    } finally {
+      fetchSpy.mockRestore();
+      useChatStore.setState({
+        conversationId: prevState.conversationId,
+        loadingConversation: prevState.loadingConversation,
+      });
+      vi.useRealTimers();
+    }
   });
 });

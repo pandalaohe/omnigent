@@ -11,10 +11,11 @@ import type * as TerminalsModule from "@/lib/terminals";
 import type * as IdentityModule from "@/lib/identity";
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode, act, useMemo, type ReactElement } from "react";
+import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
+import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
 import { signInForTerminal } from "@/lib/identity";
 import {
@@ -105,6 +106,10 @@ const terminalSessionMock = vi.hoisted(() => ({
     onState: (state: ConnectionState) => void;
     onActivity?: () => void;
     dispose: ReturnType<typeof vi.fn>;
+    reconnect: ReturnType<typeof vi.fn>;
+    probeLiveness: ReturnType<
+      typeof vi.fn<(timeoutMs?: number) => Promise<TerminalSessionModule.LivenessProbeResult>>
+    >;
     setTheme: ReturnType<typeof vi.fn>;
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     setTouchSelection: ReturnType<
@@ -118,6 +123,7 @@ const terminalSessionMock = vi.hoisted(() => ({
     focus: ReturnType<typeof vi.fn>;
     blur: ReturnType<typeof vi.fn>;
     isFocused: ReturnType<typeof vi.fn>;
+    pasteCommand: ReturnType<typeof vi.fn>;
   }[],
 }));
 
@@ -248,6 +254,10 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
   ...(await importOriginal<typeof TerminalSessionModule>()),
   TerminalSession: class {
     dispose = vi.fn();
+    reconnect = vi.fn(() => false);
+    probeLiveness = vi
+      .fn<(timeoutMs?: number) => Promise<TerminalSessionModule.LivenessProbeResult>>()
+      .mockResolvedValue("alive");
     setTheme = vi.fn();
     setClipboardEnabled = vi.fn();
     setTouchSelection = vi.fn<(options: TerminalTouchSelectionOptions | null) => void>();
@@ -256,6 +266,15 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     sendSoftKey = vi.fn();
     sendBarSequence = vi.fn();
     sendBarChord = vi.fn();
+    runClipboardAction = vi.fn(
+      (
+        op: "copy" | "paste" | "pasteBox" | "pasteHost",
+        options: { enter: boolean; keyId?: string },
+      ) => {
+        this.onClipboardActionCallback?.(op, options);
+      },
+    );
+    private onClipboardActionCallback?: TerminalClipboardAction;
     cancelBarWrites = vi.fn();
     runBarKey = vi.fn((send: () => void) => send());
     stickyModifiers: TerminalStickyModifiers = { ctrl: "off", alt: "off", shift: "off" };
@@ -271,6 +290,10 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     pastesBracketed = vi.fn(() => true);
     paste = vi.fn(() => true);
     readHostClipboard = vi.fn();
+    pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
+      onResult(null);
+      return vi.fn();
+    });
 
     constructor(
       container: HTMLDivElement,
@@ -286,6 +309,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       onFileLink?: (uri: string) => boolean,
       onClipboardAction?: TerminalClipboardAction,
     ) {
+      this.onClipboardActionCallback = onClipboardAction;
       terminalSessionMock.instances.push({
         url,
         container,
@@ -302,6 +326,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         onState,
         onActivity,
         dispose: this.dispose,
+        reconnect: this.reconnect,
+        probeLiveness: this.probeLiveness,
         setTheme: this.setTheme,
         setClipboardEnabled: this.setClipboardEnabled,
         setTouchSelection: this.setTouchSelection,
@@ -313,6 +339,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         focus: this.focus,
         blur: this.blur,
         isFocused: this.isFocused,
+        pasteCommand: this.pasteCommand,
       });
     }
   },
@@ -450,7 +477,14 @@ describe("control-mode terminal", () => {
   it("re-dials an attach refused during its launch once the create succeeds", async () => {
     vi.mocked(resolveInitialAttachUrl).mockImplementation(async (_direct, relay) => relay);
     setTerminalLaunching("terminal_zsh_u-retry1", "attach");
-    render(<TerminalView sessionId="conv_abc" terminalId="terminal_zsh_u-retry1" />);
+    const onStateChange = vi.fn();
+    render(
+      <TerminalView
+        sessionId="conv_abc"
+        terminalId="terminal_zsh_u-retry1"
+        onStateChange={onStateChange}
+      />,
+    );
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
 
     // An older runner (or a launch past the server's wait) refuses the early attach.
@@ -458,6 +492,7 @@ describe("control-mode terminal", () => {
       terminalSessionMock.instances[0].onState({ kind: "closed", code: 4404, reason: "not found" }),
     );
     expect(screen.getByText("Starting shell…")).toBeTruthy();
+    expect(onStateChange).toHaveBeenLastCalledWith({ kind: "connecting" });
 
     act(() => setTerminalLaunching("terminal_zsh_u-retry1", null));
 
@@ -1505,6 +1540,96 @@ describe("terminal clipboard", () => {
   });
 });
 
+describe("shell command paste", () => {
+  function DraftTerminal({
+    active = true,
+    readOnly = false,
+    terminalId = "terminal_bash_s1",
+  } = {}) {
+    const [drafts, setDrafts] = useState<Record<string, string>>({
+      "conv_abc:terminal_bash_s1": "printf hello\npwd",
+    });
+    const draftContext = useMemo(
+      () => ({
+        drafts,
+        setDraft: (key: string, command: string | null) =>
+          setDrafts((current) => {
+            if (command !== null) return { ...current, [key]: command };
+            const { [key]: _removedDraft, ...remainingDrafts } = current;
+            return remainingDrafts;
+          }),
+      }),
+      [drafts],
+    );
+    return (
+      <ShellCommandDraftContext.Provider value={draftContext}>
+        <TerminalView
+          sessionId="conv_abc"
+          terminalId={terminalId}
+          active={active}
+          readOnly={readOnly}
+        />
+      </ShellCommandDraftContext.Provider>
+    );
+  }
+
+  it("pastes once into the connected shell without adding another editor", async () => {
+    render(<DraftTerminal />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const terminal = terminalSessionMock.instances[0];
+    expect(terminal.focusOnConnect).toBe(true);
+    expect(terminal.pasteCommand).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox", { name: "Shell command" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run command" })).toBeNull();
+    act(() => terminal.onState({ kind: "connected" }));
+    expect(terminal.pasteCommand).toHaveBeenCalledExactlyOnceWith(
+      "printf hello\npwd",
+      expect.any(Function),
+    );
+    expect(terminal.focus).toHaveBeenCalledOnce();
+    act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
+    act(() => terminal.onState({ kind: "connected" }));
+    expect(terminal.pasteCommand).toHaveBeenCalledOnce();
+  });
+
+  it("reports an unsupported paste without retrying on reconnect", async () => {
+    render(<DraftTerminal />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const terminal = terminalSessionMock.instances[0];
+    terminal.pasteCommand.mockImplementation((_text, onResult) => {
+      onResult("This shell does not support multiline paste.");
+      return vi.fn();
+    });
+    act(() => terminal.onState({ kind: "connected" }));
+    expect(await screen.findByText("This shell does not support multiline paste.")).toBeVisible();
+    act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
+    act(() => terminal.onState({ kind: "connected" }));
+    expect(terminal.pasteCommand).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a paste waiting for shell readiness when the view closes", async () => {
+    const { unmount } = render(<DraftTerminal />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const terminal = terminalSessionMock.instances[0];
+    const cancel = vi.fn();
+    terminal.pasteCommand.mockReturnValue(cancel);
+    act(() => terminal.onState({ kind: "connected" }));
+    unmount();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ active: false }, { readOnly: true }, { terminalId: "terminal_bash_other" }])(
+    "does not paste on an ineligible surface: %j",
+    async (props) => {
+      render(<DraftTerminal {...props} />);
+      await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+      const terminal = terminalSessionMock.instances[0];
+      act(() => terminal.onState({ kind: "connected" }));
+      expect(terminal.pasteCommand).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("hidden pre-warmed surface", () => {
   it("keeps one live session across an active flip and focuses on reveal", async () => {
     // Mount hidden (a pre-warmed attach behind the chat view): the
@@ -1989,10 +2114,13 @@ describe("automatic reconnect", () => {
 
     closeNewest(1006);
     await elapse(60_000);
-    // Budget exhausted: the final close sticks as the dead-end overlay
-    // and no further sessions are constructed.
+    // Budget exhausted: the final close sticks as disconnected (with manual
+    // Reconnect) and no further automatic sessions are constructed.
     expect(terminalSessionMock.instances).toHaveLength(RECONNECT_BACKOFF_MS.length + 1);
-    expect(screen.getByText("Bridge closed: code 1006")).toBeInTheDocument();
+    expect(screen.getByTestId("terminal-disconnected")).toHaveTextContent(
+      "Disconnected: code 1006",
+    );
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
     expect(screen.queryByTestId("terminal-reconnecting")).toBeNull();
   });
 
@@ -2106,6 +2234,332 @@ describe("automatic reconnect", () => {
     await act(async () => {});
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(screen.getByText("Bridge closed: code 4405")).toBeInTheDocument();
+  });
+
+  it("shows distinct disconnected-reconnecting vs process-exited states and never auto-resurrects exited", async () => {
+    const visibility = { value: "hidden" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      closeNewest(1006);
+      expect(screen.getByTestId("terminal-reconnecting")).toHaveTextContent(
+        "Disconnected — reconnecting…",
+      );
+
+      // Re-dial transitions to connecting while keeping the reconnecting label.
+      await elapse(RECONNECT_BACKOFF_MS[0]);
+      expect(screen.getByTestId("terminal-reconnecting")).toHaveTextContent(
+        "Disconnected — reconnecting…",
+      );
+
+      // Process exits (4404): clearly labelled as exited, not disconnected, and no Reconnect button.
+      act(() => {
+        terminalSessionMock.instances.at(-1)!.onState({
+          kind: "closed",
+          reason: "terminal session ended",
+          code: 4404,
+        });
+      });
+      expect(screen.getByTestId("terminal-process-exited")).toHaveTextContent("Process exited");
+      expect(screen.queryByTestId("terminal-reconnecting")).toBeNull();
+      expect(screen.queryByTestId("terminal-disconnected")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+      const countBeforeReturn = terminalSessionMock.instances.length;
+      visibility.value = "visible";
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        const pageshow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(pageshow, "persisted", { value: true });
+        window.dispatchEvent(pageshow);
+        window.dispatchEvent(new Event("online"));
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(countBeforeReturn);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("probes a connected socket on foreground return, reconnecting only if dead", async () => {
+    const visibility = { value: "visible" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      const first = terminalSessionMock.instances[0];
+      act(() => first.onState({ kind: "connected" }));
+
+      // Healthy socket: probe resolves "alive" -> no reconnect or flicker.
+      visibility.value = "hidden";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(first.probeLiveness).toHaveBeenCalledTimes(1);
+      expect(terminalSessionMock.instances).toHaveLength(1);
+
+      // Deliberate close (4404) arriving mid-probe: probe must never redial it.
+      let settleProbe!: (result: TerminalSessionModule.LivenessProbeResult) => void;
+      first.probeLiveness.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            settleProbe = resolve;
+          }),
+      );
+      visibility.value = "hidden";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => {
+        first.onState({ kind: "closed", code: 4404, reason: "terminal session ended" });
+        // Even if a stale probe settled "dead", synchronous stateRef prevents redial.
+        settleProbe("dead");
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(1);
+      expect(screen.getByTestId("terminal-process-exited")).toHaveTextContent("Process exited");
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("reconnects immediately when a foreground liveness probe reports a half-open dead socket", async () => {
+    const visibility = { value: "visible" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    const onStateChange = vi.fn();
+    try {
+      render(
+        <TerminalView
+          sessionId="conv_abc"
+          terminalId="terminal_bash_s1"
+          onStateChange={onStateChange}
+        />,
+      );
+      await act(async () => {});
+      const first = terminalSessionMock.instances[0];
+      act(() => first.onState({ kind: "connected" }));
+
+      first.probeLiveness.mockResolvedValueOnce("dead");
+      visibility.value = "hidden";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+      expect(first.dispose).toHaveBeenCalled();
+      expect(screen.getByTestId("terminal-reconnecting")).toHaveTextContent(
+        "Disconnected — reconnecting…",
+      );
+      expect(onStateChange).toHaveBeenLastCalledWith({ kind: "connecting", reconnecting: true });
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("coalesces visibilitychange, persisted pageshow, and online in one wake burst into a single redial", async () => {
+    const visibility = { value: "hidden" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      closeNewest(1006);
+      expect(terminalSessionMock.instances).toHaveLength(1);
+
+      visibility.value = "visible";
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        const pageshow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(pageshow, "persisted", { value: true });
+        window.dispatchEvent(pageshow);
+        window.dispatchEvent(new Event("online"));
+      });
+      await act(async () => {});
+      // All three wake events together produce exactly ONE replacement dial.
+      expect(terminalSessionMock.instances).toHaveLength(2);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("keeps the replay-capable terminal mounted on a foreground reconnect", async () => {
+    await renderAndAttach();
+    const first = terminalSessionMock.instances[0];
+    first.reconnect.mockReturnValue(true);
+    closeNewest(1006);
+    act(() => window.dispatchEvent(new Event("online")));
+    await act(async () => {});
+
+    expect(first.reconnect).toHaveBeenCalledOnce();
+    expect(first.dispose).not.toHaveBeenCalled();
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(first.container.isConnected).toBe(true);
+    expect(screen.getByTestId("terminal-reconnecting")).toBeInTheDocument();
+  });
+
+  it("recovers an exhausted transport disconnect on visibilitychange, persisted pageshow, or manual Reconnect", async () => {
+    const visibility = { value: "hidden" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      const exhaust = async () => {
+        for (const [, delay] of RECONNECT_BACKOFF_MS.entries()) {
+          closeNewest(1006);
+          // oxlint-disable-next-line no-await-in-loop
+          await elapse(delay);
+        }
+        closeNewest(1006);
+        await elapse(60_000);
+      };
+
+      await exhaust();
+      const exhausted = terminalSessionMock.instances.length;
+      expect(screen.getByTestId("terminal-disconnected")).toBeInTheDocument();
+
+      // Returning to foreground restores the budget and redials immediately.
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(exhausted + 1);
+
+      // Persisted pageshow also recovers an exhausted transport disconnect.
+      await exhaust();
+      const exhaustedBeforePageShow = terminalSessionMock.instances.length;
+      act(() => {
+        const pageshow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(pageshow, "persisted", { value: true });
+        window.dispatchEvent(pageshow);
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(exhaustedBeforePageShow + 1);
+
+      // Manual Reconnect button also redials immediately.
+      await exhaust();
+      const exhaustedAgain = terminalSessionMock.instances.length;
+      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(exhaustedAgain + 1);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("restarts a stalled connecting dial on persisted pageshow or return from hidden, without replacing a fresh dial", async () => {
+    const visibility = { value: "visible" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      // Initial non-persisted pageshow must not disturb a fresh connecting dial.
+      act(() => {
+        const initialPageShow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(initialPageShow, "persisted", { value: false });
+        window.dispatchEvent(initialPageShow);
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(1);
+
+      // Going hidden then visible while still connecting restarts the stalled dial.
+      visibility.value = "hidden";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+
+      // An immediate persisted pageshow in the same wake burst does NOT replace the fresh dial.
+      act(() => {
+        const immediatePageShow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(immediatePageShow, "persisted", { value: true });
+        window.dispatchEvent(immediatePageShow);
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+
+      // Once that dial has actually stalled past the probe window, persisted pageshow restarts it.
+      await elapse(3_000);
+      act(() => {
+        const bfcachePageShow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(bfcachePageShow, "persisted", { value: true });
+        window.dispatchEvent(bfcachePageShow);
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(3);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("does not bypass backoff twice in one wake when the first wake dial closes quickly", async () => {
+    const visibility = { value: "hidden" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      closeNewest(1006);
+      expect(terminalSessionMock.instances).toHaveLength(1);
+
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+
+      // First wake dial fails quickly with 1013; trailing persisted pageshow 10ms later
+      // must NOT start a second immediate dial or reset backoff.
+      closeNewest(1013);
+      await elapse(10);
+      act(() => {
+        const pageshow = new Event("pageshow") as PageTransitionEvent;
+        Object.defineProperty(pageshow, "persisted", { value: true });
+        window.dispatchEvent(pageshow);
+      });
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
+  it("does not treat a backoff dial started after hide in the same millisecond as stalled", async () => {
+    const visibility = { value: "visible" as DocumentVisibilityState };
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility.value,
+    });
+    try {
+      await renderAndAttach();
+      closeNewest(1006);
+      // Go hidden just before the backoff timer fires, then let backoff fire in the same ms.
+      visibility.value = "hidden";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await elapse(RECONNECT_BACKOFF_MS[0]);
+      expect(terminalSessionMock.instances).toHaveLength(2);
+
+      // Returning visible right after the new dial started must keep it, not replace it.
+      visibility.value = "visible";
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      await act(async () => {});
+      expect(terminalSessionMock.instances).toHaveLength(2);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
   });
 });
 
@@ -2534,6 +2988,102 @@ describe("TerminalView phone key rows", () => {
     );
     expect(screen.getByTestId("terminal-key-row")).toBeInTheDocument();
     expect(screen.queryByTestId("terminal-key-row-pager")).toBeNull();
+  });
+
+  it("opens the paste dialog directly from a user-placed pasteBox key without reading the clipboard", async () => {
+    stubPhoneViewport(390, 844);
+    stubRootRect(390, 788);
+    const readText = vi.fn().mockRejectedValue(new Error("clipboard unavailable"));
+    vi.stubGlobal("navigator", { clipboard: { readText } });
+    const info = vi.spyOn(toast, "info");
+    const error = vi.spyOn(toast, "error");
+    const { keys } = resolveTerminalKeys({ ...readMobileAssistantPreferences() });
+    writeTerminalKeyPreferences({
+      terminalKeys: {
+        ...keys,
+        native: {
+          enabled: true,
+          top: {
+            enabled: true,
+            pinned: 0,
+            keys: [
+              {
+                id: "my-paste-dialog",
+                label: "Paste dialog",
+                width: 2,
+                display: "icon",
+                icon: "clipboard-paste",
+                action: { type: "clipboard", op: "pasteBox" },
+              },
+              {
+                id: "my-cmd-v",
+                label: "⌘V",
+                width: 2,
+                display: "text",
+                action: { type: "combo", chord: { code: "KeyV", modifiers: ["meta"] } },
+              },
+            ],
+          },
+          bottom: { enabled: false, pinned: 0, keys: [] },
+        },
+      },
+    });
+    render(<TerminalView keySurface="native" sessionId="conv_abc" terminalId="terminal_a" />);
+    await act(async () => {});
+    const terminal = terminalSessionMock.instances[0];
+    terminal.pastesBracketed.mockReturnValue(true);
+    act(() => terminal.onState({ kind: "connected" }));
+
+    // User's own recorded ⌘V stays in their layout untouched.
+    expect(screen.getByRole("button", { name: /^⌘V/ })).toBeInTheDocument();
+
+    const tapPasteDialog = () => {
+      const button = screen.getByRole("button", { name: "Paste dialog" });
+      fireEvent.pointerDown(button, { button: 0, pointerId: 1, clientX: 20, clientY: 20 });
+      fireEvent.pointerUp(button, { pointerId: 1, clientX: 20, clientY: 20 });
+    };
+
+    // Bracketed mode: multiline text sends once directly on confirm without reading clipboard.
+    tapPasteDialog();
+    expect(readText).not.toHaveBeenCalled();
+
+    const input = screen.getByRole("textbox", { name: "Text to paste" });
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "line one\r\nline two\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", false);
+    expect(screen.queryByRole("dialog", { name: "Paste into terminal" })).not.toBeInTheDocument();
+
+    // Unbracketed mode: multiline text requires explicit review before sending so lines don't auto-run.
+    terminal.paste.mockClear();
+    terminal.pastesBracketed.mockReturnValue(false);
+    tapPasteDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Text to paste" }), {
+      target: { value: "cmd 1\ncmd 2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("2 lines · Review before pasting");
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("cmd 1\ncmd 2", false);
+
+    // Connected IME refusal retains the draft in the dialog instead of clearing with "Not connected".
+    terminal.paste.mockClear();
+    terminal.paste.mockReturnValueOnce(false);
+    tapPasteDialog();
+    fireEvent.change(screen.getByRole("textbox", { name: "Text to paste" }), {
+      target: { value: "keep draft" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(info).toHaveBeenCalledWith("Finish composing before pasting");
+    expect(error).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Text to paste" })).toHaveValue("keep draft");
+
+    // Cancel sends nothing.
+    terminal.paste.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Paste into terminal" })).not.toBeInTheDocument();
   });
 });
 

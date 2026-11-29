@@ -239,12 +239,13 @@ async def test_owner_protocol_missing_and_unauthenticated_requests_never_contact
     ) as client:
         for method in ("OPTIONS", "GET"):
             assert (await client.request(method, path)).status_code == 401
+        assert counts["registry"] == 0
+        # Protocol header gate is retired; authenticated owner succeeds without 426.
+        for method in ("OPTIONS", "GET"):
             assert (
                 await client.request(method, path, headers={"Authorization": "Bearer " + token})
-            ).status_code == 426
-    assert (
-        counts["registry"] == counts["routing"] == counts["snapshot"] == counts["agent_cache"] == 0
-    )
+            ).status_code == 200
+    assert counts["routing"] == counts["snapshot"] == counts["agent_cache"] == 0
 
 
 @pytest.mark.asyncio

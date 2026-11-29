@@ -17,10 +17,13 @@ import {
 } from "@testing-library/react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as IdentityApi from "@/lib/identity";
+import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCornersPreference";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import type * as UseCommentsModule from "@/hooks/useComments";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as ContextUsageModule from "@/components/ContextUsageSettings";
@@ -28,13 +31,26 @@ import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTi
 import { CONTEXT_INDICATOR_STORAGE_KEY } from "@/lib/contextIndicatorPreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
+import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
+import { fetchGithubStatus } from "@/lib/githubIntegration";
 import {
   useProjectFolderCollapse,
   useProjectFolderPageSize,
 } from "@/lib/projectFolderPaginationPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import * as host from "@/lib/host";
+import * as adminView from "@/lib/adminView";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { UPDATE_MODE_ENTRY } from "@/pages/settings/search/catalog/updates";
+import { settingsDescriptionId } from "@/pages/settings/search/settingsControl";
+import { useSettingsAvailability } from "@/pages/settings/search/useSettingsAvailability";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
+import {
+  CODE_BLOCK_WORD_WRAP_STORAGE_KEY,
+  useCodeBlockWordWrap,
+  writeCodeBlockWordWrap,
+} from "@/lib/codeWrapPreferences";
 import {
   readTerminalClipboardPreference,
   writeTerminalClipboardPreference,
@@ -70,11 +86,18 @@ const mocks = vi.hoisted(() => ({
   // single_user: explicit single-user marker; false for accounts/OIDC/
   // multi-user-header. Gates the settings-route single-user redirect.
   singleUser: false,
+  adminViewSupported: true as boolean | undefined,
+  bootFallback: false,
   sessionTitleInstructions: false,
+  projectKanban: false,
+  floatingComposer: false,
+  workspaceSidebarV2: false,
   nestedAgents: false,
+  advisorAvailable: false,
   // Identity from the mode-agnostic `/v1/me` probe (resolveIdentity returns
   // the id, getCurrentIsAdmin the flag). null → unauthenticated.
   me: { id: "alice", is_admin: false } as { id: string; is_admin: boolean } | null,
+  effectiveAdmin: undefined as boolean | undefined,
   conversations: [] as Conversation[],
   // Optional page dataset for pagination tests. Only the page selected by the
   // hook cursor is returned, matching the production bounded-page contract.
@@ -108,18 +131,43 @@ vi.mock("next-themes", () => ({
   }),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({
-    accounts_enabled: mocks.accountsEnabled,
-    worktree_status: mocks.worktreeStatusEnabled,
-    login_url: mocks.loginUrl,
-    single_user: mocks.singleUser,
-    sibling_sessions: mocks.nestedAgents,
-    enabled_connections: mocks.enabledConnections,
-    usage_board_enabled: mocks.usageBoardEnabled,
-    task_board_enabled: mocks.taskBoardEnabled,
-    features: { session_peer_messaging: mocks.sessionCollabEnabled },
-    session_title_instructions: mocks.sessionTitleInstructions,
-  }),
+  useServerInfo: () =>
+    mocks.bootFallback
+      ? SERVER_INFO_OFFLINE_FALLBACK
+      : {
+          accounts_enabled: mocks.accountsEnabled,
+          worktree_status: mocks.worktreeStatusEnabled,
+          usage_board_enabled: mocks.usageBoardEnabled,
+          task_board_enabled: mocks.taskBoardEnabled,
+          login_url: mocks.loginUrl,
+          single_user: mocks.singleUser,
+          admin_view: mocks.adminViewSupported,
+          sibling_sessions: mocks.nestedAgents,
+          enabled_connections: mocks.enabledConnections,
+          session_title_instructions: mocks.sessionTitleInstructions,
+          proactive_agent_available: mocks.advisorAvailable,
+          features: {
+            project_kanban: mocks.projectKanban,
+            session_peer_messaging: mocks.sessionCollabEnabled,
+            floating_composer: mocks.floatingComposer,
+            workspace_sidebar_v2: mocks.workspaceSidebarV2,
+          },
+        },
+}));
+vi.mock("@/lib/githubIntegration", () => ({
+  fetchGithubStatus: vi.fn(async () => ({ connected: false, login: null, install_url: null })),
+  beginGithubConnect: vi.fn(),
+  disconnectGithub: vi.fn(),
+}));
+vi.mock("@/lib/databricksIntegration", () => ({
+  fetchDatabricksStatus: vi.fn(async () => ({
+    enabled: true,
+    connected: false,
+    workspace_host: null,
+    databricks_user: null,
+  })),
+  beginDatabricksConnect: vi.fn(),
+  disconnectDatabricks: vi.fn(),
 }));
 vi.mock("@/components/SessionTitleInstructionsControl", () => ({
   SessionTitleInstructionsControl: () => <div data-testid="mock-session-title-instructions" />,
@@ -131,13 +179,19 @@ vi.mock("@/lib/accountsApi", () => ({
   logout: vi.fn(),
   changePassword: vi.fn(),
 }));
-vi.mock("@/lib/identity", () => ({
-  WRONG_REPLICA_CODE: "wrong_replica",
+const identityUpdates = vi.hoisted(() => new Set<() => void>());
+
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityApi>()),
+  authenticatedFetch: (...args: unknown[]) => mocks.authenticatedFetch(...args),
   resolveIdentity: () => Promise.resolve(mocks.me?.id ?? null),
-  getCurrentIsAdmin: () => mocks.me?.is_admin ?? false,
+  getCurrentIsAdmin: () => mocks.effectiveAdmin ?? mocks.me?.is_admin ?? false,
+  getCurrentAdminEligibility: () => mocks.me?.is_admin ?? false,
   getCurrentUserId: () => mocks.me?.id ?? null,
-  authenticatedFetch: mocks.authenticatedFetch,
-  subscribeIdentity: () => () => {},
+  subscribeIdentity: (listener: () => void) => {
+    identityUpdates.add(listener);
+    return () => identityUpdates.delete(listener);
+  },
 }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof UseConversationsModule>();
@@ -264,13 +318,18 @@ vi.mock("@/components/ui/select", async () => {
   }) => {
     const kids = Children.toArray(children);
     const trigger = kids.find((c) => isValidElement(c) && c.type === SelectTrigger);
-    const testId =
+    const triggerProps: Record<string, unknown> =
       isValidElement(trigger) && trigger.props && typeof trigger.props === "object"
-        ? (trigger.props as Record<string, unknown>)["data-testid"]
-        : undefined;
+        ? (trigger.props as Record<string, unknown>)
+        : {};
+    const stringProp = (name: string) =>
+      typeof triggerProps[name] === "string" ? triggerProps[name] : undefined;
     return (
       <select
-        data-testid={typeof testId === "string" ? testId : undefined}
+        data-testid={stringProp("data-testid")}
+        data-settings-control={stringProp("data-settings-control")}
+        aria-label={stringProp("aria-label")}
+        aria-labelledby={stringProp("aria-labelledby")}
         value={value}
         disabled={disabled}
         onChange={(e) => onValueChange(e.target.value)}
@@ -347,6 +406,21 @@ function LocationProbe() {
   return <span data-testid="location">{useLocation().pathname}</span>;
 }
 
+/** Whether Settings search offers the Admin view row, read beside the page that shows it. */
+function AdminViewSearchProbe() {
+  return (
+    <span data-testid="search-offers-admin-view">
+      {String(useSettingsAvailability().adminView)}
+    </span>
+  );
+}
+
+/** Search offers Admin view exactly where the page shows its switch. */
+function expectSearchToMatchAdminViewSwitch() {
+  const shown = screen.queryByRole("switch", { name: "Admin view" }) !== null;
+  expect(screen.getByTestId("search-offers-admin-view")).toHaveTextContent(String(shown));
+}
+
 function FullLocationProbe() {
   const location = useLocation();
   return (
@@ -369,6 +443,7 @@ function renderPage(path = "/settings", navigation?: ReactNode) {
             <SettingsPage />
             <LocationProbe />
             {navigation}
+            <AdminViewSearchProbe />
           </MemoryRouter>
         </Embed>
       </TooltipProvider>
@@ -402,7 +477,7 @@ function chooseArchiveFilter(label: string, option: string) {
 function useMobileViewport(): () => void {
   const original = window.matchMedia;
   window.matchMedia = ((query: string) => ({
-    matches: query === "(max-width: 767.98px)",
+    matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
     media: query,
     onchange: null,
     addListener: () => {},
@@ -417,6 +492,7 @@ function useMobileViewport(): () => void {
 }
 
 beforeEach(() => {
+  identityUpdates.clear();
   mocks.setTheme.mockReset();
   mocks.archiveMutate.mockReset();
   mocks.deleteMutate.mockReset();
@@ -428,14 +504,22 @@ beforeEach(() => {
   mocks.isEmbedded = false;
   mocks.accountsEnabled = true;
   mocks.worktreeStatusEnabled = false;
+  mocks.adminViewSupported = true;
+  mocks.bootFallback = false;
   mocks.sessionTitleInstructions = false;
+  mocks.projectKanban = false;
+  mocks.floatingComposer = false;
+  mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
+  mocks.advisorAvailable = false;
+  mocks.authenticatedFetch.mockReset();
   mocks.importSessionsPanel.mockClear();
   mocks.enabledConnections = [];
   mocks.realContextUsage = false;
   mocks.sessionCollabEnabled = false;
   mocks.loginUrl = "/login";
   mocks.me = { id: "alice", is_admin: false };
+  mocks.effectiveAdmin = undefined;
   mocks.conversations = [];
   mocks.pages = undefined;
   mocks.projectNames = [];
@@ -466,6 +550,21 @@ afterEach(() => {
     if (property.startsWith("--custom-")) document.documentElement.style.removeProperty(property);
   }
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
+});
+
+describe("Keyboard shortcuts", () => {
+  it("offers a search field, and lets Settings search reveal every row", () => {
+    renderPage("/settings/shortcuts");
+
+    expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeTruthy();
+    expect(screen.getAllByRole("searchbox", { name: "Search shortcuts" })).toHaveLength(1);
+    expect(
+      document.querySelector('[data-settings-item="shortcut.palette.commands"]'),
+    ).toHaveTextContent("Open command palette");
+    expect(
+      document.querySelector('[data-settings-item="shortcut.response.stop"]'),
+    ).toHaveTextContent("Stop response");
+  });
 });
 
 describe("Import sessions", () => {
@@ -520,6 +619,43 @@ it("scrolls to legacy child check-ins after mounting the target during same-page
   fireEvent.click(screen.getByRole("button", { name: "History back" }));
   const restored = await screen.findByRole("region", { name: "Check-ins" });
   await waitFor(() => expect(scrolled).toContain(restored));
+});
+
+describe("Omni Advisor", () => {
+  it("shows a settings load failure with a retry instead of dropping the switch", async () => {
+    mocks.advisorAvailable = true;
+    const loadAdvisor = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            workspace_enabled: true,
+            user_enabled: true,
+            enabled: true,
+            can_manage_workspace: false,
+          }),
+          { status: 200 },
+        ),
+      );
+    mocks.authenticatedFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/proactive-agent/settings") return loadAdvisor();
+      return new Response(JSON.stringify({ connections: [], preferences: { settings: {} } }), {
+        status: 200,
+      });
+    });
+    renderPage();
+
+    const group = await screen.findByTestId("settings-group-proactive-agent");
+    expect(await within(group).findByRole("alert")).toHaveTextContent(
+      "Couldn’t load Omni Advisor settings.",
+    );
+    expect(within(group).queryByRole("switch")).toBeNull();
+
+    fireEvent.click(within(group).getByRole("button", { name: "Retry" }));
+    expect(await within(group).findByRole("switch", { name: "Omni Advisor" })).toBeChecked();
+    expect(loadAdvisor).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("MCP settings", () => {
@@ -603,6 +739,65 @@ describe("SettingsPage", () => {
     renderPage(path, <FullLocationProbe />);
     await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
   });
+
+  it.each([
+    { supported: false, enabled: true, bootFallback: false },
+    { supported: false, enabled: false, bootFallback: false },
+    { supported: undefined, enabled: true, bootFallback: false },
+    { supported: undefined, enabled: false, bootFallback: true },
+  ])(
+    "hides admin view with support=$supported, preference=$enabled, boot=$bootFallback",
+    ({ supported, enabled, bootFallback }) => {
+      mocks.me = { id: "admin", is_admin: true };
+      mocks.adminViewSupported = supported;
+      mocks.bootFallback = bootFallback;
+      if (!enabled) document.cookie = "omnigent_admin_view=off; Path=/";
+      try {
+        renderPage("/settings/general");
+        expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
+        expectSearchToMatchAdminViewSwitch();
+      } finally {
+        document.cookie = "omnigent_admin_view=; Max-Age=0; Path=/";
+      }
+    },
+  );
+
+  it("hides admin view in a workspace while on", () => {
+    mocks.me = { id: "admin", is_admin: true };
+    vi.spyOn(host, "isDatabricksWorkspace").mockReturnValue(true);
+    renderPage("/settings/general");
+    expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
+    expectSearchToMatchAdminViewSwitch();
+  });
+
+  it.each([
+    { workspace: false, supported: true, enabled: true },
+    { workspace: false, supported: true, enabled: false },
+    { workspace: true, supported: true, enabled: false },
+    { workspace: false, supported: undefined, enabled: false },
+  ])(
+    "changes admin view from $enabled (workspace=$workspace, support=$supported)",
+    ({ workspace, supported, enabled }) => {
+      mocks.me = { id: "admin", is_admin: true };
+      mocks.effectiveAdmin = enabled;
+      mocks.adminViewSupported = supported;
+      mocks.singleUser = false;
+      vi.spyOn(host, "isDatabricksWorkspace").mockReturnValue(workspace);
+      if (!enabled) document.cookie = "omnigent_admin_view=off; Path=/";
+      const update = vi.spyOn(adminView, "setAdminViewEnabled").mockImplementation(() => {});
+      try {
+        renderPage("/settings/general");
+        const control = screen.getByRole("switch", { name: "Admin view" });
+        expectSearchToMatchAdminViewSwitch();
+        expect(control).toHaveAttribute("aria-checked", String(enabled));
+        fireEvent.click(control);
+        expect(update).toHaveBeenCalledWith(!enabled);
+      } finally {
+        document.cookie = "omnigent_admin_view=; Max-Age=0; Path=/";
+      }
+    },
+  );
+
   beforeEach(() => {
     localStorage.removeItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY);
     localStorage.removeItem(OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY);
@@ -612,6 +807,7 @@ describe("SettingsPage", () => {
     renderPage("/settings/general");
 
     expect(screen.queryByText("Configure general Omnigent behavior.")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
 
     for (const testId of [
       "settings-group-composer",
@@ -658,6 +854,103 @@ describe("SettingsPage", () => {
     expect(
       await screen.findByRole("switch", { name: "Show Omnigent from anywhere" }),
     ).toBeInTheDocument();
+  });
+
+  it("offers the New Agent shortcut only with floating_composer on and a shell that takes its id", async () => {
+    const getGlobalShortcut = vi.fn(async (id?: string) =>
+      id === "floatingComposer"
+        ? { enabled: true, accelerator: "CommandOrControl+Shift+Space" }
+        : { enabled: false, accelerator: "Alt+Space" },
+    );
+    const shell = (floatingComposerShortcut: boolean) => {
+      const getDesktopFeatures = vi.fn(async () => ({
+        floatingComposer: true,
+        floatingComposerShortcut,
+      }));
+      (window as unknown as Record<string, unknown>).omnigentDesktop = {
+        kind: "electron",
+        setBadgeCount: vi.fn(),
+        notify: vi.fn(),
+        getGlobalShortcut,
+        setGlobalShortcut: vi.fn(),
+        getDesktopFeatures,
+      };
+      return getDesktopFeatures;
+    };
+    const newAgent = { name: "Open New Agent from anywhere" };
+
+    // An older shell would read and save "show" for any id.
+    mocks.floatingComposer = true;
+    const oldShellFeatures = shell(false);
+    renderPage("/settings/general");
+    expect(
+      await screen.findByRole("switch", { name: "Show Omnigent from anywhere" }),
+    ).toBeInTheDocument();
+    // Let the New Agent row's own check answer before asserting it stayed away.
+    await waitFor(() => expect(oldShellFeatures).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole("switch", newAgent)).toBeNull();
+    expect(getGlobalShortcut).not.toHaveBeenCalledWith("floatingComposer");
+    cleanup();
+
+    mocks.floatingComposer = false;
+    shell(true);
+    renderPage("/settings/general");
+    await screen.findByRole("switch", { name: "Show Omnigent from anywhere" });
+    expect(screen.queryByRole("switch", newAgent)).toBeNull();
+    cleanup();
+
+    mocks.floatingComposer = true;
+    shell(true);
+    renderPage("/settings/general");
+    expect(await screen.findByRole("switch", newAgent)).toBeChecked();
+    expect(getGlobalShortcut).toHaveBeenCalledWith("floatingComposer");
+  });
+
+  it("offers the right sidebar window setting in Desktop app only on shells that have it", async () => {
+    const name = { name: "Widen window when opening the right sidebar" };
+    const newAgent = { name: "Open New Agent from anywhere" };
+    renderPage("/settings/general");
+    expect(screen.queryByTestId("settings-group-desktop-app")).toBeNull();
+    cleanup();
+
+    const rightSidebarWindow = {
+      getWidensWindow: vi.fn().mockResolvedValue(false),
+      setWidensWindow: vi.fn().mockResolvedValue(true),
+      opened: vi.fn(),
+      closed: vi.fn(),
+    };
+    (window as unknown as Record<string, unknown>).omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow,
+    };
+    // A shell without global shortcuts still gets the Desktop app group for this setting.
+    renderPage("/settings/general");
+    const group = screen.getByTestId("settings-group-desktop-app");
+    await waitFor(() => expect(within(group).getByRole("switch", name)).toBeEnabled());
+    expect(within(group).queryByRole("switch", newAgent)).toBeNull();
+  });
+
+  it("offers the kanban board switch under Composer only when the server has the board", () => {
+    renderPage("/settings/general");
+    expect(screen.queryByTestId("settings-group-projects")).toBeNull();
+    cleanup();
+
+    mocks.projectKanban = true;
+    renderPage("/settings/general");
+    const projects = screen.getByTestId("settings-group-projects");
+    expect(screen.getByTestId("settings-group-composer").nextElementSibling).toBe(projects);
+    const toggle = within(projects).getByRole("switch", { name: "Kanban board views" });
+    expect(toggle).toBeChecked();
+
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_BOARD_STORAGE_KEY)).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_BOARD_STORAGE_KEY)).toBeNull();
   });
 
   it("renders session auto-rename enabled by default", async () => {
@@ -901,7 +1194,7 @@ describe("SettingsPage", () => {
   it("renders the Appearance section and applies a theme on card click", () => {
     renderPage("/settings/appearance");
     const heading = screen.getByRole("heading", { name: "Appearance" });
-    expect(heading).toHaveClass("settings-page-title", "font-medium");
+    expect(heading).toHaveClass("font-medium");
     expect(heading).not.toHaveClass("font-semibold");
     expect(heading.closest("section")?.parentElement).toHaveClass("max-w-4xl", "px-4", "md:px-8");
     expect(screen.getByRole("button", { name: "About Interface font size" })).not.toHaveClass(
@@ -1130,8 +1423,8 @@ describe("SettingsPage", () => {
 
     const group = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
     const options = within(group).getAllByRole("radio");
-    expect(options).toHaveLength(4);
-    ["Files", "Changes", "Pull Requests", "Agents"].forEach((label, index) => {
+    expect(options).toHaveLength(5);
+    ["Files", "Changes", "Pull Requests", "Agents", "Tasks"].forEach((label, index) => {
       expect(options[index]).toHaveAccessibleName(label);
     });
     expect(screen.getByTestId("workspace-tab-default-files")).toHaveAttribute(
@@ -1147,7 +1440,7 @@ describe("SettingsPage", () => {
     );
     expect(
       screen.getByRole("img", {
-        name: "Sidebar preview: Agents, Files, Changes, Pull Requests pinned.",
+        name: "Sidebar preview: Agents, Files, Changes, Pull Requests, Tasks pinned.",
       }),
     ).toBeInTheDocument();
     expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("subagents");
@@ -1176,7 +1469,7 @@ describe("SettingsPage", () => {
     );
     expect(
       screen.getByRole("img", {
-        name: "Sidebar preview: Changes, Files, Pull Requests, Agents pinned.",
+        name: "Sidebar preview: Changes, Files, Pull Requests, Agents, Tasks pinned.",
       }),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
@@ -1204,7 +1497,7 @@ describe("SettingsPage", () => {
       selectedBrowserId: "one",
     });
     const page = renderPage("/settings/appearance");
-    for (const label of ["Files", "Changes", "Pull Requests", "Agents"]) {
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
       const toggle = screen.getByRole("button", { name: `Pin ${label}` });
       expect(toggle).toHaveAttribute("aria-pressed", "true");
       fireEvent.click(toggle);
@@ -1258,6 +1551,19 @@ describe("SettingsPage", () => {
     expect(select.value).toBe("github");
     expect(document.documentElement.getAttribute("data-theme")).toBe("github");
     expect(localStorage.getItem("omnigent:ui-theme-palette")).toBe(JSON.stringify("github"));
+  });
+
+  it("saves this device's Pane corners choice from its dropdown, where the design exists", () => {
+    mocks.workspaceSidebarV2 = true;
+    onTestFinished(() => void paneCornersPreference.write("automatic"));
+    renderPage("/settings/appearance");
+    const select = screen.getByTestId("pane-corners-select") as HTMLSelectElement;
+    expect(select.value).toBe("automatic");
+
+    fireEvent.change(select, { target: { value: "floating" } });
+    expect(select.value).toBe("floating");
+    expect(paneCornersPreference.read()).toBe("floating");
+    expect(localStorage.getItem(PANE_CORNERS_STORAGE_KEY)).toContain("floating");
   });
 
   it("creates and applies a custom theme when a guided color control changes", () => {
@@ -1602,6 +1908,10 @@ describe("SettingsPage", () => {
     });
     fireEvent.click(screen.getByTestId("heavier-code-text-toggle"));
     localStorage.setItem("omnigent:hidden-picker-agents", '["polly"]');
+    // Code block wrap is toggled from a code block, not this page.
+    act(() => writeCodeBlockWordWrap(false));
+    const codeWrap = renderHook(() => useCodeBlockWordWrap());
+    expect(codeWrap.result.current).toBe(false);
 
     // Sanity: the non-default choices were persisted.
     expect(localStorage.getItem("omnigent:terminal-theme")).toBe("dark");
@@ -1642,6 +1952,8 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:ui-font-size")).toBeNull();
     expect(localStorage.getItem("omnigent:code-font-size")).toBeNull();
     expect(localStorage.getItem("omnigent:code-font-weight")).toBeNull();
+    expect(localStorage.getItem(CODE_BLOCK_WORD_WRAP_STORAGE_KEY)).toBeNull();
+    expect(codeWrap.result.current).toBe(true);
 
     // Color theme is back to Omnigent.
     expect((screen.getByTestId("color-theme-select") as HTMLSelectElement).value).toBe("omni");
@@ -1929,6 +2241,23 @@ describe("SettingsPage", () => {
     expect(screen.queryByText("alice")).toBeNull();
   });
 
+  it("shows account identity after a transient probe recovers without remounting", async () => {
+    mocks.me = null;
+    const view = renderPage("/settings/account");
+    await act(async () => {});
+    expect(screen.queryByText("alice")).not.toBeInTheDocument();
+
+    mocks.me = { id: "alice", is_admin: true };
+    act(() => {
+      for (const listener of identityUpdates) listener();
+    });
+
+    expect(await screen.findByText("alice")).toBeInTheDocument();
+    expect(screen.getByText("(admin)")).toBeInTheDocument();
+    view.unmount();
+    expect(identityUpdates.size).toBe(0);
+  });
+
   it("persists an Updates mode change through the desktop bridge", async () => {
     const { bridge } = installUpdateBridge();
 
@@ -1956,6 +2285,23 @@ describe("SettingsPage", () => {
     expect(
       screen.queryByRole("switch", { name: "Install downloaded updates on next quit" }),
     ).toBeNull();
+  });
+
+  it("renders each Updates row from its Settings catalog entry", async () => {
+    installUpdateBridge();
+
+    renderPage("/settings/updates");
+    expect(await screen.findByRole("heading", { name: "Updates" })).toBeInTheDocument();
+
+    for (const id of ["update-mode", "install-updates-on-quit", "check-for-updates"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(document.getElementById(settingsDescriptionId(UPDATE_MODE_ENTRY))).toHaveTextContent(
+      UPDATE_MODE_ENTRY.description,
+    );
+    expect(
+      screen.getByRole("switch", { name: "Install downloaded updates on next quit" }),
+    ).toBeInTheDocument();
   });
 
   it("surfaces manual update-check failures in Settings", async () => {
@@ -2373,6 +2719,257 @@ describe("SettingsPage", () => {
         }),
       ),
     );
+  });
+
+  it("renders the Archived sessions rows from their Settings catalog entries", () => {
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+    renderPage("/settings/archived");
+
+    expect(document.querySelector('[data-settings-item="archived-sessions"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="archived-sessions:select"]'),
+    ).not.toBeNull();
+    screen.getByText("Expiry & deletion").closest("details")!.open = true;
+    expect(
+      screen.getByRole("combobox", { name: "Mark archived sessions as expired after" }),
+    ).toBeInTheDocument();
+    const row = screen.getByTestId("archived-row");
+    expect(row.querySelector('[data-settings-row-action="delete"]')).not.toBeNull();
+    expect(row.querySelector('[data-settings-row-action="unarchive"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    expect(screen.getByRole("button", { name: "Exit selection mode" })).toBeInTheDocument();
+  });
+
+  it.each(["#archived-sessions", "#archived-sessions:retention"])(
+    "opens expiry before focusing retention for %s, including on repeat",
+    async (hash) => {
+      const target = `/settings/archived${hash}`;
+      function RepeatSearch() {
+        const navigate = useNavigate();
+        return (
+          <button type="button" onClick={() => navigate(target)}>
+            Repeat settings search
+          </button>
+        );
+      }
+      renderPage(target, <RepeatSearch />);
+
+      const retention = screen.getByTestId("archived-retention");
+      const expiry = retention.closest("details")!;
+      expect(expiry).toHaveAttribute("open");
+      await waitFor(() => expect(retention).toHaveFocus());
+
+      expiry.open = false;
+      const repeat = screen.getByRole("button", { name: "Repeat settings search" });
+      repeat.focus();
+      fireEvent.click(repeat);
+      expect(expiry).toHaveAttribute("open");
+      await waitFor(() => expect(retention).toHaveFocus());
+    },
+  );
+
+  it("renders the Account rows and the password dialog from their Settings catalog entries", async () => {
+    renderPage("/settings/account");
+    await screen.findByRole("button", { name: "Sign out" });
+    expect(document.querySelector('[data-settings-item="account-sign-out"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="account-password:change"]'),
+    ).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    expect(screen.getByPlaceholderText("Current password")).toHaveAccessibleName(
+      "Current password",
+    );
+    expect(screen.getByPlaceholderText("New password")).toHaveAccessibleName("New password");
+    expect(screen.getByPlaceholderText("Confirm new password")).toHaveAccessibleName(
+      "Confirm new password",
+    );
+    expect(
+      document.querySelector('[data-settings-control="account-password:currentPassword"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="account-password:submit"]'),
+    ).not.toBeNull();
+  });
+
+  it("renders the Git rows from their Settings catalog entries", () => {
+    renderPage("/settings/git");
+    for (const id of ["always-use-worktree", "default-base-branch"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document
+        .querySelector('[data-settings-control="default-base-branch:"]')
+        ?.getAttribute("aria-labelledby"),
+    ).toBe("settings-default-base-branch-label");
+    expect(
+      screen.getByRole("switch", { name: "Always use a random worktree" }),
+    ).toHaveAccessibleDescription(/new chat start in a separate git checkout/i);
+    expect(screen.getByRole("textbox", { name: "Default base branch" })).toBeInTheDocument();
+  });
+
+  it("renders the delete-worktrees row only when the server enables worktree cleanup", () => {
+    renderPage("/settings/git");
+    expect(document.querySelector('[data-settings-item="delete-worktrees-on-archive"]')).toBeNull();
+
+    cleanup();
+    mocks.worktreeStatusEnabled = true;
+    renderPage("/settings/git");
+    expect(
+      document.querySelector('[data-settings-item="delete-worktrees-on-archive"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="delete-worktrees-on-archive:ask"]'),
+    ).toBe(screen.getByTestId("settings-archive-worktree-ask"));
+  });
+
+  it("renders the Appearance theme rows from their Settings catalog entries", () => {
+    renderPage("/settings/appearance");
+    for (const id of ["theme-mode", "terminal-theme", "color-theme"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document
+        .querySelector('[data-settings-control="theme-mode:"]')
+        ?.getAttribute("aria-labelledby"),
+    ).toBe("settings-theme-mode-label");
+    expect(
+      document
+        .querySelector('[data-settings-control="color-theme:accent"]')
+        ?.getAttribute("aria-label"),
+    ).toMatch(/^Accent: #/);
+    expect(
+      document.querySelector('[data-settings-control="color-theme:translucentSidebars"]'),
+    ).toHaveAttribute("aria-label", "Translucent sidebars");
+  });
+
+  it("renders the typography rows and their controls from their Settings catalog entries", () => {
+    renderPage("/settings/appearance");
+    for (const id of [
+      "ui-font-size",
+      "ui-font-family",
+      "code-font-size",
+      "code-font-family",
+      "code-font-weight",
+    ]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document.querySelector('[data-settings-control="ui-font-size:decrease"]'),
+    ).toHaveAttribute("aria-label", "Decrease interface font size");
+    expect(
+      document.querySelector('[data-settings-control="code-font-weight:toggle"]'),
+    ).toHaveAttribute("aria-label", "Use heavier code text");
+  });
+
+  it("names the Settings data buttons and opens their dialogs as its overlays", async () => {
+    renderPage("/settings/appearance");
+    expect(document.querySelector('[data-settings-item="appearance-data"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="appearance-data:export"]'),
+    ).toHaveAttribute("aria-label", "Export");
+    fireEvent.click(screen.getByTestId("reset-appearance-button"));
+    const dialog = await screen.findByRole("dialog", { name: "Reset theme, layout and fonts?" });
+    expect(dialog).toHaveAttribute("data-settings-overlay-owner", "appearance-data:reset");
+    expect(
+      document.querySelector('[data-settings-control="appearance-data:confirmReset"]'),
+    ).toHaveAttribute("aria-label", "Reset");
+  });
+
+  it("renders the chat default rows from their Settings catalog entries", async () => {
+    renderPage("/settings/appearance");
+    for (const id of [
+      "transcript-view-default",
+      "picker-visibility",
+      "show-final-answer",
+      "peer-session-messages",
+    ]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document.querySelector('[data-settings-control="picker-visibility:edit"]'),
+    ).toHaveAttribute("aria-label", "Edit");
+  });
+
+  it("renders the sidebar rows and their pins from their Settings catalog entries", () => {
+    renderPage("/settings/appearance");
+    for (const id of [
+      "workspace-panel-default",
+      "workspace-tabs",
+      "default-workspace-tab",
+      "session-row-quick-actions",
+      "project-folder-pagination",
+    ]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document.querySelector('[data-settings-control="workspace-tabs:pinPullRequests"]'),
+    ).toHaveAttribute("aria-label", "Pin Pull Requests");
+    expect(
+      document.querySelector('[data-settings-control="project-folder-pagination:pageSize"]'),
+    ).toHaveAttribute("aria-label", 'Sessions to show before "Show more"');
+  });
+
+  it("renders the General composer, session and sub-agent rows from their Settings catalog entries", () => {
+    renderPage("/settings/general#open-subagents-in-panel");
+    for (const id of [
+      "submit-with-mod-enter",
+      "always-steer",
+      "background-session-titles",
+      "open-subagents-in-panel",
+    ]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document
+        .querySelector('[data-settings-control="always-steer:"]')
+        ?.getAttribute("aria-labelledby"),
+    ).toBe("settings-always-steer-label");
+  });
+
+  it("renders the General terminal clipboard row from its Settings catalog entry", () => {
+    renderPage("/settings/general");
+    expect(document.querySelector('[data-settings-item="terminal-clipboard"]')).not.toBeNull();
+  });
+
+  it("renders the Sandbox Integrations rows from their Settings catalog entries", async () => {
+    mocks.enabledConnections = ["github", "databricks"];
+    renderPage("/settings/integrations");
+    expect(await screen.findByTestId("github-connect")).toBeInTheDocument();
+    expect(await screen.findByTestId("databricks-workspace")).toBeInTheDocument();
+    for (const id of ["github-connection", "databricks-connection"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+    expect(
+      document.querySelector('[data-settings-control="databricks-connection:workspace"]'),
+    ).not.toBeNull();
+    expect(screen.getByRole("textbox", { name: "Databricks workspace host" })).toBeInTheDocument();
+  });
+
+  it("keeps the GitHub and Databricks rows on the page while their status is checking", () => {
+    mocks.enabledConnections = ["github", "databricks"];
+    renderPage("/settings/integrations");
+    for (const id of ["github-connection", "databricks-connection"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
+  });
+
+  it("keeps the integration rows on the page when their status can't be read", async () => {
+    mocks.enabledConnections = ["github", "databricks"];
+    vi.mocked(fetchGithubStatus).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(fetchDatabricksStatus).mockRejectedValueOnce(new Error("offline"));
+    renderPage("/settings/integrations");
+    expect(
+      await screen.findByText("GitHub status is unavailable.", { selector: "p" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Databricks status is unavailable.", { selector: "p" }),
+    ).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-settings-item="github-connection"]')?.textContent,
+    ).toContain("GitHub status is unavailable.");
+    expect(
+      document.querySelector('[data-settings-item="databricks-connection"]')?.textContent,
+    ).toContain("Databricks status is unavailable.");
   });
 
   it("lists archived sessions and unarchives on click", () => {

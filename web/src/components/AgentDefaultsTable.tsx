@@ -116,6 +116,7 @@ export interface AgentDefaultsTableProps {
   agentIds?: Readonly<Record<string, string | undefined>>;
   linkToDetails?: boolean;
   visibleHostId?: string;
+  foldUnconfigured?: boolean;
   onChange: (table: CallingDefaultsTable) => void;
   onLoadCatalog?: (host: string, harness: string) => void;
 }
@@ -130,6 +131,7 @@ function AgentLayerEditor({
   from,
   options,
   header,
+  acpHarness,
   startOnlyEffort,
   hostWins,
   skipped,
@@ -150,6 +152,7 @@ function AgentLayerEditor({
   from: string;
   options: readonly PermissionOption[];
   header: boolean;
+  acpHarness?: boolean;
   startOnlyEffort?: boolean;
   hostWins?: boolean;
   skipped: (value: string) => string[];
@@ -265,7 +268,7 @@ function AgentLayerEditor({
             placeholder={inherited || "Agent's default"}
             onChange={(event) => setValue(event.target.value.trim())}
           />
-        ) : options.length > COMBOBOX_OPTION_THRESHOLD ? (
+        ) : field !== "permission" && options.length > COMBOBOX_OPTION_THRESHOLD ? (
           <Combobox
             mode="select"
             options={selectOptions}
@@ -306,7 +309,7 @@ function AgentLayerEditor({
           </Select>
         )}
       </div>
-      {field === "permission" && harness.startsWith("acp:") && value && (
+      {field === "permission" && acpHarness && value && (
         <p className="text-sm text-muted-foreground">
           {options.find((option) => option.value === value)?.description ??
             "Sets the agent's own mode. What it covers is up to the agent."}
@@ -348,6 +351,7 @@ export function AgentDefaultsTable({
   agentIds,
   linkToDetails = false,
   visibleHostId,
+  foldUnconfigured,
   onChange,
   onLoadCatalog,
 }: AgentDefaultsTableProps) {
@@ -561,9 +565,12 @@ export function AgentDefaultsTable({
         }
         options={options}
         header={header}
+        acpHarness={
+          row.startsWith("acp:") || capabilities?.[row]?.integration_mode === "acp-subprocess"
+        }
         startOnlyEffort={
           field === "effort" &&
-          row.startsWith("acp:") &&
+          (row.startsWith("acp:") || capabilities?.[row]?.integration_mode === "acp-subprocess") &&
           models(row, col === "*" ? undefined : col).some(
             (model) => (model.start_efforts?.length ?? 0) > 0 && !model.efforts?.length,
           )
@@ -698,6 +705,7 @@ export function AgentDefaultsTable({
           };
         })}
         detailRows={detailRows}
+        foldUnconfiguredBy={foldUnconfigured ? hostList.map((host) => host.host_id) : undefined}
         columns={hostList
           .filter((host) => !visibleHostId || host.host_id === visibleHostId)
           .map((host) => ({

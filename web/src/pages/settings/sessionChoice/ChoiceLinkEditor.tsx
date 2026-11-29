@@ -7,11 +7,18 @@ import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { useHostModelOptions, type Host } from "@/hooks/useHosts";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
-import type { ChoiceFallbackMode, ChoiceLink, ChoiceLimit } from "./sessionChoiceData";
+import type {
+  ChoiceFallbackMode,
+  ChoiceLink,
+  ChoiceLimit,
+  ChoicePermissionTier,
+} from "./sessionChoiceData";
 import type { ChoiceDrainTag } from "./choiceDrainLocks";
 import { guessMeter, type ChoiceAgent } from "./sessionChoiceEdits";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { splitModelId } from "@/lib/modelReference";
+import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
+import { settingsControlProps } from "../search/settingsControl";
 
 export const CHOICE_SELECT =
   "h-8 min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -182,6 +189,26 @@ export function ChoiceLinkEditor({
           </datalist>
         </label>
       </div>
+      <label className="flex min-w-0 flex-col gap-1 text-xs">
+        Permission tier
+        <select
+          {...settingsControlProps(SESSION_CHOICE_ENTRY, "linkPermission")}
+          className={CHOICE_SELECT}
+          value={link.permissionTier ?? ""}
+          onChange={(e) => {
+            const next = { ...link };
+            if (e.target.value) next.permissionTier = e.target.value as ChoicePermissionTier;
+            else delete next.permissionTier;
+            onChange(next);
+          }}
+        >
+          {LINK_PERMISSION_CHOICES.map(({ value, label }) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
       {variants.length > 1 && (
         <label className="flex min-w-0 flex-col gap-1 text-xs">
           Provider

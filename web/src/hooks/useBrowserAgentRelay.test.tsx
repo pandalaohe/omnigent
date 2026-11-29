@@ -24,7 +24,7 @@ vi.mock("@/lib/sessionsApi", () => ({
 import { setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 
-import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+import { emitBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import { useBrowserActivity } from "@/lib/browserActivity";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { browserViewId, useBrowserTabs } from "./useBrowserTabs";
@@ -245,6 +245,97 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
     expect((body.result as { ok: boolean }).ok).toBe(true);
   });
 
+  it("tells this window how an action it ran ended, with the result it posts", async () => {
+    installBridge();
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValueOnce(jsonResponse({}));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+    const event = actionEvent("navigate", { url: "https://example.com" });
+
+    await runAction(event);
+    stop();
+
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledWith(event, CONV, postedResult().result);
+  });
+
+  it("keeps the consent continuation token when a newer navigation finishes during host refresh", async () => {
+    let resolveFresh!: (session: unknown) => void;
+    const fresh = new Promise((resolve) => {
+      resolveFresh = resolve;
+    });
+    const session = { id: CONV, hostId: "host-a", parentSessionId: null };
+    getSessionSlim.mockResolvedValueOnce(session).mockReturnValue(fresh);
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValue(jsonResponse({}));
+    let first = true;
+    let currentToken = "consent-a";
+    let loaded = "";
+    const bridge = installBridge({
+      browserOpenOrNavigate: vi.fn(
+        async (
+          _viewId: string,
+          url: string,
+          _bounds?: unknown,
+          opts?: NativeBridge.BrowserHostOptions,
+        ) => {
+          if (first) {
+            first = false;
+            return { ok: false, retryWithFreshHost: true, navigationRetryToken: currentToken };
+          }
+          if (opts?.navigationRetryToken && opts.navigationRetryToken !== currentToken) {
+            return { ok: false, error: "navigation superseded or closed" };
+          }
+          currentToken = "newer";
+          loaded = url;
+          return { ok: true };
+        },
+      ),
+    });
+    const pending = runAction(actionEvent("navigate", { url: "http://localhost:5173" }));
+    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledTimes(2));
+    await bridge.browserOpenOrNavigate(CONV, "https://example.com/newer", undefined, {});
+    resolveFresh(session);
+    await pending;
+    expect(bridge.browserOpenOrNavigate).toHaveBeenLastCalledWith(
+      CONV,
+      "http://localhost:5173",
+      undefined,
+      expect.objectContaining({ navigationRetryToken: "consent-a" }),
+    );
+    expect(postedResult().result).toEqual({ ok: false, error: "navigation superseded or closed" });
+    expect(loaded).toBe("https://example.com/newer");
+  });
+
+  it("tells this window when an action it ran failed, with the error it posts", async () => {
+    installBridge({
+      browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: false, error: "blocked host" }),
+    });
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValueOnce(jsonResponse({}));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+    const event = actionEvent("navigate", { url: "https://example.com" });
+
+    await runAction(event);
+    stop();
+
+    const posted = postedResult().result as { ok: boolean; error?: string };
+    expect(posted).toMatchObject({ ok: false });
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledWith(event, CONV, posted);
+  });
+
+  it("says nothing of an action another window claimed", async () => {
+    installBridge();
+    authenticatedFetch.mockResolvedValueOnce(jsonResponse({ claimed: false }));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+
+    await runAction(actionEvent("screenshot"), { expectResult: false });
+    stop();
+
+    expect(settled).not.toHaveBeenCalled();
+  });
+
   it("routes claim, dispatch, and result to the delivering conversation, not the mounted one", async () => {
     // A background conversation (A) issues a browser action while a different
     // conversation (B) is on screen and owns the relay. Every hop must target A:
@@ -372,7 +463,12 @@ describe("useBrowserAgentRelay — session tabs", () => {
       browserExecute: vi.fn(async (_id: string, js: string) => ({
         ok: true,
         result: js.includes("__omni_snapshot_id__ =")
-          ? JSON.stringify({ snapshot_id: "snapshot-second", tree: "- button [ref=1]" })
+          ? JSON.stringify({
+              snapshot_id: "snapshot-second",
+              tree: "- button [ref=1]",
+              title: "Second page",
+              url: "https://example.com/second",
+            })
           : "ok",
       })),
     });
@@ -395,8 +491,8 @@ describe("useBrowserAgentRelay — session tabs", () => {
       tabs: [
         {
           tab_id: "tab-first",
-          title: "First page",
-          url: "https://example.com/first",
+          title: "",
+          url: "",
           selected: false,
         },
         {
@@ -407,10 +503,6 @@ describe("useBrowserAgentRelay — session tabs", () => {
         },
       ],
     });
-    expect([
-      ...new Set(bridge.browserHasView.mock.calls.map((call: unknown[]) => call[0])),
-    ]).toEqual([browserViewId(CONV, "tab-first"), browserViewId(CONV, "tab-second")]);
-
     expect(await sendClaimed("click", { selector: "button.save" }, 2)).toMatchObject({ ok: true });
     expect(bridge.browserExecute).toHaveBeenLastCalledWith(
       browserViewId(CONV, "tab-second"),
@@ -953,7 +1045,7 @@ describe("useBrowserAgentRelay — session tabs", () => {
       data: {
         tab_id: "blank",
         tabs: [
-          { tab_id: "loaded", title: "Loaded", url: "https://example.com", selected: false },
+          { tab_id: "loaded", title: "", url: "", selected: false },
           { tab_id: "blank", title: "", url: "", selected: true },
         ],
       },
@@ -1007,8 +1099,18 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual(["conv_background_A", "parent"]);
   });
 
-  it("corrects a mismatched remembered Arca host after an authorized preview retry", async () => {
-    const bridge = installBridge();
+  it.each([
+    { name: "recovery", response: { ok: true }, remembersHost: true },
+    { name: "SSH", response: { ok: true, sshPreviewHost: true }, remembersHost: false },
+    {
+      name: "trusted remote",
+      response: { ok: true, trustedRemotePreviewHost: true },
+      remembersHost: false,
+    },
+  ])("isolates preview identity: $name", async ({ response, remembersHost }) => {
+    const bridge = installBridge({
+      browserOpenOrNavigate: vi.fn().mockResolvedValue(response),
+    });
     const client = new QueryClient();
     client.setQueryData(
       ["hosts", { includeSandbox: false }],
@@ -1029,6 +1131,7 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       parentSessionId: null,
     });
 
+    const preferencesBeforeNavigation = { ...localStorage };
     await runAction(actionEvent("navigate", { url: "http://localhost:5173" }), {
       client,
       source: "conv_background_A",
@@ -1047,6 +1150,10 @@ describe("useBrowserAgentRelay — action dispatch", () => {
         sourceIsArcaHost: true,
       },
     );
+    if (!remembersHost) {
+      expect({ ...localStorage }).toMatchObject(preferencesBeforeNavigation);
+      return;
+    }
     expect(readArcaHostId()).toBe("actual-arca-host-b");
   });
 
@@ -1629,12 +1736,18 @@ describe("saved login relay", () => {
 describe("useBrowserAgentRelay — privileged reads", () => {
   beforeEach(() => authenticatedFetch.mockResolvedValue(WON));
 
-  it.each(["screenshot", "snapshot", "click", "type"])(
-    "fetches a fresh host for %s after a privileged navigation",
-    async (action) => {
+  it.each(
+    ["screenshot", "snapshot", "click", "type"].flatMap((action) => [
+      { action, privilege: { hostIsThisMachine: true } },
+      { action, privilege: { hostIsThisMachine: false, sshPreviewHost: true } },
+      { action, privilege: { hostIsThisMachine: false, trustedRemotePreviewHost: true } },
+    ]),
+  )(
+    "fetches a fresh host for $action after a privileged navigation ($privilege)",
+    async ({ action, privilege }) => {
       const bridge = installBridge({
-        browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: true, hostIsThisMachine: true }),
-        browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: true }),
+        browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: true, ...privilege }),
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, ...privilege }),
         browserPerformAction: vi.fn().mockResolvedValue({ ok: true, result: "{}" }),
       });
       const client = new QueryClient();
@@ -1653,7 +1766,12 @@ describe("useBrowserAgentRelay — privileged reads", () => {
       expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
       getSessionSlim.mockResolvedValue({ id: CONV, hostId: "remote-host", parentSessionId: null });
       emitBrowserActionRequest(actionEvent(action, { ref: "e1", text: "hello" }, "read"), CONV);
-      const opts = { sessionHostProtocol: 1, sourceHostId: "remote-host" };
+      const opts = {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "remote-host",
+      };
       await vi.waitFor(() => {
         if (action === "screenshot")
           expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, opts);
@@ -1688,6 +1806,8 @@ describe("useBrowserAgentRelay — privileged reads", () => {
     expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
     expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
       sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
       sourceHostId: "remote-host",
     });
   });
@@ -1732,6 +1852,8 @@ describe("useBrowserAgentRelay — privileged reads", () => {
       );
       expect(call.mock.calls[1].at(-1)).toEqual({
         sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
         sourceHostId: "fresh-host",
       });
       expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
@@ -1840,6 +1962,8 @@ describe("useBrowserAgentRelay — privileged reads", () => {
     await runAction(actionEvent("screenshot"));
     expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
       sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
       sourceHostId: null,
     });
   });
@@ -1859,6 +1983,8 @@ describe("useBrowserAgentRelay — privileged reads", () => {
     expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
     expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
       sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
       sourceHostId: "remote-host",
     });
   });
@@ -1911,7 +2037,7 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
     authenticatedFetch.mockResolvedValue(WON);
   });
 
-  it("dispatches wait_for, dialog, press_key, select_option, upload, set_viewport and set_theme via browserPerformAction", async () => {
+  it("dispatches wait_for, dialog, upload, set_viewport and set_theme via browserPerformAction", async () => {
     const browserPerformAction = vi
       .fn()
       .mockResolvedValueOnce({
@@ -1922,8 +2048,6 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
         ok: true,
         result: JSON.stringify({ armed: true, action: "accept" }),
       })
-      .mockResolvedValueOnce({ ok: true, result: JSON.stringify({ key: "Enter" }) })
-      .mockResolvedValueOnce({ ok: true, result: JSON.stringify({ selected: ["g"] }) })
       .mockResolvedValueOnce({
         ok: true,
         result: JSON.stringify({ uploaded: ["a.txt"], count: 1 }),
@@ -1938,8 +2062,6 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
     const cases: [string, Record<string, unknown>, Record<string, unknown>][] = [
       ["wait_for", { selector: "#ready", timeout_ms: 500 }, { matched: true, elapsed_ms: 10 }],
       ["dialog", { action: "accept" }, { armed: true, action: "accept" }],
-      ["press_key", { key: "Enter", ref: 1, snapshot_id: "s1" }, { key: "Enter" }],
-      ["select_option", { selector: "#color", values: ["g"] }, { selected: ["g"] }],
       [
         "upload",
         { selector: "#file", paths: ["/opt/work/omnigent/a.txt"] },
@@ -1973,31 +2095,23 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
     expect(browserPerformAction).toHaveBeenCalledTimes(cases.length);
   });
 
-  it("requires snapshot_id when ref is passed to press_key, select_option, or upload", async () => {
+  it("requires snapshot_id when ref is passed to upload", async () => {
     const browserPerformAction = vi.fn();
     installBridge({ browserPerformAction });
     renderRelay(CONV);
-    for (const [idx, [action, args]] of (
-      [
-        ["press_key", { key: "Enter", ref: 1 }],
-        ["select_option", { ref: 1, values: ["a"] }],
-        ["upload", { ref: 1, paths: ["/opt/work/omnigent/a.txt"] }],
-      ] as const
-    ).entries()) {
-      authenticatedFetch.mockClear();
-      emitBrowserActionRequest(actionEvent(action, args, `baction_ref_${idx}`), CONV);
-      // oxlint-disable-next-line no-await-in-loop -- sequential validation checks on one relay
-      await vi.waitFor(() => {
-        expect(
-          authenticatedFetch.mock.calls.some((c) =>
-            String(c[0]).includes("/browser/action_result/"),
-          ),
-        ).toBe(true);
-      });
-      const posted = postedResult().result as { ok: boolean; error?: string };
-      expect(posted.ok).toBe(false);
-      expect(posted.error).toMatch(/snapshot_id is required with ref/);
-    }
+    authenticatedFetch.mockClear();
+    emitBrowserActionRequest(
+      actionEvent("upload", { ref: 1, paths: ["/opt/work/omnigent/a.txt"] }, "baction_ref_0"),
+      CONV,
+    );
+    await vi.waitFor(() => {
+      expect(
+        authenticatedFetch.mock.calls.some((c) => String(c[0]).includes("/browser/action_result/")),
+      ).toBe(true);
+    });
+    const posted = postedResult().result as { ok: boolean; error?: string };
+    expect(posted.ok).toBe(false);
+    expect(posted.error).toMatch(/snapshot_id is required with ref/);
     expect(browserPerformAction).not.toHaveBeenCalled();
   });
 
@@ -2021,7 +2135,12 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
       CONV,
       "set_theme",
       { theme: "light" },
-      { sessionHostProtocol: 1, sourceHostId: "local-host" },
+      {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "local-host",
+      },
     );
     first.unmount();
 
@@ -2055,7 +2174,12 @@ describe("useBrowserAgentRelay — extended browser actions", () => {
       CONV,
       "upload",
       { selector: "#file", paths: ["/opt/work/omnigent/a.txt"] },
-      { sessionHostProtocol: 1, sourceHostId: "remote-host" },
+      {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "remote-host",
+      },
     );
   });
 });

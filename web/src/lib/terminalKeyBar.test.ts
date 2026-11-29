@@ -453,19 +453,32 @@ describe("terminalKeyBar resolve, canonical fields and size", () => {
     expect(once.terminalBarPreset).toBe("unreadable");
   });
 
-  it("matches the server's UTF-8, sorted-key envelope rule, excluding prompts", () => {
+  it("matches the server's UTF-8, sorted-key envelope rule, excluding prompts and sessionChoice", () => {
     const envelope = {
       version: 1 as const,
       settings: {
         mobile_assistant: { terminalBar: { note: "😀" } },
         builtin_agent_prompts: { huge: "x".repeat(1000) },
+        session_collab: { sessionChoice: { huge: "y".repeat(2000) } },
       },
     };
     const expected = new TextEncoder().encode(
       '{"settings":{"mobile_assistant":{"terminalBar":{"note":"😀"}}},"version":1}',
     ).length;
     expect(preferencesEnvelopeBytes(envelope)).toBe(expected);
-    expect(MAX_PREFERENCE_ENVELOPE_BYTES).toBe(65_536);
+
+    const withSibling = {
+      version: 1 as const,
+      settings: {
+        mobile_assistant: { terminalBar: { note: "😀" } },
+        session_collab: { childCap: 4, sessionChoice: { huge: "y".repeat(2000) } },
+      },
+    };
+    const expectedWithSibling = new TextEncoder().encode(
+      '{"settings":{"mobile_assistant":{"terminalBar":{"note":"😀"}},"session_collab":{"childCap":4}},"version":1}',
+    ).length;
+    expect(preferencesEnvelopeBytes(withSibling)).toBe(expectedWithSibling);
+    expect(MAX_PREFERENCE_ENVELOPE_BYTES).toBe(262_144);
     expect(MAX_ROW_PAGES).toBe(5);
   });
 });

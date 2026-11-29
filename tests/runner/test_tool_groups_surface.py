@@ -7,11 +7,13 @@ from both — not just from ``ToolManager``.
 
 from __future__ import annotations
 
+from omnigent.runner.journal_tools import JOURNAL_TOOL_NAMES
 from omnigent.runner.tool_dispatch import (
     _ungranted_tool_reason,
     build_native_relay_tool_schemas,
 )
-from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+from omnigent.spec.types import MEMORY_TOOL_NAMES, AgentSpec, ToolGroupsConfig
+from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.manager import ToolManager
 
 _ALL_OFF = ToolGroupsConfig(
@@ -20,7 +22,12 @@ _ALL_OFF = ToolGroupsConfig(
     comments=False,
     policies=False,
     agent_discovery=False,
+    journal=False,
+    memory=False,
+    files=False,
 )
+_ALL_ON = ToolGroupsConfig(files=True)
+_FILE_TOOL_NAMES = frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"})
 
 
 def _spec(groups: ToolGroupsConfig) -> AgentSpec:
@@ -34,18 +41,20 @@ def _registered(spec: AgentSpec) -> set[str]:
 
 
 def _gated() -> frozenset[str]:
-    """Tools the five groups control, derived from registration itself."""
-    gated = frozenset(_registered(_spec(ToolGroupsConfig())) - _registered(_spec(_ALL_OFF)))
-    assert len(gated) == 24, sorted(gated)
+    """Tools the disabled groups control, derived from registration itself."""
+    gated = frozenset(_registered(_spec(_ALL_ON)) - _registered(_spec(_ALL_OFF)))
     assert {
         "browser_fill_saved_login",
         "browser_wait_for",
         "browser_dialog",
-        "browser_press_key",
-        "browser_select_option",
         "browser_upload",
         "browser_set_viewport",
         "browser_set_theme",
+        "sys_reminder_set",
+        *_FILE_TOOL_NAMES,
+        *JOURNAL_TOOL_NAMES,
+        *MEMORY_TOOL_NAMES,
+        *ADVANCED_BROWSER_TOOL_NAMES,
     } <= gated
     return gated
 
@@ -55,10 +64,17 @@ def _relay_names(spec: AgentSpec) -> set[str]:
     return {schema["name"] for schema in build_native_relay_tool_schemas(spec)}
 
 
-def test_native_relay_carries_every_group_by_default() -> None:
-    """Without a ``tool_groups:`` block the relay advertises all 17 gated tools."""
-    missing = _gated() - _relay_names(_spec(ToolGroupsConfig()))
-    assert not missing, f"relay dropped {sorted(missing)} with every group on"
+def test_native_relay_carries_every_group_but_files_by_default() -> None:
+    """
+    Without a ``tool_groups:`` block the relay advertises every gated tool but
+    the file tools, which an agent turns on with ``files: true``.
+    """
+    assert _gated() >= MEMORY_TOOL_NAMES | _FILE_TOOL_NAMES
+    default_names = _relay_names(_spec(ToolGroupsConfig()))
+    missing = (_gated() - _FILE_TOOL_NAMES) - default_names
+    assert not missing, f"relay dropped {sorted(missing)} by default"
+    assert not (default_names & _FILE_TOOL_NAMES), sorted(default_names & _FILE_TOOL_NAMES)
+    assert _relay_names(_spec(_ALL_ON)) >= _FILE_TOOL_NAMES
 
 
 def test_native_relay_drops_disabled_groups() -> None:
@@ -73,9 +89,28 @@ def test_native_relay_drops_disabled_groups() -> None:
 
 def test_dispatch_refuses_a_disabled_group_tool() -> None:
     """A model that calls a disabled tool anyway is refused, not executed."""
-    default_spec = _spec(ToolGroupsConfig())
+    enabled_spec = _spec(_ALL_ON)
     trimmed_spec = _spec(_ALL_OFF)
     for name in sorted(_gated()):
-        assert _ungranted_tool_reason(name, default_spec) is None, name
+        assert _ungranted_tool_reason(name, enabled_spec) is None, name
         reason = _ungranted_tool_reason(name, trimmed_spec)
         assert reason is not None and "not enabled for this agent" in reason, name
+    default_spec = _spec(ToolGroupsConfig())
+    for name in sorted(_FILE_TOOL_NAMES):
+        reason = _ungranted_tool_reason(name, default_spec)
+        assert reason is not None and "not enabled for this agent" in reason, name
+
+
+def test_spec_less_relay_and_dispatch_leave_the_file_tools_off() -> None:
+    """
+    When the runner can't resolve a session's spec it can't see a
+    ``files: true`` opt-in, so the relay leaves the file tools out and dispatch
+    refuses them, while the always-on session reads still work.
+    """
+    spec_less = {schema["name"] for schema in build_native_relay_tool_schemas(None)}
+    assert not (spec_less & _FILE_TOOL_NAMES), sorted(spec_less & _FILE_TOOL_NAMES)
+    assert {"sys_session_list", "sys_session_get_info"} <= spec_less
+    for name in sorted(_FILE_TOOL_NAMES):
+        reason = _ungranted_tool_reason(name, None)
+        assert reason is not None and "is not enabled" in reason, name
+    assert _ungranted_tool_reason("sys_session_get_info", None) is None

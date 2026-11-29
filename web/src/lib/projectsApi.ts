@@ -39,10 +39,22 @@ export interface ProjectConfig {
   host_id?: string;
   /** Default working directory / repo path on that host. */
   workspace?: string;
+  /**
+   * Repository the project was created with. A connected-host project has it
+   * checked out at `workspace`; a sandbox project clones it into each new session.
+   */
+  repository?: { url: string; branch?: string };
+  /** Sandbox provider a sandbox project runs on, e.g. "modal". */
+  sandbox_provider?: string;
   /** Default agent id for new sessions. */
   agent_id?: string;
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
+  /**
+   * The owner muted every session in the project: no notifications, unread
+   * dots, or badge counts, as if each were muted. Unset = not muted.
+   */
+  muted?: boolean;
   /**
    * Per-project worktree default. When `true`, a new session in a git workspace
    * starts in a fresh randomly-named worktree; when `false`, it starts directly
@@ -72,6 +84,8 @@ export interface ProjectConfig {
    * falls through the resolution chain to the user's master table.
    */
   calling_defaults?: Record<string, ProjectCallingDefaultsHost>;
+  /** Per-host (and `"*"` all-hosts) blocked catalog agent ids. */
+  blocked_agents?: Record<string, string[]>;
   orchestration?: {
     child_cap?: number | "none";
     session_choice?: "off" | { pin: string };
@@ -628,4 +642,12 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
+}
+
+/** The project was renamed, but some of its sessions weren't moved to the new name. */
+export class ProjectMembersNotMovedError extends Error {
+  constructor(reason: string) {
+    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
+    this.name = "ProjectMembersNotMovedError";
+  }
 }

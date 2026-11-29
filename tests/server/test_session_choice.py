@@ -34,6 +34,7 @@ from omnigent.server.session_choice import (
 )
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
+    UserPreferencesValidationError,
     read_collab_settings,
 )
 from omnigent.usage.contract import UsageAccountView, UsageWindowView
@@ -313,6 +314,185 @@ def test_bad_stored_choice_remains_visible_and_cannot_downgrade(db_uri, version,
     with pytest.raises(ChoiceRevisionConflict):
         save(store, document(), result["revision"])
     assert store.session_choice(OWNER) == result
+
+
+def _large_choice_document(target_bytes: int, *, with_stop_line: bool = False) -> dict[str, Any]:
+    filler = "a" * 4096
+    count = (target_bytes // len(filler)) + 2
+    limit_rules = (
+        [
+            {
+                "id": "stop-a",
+                "agent": "agent-a",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            }
+        ]
+        if with_stop_line
+        else []
+    )
+    return {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": f"p{index}",
+                "name": f"Preset {index} {filler}",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+            for index in range(count)
+        ],
+        "limitRules": limit_rules,
+    }
+
+
+def _exact_bytes_choice_document(target_bytes: int) -> dict[str, Any]:
+    import json
+
+    base = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P",
+                "links": [{"agent": "agent-a", "model": "model-a"}],
+            }
+        ],
+        "limitRules": [],
+    }
+    encoded_base = len(
+        json.dumps(
+            choice_document(parse_session_choice(base)),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    base["presets"][0]["name"] = "P" + ("a" * (target_bytes - encoded_base))
+    return base
+
+
+def test_session_choice_has_dedicated_size_budget_apart_from_shared_envelope(db_uri):
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    store.patch_namespace(OWNER, "usage_context", {"blob": "u" * (200 * 1024)})
+
+    # 80 KiB doc pushes combined size past 256 KiB; exact 256 KiB doc also fits its own budget.
+    for large in (
+        _large_choice_document(80 * 1024, with_stop_line=True),
+        _exact_bytes_choice_document(256 * 1024),
+    ):
+        saved = save(store, large)
+        assert saved["settings"]["enabled"] is True
+        assert store.session_choice(OWNER)["revision"] == saved["revision"]
+        assert store.get(OWNER)["settings"]["session_collab"]["sessionChoice"] == saved["settings"]
+        assert read_collab_settings(store, OWNER).session_choice.enabled is True
+        assert any(user_id == OWNER for user_id, _ in store.namespace_values("session_collab"))
+        if large["limitRules"]:
+            assert any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+
+    # Sibling namespaces and sibling session_collab keys still save and still enforce 256 KiB.
+    store.patch_namespace(OWNER, "session_collab", {"childCap": 4})
+    assert read_collab_settings(store, OWNER).child_cap == 4
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        store.patch_namespace(OWNER, "calling_last", {"blob": "c" * (70 * 1024)})
+
+    # Session choice enforces its own exact 256 KiB budget without disturbing the saved document.
+    before = store.session_choice(OWNER)
+    with pytest.raises(UserPreferencesValidationError, match="256 KiB"):
+        save(store, _exact_bytes_choice_document(256 * 1024 + 1))
+    assert store.session_choice(OWNER) == before
+
+    # A stored over-budget row stays visible for recovery without breaking sibling preferences.
+    import json
+
+    over_stored = _large_choice_document(260 * 1024, with_stop_line=True)
+    with store._write_session("inject_oversized_choice_with_sibling") as session:
+        store._upsert_row(
+            session,
+            user_id=OWNER,
+            key="settings.session_collab",
+            value=json.dumps({"childCap": 4, "sessionChoice": over_stored}),
+        )
+    snapshot = store.session_choice(OWNER)
+    assert snapshot["configurationError"]["state"] == "invalid"
+    collab = read_collab_settings(store, OWNER)
+    assert collab.child_cap == 4
+    assert not collab.session_choice.enabled
+    assert store.get(OWNER)["settings"]["session_collab"]["childCap"] == 4
+    store.patch_namespace(OWNER, "agent_badges", {"ok": True})
+    assert store.get(OWNER)["settings"]["agent_badges"] == {"ok": True}
+    assert not any(owner == OWNER for _, owner, _ in store.stop_line_owners())
+    recovered = save(
+        store,
+        {**document(), "schemaVersion": 2, "limitRules": []},
+        snapshot["revision"],
+    )
+    assert recovered["settings"]["enabled"] is True
+
+    # Intersection validation bounds rule count and selector matrix cells.
+    too_many_cells = {
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "limitRules": [
+            *[
+                {"id": f"h{i}", "agent": "agent-a", "host": f"host-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+            *[
+                {"id": f"m{i}", "agent": "agent-a", "model": f"model-{i}", "maxRunning": 1}
+                for i in range(70)
+            ],
+        ],
+    }
+    with pytest.raises(ValidationError, match="intersection cell limit"):
+        parse_session_choice(too_many_cells)
+
+
+@pytest.mark.asyncio
+async def test_session_choice_api_accepts_large_document_and_rejects_over_budget(db_uri, tmp_path):
+    app = _preferences_app(db_uri, tmp_path)
+    headers = {"X-Test-User": OWNER}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    ) as client:
+        assert (
+            await client.patch(
+                "/v1/me/preferences/usage_context", json={"value": {"blob": "u" * (200 * 1024)}}
+            )
+        ).status_code == 200
+        initial = (await client.get("/v1/me/session-choice")).json()
+        large = _exact_bytes_choice_document(256 * 1024)
+        saved = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": large, "expected_revision": initial["revision"]},
+        )
+        assert saved.status_code == 200, saved.text
+        me = await client.get("/v1/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["preferences"]["settings"]["session_collab"]["sessionChoice"]["enabled"]
+        assert (
+            await client.patch("/v1/me/preferences/calling_last", json={"value": {"last": "ok"}})
+        ).status_code == 200
+        oversized = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _exact_bytes_choice_document(256 * 1024 + 1),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert oversized.status_code == 422
+        assert "256 KiB" in oversized.text
+        huge_body = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": _large_choice_document(540 * 1024),
+                "expected_revision": saved.json()["revision"],
+            },
+        )
+        assert huge_body.status_code == 413
 
 
 def test_stop_owner_discovery_includes_scoped_zero_stop_across_workspaces(db_uri):
@@ -699,7 +879,7 @@ def test_normalizes_only_link_edits_and_keeps_unapplied_copies(db_uri):
         {"unknown": True},
         {"defaultWorkType": "missing"},
         {"workTypes": [{"id": "Bad id", "label": "Bad id"}]},
-        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 161}]},
+        {"workTypes": [{"id": "implementation", "label": "I", "definition": "x" * 501}]},
         {"presets": [{"id": "empty", "name": "Empty", "links": []}]},
     ],
 )
@@ -2098,8 +2278,17 @@ def test_tile_lines(mode, pct, stop, used, days, state, warn, cut):
     assert tile_line(limits, quota, FloorOff(until="manual"), NOW).state == (
         "exhausted" if used == 100 else "ok"
     )
+    stale_line = tile_line(limits, quota.model_copy(update={"freshness": "old"}), None, NOW)
+    assert stale_line.state == (state if state in {"warn", "stop"} else "unknown")
+    assert stale_line.remaining_pct == pytest.approx(100 - used)
+    assert stale_line.read_at == quota.read_at
     assert (
-        tile_line(limits, quota.model_copy(update={"freshness": "old"}), None, NOW).state
+        tile_line(
+            limits,
+            quota.model_copy(update={"freshness": "old"}),
+            None,
+            NOW + days * 86400,
+        ).state
         == "unknown"
     )
     quota.windows[0].window_minutes = 300
@@ -2433,4 +2622,460 @@ def test_warning_follows_the_picked_candidates_deciding_window():
     request = period_request(quota_periods={("agent-0", "model-0"): "5h"})
     assert pick(settings, readings=quotas, request=request).warnings == (
         "pool-0 may not last until its reset",
+    )
+
+
+def test_multi_member_rule_parsing_roundtrip_and_refusals():
+    raw = {
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "limitRules": [
+            {
+                "id": "opus-group",
+                "members": [
+                    {"agent": "agent-a", "host": "host-a", "model": "opus-5"},
+                    {"agent": "agent-b", "host": "host-b", "model": "opus-5"},
+                ],
+                "maxRunning": 3,
+            },
+            {
+                "id": "single-member-form",
+                "members": [{"agent": "agent-c"}],
+                "maxRunning": 2,
+            },
+        ],
+    }
+    parsed = parse_session_choice(raw)
+    saved = choice_document(parsed)
+    assert saved["limitRules"] == raw["limitRules"]
+    assert choice_document(parse_session_choice(saved)) == saved
+
+    invalid_rules = [
+        {"id": "empty-members", "members": [], "maxRunning": 2},
+        {"id": "missing-selector", "maxRunning": 2},
+        {
+            "id": "both-forms",
+            "agent": "agent-a",
+            "members": [{"agent": "agent-a"}],
+            "maxRunning": 2,
+        },
+        {
+            "id": "host-and-members",
+            "host": "host-a",
+            "members": [{"agent": "agent-a"}],
+            "maxRunning": 2,
+        },
+        {
+            "id": "wildcard-member",
+            "members": [{"agent": "agent-a", "model": "*"}],
+            "maxRunning": 2,
+        },
+        {
+            "id": "multi-reserve",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-b"}],
+            "maxRunning": 3,
+            "reserve": {"mode": "total", "window": "weekly", "pct": 10},
+        },
+        {
+            "id": "multi-reserve-null",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-b"}],
+            "maxRunning": 3,
+            "reserve": None,
+        },
+        {
+            "id": "multi-exempt",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-b"}],
+            "maxRunning": 3,
+            "reserveExempt": ["work"],
+        },
+        {
+            "id": "multi-exempt-empty",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-b"}],
+            "maxRunning": 3,
+            "reserveExempt": [],
+        },
+    ]
+    for bad in invalid_rules:
+        with pytest.raises(ValidationError):
+            parse_session_choice(
+                {
+                    "schemaVersion": 2,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [bad],
+                }
+            )
+
+
+def test_multi_member_sum_across_two_agents_and_deduplicates_overlap():
+    from omnigent.server.session_choice import (
+        RunningIdentity,
+        RunningSnapshot,
+        check_candidate_limits,
+    )
+
+    settings = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "limitRules": [
+                {
+                    "id": "opus-group",
+                    "members": [
+                        {"agent": "agent-a", "host": "host-a", "model": "opus-5"},
+                        {"agent": "agent-b", "host": "host-b", "model": "opus-5"},
+                    ],
+                    "maxRunning": 3,
+                }
+            ],
+        }
+    )
+    work = settings.work_types[0]
+    link_a = Link(agent="agent-a", model="opus-5")
+    link_b = Link(agent="agent-b", model="opus-5")
+    req_a = ChoiceRequest(OWNER, "host-a")
+    req_b = ChoiceRequest(OWNER, "host-b")
+
+    two_running = RunningSnapshot(
+        identities=(
+            RunningIdentity("s1", "agent-a", "host-a", "opus-5"),
+            RunningIdentity("s2", "agent-b", "host-b", "opus-5"),
+            RunningIdentity("s-other", "agent-a", "host-a", "sonnet-5"),
+        )
+    )
+    assert check_candidate_limits(settings, work, link_a, req_a, {}, two_running, {}, NOW) is None
+    assert check_candidate_limits(settings, work, link_b, req_b, {}, two_running, {}, NOW) is None
+
+    three_running = RunningSnapshot(
+        identities=(
+            *two_running.identities,
+            RunningIdentity("s3", "agent-a", "host-a", "opus-5"),
+        )
+    )
+    refused_a = check_candidate_limits(settings, work, link_a, req_a, {}, three_running, {}, NOW)
+    refused_b = check_candidate_limits(settings, work, link_b, req_b, {}, three_running, {}, NOW)
+    assert refused_a is not None and refused_a.why == "busy" and refused_a.rule_id == "opus-group"
+    assert set(refused_a.running) == {"s1", "s2", "s3"}
+    assert refused_b is not None and refused_b.why == "busy" and refused_b.rule_id == "opus-group"
+    assert set(refused_b.running) == {"s1", "s2", "s3"}
+
+    # Overlapping members in the same rule never double-count one session.
+    overlap = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "limitRules": [
+                {
+                    "id": "overlap",
+                    "members": [
+                        {"agent": "agent-a"},
+                        {"agent": "agent-a", "model": "opus-5"},
+                    ],
+                    "maxRunning": 2,
+                }
+            ],
+        }
+    )
+    one_running = RunningSnapshot(
+        identities=(RunningIdentity("s1", "agent-a", "host-a", "opus-5"),)
+    )
+    assert check_candidate_limits(overlap, work, link_a, req_a, {}, one_running, {}, NOW) is None
+
+    # A definite broad member match counts once even when a narrower member's model is unknown.
+    unresolved_narrow = RunningSnapshot(
+        identities=(RunningIdentity("s1", "agent-a", "host-a", None),)
+    )
+    assert (
+        check_candidate_limits(overlap, work, link_a, req_a, {}, unresolved_narrow, {}, NOW)
+        is None
+    )
+    two_broad = RunningSnapshot(
+        identities=(
+            RunningIdentity("s1", "agent-a", "host-a", None),
+            RunningIdentity("s2", "agent-a", "host-a", "opus-5"),
+        )
+    )
+    busy_broad = check_candidate_limits(overlap, work, link_a, req_a, {}, two_broad, {}, NOW)
+    assert busy_broad is not None and busy_broad.why == "busy"
+    assert set(busy_broad.running) == {"s1", "s2"}
+
+    # A candidate with missing model still resolves against a rule whose broad member matches it.
+    assert (
+        check_candidate_limits(
+            overlap, work, Link(agent="agent-a"), req_a, {}, one_running, {}, NOW
+        )
+        is None
+    )
+
+    # Unknown owner still fails closed even when agent matches a broad member.
+    unknown_owner = RunningSnapshot(
+        identities=(RunningIdentity("s1", "agent-a", "host-a", "opus-5", owner_known=False),)
+    )
+    unowned = check_candidate_limits(overlap, work, link_a, req_a, {}, unknown_owner, {}, NOW)
+    assert unowned is not None and unowned.why == "count_unavailable"
+
+    # Unknown member identity fails closed when no broader member definitely matches.
+    unknown_model = RunningSnapshot(identities=(RunningIdentity("s1", "agent-b", "host-b", None),))
+    unavailable = check_candidate_limits(settings, work, link_a, req_a, {}, unknown_model, {}, NOW)
+    assert unavailable is not None and unavailable.why == "count_unavailable"
+
+    # Candidate without resolved model fails closed against a model-scoped multi-member rule.
+    no_model = check_candidate_limits(
+        settings, work, Link(agent="agent-a"), req_a, {}, two_running, {}, NOW
+    )
+    assert no_model is not None and no_model.why == "identity_unavailable"
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_every_matching_cap_holds_and_tightest_wins_independent_of_order(reverse_order):
+    from omnigent.server.session_choice import (
+        RunningIdentity,
+        RunningSnapshot,
+        check_candidate_limits,
+        evaluate_binding_caps,
+        resolve_binding_caps,
+    )
+
+    rules = [
+        {"id": "single-wide", "agent": "agent-a", "maxRunning": 4},
+        {
+            "id": "group-tight",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-b"}],
+            "maxRunning": 2,
+        },
+        {
+            "id": "group-wide",
+            "members": [{"agent": "agent-a"}, {"agent": "agent-c"}],
+            "maxRunning": 5,
+        },
+    ]
+    if reverse_order:
+        rules = list(reversed(rules))
+    settings = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "limitRules": rules,
+        }
+    )
+    work = settings.work_types[0]
+    link = Link(agent="agent-a", model="opus-5")
+    request = ChoiceRequest(OWNER, "host-a")
+
+    # 1 running on agent-a + 1 on agent-b fills group-tight (2/2), while single-wide (1/4) and
+    # group-wide (1/5) still have room. Tightest blocked cap wins regardless of list order.
+    running = RunningSnapshot(
+        identities=(
+            RunningIdentity("s1", "agent-a", "host-a", "opus-5"),
+            RunningIdentity("s2", "agent-b", "host-b", "opus-5"),
+        )
+    )
+    caps = resolve_binding_caps(
+        settings.limit_rules, agent="agent-a", host="host-a", model="opus-5"
+    )
+    evaluated = evaluate_binding_caps(caps, running)
+    assert [item.cap.rule_id for item in evaluated] == ["group-tight", "single-wide", "group-wide"]
+    refused = check_candidate_limits(settings, work, link, request, {}, running, {}, NOW)
+    assert refused is not None and refused.why == "busy" and refused.rule_id == "group-tight"
+
+    # Even if group-wide is numerically looser (5), once 4 sessions run on agent-c + 1 on agent-a
+    # (5/5), group-wide blocks regardless of order.
+    wide_full = RunningSnapshot(
+        identities=(
+            RunningIdentity("s1", "agent-a", "host-a", "opus-5"),
+            RunningIdentity("c1", "agent-c", "host-c", "opus-5"),
+            RunningIdentity("c2", "agent-c", "host-c", "opus-5"),
+            RunningIdentity("c3", "agent-c", "host-c", "opus-5"),
+            RunningIdentity("c4", "agent-c", "host-c", "opus-5"),
+        )
+    )
+    refused_wide = check_candidate_limits(settings, work, link, request, {}, wide_full, {}, NOW)
+    assert refused_wide is not None and refused_wide.why == "busy"
+    assert refused_wide.rule_id == "group-wide"
+
+    # Mixed compatibility boundary: overlapping single-scope rules keep specificity resolution
+    # while every matching members-form rule stays additive in both orders.
+    mixed_rules = [
+        {"id": "legacy-broad", "agent": "agent-a", "maxRunning": 2},
+        {"id": "legacy-specific", "agent": "agent-a", "model": "opus-5", "maxRunning": 4},
+        {
+            "id": "group-cap",
+            "members": [{"agent": "agent-a", "model": "opus-5"}, {"agent": "agent-b"}],
+            "maxRunning": 3,
+        },
+    ]
+    if reverse_order:
+        mixed_rules = list(reversed(mixed_rules))
+    mixed = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "limitRules": mixed_rules,
+        }
+    )
+    mixed_caps = resolve_binding_caps(
+        mixed.limit_rules, agent="agent-a", host="host-a", model="opus-5"
+    )
+    assert {cap.rule_id: cap.max_running for cap in mixed_caps} == {
+        "legacy-specific": 4,
+        "group-cap": 3,
+    }
+
+
+def test_link_permission_tier_schema_roundtrip_and_tool_docs():
+    from omnigent.tools.builtins.session_choice import SysSessionChoiceUpdateTool
+
+    for tier in ("ask", "plan", "accept-edits", "auto"):
+        doc = parse_session_choice(
+            {
+                "workTypes": [{"id": "work", "label": "Work"}],
+                "presets": [
+                    {
+                        "id": "p1",
+                        "name": "P1",
+                        "links": [{"agent": "agent-a", "permissionTier": tier}],
+                    }
+                ],
+            }
+        )
+        saved = choice_document(doc)
+        assert saved["presets"][0]["links"][0]["permissionTier"] == tier
+
+    omitted = choice_document(
+        parse_session_choice(
+            {
+                "workTypes": [{"id": "work", "label": "Work"}],
+                "presets": [{"id": "p1", "name": "P1", "links": [{"agent": "agent-a"}]}],
+            }
+        )
+    )
+    assert "permissionTier" not in omitted["presets"][0]["links"][0]
+
+    for bad in ("full", "", "unknown", 123):
+        with pytest.raises(ValidationError):
+            Link.model_validate({"agent": "agent-a", "permissionTier": bad})
+
+    schema = SysSessionChoiceUpdateTool().get_schema()["function"]
+    assert "members" in schema["description"]
+    assert "permissionTier" in schema["description"]
+
+
+def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_reset():
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.contract import UsageBalance, UsageWindowView
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "window": "7d", "pct": 4, "stopPct": 2}}
+    )
+    settings = table(
+        limits={"pool-0": {"reserve": {"mode": "total", "window": "7d", "pct": 4, "stopPct": 2}}}
+    )
+
+    # Stale reading below warn line enforces reserve and keeps its age/value.
+    stale_warn = reading(used=96, freshness="old")
+    warn_line = tile_line(limits, stale_warn, None, NOW)
+    assert warn_line.state == "warn"
+    assert warn_line.remaining_pct == pytest.approx(4.0)
+    assert warn_line.read_at == stale_warn.read_at
+    assert warn_line.reason == "stale_report"
+    picked = pick(settings, readings={"pool-0": stale_warn})
+    assert picked.pool == "pool-1" and picked.skipped[0].why == "reserve"
+
+    # Stale reading below stop line enforces stop even when exempt/user-named.
+    stale_stop = reading(used=98, freshness="old")
+    stop_line = tile_line(limits, stale_stop, None, NOW)
+    assert stop_line.state == "stop"
+    assert stop_line.remaining_pct == pytest.approx(2.0)
+    assert stop_line.read_at == stale_stop.read_at
+
+    # Stale reading above reserve stays unknown (admits) while keeping remaining_pct and age.
+    stale_above = reading(used=80, freshness="old")
+    above_line = tile_line(limits, stale_above, None, NOW)
+    assert above_line.state == "unknown"
+    assert above_line.remaining_pct == pytest.approx(20.0)
+    assert above_line.read_at == stale_above.read_at
+    assert pick(settings, readings={"pool-0": stale_above}).pool == "pool-0"
+
+    # Past resets_at expires the retained reading so it never blocks into the next cycle.
+    expired_line = tile_line(limits, stale_warn, None, NOW + 4 * 86400)
+    assert expired_line.state == "unknown"
+    assert expired_line.remaining_pct is None
+
+    # Fresh credits balance with missing reserve window never fails open as ok.
+    balance_only = reading(used=96).model_copy(
+        update={
+            "windows": [],
+            "freshness": "none",
+            "balances": [UsageBalance(id="credits", remaining=100.0, unit="credits")],
+            "balance_freshness": "fresh",
+            "balance_read_at": NOW,
+        }
+    )
+    missing_line = tile_line(limits, balance_only, None, NOW)
+    assert missing_line.state == "unknown"
+    assert missing_line.remaining_pct is None
+
+    # Fresh balance + null/missing window with retained window enforces reserve.
+    retained_win = UsageWindowView(
+        id="7d",
+        kind="weekly",
+        percent_used=96.0,
+        remaining_pct=4.0,
+        window_minutes=10080,
+        resets_at=NOW + 4 * 86400,
+        state="stale",
+    )
+    balance_only._retained_windows = {"7d": (retained_win, NOW - 600)}
+    retained_line = tile_line(limits, balance_only, None, NOW)
+    assert retained_line.state == "warn"
+    assert retained_line.remaining_pct == pytest.approx(4.0)
+    assert retained_line.read_at == NOW - 600
+    assert pick(settings, readings={"pool-0": balance_only}).pool == "pool-1"
+
+
+def test_select_skips_project_blocked_agent_before_unavailable() -> None:
+    """Scenario 5: project-blocked agents are skipped with reason blocked_for_project."""
+    doc = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "impl", "label": "Implementation"}],
+            "presets": [
+                {
+                    "id": "p1",
+                    "name": "P1",
+                    "links": [
+                        {"agent": "ag_blocked", "model": "m1"},
+                        {"agent": "ag_codex", "model": "m2"},
+                    ],
+                }
+            ],
+            "hosts": {
+                "host-a": {
+                    "impl": [
+                        [
+                            {
+                                "preset": "p1",
+                                "links": [
+                                    {"agent": "ag_blocked", "model": "m1"},
+                                    {"agent": "ag_codex", "model": "m2"},
+                                ],
+                                "weight": 1,
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    req = ChoiceRequest(
+        owner=OWNER,
+        host="host-a",
+        blocked=frozenset({"ag_blocked"}),
+        unavailable=frozenset({"ag_blocked"}),
+    )
+    outcome = choose(doc, "impl", req, {}, {}, {}, {}, {}, now=NOW)
+    assert outcome.link is not None
+    assert outcome.link.agent_id == "ag_codex"
+    assert any(
+        skip.link.agent_id == "ag_blocked" and skip.why == "blocked_for_project"
+        for skip in outcome.skipped
     )

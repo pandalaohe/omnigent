@@ -466,6 +466,23 @@ async def test_policy_approval_crosses_runner_hop_without_second_card(
     assert not _harness_elicitation_registry
 
 
+async def test_standing_approval_http_route_accepts_240_chars_and_rejects_241(app, client):
+    agent = await create_test_agent(client)
+    conv_id = agent["_session_id"]
+    kind_240 = "k" * 240
+    accepted = await client.post(
+        f"/v1/sessions/{conv_id}/standing-approval",
+        json={"op": "revoke", "kinds": [kind_240], "source": "user-test"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert kind_240 in accepted.json()["record"]["events"][-1]["kinds"]
+    rejected = await client.post(
+        f"/v1/sessions/{conv_id}/standing-approval",
+        json={"op": "revoke", "kinds": ["k" * 241], "source": "user-test"},
+    )
+    assert rejected.status_code == 422
+
+
 async def test_initial_items_seed_gets_pass_and_later_messages_do_not(app, client):
     agent = await create_test_agent(client)
     service = app.state.standing_approval_service

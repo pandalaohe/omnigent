@@ -629,8 +629,8 @@ async function testToolCallRetryOutlastsTheShortBudget() {
   }
 
   assert(
-    "a 5xx outage still fails the tool call closed",
-    !!verdict && verdict.block === true,
+    "a 5xx outage allows and logs per the permission baseline",
+    !verdict || verdict.block === false,
     JSON.stringify(verdict),
   );
   const lastAttemptMs = attemptTimes[attemptTimes.length - 1];

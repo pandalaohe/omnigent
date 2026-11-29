@@ -420,9 +420,395 @@ def test_resolve_repo_symlink_leaves_real_specs_untouched(tmp_path: Path) -> Non
 def test_spawn_kwargs_shape_matches_platform() -> None:
     kw = _proc.spawn_kwargs()
     if os.name == "nt":
-        assert kw == {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        assert kw == {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        }
     else:
         assert kw == {"start_new_session": True}
+
+
+def test_windows_spawn_and_no_window_kwargs_with_platform_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    no_window = 0x08000000
+    new_group = 0x00000200
+    monkeypatch.setattr(_proc, "IS_POSIX", True)
+    assert _proc.windows_no_window_flags() == 0
+    assert _proc.no_window_kwargs() == {}
+    assert _proc.spawn_kwargs() == {"start_new_session": True}
+
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_CREATE_NEW_PROCESS_GROUP", new_group)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
+    assert _proc.windows_no_window_flags() == no_window
+    assert _proc.no_window_kwargs() == {"creationflags": no_window}
+    assert _proc.spawn_kwargs() == {"creationflags": new_group | no_window}
+
+
+def test_windows_taskkill_path_requires_absolute_system_dir_or_systemroot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: r"D:\WinOS\System32")
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Ignored")
+    assert _proc._windows_taskkill_path() == r"D:\WinOS\System32\taskkill.exe"
+
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: None)
+    monkeypatch.setenv("SYSTEMROOT", r"D:\WinOS")
+    assert _proc._windows_taskkill_path() == r"D:\WinOS\System32\taskkill.exe"
+
+    for invalid in (
+        "Windows",
+        r"\Windows",
+        r"D:Windows",
+        r"\\host\share\Windows",
+        r"\\?\UNC\host\share\Windows",
+        r"9:\Windows",
+        "",
+        "   ",
+    ):
+        monkeypatch.setenv("SYSTEMROOT", invalid)
+        assert _proc._windows_taskkill_path() is None
+
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    assert _proc._windows_taskkill_path() is None
+
+
+def test_kill_tree_windows_skips_taskkill_when_psutil_reaps_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeProc:
+        def __init__(self, pid: int, create_time: float) -> None:
+            self.pid = pid
+            self._create_time = create_time
+            self.alive = True
+
+        def create_time(self) -> float:
+            return self._create_time
+
+        def status(self) -> str:
+            if not self.alive:
+                raise psutil.NoSuchProcess(self.pid)
+            return psutil.STATUS_RUNNING
+
+        def children(self, *, recursive: bool = False) -> list[_FakeProc]:
+            return []
+
+        def kill(self) -> None:
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    fake_root = _FakeProc(50100, 10.0)
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: fake_root)
+    run_mock = Mock()
+    monkeypatch.setattr(_proc.subprocess, "run", run_mock)
+
+    handle = Mock(pid=50100, returncode=None)
+    _proc.kill_tree(handle)
+
+    assert not fake_root.alive
+    run_mock.assert_not_called()
+
+
+def test_kill_tree_windows_falls_back_to_taskkill_for_surviving_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _StubbornProc:
+        def __init__(
+            self,
+            pid: int,
+            create_time: float,
+            children: list[_StubbornProc] | None = None,
+        ) -> None:
+            self.pid = pid
+            self._create_time = create_time
+            self._children = children or []
+            self.alive = True
+
+        def create_time(self) -> float:
+            return self._create_time
+
+        def status(self) -> str:
+            if not self.alive:
+                raise psutil.NoSuchProcess(self.pid)
+            return psutil.STATUS_RUNNING
+
+        def children(self, *, recursive: bool = False) -> list[_StubbornProc]:
+            return list(self._children)
+
+        def kill(self) -> None:
+            # Simulate a process that psutil fails to terminate cleanly.
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise psutil.TimeoutExpired(timeout or 0.0, self.pid)
+
+    child = _StubbornProc(50202, 20.0)
+    root = _StubbornProc(50201, 10.0, children=[child])
+    table = {root.pid: root, child.pid: child}
+
+    def _lookup(pid: int) -> _StubbornProc:
+        proc = table[pid]
+        if not proc.alive:
+            raise psutil.NoSuchProcess(pid)
+        return proc
+
+    taskkill_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        taskkill_calls.append((argv, kwargs))
+        # /T on the root clears both root and child, so child needs no second call.
+        if argv[-1] == str(root.pid):
+            root.alive = False
+            child.alive = False
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_WINDOWS_REAP_SETTLE_SECONDS", 0.001)
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: None)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(_proc.psutil, "Process", _lookup)
+    monkeypatch.setattr(_proc.subprocess, "run", _fake_run)
+
+    handle = Mock(pid=root.pid, returncode=None)
+    _proc.kill_tree(handle)
+
+    assert len(taskkill_calls) == 1
+    argv, kwargs = taskkill_calls[0]
+    assert argv == [r"C:\Windows\System32\taskkill.exe", "/T", "/F", "/PID", "50201"]
+    assert kwargs["creationflags"] == 0x08000000
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+
+
+def test_kill_tree_windows_taskkills_surviving_descendant_after_root_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Node:
+        def __init__(
+            self,
+            pid: int,
+            create_time: float,
+            *,
+            dies_on_kill: bool,
+            children: list[_Node] | None = None,
+        ) -> None:
+            self.pid = pid
+            self._create_time = create_time
+            self._dies_on_kill = dies_on_kill
+            self._children = children or []
+            self.alive = True
+
+        def create_time(self) -> float:
+            return self._create_time
+
+        def status(self) -> str:
+            if not self.alive:
+                raise psutil.NoSuchProcess(self.pid)
+            return psutil.STATUS_RUNNING
+
+        def children(self, *, recursive: bool = False) -> list[_Node]:
+            return list(self._children)
+
+        def kill(self) -> None:
+            if self._dies_on_kill:
+                self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.alive:
+                raise psutil.TimeoutExpired(timeout or 0.0, self.pid)
+            return 0
+
+    survivor = _Node(50302, 22.0, dies_on_kill=False)
+    root = _Node(50301, 11.0, dies_on_kill=True, children=[survivor])
+    table = {root.pid: root, survivor.pid: survivor}
+
+    def _lookup(pid: int) -> _Node:
+        proc = table[pid]
+        if not proc.alive:
+            raise psutil.NoSuchProcess(pid)
+        return proc
+
+    taskkill_pids: list[str] = []
+
+    def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        taskkill_pids.append(argv[-1])
+        survivor.alive = False
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_WINDOWS_REAP_SETTLE_SECONDS", 0.001)
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: None)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(_proc.psutil, "Process", _lookup)
+    monkeypatch.setattr(_proc.subprocess, "run", _fake_run)
+
+    _proc.kill_tree(Mock(pid=root.pid, returncode=None))
+
+    assert taskkill_pids == ["50302"]
+
+
+def test_kill_tree_windows_skips_taskkill_on_access_denied_and_retains_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Unreadable root must never trigger a raw-PID taskkill.
+    def _deny(pid: int) -> psutil.Process:
+        raise psutil.AccessDenied(pid)
+
+    run_mock = Mock()
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_WINDOWS_REAP_SETTLE_SECONDS", 0.001)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(_proc.psutil, "Process", _deny)
+    monkeypatch.setattr(_proc.subprocess, "run", run_mock)
+
+    denied_root = Mock(pid=50401, returncode=None)
+    _proc.kill_tree(denied_root)
+    denied_root.kill.assert_called_once_with()
+    run_mock.assert_not_called()
+
+    # A previously observed descendant that becomes AccessDenied is skipped by
+    # taskkill and retained in _owned_process_identities for later retry.
+    handle = Mock(pid=50402, returncode=0)
+    _proc._owned_process_identities[handle] = {50403: 55.0}
+    _proc.kill_tree(handle)
+    run_mock.assert_not_called()
+    assert _proc.has_unresolved_identities(handle)
+    assert _proc._owned_process_identities.get(handle) == {50403: 55.0}
+
+    # An OSError during final survivor inspection is swallowed and retains identities.
+    handle_err = Mock(pid=50404, returncode=0)
+    _proc._owned_process_identities[handle_err] = {50405: 66.0}
+    monkeypatch.setattr(_proc.psutil, "Process", Mock(side_effect=OSError("probe failed")))
+    _proc.kill_tree(handle_err)
+    run_mock.assert_not_called()
+    assert _proc._owned_process_identities.get(handle_err) == {50405: 66.0}
+
+
+def test_kill_tree_windows_skips_unpinned_target_and_enforces_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @contextlib.contextmanager
+    def _unpinned(_pid: int):
+        yield False
+
+    survivor = Mock(pid=50421)
+    survivor.create_time.return_value = 33.0
+    survivor.status.return_value = psutil.STATUS_RUNNING
+    survivor.children.return_value = []
+    survivor.wait.side_effect = psutil.TimeoutExpired(0.001, 50421)
+
+    run_mock = Mock()
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_WINDOWS_REAP_SETTLE_SECONDS", 0.001)
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: None)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: survivor)
+    monkeypatch.setattr(_proc.subprocess, "run", run_mock)
+    monkeypatch.setattr(_proc, "_pin_windows_process", _unpinned)
+
+    handle = Mock(pid=50421, returncode=None)
+    _proc.kill_tree(handle)
+    run_mock.assert_not_called()
+    assert _proc.has_unresolved_identities(handle)
+
+
+def test_kill_tree_windows_skips_pid_reused_during_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Node:
+        def __init__(
+            self,
+            pid: int,
+            create_time: float,
+            children: list[_Node] | None = None,
+        ) -> None:
+            self.pid = pid
+            self._create_time = create_time
+            self._children = children or []
+            self.alive = True
+
+        def create_time(self) -> float:
+            return self._create_time
+
+        def status(self) -> str:
+            if not self.alive:
+                raise psutil.NoSuchProcess(self.pid)
+            return psutil.STATUS_RUNNING
+
+        def children(self, *, recursive: bool = False) -> list[_Node]:
+            return list(self._children)
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise psutil.TimeoutExpired(timeout or 0.0, self.pid)
+
+    child = _Node(50412, 20.0)
+    root = _Node(50411, 10.0, children=[child])
+    table = {root.pid: root, child.pid: child}
+
+    def _lookup(pid: int) -> _Node:
+        proc = table[pid]
+        if not proc.alive:
+            raise psutil.NoSuchProcess(pid)
+        return proc
+
+    taskkill_pids: list[str] = []
+
+    def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        taskkill_pids.append(argv[-1])
+        root.alive = False
+        # Simulate child exiting and its PID being recycled before its own turn.
+        child._create_time = 999.0
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc, "_WINDOWS_REAP_SETTLE_SECONDS", 0.001)
+    monkeypatch.setattr(_proc, "_windows_system_directory", lambda: None)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(_proc.psutil, "Process", _lookup)
+    monkeypatch.setattr(_proc.subprocess, "run", _fake_run)
+
+    _proc.kill_tree(Mock(pid=root.pid, returncode=None))
+
+    assert taskkill_pids == ["50411"]
+
+
+def test_kill_tree_windows_never_taskkills_reused_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Reaped:
+        pid = 50501
+        returncode = 0
+
+        def kill(self) -> None:
+            raise AssertionError("must not kill a reused PID")
+
+    reused = Mock(pid=50501)
+    reused.create_time.return_value = 999.0
+    reused.status.return_value = psutil.STATUS_RUNNING
+    reused.children.return_value = []
+    process = _Reaped()
+    _proc._owned_process_identities[process] = {50501: 100.0}
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: reused)
+    run_mock = Mock()
+    monkeypatch.setattr(_proc.subprocess, "run", run_mock)
+
+    _proc.kill_tree(process)
+
+    run_mock.assert_not_called()
+    reused.kill.assert_not_called()
 
 
 def test_process_alive_is_a_nondestructive_probe() -> None:
@@ -668,6 +1054,190 @@ def test_kill_tree_reaps_descendant_that_left_process_group(
                 psutil.Process(child_pid).kill()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "child.pid"
+    # The direct child forks a long-lived grandchild, then hangs past the timeout.
+    script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
+    child_pid: int | None = None
+    try:
+        # A 2s timeout keeps the grandchild's pid write ahead of the kill even
+        # on a loaded machine, so this does not race the process teardown.
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if child_pid is not None and _proc.process_alive(child_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(child_pid).kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("drain_fails", [False, True], ids=["drained", "drain-error"])
+def test_run_isolated_kills_the_tree_on_non_timeout_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain_fails: bool
+) -> None:
+    # A non-timeout failure from communicate() must still tear down the tree and
+    # propagate the original exception, not just the timeout path.
+    child_pid_path = tmp_path / "child.pid"
+    script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
+
+    real_communicate = subprocess.Popen.communicate
+    state = {"raised": False}
+
+    def flaky_communicate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if not state["raised"]:
+            # Let the grandchild come up so there is a real tree to tear down.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if child_pid_path.exists() and child_pid_path.read_text().strip():
+                    break
+                time.sleep(0.02)
+            state["raised"] = True
+            raise RuntimeError("boom")
+        if drain_fails:
+            raise RuntimeError("cleanup drain failed")
+        return real_communicate(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", flaky_communicate)
+
+    child_pid: int | None = None
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="boom"):
+            _proc.run_isolated(["sh", "-c", script], timeout=30, capture_output=True, text=True)
+        assert time.monotonic() - started < 10
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if child_pid is not None and _proc.process_alive(child_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(child_pid).kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_run_isolated_timeout_kills_a_same_group_child_after_the_leader_exits(
+    tmp_path: Path,
+) -> None:
+    # The leader exits right away, but a same-group child keeps the stdout/stderr
+    # pipes open so communicate() blocks until the timeout; cleanup must still
+    # reach that orphaned child through the remembered process group.
+    child_pid_path = tmp_path / "child.pid"
+    script = f"sleep 300 & echo $! > '{child_pid_path}'"
+    child_pid: int | None = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if child_pid is not None and _proc.process_alive(child_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(child_pid).kill()
+
+
+# POSIX interrupts a genuinely hung waitpid() with SIGALRM for a clean per-test
+# failure; Windows has no SIGALRM and skips these tests anyway, so fall back to
+# the default thread timer there to avoid crashing pytest-timeout's setup.
+_HANG_GUARD = pytest.mark.timeout(30, method="signal" if os.name == "posix" else "thread")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process semantics")
+@_HANG_GUARD
+def test_run_isolated_timeout_kills_the_leader_when_group_teardown_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # If kill_tree cannot reach the leader (a denied killpg, say), the bounded
+    # reap also times out, so run_isolated must still kill the leader directly;
+    # otherwise Popen.__exit__'s unbounded wait() hangs past the probe timeout.
+    seen: dict[str, int] = {}
+
+    def noop_kill_tree(process: object) -> None:
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int):
+            seen["pid"] = pid
+
+    monkeypatch.setattr(_proc, "kill_tree", noop_kill_tree)
+
+    leader_pid: int | None = None
+    try:
+        start = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sleep", "300"], timeout=1, capture_output=True, text=True)
+        # Without the direct kill, __exit__ would wait on the live leader for the
+        # whole sleep; finishing in seconds proves the fallback bounded teardown.
+        assert time.monotonic() - start < 15
+        assert "pid" in seen
+        leader_pid = seen["pid"]
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(leader_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(leader_pid)
+    finally:
+        if leader_pid is not None and _proc.process_alive(leader_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(leader_pid).kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process semantics")
+@_HANG_GUARD
+def test_run_isolated_kills_the_leader_even_if_kill_tree_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # kill_tree can raise an unexpected error from its psutil descendant walk;
+    # the teardown must still run so the live leader is killed and __exit__'s
+    # unbounded wait() cannot hang. The original kill_tree error propagates.
+    seen: dict[str, int] = {}
+
+    def boom_kill_tree(process: object) -> None:
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int):
+            seen["pid"] = pid
+        raise OSError("descendant walk failed")
+
+    monkeypatch.setattr(_proc, "kill_tree", boom_kill_tree)
+
+    leader_pid: int | None = None
+    try:
+        start = time.monotonic()
+        with pytest.raises(OSError, match="descendant walk failed"):
+            _proc.run_isolated(["sleep", "300"], timeout=1, capture_output=True, text=True)
+        assert time.monotonic() - start < 15
+        assert "pid" in seen
+        leader_pid = seen["pid"]
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(leader_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(leader_pid)
+    finally:
+        if leader_pid is not None and _proc.process_alive(leader_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(leader_pid).kill()
+
+
+def test_run_isolated_returns_the_completed_process() -> None:
+    completed = _proc.run_isolated(
+        [sys.executable, "-c", "import sys; print('out'); sys.exit(3)"],
+        timeout=30,
+        capture_output=True,
+        text=True,
+    )
+    assert (completed.returncode, completed.stdout.strip()) == (3, "out")
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc/stat btime is Linux-only")
 @pytest.mark.parametrize("step", [-1.0, 1.0])
 def test_kill_tree_survives_a_wall_clock_step(
@@ -731,13 +1301,16 @@ def test_endpoint_uds_variant_shape() -> None:
     assert ep.base_url == "http://harness.local"
 
 
-def test_endpoint_tcp_variant_shape() -> None:
+@pytest.mark.parametrize(
+    "host, authority", [("127.0.0.1", "127.0.0.1:54321"), ("::1", "[::1]:54321")]
+)
+def test_endpoint_tcp_variant_shape(host: str, authority: str) -> None:
     from omnigent.runtime.harnesses.process_manager import _HarnessEndpoint
 
-    ep = _HarnessEndpoint(host="127.0.0.1", port=54321)
+    ep = _HarnessEndpoint(host=host, port=54321)
     assert ep.is_uds is False
-    assert ep.spawn_args() == ["--bind", "127.0.0.1:54321"]
-    assert ep.base_url == "http://127.0.0.1:54321"
+    assert ep.spawn_args() == ["--bind", authority]
+    assert ep.base_url == f"http://{authority}"
 
 
 def test_endpoint_create_picks_platform_transport() -> None:

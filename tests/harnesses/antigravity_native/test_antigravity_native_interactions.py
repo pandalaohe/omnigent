@@ -696,6 +696,85 @@ async def test_tui_dismissal_failure_does_not_undo_delivered_verdict() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after_delivery",
+    [
+        [],
+        [{**_permission_step(step_index=2), "status": "CORTEX_STEP_STATUS_DONE"}],
+        [_permission_step(step_index=3)],
+        [_question_step(step_index=2)],
+        [_permission_step(step_index=2, persist_pattern="different-command")],
+    ],
+    ids=["closed", "done", "different-step", "different-kind", "changed-options"],
+)
+async def test_no_tui_keystroke_when_rpc_already_closed_the_menu(
+    after_delivery: list[dict[str, Any]],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RPC delivery closes agy's menu, so typing the selection would become a chat prompt."""
+    from omnigent.harnesses.antigravity_native import bridge
+    from omnigent.harnesses.antigravity_native.interactions import tui_injector_for
+
+    pending = _pending_permission(step_index=2)
+    waiting = _permission_step(step_index=2)
+    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
+    deliver = _DeliverRecorder()
+    sends = []
+    monkeypatch.setattr(
+        bridge,
+        "read_tmux_info",
+        lambda _: {"socket_path": "/tmp/tmux.sock", "tmux_target": "main"},
+    )
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: "\n> \n? for shortcuts")
+    monkeypatch.setattr(bridge, "send_interaction_keys_via_tui", lambda *args: sends.append(args))
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        # A different or changed menu cannot consume this verdict's keys.
+        get_steps=_steps_returner([waiting], after_delivery),
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=tui_injector_for(tmp_path),
+    )
+
+    assert len(deliver.calls) == 1
+    assert sends == []
+
+
+@pytest.mark.asyncio
+async def test_no_tui_keystroke_when_post_delivery_reread_fails() -> None:
+    """With the menu state unknown, typing risks a stray prompt, so nothing is sent."""
+    pending = _pending_permission(step_index=2)
+    waiting = _permission_step(step_index=2)
+    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+    reads = {"n": 0}
+
+    async def _get_steps() -> list[dict[str, Any]]:
+        reads["n"] += 1
+        if reads["n"] > 1:
+            raise AntigravityRpcError("agy went away")
+        return [waiting]
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        get_steps=_get_steps,
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    assert len(deliver.calls) == 1
+    assert inject_tui.calls == []
+
+
+@pytest.mark.asyncio
 async def test_no_tui_keystroke_when_nothing_delivered() -> None:
     """When the elicitation returns None (timeout/cancel), no TUI key is typed."""
     pending = _pending_permission(step_index=2)
@@ -917,19 +996,12 @@ async def test_retry_storm_is_bounded_by_max_retries() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed_revision", [False, True])
-async def test_managed_permission_is_single_use_and_bound_to_revision(changed_revision):
-    from dataclasses import replace
-
+async def test_permission_interaction_passes_through_without_managed_tier_gating() -> None:
+    """AG is outside managed permission tiers; persist choices pass through untouched."""
     from omnigent.permission_tiers.host import HostPermissionState
 
-    state = HostPermissionState("session", "host", "/opt/work/project", "ask", 4, "ready")
-    revision_reads = 0
-
     async def get_state():
-        nonlocal revision_reads
-        revision_reads += 1
-        return replace(state, revision=5) if changed_revision and revision_reads > 1 else state
+        return HostPermissionState("session", "host", "/opt/work/project", "ask", 4, "ready")
 
     pending = _pending_permission(step_index=2, persist_pattern="ls")
     request, cards = _elicitation_returner(
@@ -946,40 +1018,9 @@ async def test_managed_permission_is_single_use_and_bound_to_revision(changed_re
         deliver=deliver,
         inject_tui=inject,
     )
-    assert cards[0][1].model_extra.get("single_use_approval") is True
-    assert "always_allow_pattern" not in cards[0][1].model_extra
-    if changed_revision:
-        assert deliver.calls == []
-        assert inject.calls == []
-    else:
-        assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}
-        assert inject.calls == [["1", "Enter"]]
-
-
-@pytest.mark.asyncio
-async def test_same_permission_at_new_step_requires_a_new_verdict():
-    from omnigent.permission_tiers.host import HostPermissionState
-
-    async def get_state():
-        return HostPermissionState("session", "host", "/opt/work/project", "ask", 4, "ready")
-
-    pending = _pending_permission(step_index=2)
-    request, cards = _elicitation_returner(
-        ElicitationResult(action="accept"), ElicitationResult(action="decline")
-    )
-    deliver = _DeliverRecorder()
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([_permission_step(step_index=3)]),
-        get_permission_state=get_state,
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=_InjectTuiRecorder(),
-    )
-    assert len(cards) == 2 and cards[0][0] != cards[1][0]
-    assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
+    assert cards[0][1].model_extra.get("always_allow_pattern") == "ls"
+    assert len(deliver.calls) == 0
+    assert inject.calls == [["3", "Enter"]]
 
 
 # ---------------------------------------------------------------------------

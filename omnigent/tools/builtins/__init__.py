@@ -24,6 +24,7 @@ from collections.abc import Callable
 
 from omnigent.spec.types import SkillSpec
 from omnigent.tools.base import Tool
+from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.advise_models import SysAdviseModelsTool
 from omnigent.tools.builtins.agents import (
     SysAgentDownloadTool,
@@ -35,6 +36,12 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.journal import (
+    SysJournalReadTool,
+    SysJournalWriteNoteTool,
+    SysJournalWritePlanTool,
+    SysJournalWriteStatusTool,
+)
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.list_models import SysListModelsTool
 from omnigent.tools.builtins.load_skill import (
@@ -44,12 +51,20 @@ from omnigent.tools.builtins.load_skill import (
     format_skill_meta_text,
     list_skill_resources,
 )
+from omnigent.tools.builtins.memory import (
+    MemoryDeleteTool,
+    MemoryGetTool,
+    MemoryListTool,
+    MemorySearchTool,
+    MemoryWriteTool,
+)
 from omnigent.tools.builtins.nimble_extract import NimbleExtractTool
 from omnigent.tools.builtins.nimble_research import NimbleResearchTool
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
 from omnigent.tools.builtins.scheduled_tasks import (
+    SysReminderSetTool,
     SysScheduledTaskCreateTool,
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
@@ -58,7 +73,12 @@ from omnigent.tools.builtins.scheduled_tasks import (
 from omnigent.tools.builtins.session_archive import SysSessionArchiveTool, SysSessionUnarchiveTool
 from omnigent.tools.builtins.session_handover import SysSessionHandoverTool
 from omnigent.tools.builtins.session_open import SysSessionOpenTool
-from omnigent.tools.builtins.session_projects import SysProjectListTool, SysSessionUpdateTool
+from omnigent.tools.builtins.session_projects import (
+    SysProjectListTool,
+    SysProjectUpdateTool,
+    SysSessionLinkPrTool,
+    SysSessionUpdateTool,
+)
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
 from omnigent.tools.builtins.spawn import (
     SysSessionCloseTool,
@@ -75,6 +95,7 @@ from omnigent.tools.builtins.timer import (
     SysTimerSetTool,
 )
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
+from omnigent.tools.builtins.user_inbox import SysUserInboxListTool, SysUserInboxPostTool
 from omnigent.tools.builtins.web_read import WebReadTool
 from omnigent.tools.builtins.web_search import WebSearchTool
 
@@ -83,6 +104,11 @@ __all__ = [
     "INSTANTIABLE_BUILTINS",
     "ListCommentsTool",
     "LoadSkillTool",
+    "MemoryDeleteTool",
+    "MemoryGetTool",
+    "MemoryListTool",
+    "MemorySearchTool",
+    "MemoryWriteTool",
     "NimbleExtractTool",
     "NimbleResearchTool",
     "ReadSkillFileTool",
@@ -92,9 +118,15 @@ __all__ = [
     "SysAgentListTool",
     "SysCallAsyncTool",
     "SysCancelAsyncTool",
+    "SysJournalReadTool",
+    "SysJournalWriteNoteTool",
+    "SysJournalWritePlanTool",
+    "SysJournalWriteStatusTool",
     "SysListModelsTool",
     "SysProjectListTool",
+    "SysProjectUpdateTool",
     "SysReadInboxTool",
+    "SysReminderSetTool",
     "SysScheduledTaskCreateTool",
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",
@@ -106,6 +138,7 @@ __all__ = [
     "SysSessionGetInfoTool",
     "SysSessionGetStartupObservationV1Tool",
     "SysSessionHandoverTool",
+    "SysSessionLinkPrTool",
     "SysSessionListTool",
     "SysSessionOpenTool",
     "SysSessionRenameTool",
@@ -115,6 +148,8 @@ __all__ = [
     "SysSessionUpdateTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
+    "SysUserInboxListTool",
+    "SysUserInboxPostTool",
     "UpdateCommentTool",
     "WebReadTool",
     "WebSearchTool",
@@ -136,18 +171,6 @@ __all__ = [
 _BuiltinFactory = Callable[[dict[str, str]], Tool]
 
 
-def _create_upload_file(config: dict[str, str]) -> Tool:
-    """
-    Lazy factory for UploadFileTool.
-
-    :param config: Tool config (unused).
-    :returns: An UploadFileTool instance.
-    """
-    from omnigent.tools.builtins.upload_file import UploadFileTool
-
-    return UploadFileTool()
-
-
 def _create_search_conversations(config: dict[str, str]) -> Tool:
     """
     Lazy factory for SearchConversationsTool.
@@ -160,30 +183,6 @@ def _create_search_conversations(config: dict[str, str]) -> Tool:
     )
 
     return SearchConversationsTool()
-
-
-def _create_list_files(config: dict[str, str]) -> Tool:
-    """
-    Lazy factory for ListFilesTool.
-
-    :param config: Tool config (unused).
-    :returns: A ListFilesTool instance.
-    """
-    from omnigent.tools.builtins.list_files import ListFilesTool
-
-    return ListFilesTool()
-
-
-def _create_download_file(config: dict[str, str]) -> Tool:
-    """
-    Lazy factory for DownloadFileTool.
-
-    :param config: Tool config (unused).
-    :returns: A DownloadFileTool instance.
-    """
-    from omnigent.tools.builtins.download_file import DownloadFileTool
-
-    return DownloadFileTool()
 
 
 def _create_export_agent(config: dict[str, str]) -> Tool:
@@ -267,9 +266,6 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "web_read": lambda config: WebReadTool(config=config),
     "nimble_research": lambda config: NimbleResearchTool(config=config),
     "nimble_extract": lambda config: NimbleExtractTool(config=config),
-    "upload_file": _create_upload_file,
-    "list_files": _create_list_files,
-    "download_file": _create_download_file,
     "search_conversations": _create_search_conversations,
     "export_agent": _create_export_agent,
     # Framework-owned: need runtime context. ``web_fetch`` is
@@ -291,6 +287,11 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "sys_standing_pass": None,
     "sys_approval_answer": None,
     "sys_host_restart": None,
+    # Session file tools: registered by ``ToolManager._register_file_tools``
+    # only when the spec sets ``tool_groups.files: true``.
+    "sys_files_upload": None,
+    "sys_files_list": None,
+    "sys_files_download": None,
     # ``sys_list_models`` is auto-registered by
     # ``ToolManager._register_sub_agent_tools`` with the dispatch grant
     # and intercepted by name in the runner's tool dispatch — reserved
@@ -315,11 +316,10 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "browser_click": None,
     "browser_type": None,
     "browser_screenshot": None,
+    **dict.fromkeys(sorted(ADVANCED_BROWSER_TOOL_NAMES)),
     "browser_fill_saved_login": None,
     "browser_wait_for": None,
     "browser_dialog": None,
-    "browser_press_key": None,
-    "browser_select_option": None,
     "browser_upload": None,
     "browser_set_viewport": None,
     "browser_set_theme": None,

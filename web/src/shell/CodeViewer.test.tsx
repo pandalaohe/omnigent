@@ -1,8 +1,14 @@
+import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactNode, useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { useFileContent } from "@/hooks/useFileContent";
+import {
+  BINARY_PREVIEW_MAX_BYTES,
+  FilePreviewTooLargeError,
+  type useBinaryFilePreview,
+  type useFileContent,
+} from "@/hooks/useFileContent";
 import type * as fileContentModule from "@/hooks/useFileContent";
 import type * as rehypeSlugModule from "rehype-slug";
 import type { Comment } from "@/hooks/useComments";
@@ -73,26 +79,49 @@ vi.mock("./MonacoCodeEditor", () => ({
 // jsdom) never load; its testid presence is the signal that a file was routed
 // to the PDF surface.
 vi.mock("./PdfViewer", () => ({
-  PdfViewer: ({ comments }: { comments: Comment[] }) => (
-    <div data-testid="pdf-viewer-stub" data-comment-ids={comments.map((c) => c.id).join(",")} />
+  PdfViewer: ({
+    comments,
+    blob,
+    pdfRange,
+  }: {
+    comments: Comment[];
+    blob?: Blob;
+    pdfRange?: unknown;
+  }) => (
+    <div
+      data-testid="pdf-viewer-stub"
+      data-comment-ids={comments.map((c) => c.id).join(",")}
+      data-has-blob={String(blob instanceof Blob)}
+      data-has-pdf-range={String(Boolean(pdfRange))}
+    />
   ),
 }));
 // Stub the lazy ModelViewer so the heavy three.js bundle isn't loaded in jsdom
 // (which has no WebGL); its presence in the DOM is the signal that a model file
 // was routed to the 3D preview instead of the binary-rejection placeholder.
 vi.mock("./ModelViewer", () => ({
-  ModelViewer: ({ path }: { path: string }) => (
-    <div data-testid="model-viewer-stub" data-path={path} />
+  ModelViewer: ({ path, blob }: { path: string; blob?: Blob }) => (
+    <div
+      data-testid="model-viewer-stub"
+      data-path={path}
+      data-has-blob={String(blob instanceof Blob)}
+    />
   ),
 }));
 
 import * as permissions from "@/hooks/usePermissions";
+import { isMacPlatform } from "@/lib/hotkeys";
+import { saveScrollTop } from "./useScrollRestore";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function makeFileQuery(content: string, truncated = false): ReturnType<typeof useFileContent> {
+function makeFileQuery(
+  content: string,
+  truncated = false,
+  encoding: "utf-8" | "base64" = "utf-8",
+): ReturnType<typeof useFileContent> {
   return {
-    data: { content, encoding: "utf-8", truncated },
+    data: { content, encoding, truncated },
     isLoading: false,
     isError: false,
     isSuccess: true,
@@ -160,6 +189,10 @@ interface RenderViewerOpts {
   position?: { line: number; endLine?: number };
   onRequestEditMode?: () => void;
   previewKey?: number;
+  encoding?: "utf-8" | "base64";
+  searchOpen?: boolean;
+  setSearchOpen?: (open: boolean) => void;
+  ownsFindShortcut?: () => boolean;
 }
 
 const MINIMAL_NB = JSON.stringify({
@@ -185,13 +218,14 @@ function viewerElement(
         position={opts.position}
         conversationId={opts.conversationId ?? "conv_1"}
         path={path}
-        fileQuery={makeFileQuery(content, opts.truncated)}
+        fileQuery={makeFileQuery(content, opts.truncated, opts.encoding)}
         comments={[]}
         activeSelection={null}
         onSetActiveSelection={() => {}}
         panelOpen={panelOpen}
-        searchOpen={false}
-        setSearchOpen={() => {}}
+        searchOpen={opts.searchOpen ?? false}
+        setSearchOpen={opts.setSearchOpen ?? (() => {})}
+        ownsFindShortcut={opts.ownsFindShortcut}
         searchInputRef={noopRef}
         viewMode={opts.viewMode ?? "source"}
         onRequestEditMode={opts.onRequestEditMode}
@@ -209,6 +243,31 @@ function renderViewer(
 ) {
   return render(viewerElement(content, panelOpen, path, opts));
 }
+
+describe("Cmd+F on a rendered preview", () => {
+  it.each([
+    ["the viewer is where the user is working", true],
+    ["the user is working in the chat beside it", false],
+  ])("opens the file's find only when %s", (_label, owned) => {
+    const setSearchOpen = vi.fn();
+    renderViewer("name\nalpha\n", true, "sales.csv", {
+      viewMode: "preview",
+      setSearchOpen,
+      ownsFindShortcut: () => owned,
+    });
+    const mac = isMacPlatform();
+    const event = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: mac,
+      ctrlKey: !mac,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+    expect(setSearchOpen.mock.calls).toEqual(owned ? [[true]] : []);
+    // Left alone, the press reaches the browser (or the chat) as before.
+    expect(event.defaultPrevented).toBe(owned);
+  });
+});
 
 describe("video previews", () => {
   it("does not mount a player when the editor remains open in a hidden rail", () => {
@@ -1309,6 +1368,175 @@ describe("CodeViewer 3D model routing", () => {
   });
 });
 
+describe("CodeViewer raw binary preview path", () => {
+  const emptyFileQuery = {
+    data: undefined,
+    isLoading: false,
+    isLoadingError: false,
+    isError: false,
+    isSuccess: false,
+    error: null,
+  } as unknown as ReturnType<typeof useFileContent>;
+
+  function renderRawBinary(path: string, binaryQuery: ReturnType<typeof useBinaryFilePreview>) {
+    return render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path={path}
+        fileQuery={emptyFileQuery}
+        binaryQuery={binaryQuery}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen={true}
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="source"
+      />,
+    );
+  }
+
+  it("renders a raw image Blob without calling atob", async () => {
+    let createdBlob: Blob | null = null;
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn((blob: Blob) => {
+        createdBlob = blob;
+        return "blob:raw-image";
+      }),
+      revokeObjectURL: vi.fn(),
+    });
+    const atobSpy = vi.spyOn(globalThis, "atob");
+    const rawBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+
+    renderRawBinary("assets/photo.png", {
+      data: {
+        blob: rawBlob,
+        contentType: "image/png",
+        bytes: 4,
+        fingerprint: "4:image/png:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+
+    const img = (await screen.findByAltText("photo.png")) as HTMLImageElement;
+    expect(img.getAttribute("src")).toBe("blob:raw-image");
+    expect(createdBlob).toBe(rawBlob);
+    expect(atobSpy).not.toHaveBeenCalled();
+
+    atobSpy.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it("passes the raw Blob directly to PdfViewer and ModelViewer", async () => {
+    const pdfBlob = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      type: "application/pdf",
+    });
+    renderRawBinary("docs/report.pdf", {
+      data: {
+        blob: pdfBlob,
+        contentType: "application/pdf",
+        bytes: 4,
+        fingerprint: "4:application/pdf:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-has-blob", "true");
+
+    cleanup();
+    renderRawBinary("docs/large.pdf", {
+      data: {
+        pdfRange: {
+          url: "/v1/sessions/conv_1/resources/environments/default/filesystem/docs/large.pdf?download=true&wake=false",
+          totalBytes: 5 * 1024 * 1024,
+          initialBytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+          chunkSize: 65536,
+        },
+        contentType: "application/pdf",
+        bytes: 5 * 1024 * 1024,
+        fingerprint: "5242880:application/pdf:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    const rangeStub = await screen.findByTestId("pdf-viewer-stub");
+    expect(rangeStub).toHaveAttribute("data-has-pdf-range", "true");
+    expect(rangeStub).toHaveAttribute("data-has-blob", "false");
+
+    cleanup();
+    const stlBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "model/stl" });
+    renderRawBinary("cad/part.stl", {
+      data: {
+        blob: stlBlob,
+        contentType: "model/stl",
+        bytes: 4,
+        fingerprint: "4:model/stl:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    expect(await screen.findByTestId("model-viewer-stub")).toHaveAttribute("data-has-blob", "true");
+  });
+
+  it("prefers server MIME over extension on the raw binary path", async () => {
+    const pdfBlob = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+      type: "application/pdf",
+    });
+    renderRawBinary("links/report.png", {
+      data: {
+        blob: pdfBlob,
+        contentType: "application/pdf",
+        bytes: 4,
+        fingerprint: "4:application/pdf:1:2",
+        pollable: false,
+      },
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    expect(await screen.findByTestId("pdf-viewer-stub")).toHaveAttribute("data-has-blob", "true");
+  });
+
+  it.each([
+    [
+      "assets/huge.png",
+      "Image is too large to preview (64 MiB limit). Download it to view locally.",
+    ],
+    ["docs/huge.pdf", "PDF is too large to preview (64 MiB limit). Download it to view locally."],
+    ["cad/huge.stl", "Model is too large to preview (64 MiB limit). Download it to view locally."],
+  ])("shows the stated preview size limit for %s", (path, expected) => {
+    renderRawBinary(path, {
+      data: undefined,
+      isLoading: false,
+      isLoadingError: true,
+      error: new FilePreviewTooLargeError(BINARY_PREVIEW_MAX_BYTES),
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    expect(screen.getByText(expected)).toBeDefined();
+  });
+
+  it("renders nothing instead of the binary placeholder while an offline binaryQuery is idle", () => {
+    renderRawBinary("assets/photo.png", {
+      data: undefined,
+      isLoading: false,
+      isLoadingError: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBinaryFilePreview>);
+    expect(screen.queryByText(/Preview not available/)).toBeNull();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+});
+
 describe("CodeViewer .ipynb routing", () => {
   it("renders the notebook preview in preview mode", () => {
     renderViewer(MINIMAL_NB, true, "analysis.ipynb", { viewMode: "preview" });
@@ -1330,6 +1558,144 @@ describe("CodeViewer .ipynb routing", () => {
     expect(screen.getByText(/Cannot render notebook/)).toBeDefined();
     // …and the shared truncation banner is stacked above it.
     expect(screen.getByText(/truncated/i)).toBeDefined();
+  });
+});
+
+describe("CodeViewer data-file routing", () => {
+  const CITIES = "city,people\nOslo,700000\n";
+
+  it("renders a CSV as a table in preview mode", () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "preview" });
+    expect(screen.getByRole("table", { name: "sales.csv" })).toBeDefined();
+    expect(screen.getByRole("cell", { name: "Oslo" })).toBeDefined();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("keeps the raw text in source mode", async () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "source" });
+    // Monaco loads lazily.
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByRole("table")).toBeNull();
+  });
+
+  it("tables a CSV the server sent as base64 instead of calling it binary", () => {
+    // "café" in Windows-1252, which isn't valid UTF-8.
+    const latin1 = btoa("name\ncaf\u00e9");
+    renderViewer(latin1, true, "sales.csv", { viewMode: "preview", encoding: "base64" });
+    expect(screen.getByRole("cell", { name: "café" })).toBeDefined();
+    expect(screen.queryByText(/Preview not available/)).toBeNull();
+  });
+
+  it("opens find in the table and finds again after filtering, sorting or emptying", async () => {
+    // jsdom has neither layout nor the CSS Custom Highlight API the find bar uses.
+    const rangeRect = Object.getOwnPropertyDescriptor(Range.prototype, "getBoundingClientRect");
+    const scrollBy = Object.getOwnPropertyDescriptor(Element.prototype, "scrollBy");
+    Range.prototype.getBoundingClientRect = () => ({ top: 0, bottom: 0 }) as DOMRect;
+    Element.prototype.scrollBy = () => {};
+    // The text of the cell holding the current match.
+    let currentCell: string | null = null;
+    vi.stubGlobal(
+      "Highlight",
+      class {
+        ranges: Range[];
+        constructor(...ranges: Range[]) {
+          this.ranges = ranges;
+        }
+        add(range: Range) {
+          this.ranges.push(range);
+        }
+      },
+    );
+    vi.stubGlobal("CSS", {
+      highlights: {
+        set: (name: string, highlight: { ranges: Range[] }) => {
+          if (name.endsWith("-current")) {
+            currentCell = highlight.ranges[0]?.startContainer.textContent ?? null;
+          }
+        },
+        delete: () => {},
+      },
+    });
+    try {
+      // The viewer's find request opens find in the table.
+      const options = { viewMode: "preview", searchOpen: true } as const;
+      const view = renderViewer("name\nalpha\nbeta\nalpha two\n", true, "sales.csv", options);
+      fireEvent.change(screen.getByPlaceholderText("Find…"), { target: { value: "alpha" } });
+      expect(screen.getByText("1 / 2")).toBeDefined();
+      expect(currentCell).toBe("alpha");
+
+      const filter = screen.getByRole("textbox", { name: "Filter name" });
+      fireEvent.change(filter, { target: { value: "beta" } });
+      expect(screen.getByText("No results")).toBeDefined();
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(screen.getByText("1 / 2")).toBeDefined();
+
+      // Sorted descending, "alpha two" comes before "alpha", and find follows.
+      const sort = screen.getByRole("button", { name: "Sort by name" });
+      fireEvent.click(sort);
+      fireEvent.click(sort);
+      expect(screen.getByText("1 / 2")).toBeDefined();
+      expect(currentCell).toBe("alpha two");
+
+      // The file is emptied on disk and refreshed at the same path.
+      view.rerender(viewerElement("", true, "sales.csv", options));
+      expect(screen.getByText(/This file has no rows/)).toBeDefined();
+      expect(screen.getByText("No results")).toBeDefined();
+
+      // A workbook refreshed into one the preview can't read leaves no stale matches.
+      const book = { ...options, encoding: "base64" } as const;
+      const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+      view.rerender(viewerElement(workbook, true, "sales.xlsx", book));
+      await screen.findByRole("tab", { name: "Sales" });
+      fireEvent.change(screen.getByPlaceholderText("Find…"), { target: { value: "West" } });
+      expect(screen.getByText("1 / 1")).toBeDefined();
+      view.rerender(viewerElement(btoa("not a zip"), true, "sales.xlsx", book));
+      await screen.findByRole("alert");
+      expect(screen.getByText("No results")).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      for (const [target, name, original] of [
+        [Range.prototype, "getBoundingClientRect", rangeRect],
+        [Element.prototype, "scrollBy", scrollBy],
+      ] as const) {
+        if (original) Object.defineProperty(target, name, original);
+        else Reflect.deleteProperty(target, name);
+      }
+    }
+  });
+
+  it("reads a workbook the server sent as UTF-8 text because its bytes allowed it", async () => {
+    // A stored workbook whose every byte is ASCII, so the file API returns it as text.
+    const workbook = readFileSync("src/shell/__fixtures__/ascii-stored.xlsx", "utf8");
+    renderViewer(workbook, true, "plain.xlsx", { viewMode: "preview", encoding: "utf-8" });
+    expect(await screen.findByRole("cell", { name: "pens" })).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("restores a workbook's saved scroll position once its table has loaded", async () => {
+    // The preview first shows "Reading the file…" (no scroller); the restore
+    // must wait for the table rather than give up on the placeholder.
+    saveScrollTop("viewer-preview:conv_1:sales.xlsx", 300);
+    const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+    renderViewer(workbook, true, "sales.xlsx", { viewMode: "preview", encoding: "base64" });
+    expect(screen.getByText(/Reading the file/)).toBeDefined();
+    await screen.findByRole("tab", { name: "Sales" });
+    const scroller = document.querySelector<HTMLElement>("[data-preview-scroll]");
+    await waitFor(() => expect(scroller?.scrollTop).toBe(300));
+  });
+
+  it("opens an Excel workbook on its table even in source mode", async () => {
+    const workbook = readFileSync("src/shell/__fixtures__/sales.xlsx").toString("base64");
+    renderViewer(workbook, true, "sales.xlsx", { viewMode: "source", encoding: "base64" });
+    expect(await screen.findByRole("tab", { name: "Sales" })).toBeDefined();
+    expect(screen.queryByText(/Preview not available/)).toBeNull();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("shows the shared truncation banner for a partial file", () => {
+    renderViewer(CITIES, true, "sales.csv", { viewMode: "preview", truncated: true });
+    expect(screen.getByText(/too large to load fully/)).toBeDefined();
+    expect(screen.getByTestId("data-table-summary").textContent).toContain("At least 1 row ");
   });
 });
 

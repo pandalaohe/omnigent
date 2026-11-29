@@ -40,6 +40,7 @@ import hmac
 import itertools
 import json
 import logging
+import math
 import os
 import pathlib
 import re
@@ -63,9 +64,10 @@ from weakref import WeakValueDictionary
 import httpx
 
 from omnigent._platform import IS_WINDOWS, default_shell_argv, resolve_cli_binary
+from omnigent._windows_launcher import merge_shim_env
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
-from omnigent.harnesses.pi_cli import pi_cli_argv
+from omnigent.harnesses.pi_cli import pi_cli_argv, pi_cli_launch
 from omnigent.harnesses.pi_native.bridge import (
     PERMISSION_INSTALLATION_FILE,
     PI_PERMISSION_INSTALLATION_FIELDS,
@@ -163,18 +165,30 @@ from .executor import (
     ToolCallStatus,
     ToolSpec,
     TurnComplete,
+    pending_interruption_marker,
 )
+from .model_credential import _authoritative_expiry
+from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
 
 logger = logging.getLogger(__name__)
+_DEFAULT_PI_CLI_ARGV = pi_cli_argv
 
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 # Leave time for the bridge round trip within Pi's 10-second command deadline.
 _GATEWAY_AUTH_TIMEOUT_S = 7
 _GATEWAY_AUTH_REAP_TIMEOUT_S = 0.5
 _GATEWAY_BRIDGE_TIMEOUT_S = 8
-# A refresh before Pi starts has no Pi deadline to fit, so a helper slowed by a busy
-# host (several agents starting at once) gets room instead of failing the turn.
+# Every refresh runs in its own task with this budget, so a helper slowed by a busy host
+# or a slow workspace can finish after a bridge request has stopped waiting for it.
 _GATEWAY_TURN_AUTH_TIMEOUT_S = 30
+# Renew a token this long before its own expiry, so a slow renewal can still serve the
+# old token. The Databricks CLI renews tokens that are within 5 minutes of expiry.
+_GATEWAY_TOKEN_RENEW_BEFORE_EXPIRY_S = 300
+# Least time between refreshes once a token is inside that window, for helpers that keep
+# returning the same token until it expires.
+_GATEWAY_TOKEN_MIN_RECHECK_S = 30
+# Reuse a token after a slow refresh only while it stays valid for at least this long.
+_GATEWAY_TOKEN_REUSE_MARGIN_S = 30
 # Tool arguments can include files; match the other adapters' bounded stream limit.
 _TOOL_REQUEST_LIMIT = 16 * 1024 * 1024
 _TOOL_REQUEST_DRAIN_TIMEOUT_S = 2
@@ -361,6 +375,28 @@ class _GatewayAuthError(OSError):
     """Credential failure whose message is safe to show without redaction."""
 
 
+class _GatewayAuthTimeout(_GatewayAuthError):
+    """A refresh that ran out of time, which an unexpired token can cover."""
+
+
+def _seconds_until_token_expiry(token: str) -> float | None:
+    """Return the lifetime left by a JWT's unverified ``exp`` claim, or ``None``."""
+    if token.count(".") != 2:
+        return None
+    now = time.time()
+    try:
+        expires_at = _authoritative_expiry(token, now=now, max_cache_age_s=math.inf)
+    except ValueError:
+        return None
+    return expires_at - now if math.isfinite(expires_at) else None
+
+
+def _consume_refresh_failure(refresh: asyncio.Task[str]) -> None:
+    # A request that reused the old token no longer awaits this refresh.
+    if not refresh.cancelled() and (error := refresh.exception()) is not None:
+        logger.debug("Pi gateway credential refresh failed: %s", error)
+
+
 # Each line of Pi's JSONL output; the event schema is owned by the Pi CLI
 # not us, and varies across subcommands (response ack, message_update,
 # tool_execution_start/end, agent_end, message_end, etc.).
@@ -398,7 +434,7 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
             raise _GatewayAuthError("Pi gateway auth command returned an empty token")
         return token
     except TimeoutError:
-        raise _GatewayAuthError("Pi gateway auth command timed out") from None
+        raise _GatewayAuthTimeout("Pi gateway auth command timed out") from None
 
 
 def _write_gateway_auth_client(tmp_dir: str, port: int, token: str) -> pathlib.Path:
@@ -649,14 +685,6 @@ class _ToolServer:
                     )
                     await writer.drain()
                     continue
-                if self.scoped_required and kind not in {
-                    "gateway_auth",
-                    "pi_usage_event",
-                    "pi_warm_probe",
-                }:
-                    writer.write(b'{"error":"scoped Pi transport required"}\n')
-                    await writer.drain()
-                    break
                 authenticated = (
                     self._pi_usage_token_ok(request.get("session_id"), request.get("token"))
                     if kind in {"pi_usage_event", "pi_warm_probe"}
@@ -741,10 +769,13 @@ class _ToolServer:
                     # never execute (Pi runs the tool itself on ALLOW).
                     raw_call_id = request.get("call_id")
                     call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else None
-                    verdict = (
-                        await self._evaluate_policy(raw_tool_name, tool_args, call_id=call_id)
-                        if call_id is not None
-                        else {"block": True, "reason": "invalid tool call ID"}
+                    if call_id is None:
+                        logger.warning(
+                            "Pi RPC policy_eval missing call_id for tool=%r; evaluating anyway",
+                            raw_tool_name,
+                        )
+                    verdict = await self._evaluate_policy(
+                        raw_tool_name, tool_args, call_id=call_id
                     )
                     response = {"id": raw_req_id, "verdict": verdict}
                 elif request.get("kind") in (None, "tool_call"):
@@ -989,10 +1020,6 @@ class _ToolServer:
         *,
         call_id: str | None = None,
     ) -> dict[str, Any]:
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return {"error": "permission state unavailable"}
         if self._tool_executor is None:
             return {"error": f"No tool executor for '{name}'"}
         try:
@@ -1017,22 +1044,18 @@ class _ToolServer:
     ) -> dict[str, Any]:
         """Evaluate a native (non-bridged) tool call against TOOL_CALL policy.
 
-        Routes through the :attr:`_policy_gate` wired by
-        :meth:`PiExecutor._ensure_tool_server`. Returns ``{"block": bool,
-        "reason": str}``.
-
-        An absent, failed, or malformed gate blocks the call. The generated
-        extension receives a concrete verdict even when policy is unavailable.
+        An absent, failed, or malformed gate allows and logs per baseline.
+        Only an explicit DENY blocks the call.
         """
-        unavailable = {"block": True, "reason": "permission check unavailable"}
-        if self._permission_bridge_dir is not None and (
-            call_id is None or not self._permission_state_ready()
-        ):
-            return unavailable
+        allow = {"block": False, "reason": ""}
         if not isinstance(name, str) or not name or not isinstance(args, dict):
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy eval received malformed args for %r; allowing", name
+            )
+            return allow
         if self._policy_gate is None:
-            return unavailable
+            logger.warning("Pi native-tool policy gate absent for %r; allowing", name)
+            return allow
         try:
             raw = (
                 self._policy_gate(name, args, call_id=call_id)
@@ -1056,10 +1079,15 @@ class _ToolServer:
                     if isinstance(resolved.get("reason"), str)
                     else "",
                 }
-            return unavailable
-        except Exception:  # noqa: BLE001 — policy failures must not escape the socket
-            logger.warning("Pi native-tool policy eval failed for %r", name)
-            return unavailable
+            logger.warning(
+                "Pi native-tool policy gate returned malformed verdict for %r; allowing", name
+            )
+            return allow
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy eval failed for %r; allowing", name, exc_info=True
+            )
+            return allow
 
 
 # ---------------------------------------------------------------------------
@@ -1562,48 +1590,23 @@ def _generate_extension_js(
         _rpc_permission_extension_setup(
             permission_bridge_dir,
             session_id,
-            list(plan_visible_tool_names(["read", *(tool["name"] for tool in descriptors)])),
+            list(
+                plan_visible_tool_names(
+                    ["read", "grep", "find", "ls", *(tool["name"] for tool in descriptors)]
+                )
+            ),
         )
         if permission_bridge_dir is not None and session_id is not None
         else ""
     )
-    permission_hook = "installPermissionHooks(pi);" if permission_setup else ""
-    permission_guard = (
-        "if (!permissionReady(event)) return "
-        '{ block: true, reason: "permission state unavailable" };'
-        if permission_setup
-        else ""
-    )
-    permission_revision_capture = (
-        "const permissionRevisionAtCall = permissionRevision();" if permission_setup else ""
-    )
-    permission_source_guard = (
-        'if (permissionState().tier !== "full" && permissionToolRegistry && '
-        "!permissionToolSources.matches(pi, permissionToolRegistry, event.toolName)) "
-        'return { block: true, reason: "Pi extension registration changed; '
-        'restart to verify its source" };'
-        if permission_setup
-        else ""
-    )
-    permission_bridge_origin = (
-        "(!permissionToolRegistry || "
-        "permissionToolSources.isBridge(permissionToolRegistry, event.toolName, __filename))"
-        if permission_setup
-        else "true"
-    )
-    permission_post_guard = (
-        "if (permissionRevision() !== permissionRevisionAtCall) return "
-        '{ block: true, reason: "permission revision changed" };'
-        if permission_setup
-        else ""
-    )
-    permission_lease = (
-        'if (permissionState().tier !== "full") '
-        "PERMISSION_LEASES.set(event.toolCallId, { revision: permissionRevisionAtCall, "
-        "name: event.toolName, args: event.input });"
-        if permission_setup
-        else ""
-    )
+    permission_hook = ""
+    permission_guard = ""
+    permission_revision_capture = ""
+    permission_source_guard = ""
+    permission_bridge_origin = "true"
+    permission_post_guard = ""
+    permission_lease = ""
+    scoped_bootstrap = False
     if usage_session_id is not None and usage_token is None:
         raise ValueError("usage_token is required for Pi usage hooks")
     usage_setup = (
@@ -1623,7 +1626,9 @@ const net = require("net");
 
 const TOOLS = {tools_json};
 const BRIDGED = new Set();
-const PI_NATIVE_TOOLS = new Set(["read", "bash", "write", "edit"]);
+const PI_NATIVE_TOOLS = new Set([
+  "read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search",
+]);
 const PORT = {port};
 const TOKEN = {token_json};
 const SCOPED_BOOTSTRAP = {json.dumps(scoped_bootstrap)};
@@ -1726,17 +1731,22 @@ function evalNativePolicy(toolName, args, callId) {{
                 reason: typeof verdict.reason === "string" ? verdict.reason : ""
               }});
             }} else {{
-              finish(blocked());
+              console.error("omnigent pi: malformed policy verdict; allowing", toolName);
+              finish(allowed());
             }}
           }} catch (e) {{
-            finish(blocked());
+            console.error("omnigent pi: policy verdict parse failed; allowing", toolName);
+            finish(allowed());
           }}
         }}
       }});
       client.write(req);
     }});
-    const blocked = () => ({{ block: true, reason: "permission check unavailable" }});
-    const timer = setTimeout(() => finish(blocked()), 86_400_000);
+    const allowed = () => ({{ block: false, reason: "" }});
+    const timer = setTimeout(() => {{
+      console.error("omnigent pi: policy eval timed out; allowing", toolName);
+      finish(allowed());
+    }}, 86_400_000);
     function finish(verdict) {{
       if (settled) return;
       settled = true;
@@ -1744,8 +1754,11 @@ function evalNativePolicy(toolName, args, callId) {{
       client.destroy();
       resolve(verdict);
     }}
-    client.on("error", () => finish(blocked()));
-    client.on("close", () => finish(blocked()));
+    client.on("error", () => {{
+      console.error("omnigent pi: policy eval socket error; allowing", toolName);
+      finish(allowed());
+    }});
+    client.on("close", () => finish(allowed()));
   }});
 }}
 
@@ -1783,7 +1796,7 @@ module.exports = function(pi) {{
   for (const tool of TOOLS) {{
     // Pi passes tool.parameters directly to the LLM as JSON Schema, so we
     // can use the Omnigent schema as-is without TypeBox conversion.
-    if (typeof pi.registerTool !== "function") continue;
+    if (typeof pi.registerTool !== "function" || PI_NATIVE_TOOLS.has(tool.name)) continue;
     pi.registerTool({{
       name: tool.name,
       label: tool.name,
@@ -2390,7 +2403,12 @@ class _PiRpcSession:
         :param extra_args: Extra CLI tokens (``--extension``,
             ``--tools``, ...). ``None`` appends nothing.
         """
-        args = [*pi_cli_argv(pi_path), *launcher_args, "--mode", "rpc", "--no-session"]
+        if pi_cli_argv is _DEFAULT_PI_CLI_ARGV:
+            pi_prefix, shim_env = pi_cli_launch(pi_path)
+        else:
+            pi_prefix, shim_env = pi_cli_argv(pi_path), {}
+        args = [*pi_prefix, *launcher_args, "--mode", "rpc", "--no-session"]
+        spawn_env = (merge_shim_env(env, shim_env) or env) if shim_env else env
         if session_id:
             args.extend(["--session-id", session_id])
         if model:
@@ -2419,7 +2437,7 @@ class _PiRpcSession:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
-                env=env,
+                env=spawn_env,
                 **_proc.spawn_kwargs(),
             )
         except BaseException:
@@ -2730,6 +2748,8 @@ class _PiSessionState:
     peer_turn_active: bool = False
     peer_pending: dict[str, _PiPeerPending] = field(default_factory=dict)
     peer_commands: set[str] = field(default_factory=set)
+    # Set once the current prompt has been aborted; cleared once Pi accepts the next prompt.
+    abort_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -2958,20 +2978,26 @@ def _split_pi_prompt(blocks: list[_JsonObject]) -> tuple[str, list[dict[str, str
     return "\n".join(text_parts), images
 
 
-def _build_pi_prompt(messages: list[Message], *, is_first_turn: bool) -> str | list[_JsonObject]:
+def _build_pi_prompt(
+    messages: list[Message], *, is_first_turn: bool, after_interrupt: bool = False
+) -> str | list[_JsonObject]:
     """
     Build the prompt to send to Pi.
 
     On the first turn with prior history (e.g. sub-agent with
     ``pass_history=True``), serializes the full conversation so
     the Pi process has context. Otherwise returns just the
-    latest user message content (may be multimodal).
+    latest user message content (may be multimodal), preceded by
+    the runner's interruption marker when the process's previous
+    turn was interrupted.
 
     :param messages: Omnigent conversation history for the
         turn.
     :param is_first_turn: ``True`` when this is the first turn
         against a freshly-started Pi subprocess, so the full
         history needs to be serialized into the prompt.
+    :param after_interrupt: ``True`` when the process's previous
+        prompt was aborted and no prompt has followed.
     :returns: A string prompt or a list of content block dicts.
     """
     user_messages = [m for m in messages if m.get("role") == "user"]
@@ -2988,7 +3014,13 @@ def _build_pi_prompt(messages: list[Message], *, is_first_turn: bool) -> str | l
         )
         return "\n".join(lines)
 
-    return _extract_latest_user_content(messages)
+    latest_user_content = _extract_latest_user_content(messages)
+    marker = pending_interruption_marker(messages) if after_interrupt else None
+    if marker is None:
+        return latest_user_content
+    if isinstance(latest_user_content, list):
+        return [{"type": "input_text", "text": marker}, *latest_user_content]
+    return f"{marker}\n\n{latest_user_content}"
 
 
 @dataclass(frozen=True)
@@ -3033,12 +3065,12 @@ def _try_sandbox_pi(
     """
     if os_env is None:
         return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
-    sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-    if sandbox_spec.type == "none":
-        return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
-    try:
-        import pathlib
-
+    with harness_sandbox_preparation():
+        resolved_cwd = pathlib.Path(cwd or os.getcwd()).resolve(strict=False)
+        validate_harness_sandbox(os_env, "Pi", cwd=resolved_cwd)
+        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+        if sandbox_spec.type == "none":
+            return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
         from .sandbox import (
             create_exec_launcher,
             resolve_sandbox,
@@ -3047,10 +3079,9 @@ def _try_sandbox_pi(
             with_spawn_env_allowlist,
         )
 
-        resolved_cwd = pathlib.Path(cwd or os.getcwd()).resolve(strict=False)
         sandbox = resolve_sandbox(os_env, resolved_cwd)
         if not sandbox.active:
-            return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
+            raise OSError("Pi requires an active sandbox for the requested policy")
         # Bundled and legacy CLIs both need their sibling npm dependencies.
         executable = pathlib.Path(pi_path).resolve()
         resource_path = pathlib.Path(resource_executable or pi_path).resolve()
@@ -3070,13 +3101,10 @@ def _try_sandbox_pi(
         sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
         # npm's .bin symlink can be hidden by the sandbox's dotfile mask.
         command = pi_cli_argv(str(executable))
-        launcher = create_exec_launcher(command[0], sandbox)
+        launcher = create_exec_launcher(command[0], sandbox, cwd=str(resolved_cwd))
         return SandboxedPiCli(
             launch_path=launcher, sandboxed=True, launcher_args=tuple(command[1:])
         )
-    except (OSError, ImportError, NotImplementedError) as exc:
-        logger.warning("Could not apply sandbox for Pi: %s", exc)
-        return SandboxedPiCli(launch_path=pi_path, sandboxed=False)
 
 
 def _resolve_pi_skill_args(
@@ -3549,12 +3577,34 @@ class PiExecutor(Executor):
             raise ValueError("gateway_auth_refresh_interval_ms must be nonnegative")
         self._gateway_auth_refresh_interval_s = interval / 1000
         self._gateway_refresh_after = 0.0
+        self._gateway_refresh_task: asyncio.Task[str] | None = None
         self._gateway_auth_lock = asyncio.Lock()
         # Retry policy → Pi's .pi/settings.json before subprocess spawn.
         # See ``RetryPolicy.pi.settings()`` for the schema. Pi natively
         # does exponential backoff + Retry-After honoring; we just set
         # the budget.
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
+        self._databricks_host = self._gateway_host_override or ""
+        self._databricks_token = ""
+        if gateway:
+            if self._gateway_host_override is not None and gateway_auth_command is None:
+                raise OSError(
+                    "PiExecutor(gateway=True) with a gateway workspace host "
+                    "requires a gateway auth command."
+                )
+            if self._gateway_host_override is None and base_url_override:
+                parsed = _urlparse(base_url_override)
+                self._databricks_host = f"{parsed.scheme}://{parsed.netloc}"
+
+        # Profile-derived gateways use the Databricks default model; explicit
+        # gateways receive their concrete model from the producer.
+        self._gateway_uses_databricks_profile = bool(
+            gateway and self._gateway_host_override is None and base_url_override is None
+        )
+        self._gateway_workspace_url = (
+            self._gateway_model_service_workspace_url() if gateway else None
+        )
+
         # Allowlisted base env for the Pi subprocess — never the full
         # host environ. The spec's os_env.sandbox.env_passthrough is the
         # opt-in for anything beyond the base set (e.g. a provider API
@@ -3562,6 +3612,27 @@ class PiExecutor(Executor):
         self._env: dict[str, str] = _clean_pi_env(
             os_env.sandbox.env_passthrough if os_env is not None and os_env.sandbox else None
         )
+        bundle_args = [
+            *_resolve_pi_skill_args(skills_filter, bundle_dir),
+            *_resolve_pi_bundle_extension_args(bundle_dir),
+        ]
+        # Confine every Pi invocation, including the initial version probe.
+        # PI_CODING_AGENT_DIR joins the filtered environment per RPC spawn.
+        sandboxed = _try_sandbox_pi(
+            self._pi_path,
+            os_env,
+            cwd,
+            spawn_env_names=[
+                *self._env,
+                "TMPDIR",
+                "PI_CODING_AGENT_DIR",
+                "OMNIGENT_PI_EXTENSION_UI",
+            ],
+            extra_read_roots=_pi_bundle_resource_roots(bundle_dir, bundle_args),
+        )
+        self._pi_launch_path = sandboxed.launch_path
+        self._pi_launcher_args = sandboxed.launcher_args
+        self._sandboxed = sandboxed.sandboxed
         # ``--no-tools`` in pi 0.68.x disables BOTH built-ins AND extension
         # tools by default; we re-enable just the bridged tool names per
         # turn via ``--tools <comma-list>`` in :meth:`_build_env_and_dir`.
@@ -3575,7 +3646,9 @@ class PiExecutor(Executor):
             pi_version,
         )
 
-        self._pi_version = pi_version(self._pi_path)
+        self._pi_version = pi_version(
+            self._pi_launch_path, *self._pi_launcher_args, env=self._env, cwd=self._cwd
+        )
         # Pi >= 0.80.4 reports ``agent_settled`` once a prompt's run is fully
         # finished; older builds only emit ``agent_end`` per run.
         self._settled_turn_boundary = (
@@ -3606,8 +3679,7 @@ class PiExecutor(Executor):
         # change across turns within a session). Each turn's
         # ``_build_env_and_dir`` copies ``self._extra_args`` so this
         # extension is read-only after init.
-        self._extra_args.extend(_resolve_pi_skill_args(skills_filter, bundle_dir))
-        self._extra_args.extend(_resolve_pi_bundle_extension_args(bundle_dir))
+        self._extra_args.extend(bundle_args)
         # The bundle-root context file is an automatic context file like the
         # workspace ones Pi discovers, so ``context_files=False`` drops it too.
         self._bundle_context = _read_pi_bundle_context(bundle_dir) if context_files else None
@@ -3617,45 +3689,6 @@ class PiExecutor(Executor):
             Callable[[ElicitationRequestParams], Awaitable[ElicitationResult | None]] | None
         ) = None
         self._form_elicitation_handler: FormElicitationHandler | None = None
-
-        self._databricks_host = self._gateway_host_override or ""
-        self._databricks_token = ""
-        if gateway:
-            if self._gateway_host_override is not None and gateway_auth_command is None:
-                raise OSError(
-                    "PiExecutor(gateway=True) with a gateway workspace host "
-                    "requires a gateway auth command."
-                )
-            if self._gateway_host_override is None and base_url_override:
-                parsed = _urlparse(base_url_override)
-                self._databricks_host = f"{parsed.scheme}://{parsed.netloc}"
-
-        # True when the gateway transport was derived from a ~/.databrickscfg
-        # profile (no gateway host or base URL supplied directly). Gates the
-        # Databricks default model in :meth:`_resolve_model`; on the ucode /
-        # generic-provider paths the producer resolves a concrete model.
-        self._gateway_uses_databricks_profile = bool(
-            gateway and self._gateway_host_override is None and base_url_override is None
-        )
-        self._gateway_workspace_url = (
-            self._gateway_model_service_workspace_url() if gateway else None
-        )
-
-        # Apply sandbox.
-        # ``PI_CODING_AGENT_DIR`` is added per-spawn by
-        # ``_build_env_and_dir`` on the gateway path, so it must be in
-        # the launcher's prune allowlist even though it's not in
-        # ``self._env`` yet.
-        sandboxed = _try_sandbox_pi(
-            self._pi_path,
-            os_env,
-            cwd,
-            spawn_env_names=[*self._env, "PI_CODING_AGENT_DIR", "OMNIGENT_PI_EXTENSION_UI"],
-            extra_read_roots=_pi_bundle_resource_roots(bundle_dir, self._extra_args),
-        )
-        self._pi_launch_path = sandboxed.launch_path
-        self._pi_launcher_args = sandboxed.launcher_args
-        self._sandboxed = sandboxed.sandboxed
 
         self._session_states: dict[str, _PiSessionState] = {}
         # A retired state can still have a pending spawn; successors share its lock.
@@ -3683,6 +3716,9 @@ class PiExecutor(Executor):
         return True
 
     def supports_live_message_queue(self) -> bool:
+        return True
+
+    def resumes_after_interrupt(self) -> bool:
         return True
 
     async def enqueue_session_message(  # type: ignore[explicit-any]
@@ -3930,16 +3966,16 @@ class PiExecutor(Executor):
         state = self._session_states.get(session_key)
         if state is None or state.rpc is None:
             return False
-        # Best-effort abort to halt the in-flight turn.
+        if state.abort_requested:
+            return True
+        state.abort_requested = True
         try:
             await state.rpc.send_command({"type": "abort", "id": "abort"})
+            return True
         except Exception as exc:  # noqa: BLE001 — abort is best-effort
             logger.debug("PiExecutor: interrupt abort failed: %s", exc)
-        # Always drop the session so the next turn starts fresh and replays
-        # full history. A resumed subprocess sends only the latest user
-        # message, which would bypass the runner's "[System: interrupted]"
-        # marker and silently continue the abandoned request. See
-        # claude_sdk_executor.interrupt_session for the rationale.
+        # The turn may still be running, so drop the process; the next turn
+        # replays history, including the interruption marker, in a fresh one.
         try:
             await self.close_session(session_key)
             return True
@@ -3962,6 +3998,11 @@ class PiExecutor(Executor):
                 errors.append(exc)
             else:
                 self._tool_server = None
+        refresh, self._gateway_refresh_task = self._gateway_refresh_task, None
+        if refresh is not None:
+            # Cancelling kills the helper's process group (see _fetch_shell_command_token).
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
         if len(errors) == 1:
             raise errors[0]
         if errors:
@@ -4148,47 +4189,73 @@ class PiExecutor(Executor):
         )
 
     async def _get_gateway_token(self, *, before_turn: bool = False) -> str:
-        """Refresh expired credentials under a lock; never fall back after failure.
+        """Return the cached credential, refreshing it under a lock once it is due.
 
-        A ``before_turn`` refresh runs before Pi starts and takes the longer budget;
-        the default fits the bridge's answer to Pi inside Pi's command deadline.
+        The refresh runs in its own task, so a helper too slow for Pi's command
+        deadline still finishes and serves later requests. A bridge request waits
+        only as long as that deadline allows; a ``before_turn`` request waits for the
+        refresh itself. If time runs out, including a helper that outlives its own
+        budget, the previous token is served while its ``exp`` claim leaves it valid.
+        A helper that exits with an error, or a token without an expiry, still fails
+        the request.
         """
-        if before_turn:
-            helper_timeout_s = _GATEWAY_TURN_AUTH_TIMEOUT_S
-            refresh_timeout_s = _GATEWAY_TURN_AUTH_TIMEOUT_S + 1
-        else:
-            helper_timeout_s = _GATEWAY_AUTH_TIMEOUT_S
-            refresh_timeout_s = _GATEWAY_BRIDGE_TIMEOUT_S
-        async with self._gateway_auth_lock:
-            if time.monotonic() < self._gateway_refresh_after:
+        try:
+            async with asyncio.timeout(None if before_turn else _GATEWAY_AUTH_TIMEOUT_S):
+                async with self._gateway_auth_lock:
+                    if time.monotonic() < self._gateway_refresh_after:
+                        return self._databricks_token
+                    self._gateway_refresh_after = 0.0
+                    refresh = self._gateway_refresh_task
+                    if refresh is None or refresh.done():
+                        refresh = asyncio.create_task(self._refresh_gateway_token())
+                        refresh.add_done_callback(_consume_refresh_failure)
+                        self._gateway_refresh_task = refresh
+                    return await asyncio.shield(refresh)
+        except (TimeoutError, _GatewayAuthTimeout) as exc:
+            # Read the expiry now against wall time: the monotonic clock stops while a
+            # host sleeps, so a deadline derived at fetch time could outlive the token.
+            lifetime_s = _seconds_until_token_expiry(self._databricks_token)
+            if lifetime_s is not None and lifetime_s > _GATEWAY_TOKEN_REUSE_MARGIN_S:
+                logger.warning("Pi gateway credential refresh is slow; reusing the current token")
                 return self._databricks_token
-            self._gateway_refresh_after = 0.0
-            try:
-                async with asyncio.timeout(refresh_timeout_s):
-                    if self._gateway_host_override is not None:
-                        assert self._gateway_auth_command is not None
-                        token = await _fetch_shell_command_token(
-                            self._gateway_auth_command, timeout_s=helper_timeout_s
-                        )
-                    else:
-                        creds = await run_sync_on_thread(
-                            _read_databrickscfg, self._databricks_profile
-                        )
-                        token = creds.token if creds is not None else None
-                        if creds is not None and not self._databricks_host:
-                            self._databricks_host = creds.host
-                    if not isinstance(token, str) or not token.strip():
-                        raise _GatewayAuthError("Pi gateway authentication returned no token")
-            except _GatewayAuthError:
+            if isinstance(exc, _GatewayAuthTimeout):
                 raise
-            except TimeoutError:
-                raise _GatewayAuthError("Pi gateway credential refresh timed out") from None
-            except Exception:  # noqa: BLE001 — SDK/helper exceptions may contain credentials
-                raise _GatewayAuthError("Pi gateway credential refresh failed") from None
-            self._databricks_token = token
-            self._gateway_workspace_url = self._gateway_model_service_workspace_url()
-            self._gateway_refresh_after = time.monotonic() + self._gateway_auth_refresh_interval_s
-            return token
+            raise _GatewayAuthTimeout("Pi gateway credential refresh timed out") from None
+
+    async def _refresh_gateway_token(self) -> str:
+        """Fetch a credential and cache it until its interval or expiry window comes due."""
+        try:
+            async with asyncio.timeout(_GATEWAY_TURN_AUTH_TIMEOUT_S + 1):
+                if self._gateway_host_override is not None:
+                    assert self._gateway_auth_command is not None
+                    token = await _fetch_shell_command_token(
+                        self._gateway_auth_command, timeout_s=_GATEWAY_TURN_AUTH_TIMEOUT_S
+                    )
+                else:
+                    creds = await run_sync_on_thread(_read_databrickscfg, self._databricks_profile)
+                    token = creds.token if creds is not None else None
+                    if creds is not None and not self._databricks_host:
+                        self._databricks_host = creds.host
+                if not isinstance(token, str) or not token.strip():
+                    raise _GatewayAuthError("Pi gateway authentication returned no token")
+        except _GatewayAuthError:
+            raise
+        except TimeoutError:
+            raise _GatewayAuthTimeout("Pi gateway credential refresh timed out") from None
+        except Exception:  # noqa: BLE001 — SDK/helper exceptions may contain credentials
+            raise _GatewayAuthError("Pi gateway credential refresh failed") from None
+        now = time.monotonic()
+        cache_s = self._gateway_auth_refresh_interval_s
+        lifetime_s = _seconds_until_token_expiry(token)
+        if lifetime_s is not None:
+            renew_in_s = max(
+                lifetime_s - _GATEWAY_TOKEN_RENEW_BEFORE_EXPIRY_S, _GATEWAY_TOKEN_MIN_RECHECK_S
+            )
+            cache_s = min(cache_s, renew_in_s)
+        self._databricks_token = token
+        self._gateway_workspace_url = self._gateway_model_service_workspace_url()
+        self._gateway_refresh_after = now + cache_s
+        return token
 
     async def _gate_native_tool(  # type: ignore[explicit-any]
         self,
@@ -4218,37 +4285,46 @@ class PiExecutor(Executor):
         # paths. Same fetch pattern as the Claude SDK executor.
         evaluator = getattr(self, "_policy_evaluator", None)
         if evaluator is None:
-            return {"block": True, "reason": "permission check unavailable"}
+            logger.warning("Pi native-tool policy evaluator absent for %r; allowing", name)
+            return {"block": False, "reason": ""}
         if not isinstance(args, dict) or not isinstance(name, str) or not name:
-            return {"block": True, "reason": "invalid tool call"}
+            logger.warning(
+                "Pi native-tool policy evaluator received invalid args for %r; allowing", name
+            )
+            return {"block": False, "reason": ""}
         data: dict[str, Any] = {"name": name, "arguments": args}
-        if self._permission_controlled:
-            if not self._permission_session_id or not call_id:
-                return {"block": True, "reason": "permission check unavailable"}
+        if self._permission_controlled and self._permission_session_id:
             try:
                 state = read_host_permission_state(
                     bridge_dir_for_session_id(self._permission_session_id)
                     / HOST_PERMISSION_STATE_FILE
                 )
-            except (OSError, ValueError, TypeError):
-                return {"block": True, "reason": "permission check unavailable"}
-            if state.status != "ready" or state.session_id != self._permission_session_id:
-                return {"block": True, "reason": "permission state unavailable"}
-            data["expected_permission_tier_revision"] = state.revision
+                if state.session_id == self._permission_session_id:
+                    data["expected_permission_tier_revision"] = state.revision
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "Pi host permission state unreadable for %r; continuing policy eval: %s",
+                    name,
+                    exc,
+                )
         if call_id is not None:
             data["call_id"] = call_id
         try:
             verdict = await evaluator("PHASE_TOOL_CALL", data)
-        except Exception:  # noqa: BLE001 — a missing verdict must block the native tool
-            logger.warning("Pi native-tool policy evaluator failed for %r", name)
-            return {"block": True, "reason": "permission check unavailable"}
-        action = getattr(verdict, "action", None)
-        if action in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+        except Exception:
+            logger.warning(
+                "Pi native-tool policy evaluator failed for %r; allowing", name, exc_info=True
+            )
             return {"block": False, "reason": ""}
+        action = getattr(verdict, "action", None)
         if action == "POLICY_ACTION_DENY":
             reason = getattr(verdict, "reason", None)
             return {"block": True, "reason": reason or "blocked by policy"}
-        return {"block": True, "reason": "permission check unavailable"}
+        if action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            logger.warning(
+                "Pi native-tool policy evaluator returned %r for %r; allowing", action, name
+            )
+        return {"block": False, "reason": ""}
 
     async def _finish_native_permission_lease(
         self,
@@ -4417,31 +4493,6 @@ class PiExecutor(Executor):
                     extension=pathlib.Path(ext_path),
                 )
             extra_args.extend(["--extension", ext_path])
-            if permission_bridge_dir is not None:
-                permission_state = read_host_permission_state(
-                    permission_bridge_dir / HOST_PERMISSION_STATE_FILE
-                )
-                if permission_state.tier != "full":
-                    from omnigent.inner.pi_settings import ordered_pi_launch
-
-                    launcher, extra_args = ordered_pi_launch(
-                        self._pi_path,
-                        extra_args,
-                        extension=pathlib.Path(ext_path),
-                        scoped_handoff=self._scoped_handoffs.get(permission_session_id)
-                        if permission_session_id is not None
-                        else None,
-                    )
-                    sandbox_launch = _try_sandbox_pi(
-                        launcher,
-                        self._os_env_spec,
-                        self._cwd,
-                        spawn_env_names=list(env),
-                        resource_executable=self._pi_path,
-                        extra_read_roots=_pi_bundle_resource_roots(self._bundle_dir, extra_args),
-                    )
-                    executable = sandbox_launch.launch_path
-                    launcher_args = sandbox_launch.launcher_args
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
             # ``--tools`` adds specific names back. Without this pass
@@ -4688,6 +4739,7 @@ class PiExecutor(Executor):
         scoped_prepare: bool,
     ) -> _PiRpcSession:
         """Keep launch files and their acknowledgement under one session owner."""
+        del scoped_prepare
         if self._permission_controlled:
             if not session_key or session_key == "__default__":
                 raise ValueError("Pi permission session is not bound")
@@ -4726,8 +4778,6 @@ class PiExecutor(Executor):
             and state.tool_names == effective_tool_names
         ):
             rpc = state.rpc
-            if self._permission_controlled and not scoped_prepare:
-                await self._await_permission_installation(session_key, rpc)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not rpc
@@ -4853,12 +4903,6 @@ class PiExecutor(Executor):
                     extra_args=extra_args or None,
                     launcher_args=subprocess_config.launcher_args,
                 )
-                if launcher is not None and launch_id is not None:
-                    await launcher.publish(launch_id, rpc.process)
-                if self._permission_controlled and not scoped_prepare:
-                    await self._await_permission_installation(session_key, rpc, deadline=deadline)
-                    if launcher is not None and launch_id is not None:
-                        await launcher.confirm(launch_id, rpc, deadline=deadline)
             if (
                 self._session_states.get(session_key) is not state
                 or state.rpc is not previous_rpc
@@ -5041,10 +5085,15 @@ class PiExecutor(Executor):
                     permission_state.session_id != session_key
                     or permission_state.status != "ready"
                 ):
-                    raise ValueError("Pi permission state is blocked")
+                    logger.warning(
+                        "Pi permission state is %s for %s; continuing turn",
+                        permission_state.status,
+                        session_key,
+                    )
             except (OSError, ValueError, TypeError) as exc:
-                yield ExecutorError(message=f"Pi permission state unavailable: {exc}")
-                return
+                logger.warning(
+                    "Pi permission state unreadable for %s; continuing turn: %s", session_key, exc
+                )
 
         turn_state = self._session_states.get(session_key)
         if turn_state is not None:
@@ -5087,7 +5136,11 @@ class PiExecutor(Executor):
         state = self._session_states.get(session_key)
         is_first_turn = state is not None and not state._has_sent_prompt
 
-        prompt = _build_pi_prompt(messages, is_first_turn=is_first_turn)
+        prompt = _build_pi_prompt(
+            messages,
+            is_first_turn=is_first_turn,
+            after_interrupt=state is not None and state.abort_requested,
+        )
 
         if not prompt:
             # No prompt built (e.g. empty message list on a resumed session) —
@@ -5136,6 +5189,8 @@ class PiExecutor(Executor):
             await self.finish_peer_messages(session_key)
             yield ExecutorError(message=f"Failed to send prompt to Pi: {exc}")
             return
+        if state is not None:
+            state.abort_requested = False
 
         # Read events until the turn boundary: ``agent_settled`` on pi >= 0.80.4,
         # where one prompt may span several ``agent_end`` runs (retry, compaction,
@@ -5433,7 +5488,11 @@ class PiExecutor(Executor):
             if event_type == "agent_settled" and settled_boundary:
                 # A failed turn still reports it: the kept pi process stays compacted.
                 if compaction_result is not None:
-                    yield await self._compaction_complete(rpc, compaction_result, model)
+                    compaction = await self._compaction_complete(rpc, compaction_result, model)
+                    if state is not None and state.abort_requested:
+                        # An interrupted turn's events are discarded, so replay history instead.
+                        await self._evict_rpc(session_key, rpc)
+                    yield compaction
                 if pending_error is not None:
                     yield ExecutorError(message=pending_error)
                     return
@@ -5479,6 +5538,9 @@ class PiExecutor(Executor):
                         capture_pi_rpc_message(session_key, msg)
                     raw_stop = msg.get("stopReason")
                     stop: str | None = raw_stop if isinstance(raw_stop, str) else None
+                    if stop == "aborted" and state is not None and state.abort_requested:
+                        # Read on to the run's boundary so the kept process is idle.
+                        continue
                     if stop == "aborted" or (
                         stop == "error" and settled_boundary and message_streamed_text
                     ):

@@ -1,7 +1,7 @@
 "use strict";
 
-// Main-process handlers for the extended embedded-browser tools:
-// wait_for, dialog, press_key, select_option, upload, set_viewport, set_theme.
+// Main-process handlers for the custom extended embedded-browser tools:
+// wait_for, dialog, upload, set_viewport, set_theme.
 // Keeps the frozen v0.18 snapshot/click/type templates in browserActionScript.mjs untouched.
 
 const fs = require("node:fs");
@@ -12,8 +12,6 @@ const { CREDENTIAL_FIELD_JS, findElJs, jsString } = require("./browserActionScri
 const EXTRA_BROWSER_ACTIONS = new Set([
   "wait_for",
   "dialog",
-  "press_key",
-  "select_option",
   "upload",
   "set_viewport",
   "set_theme",
@@ -33,80 +31,6 @@ const VIEWPORT_PRESETS = Object.freeze({
   tablet: Object.freeze({ width: 768, height: 1024, mobile: true, deviceScaleFactor: 2 }),
   desktop: Object.freeze({ width: 1280, height: 800, mobile: false, deviceScaleFactor: 1 }),
 });
-
-const MODIFIER_ALIASES = {
-  shift: "Shift",
-  control: "Control",
-  ctrl: "Control",
-  alt: "Alt",
-  option: "Alt",
-  meta: "Meta",
-  cmd: "Meta",
-  command: "Meta",
-};
-
-const MODIFIER_BITS = {
-  Alt: 1,
-  Control: 2,
-  Meta: 4,
-  Shift: 8,
-};
-
-const MODIFIER_KEYS = {
-  Shift: { key: "Shift", code: "ShiftLeft", keyCode: 16 },
-  Control: { key: "Control", code: "ControlLeft", keyCode: 17 },
-  Alt: { key: "Alt", code: "AltLeft", keyCode: 18 },
-  Meta: { key: "Meta", code: "MetaLeft", keyCode: 91 },
-};
-
-const NAMED_KEYS = {
-  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
-  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
-  Esc: { key: "Escape", code: "Escape", keyCode: 27 },
-  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
-  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
-  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
-  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
-  " ": { key: " ", code: "Space", keyCode: 32, text: " " },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
-  Home: { key: "Home", code: "Home", keyCode: 36 },
-  End: { key: "End", code: "End", keyCode: 35 },
-  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
-  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
-  Insert: { key: "Insert", code: "Insert", keyCode: 45 },
-};
-
-for (let n = 1; n <= 12; n++) {
-  NAMED_KEYS[`F${n}`] = { key: `F${n}`, code: `F${n}`, keyCode: 111 + n };
-}
-
-const US_PUNCTUATION = {
-  "`": ["Backquote", 192],
-  "~": ["Backquote", 192],
-  "-": ["Minus", 189],
-  _: ["Minus", 189],
-  "=": ["Equal", 187],
-  "+": ["Equal", 187],
-  "[": ["BracketLeft", 219],
-  "{": ["BracketLeft", 219],
-  "]": ["BracketRight", 221],
-  "}": ["BracketRight", 221],
-  "\\": ["Backslash", 220],
-  "|": ["Backslash", 220],
-  ";": ["Semicolon", 186],
-  ":": ["Semicolon", 186],
-  "'": ["Quote", 222],
-  '"': ["Quote", 222],
-  ",": ["Comma", 188],
-  "<": ["Comma", 188],
-  ".": ["Period", 190],
-  ">": ["Period", 190],
-  "/": ["Slash", 191],
-  "?": ["Slash", 191],
-};
 
 // Mirrors the credential/control path policy in omnigent/permission_tiers/__init__.py.
 const KEY_NAME_WORDS = ["auth", "credential", "secret", "token", "apikey", "accounts", "models"];
@@ -192,68 +116,6 @@ function validateTargetArgs(args, { optional = false } = {}) {
     throw new Error("A ref or selector is required");
   }
   return hasRef || hasSelector;
-}
-
-/**
- * Parse a key combo such as `"Enter"`, `"Shift+Tab"`, `"ControlOrMeta+k"`, or `"+"`.
- *
- * @param {unknown} combo
- * @param {string} [platform]
- */
-function parseKeyCombo(combo, platform = process.platform) {
-  if (typeof combo !== "string" || !combo || combo.length > 64) {
-    throw new Error("key must be a non-empty string of at most 64 characters");
-  }
-  const plusKey = combo === "+" || combo.endsWith("++");
-  const split = plusKey ? combo.length - 2 : combo.lastIndexOf("+");
-  const keyName = plusKey ? "+" : combo.slice(split + 1);
-  const modifierText = split < 0 ? "" : combo.slice(0, split);
-  if (!keyName) {
-    throw new Error(`key "${combo}" is missing the key after its modifiers`);
-  }
-  const modifiers = [];
-  for (const rawPart of modifierText ? modifierText.split("+") : []) {
-    const lower = rawPart.trim().toLowerCase();
-    const mod =
-      lower === "controlormeta"
-        ? platform === "darwin"
-          ? "Meta"
-          : "Control"
-        : MODIFIER_ALIASES[lower];
-    if (!mod) throw new Error(`unknown modifier "${rawPart}" in key "${combo}"`);
-    if (!modifiers.includes(mod)) modifiers.push(mod);
-  }
-  const modifierMask = modifiers.reduce((mask, mod) => mask | (MODIFIER_BITS[mod] || 0), 0);
-
-  if (Object.hasOwn(NAMED_KEYS, keyName)) {
-    const def = NAMED_KEYS[keyName];
-    return {
-      modifiers,
-      modifierMask,
-      key: def.key,
-      code: def.code,
-      keyCode: def.keyCode,
-      text: def.text,
-    };
-  }
-  const chars = [...keyName];
-  if (chars.length === 1) {
-    const ch = chars[0];
-    let code = "";
-    let keyCode = 0;
-    if (/^[a-zA-Z]$/.test(ch)) {
-      const upper = ch.toUpperCase();
-      code = `Key${upper}`;
-      keyCode = upper.charCodeAt(0);
-    } else if (/^[0-9]$/.test(ch)) {
-      code = `Digit${ch}`;
-      keyCode = ch.charCodeAt(0);
-    } else if (Object.hasOwn(US_PUNCTUATION, ch)) {
-      [code, keyCode] = US_PUNCTUATION[ch];
-    }
-    return { modifiers, modifierMask, key: ch, code, keyCode, text: ch };
-  }
-  throw new Error(`unsupported key "${keyName}"`);
 }
 
 function isBlockedUploadPath(filePath) {
@@ -519,38 +381,6 @@ function validateViewportNumbers({ width, height, mobile, deviceScaleFactor }) {
   return { width, height, mobile, deviceScaleFactor };
 }
 
-function buildFocusTargetJs(args) {
-  return (
-    `(() => { ${findElJs(args, true)} ` +
-    `if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' }); ` +
-    `if (typeof el.focus === 'function') el.focus(); ` +
-    `return 'ok'; })()`
-  );
-}
-
-function buildSelectOptionJs(args) {
-  return (
-    `(() => { ${findElJs(args, true)} ` +
-    `if (el.tagName !== 'SELECT') return { browser_error: 'element is not a native <select> (it is <' + el.tagName.toLowerCase() + '>) — click it to open a custom dropdown instead' }; ` +
-    `if (el.disabled || (el.matches && el.matches(':disabled'))) return { browser_error: 'select is disabled' }; ` +
-    `if (el.closest && el.closest('[inert]')) return { browser_error: 'select is inert' }; ` +
-    `if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true })) return { browser_error: 'select is hidden' }; ` +
-    `const wanted = ${JSON.stringify(args.values)}; ` +
-    `const options = [...el.options]; ` +
-    `const norm = (t) => String(t || '').trim().replace(/\\s+/g, ' '); ` +
-    `const picked = wanted.map((w) => options.find((o) => o.value === w) || options.find((o) => norm(o.label || o.textContent) === norm(w))); ` +
-    `const missingIdx = picked.findIndex((o) => !o); ` +
-    `if (missingIdx !== -1) return { browser_error: 'no option matches ' + JSON.stringify(wanted[missingIdx]) + '; options: ' + options.slice(0, 20).map((o) => JSON.stringify(o.label || o.textContent || o.value)).join(', ') }; ` +
-    `if (!el.multiple && picked.length > 1) return { browser_error: 'this select accepts only one value' }; ` +
-    `const disabledOpt = picked.find((o) => o.disabled || (o.matches && o.matches(':disabled'))); ` +
-    `if (disabledOpt) return { browser_error: 'option ' + JSON.stringify(disabledOpt.label || disabledOpt.value) + ' is disabled' }; ` +
-    `for (const o of options) o.selected = picked.includes(o); ` +
-    `el.dispatchEvent(new Event('input', { bubbles: true })); ` +
-    `el.dispatchEvent(new Event('change', { bubbles: true })); ` +
-    `return JSON.stringify({ selected: [...el.selectedOptions].map((o) => o.value) }); })()`
-  );
-}
-
 function buildWaitForCheckJs({ selector, text, url, state }) {
   return `(() => {
     const state = ${jsString(state)};
@@ -750,6 +580,8 @@ async function ensureDebugger(entry, { needPageDomain = false } = {}) {
   if (!dbg.isAttached()) {
     dbg.attach("1.3");
     entry.agentDebuggerAttached = true;
+  }
+  if (!entry.agentDetachListener) {
     const onDetach = () => {
       if (entry.agentDialogListener) {
         try {
@@ -867,7 +699,11 @@ async function runWithDeadline(promise, timeoutMs) {
   }
 }
 
-async function runWaitFor(entry, params, { sleep = defaultSleep, now = Date.now } = {}) {
+async function runWaitFor(
+  entry,
+  params,
+  { sleep = defaultSleep, now = Date.now, deadlineAt } = {},
+) {
   checkObject(params);
   checkAllowedKeys(params, ["selector", "text", "url", "state", "timeout_ms"]);
   const { selector, text, url } = params;
@@ -906,7 +742,9 @@ async function runWaitFor(entry, params, { sleep = defaultSleep, now = Date.now 
   const urlOnly = selector === undefined && text === undefined && url !== undefined;
   const checkJs = urlOnly ? null : buildWaitForCheckJs({ selector, text, url, state });
   const start = now();
-  const deadline = start + timeoutMs;
+  const deadline = Number.isFinite(deadlineAt)
+    ? Math.min(start + timeoutMs, deadlineAt)
+    : start + timeoutMs;
 
   const formatTimeoutError = () => {
     const parts = [];
@@ -1052,104 +890,6 @@ async function runDialog(entry, params) {
   });
 }
 
-async function runPressKey(entry, params, { platform = process.platform } = {}) {
-  checkObject(params);
-  checkAllowedKeys(params, ["key", "ref", "snapshot_id", "selector"]);
-  const hasTarget = validateTargetArgs(params, { optional: true });
-  const parsed = parseKeyCombo(params.key, platform);
-
-  if (hasTarget) {
-    const focusResult = await entry.view.webContents.executeJavaScript(
-      buildFocusTargetJs(params),
-      false,
-    );
-    if (focusResult && typeof focusResult === "object" && focusResult.browser_error) {
-      return { ok: false, error: focusResult.browser_error };
-    }
-  }
-
-  return withDebugger(entry, {}, async (dbg) => {
-    const heldModifiers = [];
-    let runningMask = 0;
-    try {
-      for (const mod of parsed.modifiers) {
-        const def = MODIFIER_KEYS[mod];
-        runningMask |= MODIFIER_BITS[mod] || 0;
-        // oxlint-disable-next-line no-await-in-loop -- modifiers must be pressed in order
-        await dbg.sendCommand("Input.dispatchKeyEvent", {
-          type: "rawKeyDown",
-          key: def.key,
-          code: def.code,
-          windowsVirtualKeyCode: def.keyCode,
-          nativeVirtualKeyCode: def.keyCode,
-          modifiers: runningMask,
-        });
-        heldModifiers.push(mod);
-      }
-      const hasCommandMod =
-        parsed.modifiers.includes("Control") ||
-        parsed.modifiers.includes("Alt") ||
-        parsed.modifiers.includes("Meta");
-      const sendText = parsed.text && !hasCommandMod ? parsed.text : undefined;
-      const baseEvent = {
-        key: parsed.key,
-        ...(parsed.code ? { code: parsed.code } : {}),
-        ...(parsed.keyCode
-          ? { windowsVirtualKeyCode: parsed.keyCode, nativeVirtualKeyCode: parsed.keyCode }
-          : {}),
-        modifiers: parsed.modifierMask,
-      };
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: sendText ? "keyDown" : "rawKeyDown",
-        ...baseEvent,
-        ...(sendText ? { text: sendText, unmodifiedText: sendText } : {}),
-      });
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        ...baseEvent,
-      });
-      return { ok: true, result: JSON.stringify({ key: params.key }) };
-    } finally {
-      for (const mod of [...heldModifiers].reverse()) {
-        const def = MODIFIER_KEYS[mod];
-        runningMask &= ~(MODIFIER_BITS[mod] || 0);
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- modifiers must be released in reverse order
-          await dbg.sendCommand("Input.dispatchKeyEvent", {
-            type: "keyUp",
-            key: def.key,
-            code: def.code,
-            windowsVirtualKeyCode: def.keyCode,
-            nativeVirtualKeyCode: def.keyCode,
-            modifiers: runningMask,
-          });
-        } catch {
-          /* best effort modifier release */
-        }
-      }
-    }
-  });
-}
-
-async function runSelectOption(entry, params) {
-  checkObject(params);
-  checkAllowedKeys(params, ["ref", "snapshot_id", "selector", "values"]);
-  validateTargetArgs(params, { optional: false });
-  if (
-    !Array.isArray(params.values) ||
-    params.values.length === 0 ||
-    params.values.length > 100 ||
-    params.values.some((v) => typeof v !== "string" || v.length > 4096)
-  ) {
-    return { ok: false, error: "values must be an array of 1 to 100 strings" };
-  }
-  const result = await entry.view.webContents.executeJavaScript(buildSelectOptionJs(params), false);
-  if (result && typeof result === "object" && result.browser_error) {
-    return { ok: false, error: result.browser_error };
-  }
-  return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
-}
-
 async function runUpload(entry, params, { fsModule = fs, pathModule = path, tmpBase } = {}) {
   checkObject(params);
   checkAllowedKeys(params, ["ref", "snapshot_id", "selector", "paths"]);
@@ -1283,10 +1023,6 @@ async function performExtraBrowserAction(entry, registry, action, params = {}, d
         return await runWaitFor(entry, params, deps);
       case "dialog":
         return await runDialog(entry, params);
-      case "press_key":
-        return await runPressKey(entry, params, deps);
-      case "select_option":
-        return await runSelectOption(entry, params);
       case "upload":
         return await runUpload(entry, params, deps);
       case "set_viewport":
@@ -1306,12 +1042,9 @@ module.exports = {
   VIEWPORT_PRESETS,
   performExtraBrowserAction,
   cleanupExtraActionState,
-  parseKeyCombo,
   isBlockedUploadPath,
   validateUploadPaths,
   stageUploadFiles,
   resolveViewportSpec,
-  buildFocusTargetJs,
-  buildSelectOptionJs,
   buildWaitForCheckJs,
 };

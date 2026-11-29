@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import threading
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from omnigent.codex_approval_modes import CodexPermissionObservation
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 import httpx
 import psutil
 from fastapi.responses import JSONResponse, Response
+from websockets.exceptions import WebSocketException
 
 from omnigent.debug_logging import debug_event
 from omnigent.errors import OmnigentError
@@ -53,6 +56,7 @@ from omnigent.runner.native import (
     _CodexNativeModelOptionsNotReady,
     _opencode_model_options_from_catalog,
     _opencode_model_ref,
+    _readvertise_live_claude_tmux_target,
 )
 from omnigent.runner.resource_registry import CODEX_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.runner.session_runtime_lifecycle import SessionRuntimeLifecycle
@@ -88,10 +92,38 @@ _CODEX_HELPER_STOP_TIMEOUT_S = 10.0
 _CODEX_HELPER_STOP_POLL_S = 0.05
 _CODEX_HELPER_CLOSE_TIMEOUT_S = 5.0
 _CODEX_HELPER_PROCESS_GRACE_S = 2.0
+_CODEX_PERMISSION_READBACK_TIMEOUT_S = 2.0
 
 
 class _CodexPermissionSwitchRefused(RuntimeError):
     """An expected refusal with fixed, client-safe guidance."""
+
+
+async def _read_codex_native_permission_observation(
+    state: CodexNativeBridgeState,
+) -> CodexPermissionObservation | None:
+    from omnigent.codex_approval_modes import codex_permission_observation_from_thread_settings
+    from omnigent.harnesses.codex_native.app_server import client_for_transport
+
+    client = client_for_transport(state.socket_path, client_name="omnigent-codex-native-runner")
+    try:
+        async with asyncio.timeout(_CODEX_PERMISSION_READBACK_TIMEOUT_S):
+            await client.connect()
+            response = await client.request(
+                "thread/resume", {"threadId": state.thread_id, "excludeTurns": True}
+            )
+    except (OSError, RuntimeError, WebSocketException, json.JSONDecodeError) as exc:
+        # Codex cannot resume a fresh thread until its first rollout is written.
+        _logger.debug("Codex permission readback unavailable (%s)", type(exc).__name__)
+        return None
+    finally:
+        with contextlib.suppress(OSError, RuntimeError, WebSocketException, json.JSONDecodeError):
+            await asyncio.wait_for(client.close(), timeout=_CODEX_PERMISSION_READBACK_TIMEOUT_S)
+    settings = response.get("result")
+    thread = settings.get("thread") if isinstance(settings, dict) else None
+    if not isinstance(thread, dict) or thread.get("id") != state.thread_id:
+        return None
+    return codex_permission_observation_from_thread_settings(settings, origin="resume")
 
 
 # A session woken for a control may still be booting its TUI, so typing waits for
@@ -224,6 +256,7 @@ _CODEX_PERMISSION_CONFIRM_BUDGET_S = 4.0
 # read from the live popup when possible rather than hardcoded.
 _CODEX_PERMISSION_MENU_BUDGET_S = 5.0
 _CODEX_SETTINGS_READY_POLL_S = 0.1
+_CODEX_SETTINGS_CONTROL_TIMEOUT_S = 60.0
 _CODEX_SETTINGS_CLOSE_TIMEOUT_S = 1.0
 # Older servers read any reply as a confirmed result, so outlast their
 # 20-second forward instead of reporting an unconfirmed timeout.
@@ -671,7 +704,7 @@ def build_native_controls(
             client_name="omnigent-codex-native-runner",
         )
         failed_backend = _AUTO_CODEX_APP_SERVERS.get(conv_id)
-        control_deadline = asyncio.get_running_loop().time() + 60.0
+        control_deadline = asyncio.get_running_loop().time() + _CODEX_SETTINGS_CONTROL_TIMEOUT_S
         try:
             try:
                 await asyncio.wait_for(
@@ -1271,7 +1304,12 @@ def build_native_controls(
                         ),
                     },
                 )
-        return JSONResponse(status_code=200, content={"approval_mode": preset.value})
+        payload: _JsonObject = {"approval_mode": preset.value}
+        if state is not None:
+            observed = await _read_codex_native_permission_observation(state)
+            if observed is not None and observed.mode == preset.value:
+                payload["permission_observation"] = observed.to_payload()
+        return JSONResponse(status_code=200, content=payload)
 
     async def _codex_native_model_options(
         conv_id: str, *, retry_unreachable: bool = True
@@ -1596,6 +1634,15 @@ def build_native_controls(
         # only job is to decide whether the readiness poll below runs at all.
         instance = terminal_registry.get_native(conv_id, terminal_name, "main")
         if instance is not None and await instance.is_alive():
+            # A live pane can still lack its tmux advertisement or hold a stale
+            # one; restore it so the inject below does not time out.
+            await asyncio.to_thread(
+                _readvertise_live_claude_tmux_target,
+                bridge_dir,
+                instance,
+                terminal_registry=terminal_registry,
+                session_id=conv_id,
+            )
             return
         try:
             await _ensure_native_terminal_for_turn(
@@ -2099,11 +2146,58 @@ def build_native_controls(
         conv_id: str,
         mode: str | None,
     ) -> Response:
-        del conv_id, mode
-        return JSONResponse(
-            status_code=409,
-            content={"error": "permission_tier_protocol_required"},
+        from omnigent.harnesses.antigravity_native.bridge import (
+            AGY_PERMISSION_TIERS,
+            AGY_SWITCH_STEP_TIMEOUT_S,
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            apply_agy_permission_tier,
+            bridge_dir_for_bridge_id,
+            read_tmux_info,
+            resolve_agy_permission_tier,
+            switch_agy_permission_tier,
         )
+        from omnigent.runner.native.orchestration import _session_payload_for_host_spawn_check
+
+        if mode not in AGY_PERMISSION_TIERS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_input", "detail": f"Unsupported AG mode: {mode!r}"},
+            )
+        snapshot = await _session_payload_for_host_spawn_check(server_client, conv_id)
+        if snapshot is None:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Could not fetch Antigravity session settings"},
+            )
+        raw_labels = snapshot.get("labels")
+        labels = raw_labels if isinstance(raw_labels, dict) else {}
+        raw_args = snapshot.get("terminal_launch_args")
+        launch_args = raw_args if isinstance(raw_args, list) else []
+        previous = resolve_agy_permission_tier(labels, launch_args)
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            if await asyncio.to_thread(read_tmux_info, bridge_dir) is not None:
+                await asyncio.to_thread(
+                    switch_agy_permission_tier,
+                    bridge_dir,
+                    tier=mode,
+                    previous=previous,
+                    timeout_s=AGY_SWITCH_STEP_TIMEOUT_S,
+                )
+            else:
+                await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
+        except (RuntimeError, ValueError, OSError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": _client_safe_error_detail(
+                        exc, context="antigravity-native permission change"
+                    )
+                },
+            )
+        return JSONResponse(content={"permission_mode": mode})
 
     async def _handle_antigravity_native_model_change(
         conv_id: str,
@@ -2133,9 +2227,9 @@ def build_native_controls(
             )
         raw_labels = snapshot.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
-        bridge_dir = bridge_dir_for_bridge_id(
-            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
-        )
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         raw_options = snapshot.get("model_options")
         catalog_models = raw_options if isinstance(raw_options, list) else None
         if not effort_set:
@@ -2212,9 +2306,9 @@ def build_native_controls(
             )
         raw_labels = snapshot.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
-        bridge_dir = bridge_dir_for_bridge_id(
-            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
-        )
+        raw_bridge_id = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else conv_id
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         effort = EFFORT_ALIASES.get(effort, effort)
         validate_baseline: Callable[[str], None] | None = None
         if effort == "xhigh":

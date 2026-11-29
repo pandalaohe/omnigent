@@ -46,10 +46,11 @@ export const KEY_BAR_GATE: "layout" | "device" = "layout";
 export const SPLIT_LONE_ESC_MS = 0;
 export type CmdKeyMode = "mac-meta" | "meta" | "mac" | "none";
 export const CMD_KEY_MODE: CmdKeyMode = "mac-meta";
-export type ClipboardOp = "copy" | "paste" | "pasteHost";
+export type ClipboardOp = "copy" | "paste" | "pasteBox" | "pasteHost";
 export const TERMINAL_CLIPBOARD_KEYS: ReadonlySet<ClipboardOp> = new Set([
   "copy",
   "paste",
+  "pasteBox",
   "pasteHost",
 ]);
 export const MAX_SEND_BYTES = 256;
@@ -345,7 +346,7 @@ function validAction(value: unknown): boolean {
     return (
       typeof action.op === "string" &&
       (!TERMINAL_CLIPBOARD_KEYS.has(action.op as ClipboardOp) ||
-        (action.op === "copy"
+        (action.op === "copy" || action.op === "pasteBox"
           ? action.autoEnter === undefined
           : typeof action.autoEnter === "boolean"))
     );

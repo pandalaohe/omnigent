@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
@@ -20,7 +21,7 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.server._runner_ws_tunnel import _TunneledWSConn
-from omnigent.server.auth import AuthProvider
+from omnigent.server.auth import AuthProvider, effective_admin
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.host_terminals import HostTerminalService
 from omnigent.server.routes._auth_helpers import require_user
@@ -35,6 +36,7 @@ from omnigent.server.terminal_refusals import (
 )
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.terminals.ws_common import terminal_replay_params
 
 
 def create_host_terminals_router(
@@ -46,7 +48,9 @@ def create_host_terminals_router(
 ) -> APIRouter:
     router = APIRouter(route_class=TerminalRefusalRoute)
 
-    async def authorize(connection: Request | WebSocket) -> tuple[Host, HostConnection]:
+    async def authorize(
+        connection: Request | WebSocket, *, for_attach: bool = False
+    ) -> tuple[Host, HostConnection]:
         user = require_user(connection, auth_provider)
         try:
             require_terminal_browser_session(connection, auth_provider)
@@ -70,7 +74,12 @@ def create_host_terminals_router(
             raise OmnigentError("host is on another replica", code=ErrorCode.WRONG_REPLICA)
         conn = service.hosts.get(host.host_id)
         if conn is None:
-            raise host_absent_error(host)
+            err = host_absent_error(host)
+            if for_attach and err.code == ErrorCode.CONFLICT:
+                raise OmnigentError(
+                    "host daemon is reconnecting", code=ErrorCode.RUNNER_UNAVAILABLE
+                ) from err
+            raise err
         if CAP_HOST_TERMINALS not in conn.hello.capabilities:
             raise OmnigentError("host terminals are not supported", code=ErrorCode.CONFLICT)
         return host, conn
@@ -113,8 +122,8 @@ def create_host_terminals_router(
     async def create(request: Request, body: HostTerminalCreate) -> HostTerminalResource:
         host, conn = await authorize(request)
         if body.elevated:
-            if permission_store is not None and not await asyncio.to_thread(
-                permission_store.is_admin, host.user_id
+            if permission_store is not None and not effective_admin(
+                await asyncio.to_thread(permission_store.is_admin, host.user_id)
             ):
                 raise TerminalAccessDenied("admin_not_allowed", "admin access required")
             if "terminal_elevated_v1" not in conn.hello.capabilities:
@@ -153,15 +162,19 @@ def create_host_terminals_router(
     @router.websocket("/hosts/{host_id}/terminals/{terminal_id}/attach")
     async def attach(websocket: WebSocket, terminal_id: str) -> None:
         try:
-            host, conn = await authorize(websocket)
+            host, conn = await authorize(websocket, for_attach=True)
             if websocket.query_params.get("read_only", "false").lower() != "false":
                 raise TerminalAccessDenied(
                     "admin_not_allowed", "host terminal watchers are not supported"
                 )
             runner_id = await service.runner(host, conn, launch=False)
-            session = service.tunnels.get(runner_id) if runner_id is not None else None
-            if session is None:
+            if runner_id is None:
                 raise OmnigentError("terminal not found", code=ErrorCode.NOT_FOUND)
+            session = service.tunnels.get(runner_id)
+            if session is None:
+                raise OmnigentError(
+                    "terminal runner is reconnecting", code=ErrorCode.RUNNER_UNAVAILABLE
+                )
         except (OmnigentError, HTTPException) as exc:
             if isinstance(exc, HTTPException) or exc.code in (
                 ErrorCode.FORBIDDEN,
@@ -173,6 +186,7 @@ def create_host_terminals_router(
             code = {
                 ErrorCode.WRONG_REPLICA: 4400,
                 ErrorCode.NOT_FOUND: 4404,
+                ErrorCode.RUNNER_UNAVAILABLE: 1013,
                 ErrorCode.FORBIDDEN: 4403,
                 ErrorCode.UNAUTHORIZED: 4403,
             }.get(exc.code, 4500)
@@ -180,12 +194,15 @@ def create_host_terminals_router(
             return
         await websocket.accept()
         browser_resize = websocket.headers.get("origin") not in (None, OMNIGENT_INTERNAL_WS_ORIGIN)
-        browser_resize_query = "?browser_resize=true" if browser_resize else ""
+        params = terminal_replay_params(websocket.query_params)
+        if browser_resize:
+            params["browser_resize"] = "true"
+        query = f"?{urlencode(params)}" if params else ""
         try:
             async with _TunneledWSConn(
                 registry=service.tunnels,
                 session=session,
-                runner_path=f"/v1/host-terminals/{terminal_id}/attach{browser_resize_query}",
+                runner_path=f"/v1/host-terminals/{terminal_id}/attach{query}",
             ) as runner_ws:
                 await _shuttle_ws_frames(websocket, runner_ws)
         except _RunnerWSClosed as exc:
@@ -193,6 +210,6 @@ def create_host_terminals_router(
                 await websocket.close(code=exc.code or 4500, reason=exc.reason or "")
         except (ConnectionError, RuntimeError):
             with contextlib.suppress(RuntimeError):
-                await websocket.close(code=4500, reason="terminal runner is reconnecting")
+                await websocket.close(code=1013, reason="terminal runner is reconnecting")
 
     return router

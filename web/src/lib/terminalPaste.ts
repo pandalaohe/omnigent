@@ -118,7 +118,7 @@ export class HostClipboardConnection {
 interface PasteRequest extends TerminalPasteOptions {
   session: TerminalSession;
   controller: AbortController;
-  source: "paste" | "pasteHost";
+  source: "paste" | "pasteHost" | "pasteBox";
 }
 
 interface PasteReview {
@@ -168,9 +168,16 @@ export function useTerminalPaste(
   const send = (request: PasteRequest, text: string, enter: boolean, reviewOnRefusal = false) => {
     if (!isCurrent(request)) return;
     const sent = request.session.paste(text, enter);
-    if (!sent && reviewOnRefusal && isCurrent(request)) {
-      showReview(request, text);
-      return;
+    if (!sent && isCurrent(request)) {
+      if (request.source === "pasteBox" && !reviewRef.current) {
+        toast.info("Finish composing before pasting");
+        return;
+      }
+      if (reviewOnRefusal) {
+        setPasteBoxText(null);
+        showReview(request, text);
+        return;
+      }
     }
     cancel();
     if (!sent) {
@@ -182,13 +189,14 @@ export function useTerminalPaste(
 
   const offerText = (request: PasteRequest, raw: string) => {
     if (!isCurrent(request)) return;
-    setPasteBoxText(null);
+    if (request.source !== "pasteBox") setPasteBoxText(null);
     const text = stripPasteControlCharacters(raw).replace(/\n+$/, "");
     const hasLineBreakOrTab = /[\n\t]/.test(text);
     if (!text) {
       cancel();
-      toast.info("Clipboard is empty");
+      toast.info(request.source === "pasteBox" ? "Nothing to paste" : "Clipboard is empty");
     } else if (hasLineBreakOrTab && !request.session.pastesBracketed()) {
+      setPasteBoxText(null);
       showReview(request, text);
     } else {
       send(request, text, request.enter && !hasLineBreakOrTab, hasLineBreakOrTab);
@@ -227,6 +235,10 @@ export function useTerminalPaste(
     requestRef.current = request;
     if (nativeText !== undefined) {
       offerText(request, nativeText);
+      return;
+    }
+    if (source === "pasteBox") {
+      setPasteBoxText("");
       return;
     }
     if (source === "pasteHost") {

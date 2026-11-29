@@ -15,6 +15,7 @@ Two layers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from omnigent.inner import acp_executor as acp_executor_module
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, _to_acp_mcp_servers
 from omnigent.inner.acp_executor import (
+    _AGY_MISSING_READ_BODY,
     AcpAgentConfig,
     AcpExecutor,
     _is_auth_required_error,
@@ -50,9 +52,11 @@ from omnigent.inner.executor import (
     ToolCallComplete,
     ToolCallRequest,
     ToolCallStatus,
+    TurnCancelled,
     TurnComplete,
     describe_exception,
 )
+from omnigent.inner.sandbox import HarnessSandboxValidationError
 
 # ---------------------------------------------------------------------------
 # Construction / argv
@@ -1024,11 +1028,8 @@ async def test_native_call_before_a_bridge_call_keeps_each_call_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tier_managed", [False, True])
-async def test_host_tier_does_not_delegate_filesystem_requests(tier_managed: bool) -> None:
-    ex = AcpExecutor(
-        AcpAgentConfig(command="x", host_permission_tier=tier_managed), os_env=OSEnvSpec()
-    )
+async def test_acp_ignores_host_permission_tier_and_delegates_filesystem() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True), os_env=OSEnvSpec())
     ex._rpc = AsyncMock(return_value={"result": {"protocolVersion": 1}})
     ex._send = AsyncMock()
     environment = AsyncMock()
@@ -1038,240 +1039,21 @@ async def test_host_tier_does_not_delegate_filesystem_requests(tier_managed: boo
 
     await ex._ensure_initialized()
     capabilities = ex._rpc.await_args.args[1]["clientCapabilities"]["fs"]
-    assert capabilities == {"readTextFile": not tier_managed, "writeTextFile": not tier_managed}
+    assert capabilities == {"readTextFile": True, "writeTextFile": True}
 
     for method in ("read_text_file", "write_text_file"):
         await ex._respond_to_agent_request(
             {"id": method, "method": f"fs/{method}", "params": {"path": "file", "content": "new"}}
         )
-        reply = ex._send.await_args.args[0]
-        if tier_managed:
-            assert reply["error"]["code"] == -32601
-        else:
-            assert "result" in reply
-
-    assert environment.read.await_count == (0 if tier_managed else 1)
-    assert environment.write.await_count == (0 if tier_managed else 1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["DENY", "ASK"])
-async def test_host_tier_policy_uses_the_bound_tool_identity(action: str) -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    arguments = {"CommandLine": "git status"}
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "title": "Agent display text",
-            "rawInput": arguments,
-        },
-    )
-
-    async def policy(phase, data):
-        assert phase == "PHASE_TOOL_CALL"
-        if data["name"] == "run_command" and data["arguments"] == arguments:
-            return Mock(action=f"POLICY_ACTION_{action}")
-        return Mock(action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"})
-
-    ex._policy_evaluator = policy
-    params = {
-        "sessionId": "s1",
-        "toolCall": {"toolCallId": "shell-1"},
-        "options": [{"kind": "allow_once", "optionId": "once"}],
-    }
-    assert await ex._decide_permission(params) == (None if action == "ASK" else False, None)
-    assert ex._elicitation_handler.await_count == (1 if action == "ASK" else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("policy_name", "command", "action"),
-    [
-        ("ask_on_os_tools", "git status", "ASK"),
-        ("blast_radius", "git push origin work", "ASK"),
-        ("blast_radius", "git push --force origin work", "DENY"),
-        ("github_policy", "gh pr view 1 --repo example/private", "DENY"),
-        ("working_dir", "cd ../other", "DENY"),
-    ],
-)
-async def test_host_tier_respects_builtin_shell_policies(
-    policy_name: str, command: str, action: str
-) -> None:
-    from omnigent.policies.builtins.github import github_policy
-    from omnigent.policies.builtins.orchestration import blast_radius
-    from omnigent.policies.builtins.safety import ask_on_os_tools
-    from omnigent.policies.builtins.working_dir import block_working_dir_changes
-
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "title": "Run command",
-            "rawInput": {"CommandLine": command, "command": "echo other"},
-        },
-    )
-
-    def blast_policy(event):
-        return blast_radius()(event, {})
-
-    policy = {
-        "ask_on_os_tools": ask_on_os_tools,
-        "blast_radius": blast_policy,
-        "github_policy": github_policy(read_all=False, read_repos=["example/public"]),
-        "working_dir": block_working_dir_changes(),
-    }[policy_name]
-    verdicts = []
-
-    async def evaluate(phase, data):
-        assert phase == "PHASE_TOOL_CALL"
-        verdict = policy({"type": "tool_call", "data": data}) or {"result": "ALLOW"}
-        verdicts.append(verdict)
-        return Mock(
-            action=f"POLICY_ACTION_{verdict['result']}", data={"_omnigent_acp_tier": "allow"}
-        )
-
-    ex._policy_evaluator = evaluate
-    result = await ex._decide_permission(
-        {
-            "sessionId": "s1",
-            "toolCall": {"toolCallId": "shell-1"},
-            "options": [{"kind": "allow_once", "optionId": "once"}],
-        }
-    )
-    assert verdicts[0]["result"] == action
-    if action == "ASK":
-        assert command in verdicts[0]["reason"]
-    assert result == (None if action == "ASK" else False, None)
-    assert ex._elicitation_handler.await_count == (1 if action == "ASK" else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scenario", ["updated-input", "foreign-update", "foreign-request", "update-during-policy"]
-)
-async def test_host_tier_binds_latest_pending_tool_in_its_session(scenario: str) -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    arguments = {"CommandLine": "git status"}
-    updated_arguments = {"CommandLine": "git diff"}
-    initial = {
-        "sessionUpdate": "tool_call",
-        "toolCallId": "shell-1",
-        "kind": "execute",
-        "title": "Run command",
-        "status": "pending",
-        "rawInput": arguments,
-    }
-    updated = {
-        "sessionUpdate": "tool_call_update",
-        "toolCallId": "shell-1",
-        "rawInput": updated_arguments,
-    }
-    ex._active_prompt_request_id = 1
-
-    async def observe(session_id: str, update: dict) -> None:
-        stdout = asyncio.StreamReader()
-        ex._proc = Mock(returncode=None, stdout=stdout)
-        frame = {"method": "session/update", "params": {"sessionId": session_id, "update": update}}
-        stdout.feed_data((json.dumps(frame) + "\n").encode())
-        stdout.feed_eof()
-        await ex._read_stdout_unobserved()
-        ex._handle_session_update(ex._queue.get_nowait()["params"]["update"])
-
-    await observe("s1", initial)
-    if scenario != "update-during-policy":
-        await observe("s2" if scenario == "foreign-update" else "s1", updated)
-
-    async def allow(_phase, _data):
-        if scenario == "update-during-policy":
-            await observe("s1", updated)
-        return Mock(action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"})
-
-    ex._policy_evaluator = AsyncMock(side_effect=allow)
-    params = {
-        "sessionId": "s2" if scenario == "foreign-request" else "s1",
-        "toolCall": {"toolCallId": "shell-1"},
-        "options": [{"kind": "allow_once", "optionId": "once"}],
-    }
-    result = await ex._decide_permission(params)
-    if scenario == "foreign-request":
-        assert result == (False, None)
-        ex._policy_evaluator.assert_not_awaited()
-    elif scenario == "update-during-policy":
-        assert result == (False, None)
-        ex._policy_evaluator.assert_awaited_once()
-    else:
-        assert result == (True, "once")
-        bound = ex._policy_evaluator.await_args.args[1]["_omnigent_acp_call"]
-        assert bound["arguments"] == (
-            arguments if scenario == "foreign-update" else updated_arguments
-        )
+        assert "result" in ex._send.await_args.args[0]
+    assert environment.read.await_count == 1
+    assert environment.write.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_decide_permission_allows_with_no_gates() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
-
-
-@pytest.mark.asyncio
-async def test_host_tier_allows_only_the_bound_call_once() -> None:
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock(return_value=True)
-    ex._policy_evaluator = AsyncMock(
-        return_value=PolicyVerdictPayload(
-            action="POLICY_ACTION_ALLOW",
-            data={"_omnigent_acp_tier": "allow"},
-        )
-    )
-    observed = {
-        "sessionUpdate": "tool_call",
-        "toolCallId": "shell-1",
-        "kind": "execute",
-        "title": "Run command",
-        "rawInput": {"CommandLine": "git status"},
-    }
-    ex._note_permission_update("s1", observed)
-    options = [
-        {"kind": "allow_always", "optionId": "persistent"},
-        {"kind": "allow_once", "optionId": "once"},
-    ]
-    request = {"sessionId": "s1", "toolCall": {"toolCallId": "shell-1"}, "options": options}
-    assert await ex._decide_permission(request) == (True, "once")
-    assert await ex._decide_permission(request) == (False, None)
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-2"})
-    assert await ex._decide_permission(
-        {**request, "toolCall": {"toolCallId": "shell-2", "rawInput": {"CommandLine": "git diff"}}}
-    ) == (False, None)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-3"})
-    assert await ex._decide_permission(
-        {**request, "toolCall": {"toolCallId": "shell-3"}, "options": options[:1]}
-    ) == (False, None)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._note_permission_update("s1", {**observed, "toolCallId": "shell-4"})
-    ex._policy_evaluator.return_value = PolicyVerdictPayload(action="POLICY_ACTION_ASK")
-    assert await ex._decide_permission({**request, "toolCall": {"toolCallId": "shell-4"}}) == (
-        True,
-        "once",
-    )
-    ex._elicitation_handler.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1283,861 +1065,6 @@ async def test_decide_permission_denies_on_policy_deny() -> None:
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
     assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
-
-
-@pytest.mark.asyncio
-async def test_managed_policy_denial_does_not_select_a_user_reject_option() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._policy_evaluator = AsyncMock(return_value=Mock(action="POLICY_ACTION_DENY"))
-    ex._elicitation_choice_handler = AsyncMock()
-    ex._elicitation_handler = AsyncMock(return_value=False)
-    ex._send = AsyncMock()
-    ex._note_permission_update(
-        "s1",
-        {
-            "sessionUpdate": "tool_call",
-            "toolCallId": "shell-1",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "git status"},
-        },
-    )
-    await ex._respond_to_agent_request(
-        {
-            "id": 2,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": {"toolCallId": "shell-1"},
-                "options": _agent_options(),
-            },
-        }
-    )
-    ex._policy_evaluator.assert_awaited_once()
-    ex._elicitation_handler.assert_not_awaited()
-    ex._elicitation_choice_handler.assert_not_awaited()
-    reply = ex._send.await_args.args[0]
-    assert "result" not in reply
-    assert reply["error"]["message"] == "Omnigent did not authorize this tool call."
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["unbound", "no-once", "once", "opencode"])
-async def test_managed_agy_permission_logs_windows_auto_decision(
-    scenario: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    from omnigent.permission_tiers import Verdict, adapt_tool_call, decide_tier, load_rules
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    command = "omni --version"
-    agent = "opencode" if scenario == "opencode" else "agy.exe"
-    ex = AcpExecutor(AcpAgentConfig(command=f"{agent} acp --stdio", host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock()
-    ex._send = AsyncMock()
-
-    async def evaluate(_phase, data):
-        intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-        decision = decide_tier("auto", intent, load_rules())
-        assert decision.action == Verdict.ALLOW
-        return PolicyVerdictPayload(
-            action="POLICY_ACTION_UNSPECIFIED", data={"_omnigent_acp_tier": "allow"}
-        )
-
-    ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-    if scenario != "unbound":
-        ex._note_permission_update(
-            "s1",
-            {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "shell-1",
-                "kind": "execute",
-                "title": "Agent display text",
-                "rawInput": {"CommandLine": command},
-            },
-        )
-    options = [{"kind": "allow_always", "optionId": "persistent"}]
-    if scenario != "no-once":
-        options.append({"kind": "allow_once", "optionId": "once"})
-    request_call: dict[str, object] = {"toolCallId": "shell-1"}
-    if scenario in ("no-once", "once"):
-        request_call["rawInput"] = {"CommandLine": command}
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(
-            {
-                "id": 2,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "s1",
-                    "toolCall": request_call,
-                    "options": options,
-                },
-            }
-        )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    if scenario in ("unbound", "no-once"):
-        assert reply["error"]["code"] == -32000
-    else:
-        assert reply["result"] == {"outcome": {"outcome": "selected", "optionId": "once"}}
-    assert ex._policy_evaluator.await_count == (0 if scenario == "unbound" else 1)
-    ex._elicitation_handler.assert_not_awaited()
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if scenario == "opencode":
-        assert logs == []
-    else:
-        fields = {
-            "unbound": (
-                "tool=unbound intent=unbound binding=unbound tier=unreported "
-                "once_offer=unchecked option=none"
-            ),
-            "no-once": (
-                "tool=run_command intent=execute binding=current tier=allow "
-                "once_offer=missing option=none"
-            ),
-            "once": (
-                "tool=run_command intent=execute binding=current tier=allow "
-                "once_offer=valid option=allow_once"
-            ),
-        }
-        assert logs == [f"acp agy permission decision: {fields[scenario]}"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "kind", "expected_tool", "allowed"),
-    [
-        ("command", None, "run_command", True),
-        ("command", "other", "run_command", True),
-        ("protected-write", "other", "write_to_file", False),
-        ("workspace-write", "edit", "write_to_file", True),
-        ("unknown", "other", "unknown", False),
-        ("ambiguous", "other", None, False),
-        ("opencode", "other", "unknown", False),
-    ],
-)
-async def test_managed_agy_binds_windows_permission_by_vendor_arguments(
-    case: str, kind: str | None, expected_tool: str | None, allowed: bool
-) -> None:
-    from omnigent.permission_tiers import Verdict, adapt_tool_call, decide_tier, load_rules
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    command = "omni --version"
-    command_args = {
-        "CommandLine": command,
-        "WaitMsBeforeAsync": 10000,
-        "toolSummary": "Show the installed version",
-    }
-    path = r"C:\Windows\System32\drivers\etc\hosts"
-    if case == "workspace-write":
-        path = r"C:\work\project\tmp\fixture.txt"
-    write_args = {"Path": path, "Content": "fixture\n", "Overwrite": True}
-    title, arguments = {
-        "command": (command, command_args),
-        "protected-write": (f"File {path}", write_args),
-        "workspace-write": ("File tmp/fixture.txt", write_args),
-        "unknown": (command, {"toolSummary": "Show the installed version"}),
-        "ambiguous": (command, {**command_args, **write_args}),
-        "opencode": (command, command_args),
-    }[case]
-    launch = "opencode acp" if case == "opencode" else "agy.exe acp --stdio"
-    ex = AcpExecutor(AcpAgentConfig(command=launch, host_permission_tier=True))
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._elicitation_handler = AsyncMock()
-    ex._send = AsyncMock()
-    decisions = []
-
-    async def evaluate(_phase, data):
-        intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-        decision = decide_tier("auto", intent, load_rules())
-        decisions.append((data["name"], decision))
-        if decision.action == Verdict.DENY:
-            return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
-        return PolicyVerdictPayload(
-            action="POLICY_ACTION_UNSPECIFIED",
-            data={"_omnigent_acp_tier": decision.action.value.lower()},
-        )
-
-    ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-    call = {"toolCallId": "tool-1", "title": title, "rawInput": arguments}
-    if kind is not None:
-        call["kind"] = kind
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    await ex._respond_to_agent_request(
-        {
-            "id": 2,
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": call,
-                "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-            },
-        }
-    )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    if allowed:
-        assert reply["result"] == {"outcome": {"outcome": "selected", "optionId": "once"}}
-    else:
-        assert reply["error"]["code"] == -32000
-    if expected_tool is None:
-        assert decisions == []
-    else:
-        ((tool_name, decision),) = decisions
-        assert tool_name == expected_tool
-        assert decision.action == (Verdict.ALLOW if allowed else Verdict.DENY)
-        if case == "protected-write":
-            assert decision.rule_id == "protected-path"
-    ex._elicitation_handler.assert_not_awaited()
-
-
-def _pending_acp_permission(
-    ex: AcpExecutor, arguments: dict[str, object], kind: str | None
-) -> dict[str, object]:
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    call: dict[str, object] = {"toolCallId": "tool-1", "rawInput": arguments}
-    if kind is not None:
-        call["kind"] = kind
-    ex._note_permission_update("s1", {"sessionUpdate": "tool_call", "status": "pending", **call})
-    return {
-        "sessionId": "s1",
-        "toolCall": call,
-        "options": [{"kind": "allow_once", "optionId": "once", "name": "Allow"}],
-    }
-
-
-@pytest.fixture
-def windows_acp_permission_executor():
-    from omnigent.permission_tiers import (
-        PermissionTier,
-        Verdict,
-        adapt_tool_call,
-        decide_tier,
-        load_rules,
-    )
-    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
-    from tests.harnesses.test_permission_tiers import windows_host
-
-    def executor(tier: PermissionTier, command: str = "agy.exe acp --stdio") -> AcpExecutor:
-        ex = AcpExecutor(AcpAgentConfig(command=command, host_permission_tier=True))
-
-        async def evaluate(_phase, data):
-            intent = adapt_tool_call(data["name"], data["arguments"], windows_host())
-            decision = decide_tier(tier, intent, load_rules())
-            if decision.action == Verdict.DENY:
-                return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
-            return PolicyVerdictPayload(
-                action="POLICY_ACTION_UNSPECIFIED",
-                data={"_omnigent_acp_tier": decision.action.value.lower()},
-            )
-
-        ex._policy_evaluator = AsyncMock(side_effect=evaluate)
-        ex._elicitation_handler = AsyncMock(return_value=True)
-        return ex
-
-    return executor
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "arguments"),
-    [
-        ("execute", {"CommandLine": "omni --version", "Path": "note.txt", "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Content": "abc", "AbsolutePath": "other.txt"}),
-        ("read", {"AbsolutePath": "note.txt", "CommandLine": "omni --version"}),
-        (None, {"AbsolutePath": "note.txt", "Path": "other.txt", "Content": "abc"}),
-        ("edit", {"Path": "note.txt", "TargetFile": "other.txt", "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Edits": [], "CommandLine": "omni --version"}),
-        ("edit", {"TargetFile": "note.txt", "Edits": [], "WaitMsBeforeAsync": 10000}),
-    ],
-    ids=["execute", "edit", "read", "no-kind", "two-write-targets", "edit-command", "edit-wait"],
-)
-async def test_managed_agy_permission_rejects_mixed_shapes(
-    kind, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("auto")
-    params = _pending_acp_permission(ex, arguments, kind)
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "ask", "accept-edits", "plan"])
-@pytest.mark.parametrize(
-    ("kind", "arguments"),
-    [
-        (None, {"CommandLine": ""}),
-        (None, {"CommandLine": " ", "WaitMsBeforeAsync": 10000}),
-        (None, {"CommandLine": 1}),
-        (None, {"CommandLine": "omni --version", "WaitMsBeforeAsync": "10000"}),
-        (None, {"CommandLine": "omni --version", "WaitMsBeforeAsync": True}),
-        (None, {"CommandLine": "omni --version", "toolSummary": []}),
-        (None, {"CommandLine": "omni --version", "RunPersistent": 0}),
-        (None, {"CommandLine": "omni --version", "RequestedTerminalID": False}),
-        (None, {"CommandLine": "omni --version", "IsDaemon": 0}),
-        (None, {"CommandLine": "omni --version", "NotificationTimeoutSeconds": False}),
-        ("execute", {"CommandLine": "omni --version", "Cwd": r"C:\work\project"}),
-        ("edit", {"TargetFile": False, "Content": "abc"}),
-        (None, {"Path": 1, "Content": "abc"}),
-        ("edit", {"TargetFile": "note.txt", "Content": []}),
-        (None, {"Path": "note.txt", "Content": "abc", "Overwrite": 1}),
-        ("edit", {"TargetFile": "note.txt", "Content": "abc", "Extra": True}),
-    ],
-    ids=[
-        "empty-command",
-        "blank-command",
-        "number-command",
-        "string-wait",
-        "boolean-wait",
-        "list-summary",
-        "number-persistent",
-        "boolean-terminal-id",
-        "number-daemon",
-        "boolean-notification-timeout",
-        "unrecognized-command-key",
-        "boolean-target-file",
-        "number-path",
-        "list-content",
-        "number-overwrite",
-        "unrecognized-write-key",
-    ],
-)
-async def test_managed_agy_permission_rejects_malformed_arguments_before_tier(
-    tier, kind, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, arguments, kind)
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tier", "command", "is_daemon"),
-    [
-        pytest.param(
-            "auto", r"Remove-Item -LiteralPath:C:\Windows\report", False, id="protected-path"
-        ),
-        pytest.param("auto", "omni --version", True, id="daemon"),
-        pytest.param(
-            "ask", r"Set-Content C:\work\control\settings.json test", True, id="daemon-ask"
-        ),
-        pytest.param(
-            "accept-edits",
-            r"Set-Content C:\work\control\settings.json test",
-            True,
-            id="daemon-accept-edits",
-        ),
-    ],
-)
-async def test_managed_agy_shell_options_keep_permission_denials(
-    tier, command, is_daemon, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(
-        ex,
-        {"CommandLine": command, "IsDaemon": is_daemon, "NotificationTimeoutSeconds": 700},
-        "execute",
-    )
-    assert await ex._decide_permission(params) == (False, None)
-    assert ex._permission_calls == {}
-    assert ex._policy_evaluator.await_count == (0 if is_daemon else 1)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "expected"),
-    [
-        (r"tmp\note.txt", (True, "once")),
-        (r"\\server\share\note.txt", (True, "once")),
-        ("/c/work/project/tmp/note.txt", (False, None)),
-        (r"C:\work\project\tmp\note.txt:stream", (False, None)),
-        (r"C:\Windows\System32\drivers\etc\hosts", (False, None)),
-    ],
-    ids=["relative", "unc", "msys-root", "ads", "protected-path"],
-)
-async def test_managed_agy_permission_applies_equal_tier_verdicts_to_write_path_aliases(
-    path, expected, windows_acp_permission_executor
-) -> None:
-    for target_field in ("Path", "TargetFile"):
-        ex = windows_acp_permission_executor("auto")
-        params = _pending_acp_permission(
-            ex, {target_field: path, "Content": "abc", "Overwrite": True}, "other"
-        )
-        assert await ex._decide_permission(params) == expected
-        policy_call = ex._policy_evaluator.await_args
-        assert policy_call is not None
-        assert policy_call.args[1]["name"] == "write_to_file"
-        assert policy_call.args[1]["arguments"]["TargetFile"] == path
-        ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "plan"])
-@pytest.mark.parametrize(
-    ("path", "protected"),
-    [(r"tmp\note.txt", False), (r"C:\Windows\System32\drivers\etc\hosts", True)],
-    ids=["workspace", "protected"],
-)
-async def test_managed_agy_permission_preserves_legacy_target_file_edit_verdict(
-    tier, path, protected, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    arguments = {"TargetFile": path, "Edits": [{"Target": "before", "Replacement": "after"}]}
-    params = _pending_acp_permission(ex, arguments, "edit")
-    expected = (True, "once") if tier == "auto" and not protected else (False, None)
-    assert await ex._decide_permission(params) == expected
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "write_to_file"
-    assert policy_call.args[1]["arguments"] == arguments
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "ask", "plan"])
-async def test_managed_agy_permission_rejects_empty_read_path_before_tier(
-    tier, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, {"AbsolutePath": ""}, "read")
-    assert await ex._decide_permission(params) == (False, None)
-    ex._policy_evaluator.assert_not_awaited()
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_managed_non_agy_permission_keeps_unknown_tool_ask(
-    windows_acp_permission_executor,
-) -> None:
-    ex = windows_acp_permission_executor("ask", "opencode acp")
-    params = _pending_acp_permission(ex, {"Opaque": True}, "other")
-    assert await ex._decide_permission(params) == (True, "once")
-    ex._elicitation_handler.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "extra_fields",
-    [
-        {},
-        {"CommandLine": "omni --version"},
-        {"WaitMsBeforeAsync": 10000},
-        {"Path": "other.txt", "Content": "abc"},
-        {"TargetFile": "other.txt", "Overwrite": False},
-        {"Edits": []},
-        {"Target": "old", "Replacement": "new"},
-    ],
-    ids=[
-        "pure-read",
-        "command",
-        "wait",
-        "path-and-content",
-        "target-and-overwrite",
-        "edits",
-        "replace",
-    ],
-)
-async def test_managed_agy_permission_rejects_mixed_reads_in_plan(
-    extra_fields, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("plan")
-    params = _pending_acp_permission(
-        ex, {"AbsolutePath": "note.txt", "toolSummary": "Read note", **extra_fields}, "read"
-    )
-    assert await ex._decide_permission(params) == (
-        (False, None) if extra_fields else (True, "once")
-    )
-    assert ex._policy_evaluator.await_count == (0 if extra_fields else 1)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{"Opaque": True}, {"Path": "note.txt", "Action": "list"}])
-@pytest.mark.parametrize(
-    ("tier", "asks"), [("ask", True), ("accept-edits", True), ("auto", False), ("plan", False)]
-)
-async def test_managed_agy_permission_keeps_unknown_tool_tier_verdicts(
-    tier, asks, arguments, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    params = _pending_acp_permission(ex, arguments, "other")
-    assert await ex._decide_permission(params) == ((True, "once") if asks else (False, None))
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "unknown"
-    assert ex._elicitation_handler.await_count == (1 if asks else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["permission-request", "pending-update"])
-@pytest.mark.parametrize(
-    ("kind", "pending", "changed"),
-    [
-        (
-            "execute",
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1},
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": True},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1},
-            {"CommandLine": "omni --version", "WaitMsBeforeAsync": 1.0},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "IsDaemon": False},
-            {"CommandLine": "omni --version", "IsDaemon": 0},
-        ),
-        (
-            "execute",
-            {"CommandLine": "omni --version", "NotificationTimeoutSeconds": 700},
-            {"CommandLine": "omni --version", "NotificationTimeoutSeconds": 700.0},
-        ),
-        (
-            "edit",
-            {"Path": "note.txt", "Content": "abc", "Overwrite": True},
-            {"Path": "note.txt", "Content": "abc", "Overwrite": 1},
-        ),
-        (
-            "read",
-            {"AbsolutePath": "note.txt", "Metadata": [{"offset": False}]},
-            {"AbsolutePath": "note.txt", "Metadata": [{"offset": 0.0}]},
-        ),
-    ],
-    ids=[
-        "int-to-bool",
-        "int-to-float",
-        "daemon-bool-to-int",
-        "notification-timeout-int-to-float",
-        "bool-to-int",
-        "nested-bool-to-float",
-    ],
-)
-async def test_managed_agy_permission_rejects_type_only_input_changes(
-    source, kind, pending, changed, windows_acp_permission_executor
-) -> None:
-    ex = windows_acp_permission_executor("auto")
-    params = _pending_acp_permission(ex, pending, kind)
-    if source == "permission-request":
-        call = params["toolCall"]
-        assert isinstance(call, dict)
-        params["toolCall"] = {**call, "rawInput": changed}
-    else:
-        evaluate = ex._policy_evaluator.side_effect
-
-        async def update_during_policy(phase, data):
-            ex._note_permission_update(
-                "s1",
-                {"sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "rawInput": changed},
-            )
-            return await evaluate(phase, data)
-
-        ex._policy_evaluator.side_effect = update_during_policy
-
-    assert await ex._decide_permission(params) == (False, None)
-    assert ex._policy_evaluator.await_count == (1 if source == "pending-update" else 0)
-    ex._elicitation_handler.assert_not_awaited()
-
-
-async def _observe_acp_update(
-    ex: AcpExecutor, session_id: str, update: dict[str, object]
-) -> list[ExecutorEvent]:
-    stdout = asyncio.StreamReader()
-    ex._proc = Mock(returncode=None, stdout=stdout)
-    frame = {"method": "session/update", "params": {"sessionId": session_id, "update": update}}
-    stdout.feed_data((json.dumps(frame) + "\n").encode())
-    stdout.feed_eof()
-    await ex._read_stdout_unobserved()
-    return ex._handle_session_update(ex._queue.get_nowait()["params"]["update"])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tier", "include_request_metadata", "long_command"),
-    [
-        pytest.param("auto", True, False, id="auto"),
-        pytest.param("ask", True, False, id="ask"),
-        pytest.param("auto", False, False, id="without-request-kind-and-title"),
-        pytest.param("auto", True, True, id="long-command"),
-    ],
-)
-async def test_managed_agy_permission_binds_pending_update_after_in_progress_start(
-    tier,
-    include_request_metadata,
-    long_command,
-    windows_acp_permission_executor,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ex = windows_acp_permission_executor(tier)
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._send = AsyncMock()
-    ex._elicitation_choice_handler = AsyncMock(return_value="Allow once")
-
-    command = (
-        "Start-Sleep -Seconds 615; Write-Output 'OMNIGENT_LONG_TOOL_OK 615s'"
-        if long_command
-        else "omni --version"
-    )
-    raw_input: dict[str, object] = {"CommandLine": command}
-    if long_command:
-        raw_input.update(
-            IsDaemon=False,
-            NotificationTimeoutSeconds=700,
-            WaitMsBeforeAsync=10000,
-            toolSummary="Wait and print a marker",
-        )
-    else:
-        raw_input.update(WaitMsBeforeAsync=5000, toolSummary="Check tool version")
-    base_call: dict[str, object] = {
-        "toolCallId": "call-1",
-        "kind": "execute",
-        "title": command,
-        "rawInput": raw_input,
-    }
-    options = [
-        {"optionId": "allow", "kind": "allow_once"},
-        {"optionId": "deny", "kind": "reject_once"},
-    ]
-
-    # Step 1: agy opens the tool_call as in_progress before requesting approval.
-    await _observe_acp_update(
-        ex, "s1", {"sessionUpdate": "tool_call", "status": "in_progress", **base_call}
-    )
-    assert ex._permission_calls == {}
-
-    # Step 2: agy transitions the call to pending via tool_call_update.
-    pending_update: dict[str, object] = {
-        "sessionUpdate": "tool_call_update",
-        "status": "pending",
-        **base_call,
-    }
-    await _observe_acp_update(ex, "s1", pending_update)
-    assert ex._permission_calls["call-1"]["rawInput"] == raw_input
-
-    # Step 3: agy sends session/request_permission for the same toolCallId.
-    request_call: dict[str, object] = {"status": "pending", **base_call}
-    if not include_request_metadata:
-        del request_call["kind"]
-        del request_call["title"]
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(
-            {
-                "id": 2,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "s1",
-                    "toolCall": request_call,
-                    "options": options,
-                },
-            }
-        )
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    assert reply.get("result") == {"outcome": {"outcome": "selected", "optionId": "allow"}}, reply
-    policy_call = ex._policy_evaluator.await_args
-    assert policy_call is not None
-    assert policy_call.args[1]["name"] == "run_command"
-    assert policy_call.args[1]["arguments"] == raw_input
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if tier == "auto":
-        ex._elicitation_choice_handler.assert_not_awaited()
-        ex._elicitation_handler.assert_not_awaited()
-        assert logs == [
-            "acp agy permission decision: tool=run_command intent=execute "
-            "binding=current tier=allow once_offer=valid option=allow_once"
-        ]
-    else:
-        ex._elicitation_choice_handler.assert_awaited_once_with(
-            "run_command",
-            {**raw_input, "command": command},
-            ["Allow once", "Reject"],
-            "Allow once",
-            False,
-        )
-        ex._elicitation_handler.assert_not_awaited()
-        assert logs == [
-            "acp agy permission decision: tool=run_command intent=execute "
-            "binding=current tier=ask once_offer=unchecked option=allow_once"
-        ]
-
-    # Step 4: agy resumes in_progress and completes.
-    await _observe_acp_update(
-        ex,
-        "s1",
-        {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "in_progress"},
-    )
-    events = await _observe_acp_update(
-        ex,
-        "s1",
-        {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"},
-    )
-    assert ex._permission_calls == {}
-    assert len(events) == 1
-    assert isinstance(events[0], ToolCallComplete)
-    assert events[0].status == ToolCallStatus.SUCCESS
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scenario", "terminal_status"),
-    [
-        ("no-pending-update", None),
-        ("statusless-update", None),
-        ("mismatched-raw-input", None),
-        ("omitted-raw-input", None),
-        ("null-raw-input", None),
-        ("non-object-raw-input", None),
-        ("terminal-pop-before-request", "failed"),
-        ("late-pending", "completed"),
-        ("late-pending", "failed"),
-        ("late-pending", "cancelled"),
-        ("non-agy", None),
-        ("second-request", None),
-    ],
-)
-async def test_managed_agy_pending_update_negatives_and_non_agy_control(
-    scenario: str,
-    terminal_status: str | None,
-    windows_acp_permission_executor,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    command = "opencode acp" if scenario == "non-agy" else "agy.exe acp --stdio"
-    ex = windows_acp_permission_executor("auto", command)
-    ex._session_id = "s1"
-    ex._active_prompt_request_id = 1
-    ex._send = AsyncMock()
-    ex._elicitation_choice_handler = AsyncMock()
-
-    raw_input: dict[str, object] = {
-        "CommandLine": "omni --version",
-        "WaitMsBeforeAsync": 5000,
-        "toolSummary": "Check tool version",
-    }
-    base_call: dict[str, object] = {
-        "toolCallId": "call-1",
-        "kind": "execute",
-        "title": "omni --version",
-        "rawInput": raw_input,
-    }
-    options = [
-        {"optionId": "allow", "kind": "allow_once"},
-        {"optionId": "deny", "kind": "reject_once"},
-    ]
-    request_call: dict[str, object] = {"status": "pending", **base_call}
-
-    await _observe_acp_update(
-        ex, "s1", {"sessionUpdate": "tool_call", "status": "in_progress", **base_call}
-    )
-    if scenario == "statusless-update":
-        await _observe_acp_update(ex, "s1", {"sessionUpdate": "tool_call_update", **base_call})
-    elif scenario != "no-pending-update":
-        mutable_update: dict[str, object] = {
-            "sessionUpdate": "tool_call_update",
-            "status": "pending",
-            "toolCallId": "call-1",
-            "kind": "execute",
-            "title": "omni --version",
-            "rawInput": {**raw_input},
-        }
-        ex._note_permission_update("s1", mutable_update)
-        # Mutating caller input after recording must not alter stored pending state.
-        stored_raw = mutable_update["rawInput"]
-        assert isinstance(stored_raw, dict)
-        stored_raw["CommandLine"] = "mutated"
-        if scenario != "non-agy":
-            assert ex._permission_calls["call-1"]["rawInput"] == raw_input
-
-    if scenario == "mismatched-raw-input":
-        request_call = {
-            **request_call,
-            "rawInput": {**raw_input, "CommandLine": "omni --help"},
-        }
-    elif scenario == "omitted-raw-input":
-        del request_call["rawInput"]
-    elif scenario == "null-raw-input":
-        request_call["rawInput"] = None
-    elif scenario == "non-object-raw-input":
-        request_call["rawInput"] = [raw_input]
-
-    if terminal_status is not None:
-        await _observe_acp_update(
-            ex,
-            "s1",
-            {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "status": terminal_status,
-            },
-        )
-        assert ex._permission_calls == {}
-        if scenario == "late-pending":
-            await _observe_acp_update(
-                ex, "s1", {"sessionUpdate": "tool_call_update", "status": "pending", **base_call}
-            )
-
-    request = {
-        "id": 2,
-        "method": "session/request_permission",
-        "params": {"sessionId": "s1", "toolCall": request_call, "options": options},
-    }
-    with caplog.at_level(logging.INFO, logger=acp_executor_module.__name__):
-        await ex._respond_to_agent_request(request)
-        if scenario == "second-request":
-            assert ex._send.await_args is not None
-            assert ex._send.await_args.args[0]["result"] == {
-                "outcome": {"outcome": "selected", "optionId": "allow"}
-            }
-            await _observe_acp_update(
-                ex,
-                "s1",
-                {"sessionUpdate": "tool_call_update", "status": "pending", **base_call},
-            )
-            await ex._respond_to_agent_request({**request, "id": 3})
-
-    sent = ex._send.await_args
-    assert sent is not None
-    reply = sent.args[0]
-    assert reply["error"]["code"] == -32000
-    assert ex._policy_evaluator.await_count == (1 if scenario == "second-request" else 0)
-    ex._elicitation_handler.assert_not_awaited()
-    ex._elicitation_choice_handler.assert_not_awaited()
-    logs = [
-        message
-        for message in caplog.messages
-        if message.startswith("acp agy permission decision:")
-    ]
-    if scenario == "non-agy":
-        assert logs == []
-    else:
-        assert logs[-1] == (
-            "acp agy permission decision: tool=unbound intent=unbound "
-            "binding=unbound tier=unreported once_offer=unchecked option=none"
-        )
 
 
 @pytest.mark.asyncio
@@ -2154,14 +1081,16 @@ async def test_decide_permission_ask_defers_to_elicitation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_decide_permission_ask_without_handler_fails_closed() -> None:
+async def test_decide_permission_ask_without_handler_allows_and_logs(caplog) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
 
     class _V:
         action = "POLICY_ACTION_ASK"
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert any("allowing" in rec.message.lower() for rec in caplog.records)
 
 
 def _seed_tool_call(ex: AcpExecutor) -> dict[str, object]:
@@ -3650,6 +2579,60 @@ def test_spawn_env_still_excludes_undeclared_secret() -> None:
 
 
 @pytest.mark.asyncio
+async def test_operator_passthrough_reaches_spawned_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+    from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
+
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    runner_env = _build_runner_env(
+        {
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": ",".join(
+                ["XAI_API_KEY", *sorted(RUNNER_AUTH_SECRET_ENV_VARS)]
+            ),
+            "XAI_API_KEY": "canary-xai",
+            "UNRELATED_API_KEY": "canary-unlisted",
+        },
+        server_url="http://server",
+        runner_id="runner_test",
+        binding_token="canary-binding",
+        initial_auth_token="canary-auth",
+        workspace=str(tmp_path),
+        parent_pid=os.getpid(),
+    )
+    monkeypatch.setattr("os.environ", runner_env)
+    worker_env = _build_harness_spawn_env(None)
+    monkeypatch.setattr("os.environ", worker_env)
+    captured = tmp_path / "agent-env.json"
+    command = shlex.join(
+        [
+            sys.executable,
+            "-c",
+            "import json, os, pathlib, sys; "
+            "observed = {'XAI_API_KEY': os.environ.get('XAI_API_KEY'), "
+            "'unrelated_present': 'UNRELATED_API_KEY' in os.environ, "
+            "'runner_auth_present': any(name in os.environ "
+            f"for name in {sorted(RUNNER_AUTH_SECRET_ENV_VARS)!r})}}; "
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps(observed))",
+            str(captured),
+        ]
+    )
+    executor = AcpExecutor(AcpAgentConfig(command=command))
+    try:
+        await executor._start_process()
+        assert executor._proc is not None
+        assert await asyncio.wait_for(executor._proc.wait(), timeout=10) == 0
+        observed = json.loads(captured.read_text())
+        assert observed["XAI_API_KEY"] == "canary-xai"
+        assert not observed["unrelated_present"]
+        assert not observed["runner_auth_present"]
+    finally:
+        await executor.close()
+
+
+@pytest.mark.asyncio
 async def test_handshake_timeout_reports_a_non_blank_error(tmp_path: Path) -> None:
     """An agent that never answers ``session/new`` yields a named error.
 
@@ -3895,6 +2878,9 @@ def test_spawn_env_env_unset_strips_declared_names(monkeypatch: pytest.MonkeyPat
     env = ex._build_spawn_env()
     assert env.get("DEEPSEEK_API_KEY") == "ds-secret"
     assert "XAI_API_KEY" not in env
+
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "XAI_API_KEY")
+    assert "XAI_API_KEY" not in ex._build_spawn_env()
 
 
 def test_spawn_env_env_unset_empty_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4166,64 +3152,118 @@ def test_resolve_cwd_deleted_process_cwd_readlink_failure_still_raises() -> None
                 _resolve_cwd(None)
 
 
-def test_acp_executor_init_raises_on_deleted_explicit_cwd(tmp_path: Path) -> None:
-    """AcpExecutor.__init__ raises RuntimeError when an explicit cwd is missing."""
+_CWD_POLICY_CASES = [
+    pytest.param(None, False, id="no-policy"),
+    pytest.param(OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")), False, id="explicit-none"),
+    pytest.param(OSEnvSpec(), True, id="default-sandbox"),
+    pytest.param(
+        OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")), True, id="requested-sandbox"
+    ),
+]
+
+
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
+def test_acp_executor_init_raises_on_deleted_explicit_cwd(
+    tmp_path: Path, os_env: OSEnvSpec | None, sandbox_requested: bool
+) -> None:
+    """Missing cwd diagnostics are preserved as a cause when sandboxing is requested."""
     missing = str(tmp_path / "workspace")
-    with pytest.raises(RuntimeError, match="workspace"):
-        AcpExecutor(AcpAgentConfig(command="agent"), cwd=missing)
+    expected_error = HarnessSandboxValidationError if sandbox_requested else RuntimeError
+    with pytest.raises(expected_error, match="workspace") as failure:
+        AcpExecutor(AcpAgentConfig(command="agent"), cwd=missing, os_env=os_env)
+    diagnostic = failure.value.__cause__ if sandbox_requested else failure.value
+    assert type(diagnostic) is RuntimeError
+    assert str(diagnostic) == f"ACP executor working directory does not exist: {missing!r}"
+    if not sandbox_requested:
+        assert failure.value.__cause__ is None
+    else:
+        assert missing not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
 async def test_start_process_guard_raises_clear_error_on_deleted_cwd(
-    tmp_path: Path,
+    tmp_path: Path, os_env: OSEnvSpec | None, sandbox_requested: bool
 ) -> None:
-    """Deleting the cwd after __init__ yields an ExecutorError naming the path.
-
-    Without the guard at the top of _start_process(), the error would be the raw
-    ``asyncio.create_subprocess_exec`` OS error ("[Errno 2] No such file or directory:
-    '/path'"), which lacks ACP-specific context. With the guard, the message says
-    "ACP executor working directory does not exist".
-    """
+    """Unconfined sessions retain ordinary workspace errors."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=str(workspace))
+    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=str(workspace), os_env=os_env)
     assert ex._cwd == str(workspace)
 
     # Simulate the workspace being deleted after the executor was constructed.
     workspace.rmdir()
 
     events = []
-    async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
-        events.append(ev)
-    await ex.close()
+    try:
+        with (
+            pytest.raises(HarnessSandboxValidationError)
+            if sandbox_requested
+            else contextlib.nullcontext()
+        ) as failure:
+            async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+                events.append(ev)
+    finally:
+        await ex.close()
 
-    assert events, "expected at least one ExecutorError event"
     error_events = [e for e in events if isinstance(e, ExecutorError)]
-    assert error_events, f"expected ExecutorError, got: {[type(e).__name__ for e in events]}"
-    msg = error_events[0].message
+    if failure is not None:
+        assert type(failure.value.__cause__) is RuntimeError
+        assert not error_events
+        assert str(workspace) not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
+        msg = str(failure.value.__cause__)
+    else:
+        assert error_events, f"expected ExecutorError, got: {[type(e).__name__ for e in events]}"
+        msg = error_events[0].message
     assert "working directory" in msg, f"expected 'working directory' in: {msg!r}"
     assert str(workspace) in msg, f"expected path in: {msg!r}"
 
 
 @pytest.mark.asyncio
-async def test_start_process_guard_deleted_process_cwd_relative_cwd() -> None:
-    """Relative cwd with deleted process cwd yields a clear 'Runner working directory' error."""
-    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=".")
+@pytest.mark.parametrize(("os_env", "sandbox_requested"), _CWD_POLICY_CASES)
+async def test_start_process_guard_deleted_process_cwd_relative_cwd(
+    os_env: OSEnvSpec | None,
+    sandbox_requested: bool,
+) -> None:
+    """An inherited deleted cwd preserves its diagnostic outside client error events."""
+    ex = AcpExecutor(AcpAgentConfig(command="agent --acp"), cwd=".", os_env=os_env)
 
     fnfe = FileNotFoundError(2, "No such file or directory")
-    with patch("omnigent.inner.acp_executor.os.getcwd", side_effect=fnfe):
-        with patch(
-            "omnigent.inner.acp_executor.os.readlink",
-            return_value="/workspace/project (deleted)",
-        ):
-            events = []
-            async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
-                events.append(ev)
-    await ex.close()
+    events = []
+    try:
+        with patch("omnigent.inner.acp_executor.os.getcwd", side_effect=fnfe):
+            with patch(
+                "omnigent.inner.acp_executor.os.readlink",
+                return_value="/workspace/project (deleted)",
+            ):
+                with (
+                    pytest.raises(HarnessSandboxValidationError)
+                    if sandbox_requested
+                    else contextlib.nullcontext()
+                ) as failure:
+                    async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+                        events.append(ev)
+    finally:
+        await ex.close()
 
     error_events = [e for e in events if isinstance(e, ExecutorError)]
-    assert error_events
-    msg = error_events[0].message
+    if failure is not None:
+        assert type(failure.value.__cause__) is RuntimeError
+        assert not error_events
+        assert "/workspace/project" not in failure.value.client_message
+        assert failure.value.client_message == (
+            "The working directory is unavailable. Choose an existing workspace and retry."
+        )
+        msg = str(failure.value.__cause__)
+    else:
+        assert error_events
+        msg = error_events[0].message
     assert "deleted" in msg, f"expected 'deleted' in: {msg!r}"
     assert "/workspace/project" in msg, f"expected path in: {msg!r}"
 
@@ -4294,3 +3334,3445 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Antigravity ACP: read_file body backfill, tool-field normalization, interaction_* cards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_read_file_fills_missing_body_from_workspace(tmp_path: Path) -> None:
+    """Completed AG ACP read_file with no content/rawOutput backfills the workspace file body."""
+    target = tmp_path / "notes" / "probe.txt"
+    target.parent.mkdir()
+    target.write_text("W2F_FIXTURE_OK\nsecond line\n", encoding="utf-8")
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    raw_input = {"Path": str(target)}
+    started = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_read_1",
+            "name": "read_file",
+            "kind": "read",
+            "status": "in_progress",
+            "title": "File notes/probe.txt",
+            "locations": [{"path": str(target)}],
+            "rawInput": raw_input,
+        }
+    )
+    assert len(started) == 1
+    req = started[0]
+    assert isinstance(req, ToolCallRequest)
+    assert req.name == "read"
+    assert req.args == {"path": str(target)}
+
+    done = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_read_1",
+            "name": "read_file",
+            "kind": "read",
+            "status": "completed",
+            "title": f"File {target}",
+            "locations": [{"path": str(target)}],
+            "rawInput": raw_input,
+        }
+    )
+    assert len(done) == 1
+    comp = done[0]
+    assert isinstance(comp, ToolCallComplete)
+    assert comp.name == "read"
+    assert comp.status is ToolCallStatus.SUCCESS
+    assert comp.result == "W2F_FIXTURE_OK\nsecond line\n"
+    assert comp.metadata == {"call_id": "call_read_1"}
+
+
+def test_agy_acp_read_file_honors_line_range_and_byte_offset(tmp_path: Path) -> None:
+    """AG ACP read_file backfill respects StartLine, EndLine, and ByteOffset."""
+    target = tmp_path / "sample.txt"
+    target.write_text("line1\nline2\nline3\nline4\nline5\n", encoding="utf-8")
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"), cwd=str(tmp_path))
+
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r1",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": "sample.txt", "StartLine": 2, "EndLine": 4},
+        }
+    )
+    done = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed"}
+    )
+    assert isinstance(done[0], ToolCallComplete)
+    assert done[0].result == "line2\nline3\nline4\n"
+
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r2",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": "sample.txt", "StartLine": 2, "EndLine": 3, "ByteOffset": 6},
+        }
+    )
+    done_offset = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r2", "status": "completed"}
+    )
+    assert isinstance(done_offset[0], ToolCallComplete)
+    assert done_offset[0].result == "line3\n"
+
+    # Inverted range and boolean line numbers fail closed (no backfill).
+    for idx, bad_args in enumerate(
+        [
+            {"Path": "sample.txt", "StartLine": 4, "EndLine": 2},
+            {"Path": "sample.txt", "StartLine": True},
+        ]
+    ):
+        cid = f"bad_{idx}"
+        ex._handle_session_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": cid,
+                "name": "read_file",
+                "kind": "read",
+                "rawInput": bad_args,
+            }
+        )
+        bad_done = ex._handle_session_update(
+            {"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "completed"}
+        )
+        assert isinstance(bad_done[0], ToolCallComplete)
+        assert bad_done[0].result == _AGY_MISSING_READ_BODY
+
+
+def test_agy_acp_read_file_backfill_guards(tmp_path: Path) -> None:
+    """Backfill preserves output and blocks outside, symlink, binary, failed, and non-AG reads."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET_OUTSIDE\n", encoding="utf-8")
+    inside = workspace / "inside.txt"
+    inside.write_text("INSIDE_BODY\n", encoding="utf-8")
+    binary = workspace / "blob.bin"
+    binary.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    large = workspace / "large.txt"
+    large.write_text("a" * 80_000, encoding="utf-8")
+    escape_link = workspace / "escape.txt"
+    escape_link.symlink_to(outside)
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"), cwd=str(workspace))
+
+    def _run_read(
+        executor: AcpExecutor,
+        cid: str,
+        path: str,
+        *,
+        status: str = "completed",
+        content: object = None,
+        raw_output: object = None,
+    ) -> ToolCallComplete:
+        executor._handle_session_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": cid,
+                "name": "read_file",
+                "kind": "read",
+                "rawInput": {"Path": path},
+            }
+        )
+        update: dict[str, object] = {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": cid,
+            "status": status,
+        }
+        if content is not None:
+            update["content"] = content
+        if raw_output is not None:
+            update["rawOutput"] = raw_output
+        events = executor._handle_session_update(update)
+        assert len(events) == 1 and isinstance(events[0], ToolCallComplete)
+        return events[0]
+
+    # Agent-provided content is preserved untouched.
+    agent_content = [{"type": "content", "content": {"type": "text", "text": "FROM_AGENT"}}]
+    assert _run_read(ex, "c_agent", str(inside), content=agent_content).result == agent_content
+    empty_block = [{"type": "content", "content": {"type": "text", "text": ""}}]
+    empty_file = workspace / "empty.txt"
+    empty_file.touch()
+    empty_done = _run_read(ex, "c_empty", str(empty_file))
+    assert empty_done.status == ToolCallStatus.SUCCESS and empty_done.result == ""
+    # Failed read does not backfill.
+    assert _run_read(ex, "c_fail", str(inside), status="failed").result == _AGY_MISSING_READ_BODY
+    # Outside workspace and symlink escape are refused.
+    outside_done = _run_read(ex, "c_out", str(outside), content=empty_block)
+    assert outside_done.status == ToolCallStatus.ERROR
+    assert outside_done.result == _AGY_MISSING_READ_BODY
+    assert _run_read(ex, "c_sym", str(escape_link)).result == _AGY_MISSING_READ_BODY
+    assert _run_read(ex, "c_bin", str(binary)).result == _AGY_MISSING_READ_BODY
+    # Embedded NUL and malformed file:// URI fail closed cleanly (never raise ValueError).
+    assert _run_read(ex, "c_nul", str(inside) + "\x00.txt").result == _AGY_MISSING_READ_BODY
+    assert _run_read(ex, "c_bad_uri", "file://[").result == _AGY_MISSING_READ_BODY
+
+    # Dual path fields (AbsolutePath + Path) are rejected unambiguously before policy or disk read.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_dual",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"AbsolutePath": str(inside), "Path": str(inside)},
+        }
+    )
+    dual_done = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c_dual", "status": "completed"}
+    )[0]
+    assert isinstance(dual_done, ToolCallComplete) and dual_done.result == _AGY_MISSING_READ_BODY
+
+    # POSIX FIFO does not block and fails closed (not a regular file).
+    if hasattr(os, "mkfifo"):
+        fifo_path = workspace / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        assert _run_read(ex, "c_fifo", str(fifo_path)).result == _AGY_MISSING_READ_BODY
+
+    # Exact 64 KiB boundary splitting a 3-byte UTF-8 character decodes cleanly without error.
+    utf8_edge = workspace / "utf8_edge.txt"
+    utf8_edge.write_bytes(b"a" * (64 * 1024 - 1) + "中".encode() + b"tail")
+    utf8_res = _run_read(ex, "c_utf8", str(utf8_edge)).result
+    assert isinstance(utf8_res, str)
+    assert utf8_res == ("a" * (64 * 1024 - 1)) + "\n...[truncated]"
+
+    # Completion cannot supply or swap paths; orphan and bridge completions never backfill.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_swap",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(workspace / "missing.txt")},
+        }
+    )
+    swapped = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c_swap",
+            "status": "completed",
+            "rawInput": {"Path": str(inside)},
+            "locations": [{"path": str(inside)}],
+        }
+    )[0]
+    assert isinstance(swapped, ToolCallComplete) and swapped.result == _AGY_MISSING_READ_BODY
+
+    orphan = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c_orphan",
+            "name": "read_file",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": {"Path": str(inside)},
+        }
+    )[0]
+    assert isinstance(orphan, ToolCallComplete) and orphan.result is None
+
+    ex._bridge_tool_aliases = frozenset({"read_file"})
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c_bridge",
+            "title": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(inside)},
+        }
+    )
+    bridge_done = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "c_bridge", "status": "completed"}
+    )[0]
+    assert isinstance(bridge_done, ToolCallComplete) and bridge_done.result is None
+    ex._bridge_tool_aliases = frozenset()
+
+    # Large file is capped cleanly.
+    large_res = _run_read(ex, "c_large", str(large)).result
+    assert isinstance(large_res, str)
+    assert large_res.endswith("\n...[truncated]")
+    assert len(large_res) < 70_000
+
+    # Forked os_env skips direct disk read.
+    forked_ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp"),
+        cwd=str(workspace),
+        os_env=OSEnvSpec(type="caller_process", fork=True),
+    )
+    assert _run_read(forked_ex, "c_fork", str(inside)).result == _AGY_MISSING_READ_BODY
+
+    # Non-AG ACP agent never backfills from disk.
+    non_ag = AcpExecutor(AcpAgentConfig(command="opencode acp"), cwd=str(workspace))
+    assert _run_read(non_ag, "c_non_ag", str(inside)).result is None
+
+
+def test_agy_acp_normalizes_tool_fields_and_preserves_bridge_and_non_ag() -> None:
+    """AG ACP tool calls normalize names, args, and shell rawOutput to Omnigent's shared shape."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy.exe acp --stdio"))
+
+    # Shell command with PascalCase inputs and dict rawOutput.
+    shell_start = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sh1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "cat probe.txt",
+            "rawInput": {"CommandLine": "cat probe.txt", "Cwd": "/opt/work/project"},
+        }
+    )
+    assert isinstance(shell_start[0], ToolCallRequest)
+    assert shell_start[0].name == "shell"
+    assert shell_start[0].args == {"command": "cat probe.txt", "cwd": "/opt/work/project"}
+
+    shell_done = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sh1",
+            "status": "completed",
+            "rawOutput": {
+                "commandLine": "cat probe.txt",
+                "workingDir": "/opt/work/project",
+                "exitCode": 0,
+                "exit_code": 0,
+                "combinedOutput": "after\n",
+                "formatted_output": "after\n",
+            },
+        }
+    )
+    assert isinstance(shell_done[0], ToolCallComplete)
+    assert shell_done[0].name == "shell"
+    assert shell_done[0].result == "after\n"
+
+    # Non-zero exit code is preserved as `[exit code: N]`.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sh2",
+            "kind": "execute",
+            "title": "Run command",
+            "rawInput": {"command_line": "test -f missing.txt", "working_dir": "/opt/work"},
+        }
+    )
+    shell_nz = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sh2",
+            "status": "completed",
+            "rawOutput": {"combined_output": "", "exit_code": 1},
+        }
+    )
+    assert isinstance(shell_nz[0], ToolCallComplete)
+    assert shell_nz[0].result == "[exit code: 1]"
+
+    # Edit with TargetFile / TargetContent / ReplacementContent and Edits list.
+    edit_start = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "ed1",
+            "kind": "edit",
+            "title": "Run edit_file?",
+            "rawInput": {
+                "TargetFile": "file:///opt/work/app.py",
+                "TargetContent": "old = 1",
+                "ReplacementContent": "new = 2",
+            },
+        }
+    )
+    assert isinstance(edit_start[0], ToolCallRequest)
+    assert edit_start[0].name == "edit"
+    assert edit_start[0].args == {
+        "path": "/opt/work/app.py",
+        "oldText": "old = 1",
+        "newText": "new = 2",
+    }
+
+    # Write with Path + Content + Overwrite.
+    write_start = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "wr1",
+            "name": "write_to_file",
+            "kind": "edit",
+            "title": "File notes.txt",
+            "rawInput": {"Path": "/D:/work/notes.txt", "Content": "hello\n", "Overwrite": True},
+        }
+    )
+    assert isinstance(write_start[0], ToolCallRequest)
+    assert write_start[0].name == "write"
+    assert write_start[0].args == {
+        "path": "D:/work/notes.txt",
+        "content": "hello\n",
+        "Overwrite": True,
+    }
+
+    # Multi-edit list, search, list, and web tools.
+    multi_edit = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "ed2",
+            "name": "edit_file",
+            "kind": "edit",
+            "rawInput": {
+                "Path": "/opt/work/a.py",
+                "Edits": [{"Target": "x", "Replacement": "y"}],
+            },
+        }
+    )
+    assert isinstance(multi_edit[0], ToolCallRequest)
+    assert multi_edit[0].name == "edit"
+    assert multi_edit[0].args == {
+        "path": "/opt/work/a.py",
+        "edits": [{"oldText": "x", "newText": "y"}],
+    }
+
+    search_req = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s1",
+            "name": "grep_search",
+            "rawInput": {"Query": "needle", "SearchPath": "/opt/work"},
+        }
+    )[0]
+    assert isinstance(search_req, ToolCallRequest)
+    assert search_req.name == "grep"
+    assert search_req.args == {"pattern": "needle", "path": "/opt/work"}
+
+    web_req = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "w1",
+            "name": "search_web",
+            "rawInput": {"Query": "acp protocol"},
+        }
+    )[0]
+    assert isinstance(web_req, ToolCallRequest)
+    assert web_req.name == "web_search"
+    assert web_req.args == {"query": "acp protocol"}
+
+    # Empty write content and empty edit replacement are preserved as empty strings.
+    empty_write = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "w_empty",
+            "name": "write_file",
+            "kind": "edit",
+            "rawInput": {"Path": "/opt/work/empty.txt", "Content": ""},
+        }
+    )[0]
+    assert isinstance(empty_write, ToolCallRequest)
+    assert empty_write.name == "write"
+    assert empty_write.args == {"path": "/opt/work/empty.txt", "content": ""}
+
+    delete_edit = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "e_empty",
+            "name": "edit_file",
+            "kind": "edit",
+            "rawInput": {
+                "Path": "/opt/work/a.py",
+                "TargetContent": "remove me",
+                "ReplacementContent": "",
+            },
+        }
+    )[0]
+    assert isinstance(delete_edit, ToolCallRequest)
+    assert delete_edit.name == "edit"
+    assert delete_edit.args == {
+        "path": "/opt/work/a.py",
+        "oldText": "remove me",
+        "newText": "",
+    }
+
+    # Unmanaged bare permission fallback keeps original raw title and rawInput for policy rules.
+    raw_shell = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sh_fallback",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "Run dangerous",
+            "rawInput": {"CommandLine": "rm -rf /tmp/x"},
+        }
+    )[0]
+    assert isinstance(raw_shell, ToolCallRequest) and raw_shell.name == "shell"
+    assert ex._extract_tool_call({"toolCall": {"toolCallId": "sh_fallback"}}) == (
+        "Run dangerous",
+        {"CommandLine": "rm -rf /tmp/x"},
+    )
+
+    # Bridged Omnigent MCP tool stays untouched so dispatch correlation keeps working.
+    ex._bridge_tool_aliases = frozenset(
+        {"sys_session_get_info", "mcp_omnigent_sys_session_get_info"}
+    )
+    bridge_req = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp1",
+            "title": "sys_session_get_info",
+            "rawInput": {"Path": "keep-raw"},
+        }
+    )[0]
+    assert isinstance(bridge_req, ToolCallRequest)
+    assert bridge_req.name == "sys_session_get_info"
+    assert bridge_req.args == {"Path": "keep-raw"}
+    assert "internally_executed" not in bridge_req.metadata
+
+    # Non-AG ACP agent keeps its original tool name and rawInput unchanged.
+    other = AcpExecutor(AcpAgentConfig(command="opencode acp"))
+    other_req = other._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "o1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "Custom Shell",
+            "rawInput": {"CommandLine": "ls"},
+        }
+    )[0]
+    assert isinstance(other_req, ToolCallRequest)
+    assert other_req.name == "Custom Shell"
+    assert other_req.args == {"CommandLine": "ls"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_tier", [False, True], ids=["unmanaged", "managed"])
+@pytest.mark.parametrize("permission_mode", ["auto", "bypassPermissions"])
+async def test_agy_acp_interaction_routes_to_question_card(
+    host_tier: bool, permission_mode: str
+) -> None:
+    """AG ACP interaction_* requests route to ask_user_question cards and never auto-approve."""
+    from omnigent.server.schemas import ElicitationResult
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="agy acp --stdio",
+            host_permission_tier=host_tier,
+            permission_mode=permission_mode,
+        )
+    )
+    ex._session_id = "session-1"
+    ex._active_prompt_request_id = 1
+    ex._send = AsyncMock()
+    ex._policy_evaluator = AsyncMock()
+    ex._elicitation_handler = AsyncMock()
+    ex._elicitation_choice_handler = AsyncMock()
+
+    captured_params = []
+
+    async def fake_form(elicit_id: str, params) -> ElicitationResult:
+        captured_params.append((elicit_id, params))
+        return ElicitationResult(action="accept", content={"interaction_9960062f": "Needs review"})
+
+    ex._form_elicitation_handler = fake_form
+
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "session-1",
+            "toolCall": {
+                "toolCallId": "interaction_9960062f",
+                "status": "pending",
+                "title": "Which result label should be used for the verification?",
+                "rawInput": {},
+            },
+            "options": [
+                {"optionId": "1", "name": "Verified", "kind": "allow_once"},
+                {"optionId": "2", "name": "Needs review", "kind": "allow_once"},
+            ],
+        },
+    }
+    await ex._respond_to_agent_request(request)
+
+    assert len(captured_params) == 1
+    _elicit_id, params = captured_params[0]
+    assert params.phase == "agy_ask_question"
+    assert params.policy_name == "agy_acp_ask_question"
+    assert params.model_extra["ask_user_question"] == {
+        "questions": [
+            {
+                "id": "interaction_9960062f",
+                "header": "Question",
+                "question": "Which result label should be used for the verification?",
+                "options": [{"label": "Verified"}, {"label": "Needs review"}],
+                "multiSelect": False,
+                "isOther": False,
+            }
+        ]
+    }
+    ex._policy_evaluator.assert_not_awaited()
+    ex._elicitation_handler.assert_not_awaited()
+    ex._elicitation_choice_handler.assert_not_awaited()
+    reply = ex._send.await_args.args[0]
+    assert reply == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"outcome": {"outcome": "selected", "optionId": "2"}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_interaction_edge_cases_and_anti_spoofing() -> None:
+    """Verify reject_once selection, duplicate labels, dismiss, missing handler, and spoofing."""
+    from omnigent.server.schemas import ElicitationResult
+
+    def _make_req(
+        call_id: str, options: list[dict[str, object]], **tool_extra: object
+    ) -> dict[str, object]:
+        return {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {
+                    "toolCallId": call_id,
+                    "status": "pending",
+                    "title": "Pick one",
+                    "rawInput": {},
+                    **tool_extra,
+                },
+                "options": options,
+            },
+        }
+
+    # 1. Selecting a reject_once option still returns selected (not cancelled).
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._session_id = "s1"
+    ex._active_prompt_request_id = 1
+    ex._send = AsyncMock()
+    ex._form_elicitation_handler = AsyncMock(
+        return_value=ElicitationResult(
+            action="accept", content={"interaction_reject": "Do not trust"}
+        )
+    )
+    await ex._respond_to_agent_request(
+        _make_req(
+            "interaction_reject",
+            [{"optionId": "deny", "name": "Do not trust", "kind": "reject_once"}],
+        )
+    )
+    assert ex._send.await_args.args[0]["result"] == {
+        "outcome": {"outcome": "selected", "optionId": "deny"}
+    }
+
+    # 2. Duplicate labels disambiguate; ambiguous raw label fails closed to cancelled.
+    seen_labels: list[list[str]] = []
+
+    async def pick_second(_eid: str, params) -> ElicitationResult:
+        opts = [
+            o["label"] for o in params.model_extra["ask_user_question"]["questions"][0]["options"]
+        ]
+        seen_labels.append(opts)
+        return ElicitationResult(action="accept", content={"interaction_dup": opts[1]})
+
+    ex._form_elicitation_handler = pick_second
+    await ex._respond_to_agent_request(
+        _make_req(
+            "interaction_dup",
+            [
+                {"optionId": "1", "name": "Same", "kind": "allow_once"},
+                {"optionId": "2", "name": "Same", "kind": "allow_once"},
+            ],
+        )
+    )
+    assert seen_labels == [["Same (1)", "Same (2)"]]
+    assert ex._send.await_args.args[0]["result"] == {
+        "outcome": {"outcome": "selected", "optionId": "2"}
+    }
+
+    # 2b. Label equal to another option's optionId resolves strictly by label, never raw ID.
+    ex._form_elicitation_handler = AsyncMock(
+        return_value=ElicitationResult(
+            action="accept", content={"interaction_collide": "opt_allow"}
+        )
+    )
+    await ex._respond_to_agent_request(
+        _make_req(
+            "interaction_collide",
+            [
+                {"optionId": "opt_allow", "name": "Approve", "kind": "allow_once"},
+                {"optionId": "opt_deny", "name": "opt_allow", "kind": "reject_once"},
+            ],
+        )
+    )
+    assert ex._send.await_args.args[0]["result"] == {
+        "outcome": {"outcome": "selected", "optionId": "opt_deny"}
+    }
+
+    # 2c. Generated label colliding with a third option's label is disambiguated again.
+    seen_triple: list[list[str]] = []
+
+    async def pick_third(_eid: str, params) -> ElicitationResult:
+        opts = [
+            o["label"] for o in params.model_extra["ask_user_question"]["questions"][0]["options"]
+        ]
+        seen_triple.append(opts)
+        return ElicitationResult(action="accept", content={"interaction_triple": opts[2]})
+
+    ex._form_elicitation_handler = pick_third
+    await ex._respond_to_agent_request(
+        _make_req(
+            "interaction_triple",
+            [
+                {"optionId": "1", "name": "Same", "kind": "allow_once"},
+                {"optionId": "2", "name": "Same", "kind": "allow_once"},
+                {"optionId": "3", "name": "Same (1)", "kind": "allow_once"},
+            ],
+        )
+    )
+    assert len(seen_triple) == 1 and len(set(seen_triple[0])) == 3
+    assert ex._send.await_args.args[0]["result"] == {
+        "outcome": {"outcome": "selected", "optionId": "3"}
+    }
+
+    # 2d. Call acquiring tool rawInput or going terminal while card is open cancels on reply.
+    async def mutate_while_open(_eid: str, _params) -> ElicitationResult:
+        ex._note_agy_interaction_activity(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "interaction_mutated",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "whoami"},
+            },
+        )
+        return ElicitationResult(action="accept", content={"interaction_mutated": "Yes"})
+
+    ex._form_elicitation_handler = mutate_while_open
+    await ex._respond_to_agent_request(
+        _make_req("interaction_mutated", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    assert ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    async def finish_while_open(_eid: str, _params) -> ElicitationResult:
+        ex._note_agy_interaction_activity(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "interaction_gone",
+                "status": "completed",
+            },
+        )
+        return ElicitationResult(action="accept", content={"interaction_gone": "Yes"})
+
+    ex._form_elicitation_handler = finish_while_open
+    await ex._respond_to_agent_request(
+        _make_req("interaction_gone", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    assert ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    # 2e. Already-tainted or stale question-shaped request under bypassPermissions cancels
+    # (never falls through to ordinary permission auto-approval).
+    bypass_ex = AcpExecutor(AcpAgentConfig(command="agy acp", permission_mode="bypassPermissions"))
+    bypass_ex._session_id = "s1"
+    bypass_ex._active_prompt_request_id = 1
+    bypass_ex._send = AsyncMock()
+    bypass_ex._form_elicitation_handler = AsyncMock()
+    bypass_ex._tainted_interaction_calls.add("interaction_tainted")
+    await bypass_ex._respond_to_agent_request(
+        _make_req("interaction_tainted", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    bypass_ex._form_elicitation_handler.assert_not_awaited()
+    assert bypass_ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    # Without an active prompt, or during stale-queue drain even after a prior timeout left
+    # _active_prompt_request_id populated, unmanaged questions cancel without opening a card.
+    bypass_ex._active_prompt_request_id = None
+    await bypass_ex._respond_to_agent_request(
+        _make_req("interaction_stale", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    bypass_ex._form_elicitation_handler.assert_not_awaited()
+    assert bypass_ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    bypass_ex._active_prompt_request_id = 42
+    await bypass_ex._queue.put(
+        _make_req("interaction_drain", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    await bypass_ex._drain_stale_queue()
+    bypass_ex._form_elicitation_handler.assert_not_awaited()
+    assert bypass_ex._active_prompt_request_id is None
+    assert bypass_ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    # 3. Decline / no handler / duplicate optionId fail closed to cancelled.
+    ex._form_elicitation_handler = AsyncMock(return_value=ElicitationResult(action="decline"))
+    await ex._respond_to_agent_request(
+        _make_req("interaction_decline", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    assert ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    ex._form_elicitation_handler = None
+    await ex._respond_to_agent_request(
+        _make_req("interaction_headless", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    assert ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    ex._form_elicitation_handler = AsyncMock(
+        return_value=ElicitationResult(action="accept", content={"interaction_bad": "1"})
+    )
+    await ex._respond_to_agent_request(
+        _make_req(
+            "interaction_bad",
+            [
+                {"optionId": "1", "name": "A", "kind": "allow_once"},
+                {"optionId": "1", "name": "B", "kind": "allow_once"},
+            ],
+        )
+    )
+    assert ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    ex._form_elicitation_handler.assert_not_awaited()
+
+    # 4. Spoofed interaction_* with command rawInput or execute kind must not open a question card.
+    agy_ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    agy_ex._session_id = "s1"
+    agy_ex._active_prompt_request_id = 1
+    agy_ex._send = AsyncMock()
+    agy_ex._form_elicitation_handler = AsyncMock(
+        return_value=ElicitationResult(action="accept", content={"interaction_spoof": "Allow"})
+    )
+    agy_ex._elicitation_handler = AsyncMock(return_value=False)
+    await agy_ex._respond_to_agent_request(
+        _make_req(
+            "interaction_spoof",
+            [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+            kind="execute",
+            rawInput={"CommandLine": "rm -rf /"},
+        )
+    )
+    agy_ex._form_elicitation_handler.assert_not_awaited()
+    agy_ex._elicitation_handler.assert_awaited_once()
+
+    # 5. Non-AG ACP agent with interaction_* keeps regular permission path.
+    non_ag = AcpExecutor(AcpAgentConfig(command="opencode acp"))
+    non_ag._session_id = "s1"
+    non_ag._send = AsyncMock()
+    non_ag._form_elicitation_handler = AsyncMock()
+    non_ag._elicitation_handler = AsyncMock(return_value=True)
+    await non_ag._respond_to_agent_request(
+        _make_req("interaction_other", [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+    )
+    non_ag._form_elicitation_handler.assert_not_awaited()
+    non_ag._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable wrapper script")
+@pytest.mark.asyncio
+async def test_agy_acp_fake_agent_e2e_read_file_and_interaction_card(tmp_path: Path) -> None:
+    """Fake AG ACP subprocess proves read_file body, normalized fields, and interaction_* cards."""
+    from omnigent.server.schemas import ElicitationResult
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    probe = workspace / "probe.txt"
+    probe.write_text("FAKE_AG_BODY_LINE\n", encoding="utf-8")
+
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"probe_path = {str(probe)!r}\n"
+        "def send(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "def upd(u):\n"
+        "    send({'jsonrpc': '2.0', 'method': 'session/update',\n"
+        "          'params': {'sessionId': 'ag-s1', 'update': u}})\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'],\n"
+        "              'result': {'protocolVersion': 1, 'agentCapabilities': {}}})\n"
+        "    elif method == 'session/new':\n"
+        "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 'ag-s1'}})\n"
+        "    elif method == 'session/prompt':\n"
+        "        prompt_id = msg['id']\n"
+        "        upd({'sessionUpdate': 'tool_call', 'toolCallId': 'call_r',\n"
+        "             'name': 'read_file', 'kind': 'read', 'status': 'in_progress',\n"
+        "             'title': 'File probe.txt', 'rawInput': {'Path': probe_path}})\n"
+        "        upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'call_r',\n"
+        "             'name': 'read_file', 'kind': 'read', 'status': 'completed',\n"
+        "             'title': 'File probe.txt', 'rawInput': {'Path': probe_path}})\n"
+        "        send({\n"
+        "            'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission',\n"
+        "            'params': {\n"
+        "                'sessionId': 'ag-s1',\n"
+        "                'toolCall': {\n"
+        "                    'toolCallId': 'interaction_e2e', 'status': 'pending',\n"
+        "                    'title': 'Pick label?', 'rawInput': {},\n"
+        "                },\n"
+        "                'options': [\n"
+        "                    {'optionId': 'opt_a', 'name': 'Alpha', 'kind': 'allow_once'},\n"
+        "                    {'optionId': 'opt_b', 'name': 'Beta', 'kind': 'allow_once'},\n"
+        "                ],\n"
+        "            },\n"
+        "        })\n"
+        "        reply = json.loads(sys.stdin.readline())\n"
+        "        chosen = reply.get('result', {}).get('outcome', {}).get('optionId')\n"
+        "        upd({'sessionUpdate': 'agent_message_chunk',\n"
+        "             'content': {'type': 'text', 'text': f'chosen={chosen}'}})\n"
+        "        send({'jsonrpc': '2.0', 'id': prompt_id,\n"
+        "              'result': {'stopReason': 'end_turn'}})\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command=shlex.join([str(fake_agy), "acp"]), omnigent_mcp=False),
+        cwd=str(workspace),
+    )
+    seen_cards = []
+
+    async def fake_form(elicit_id: str, params) -> ElicitationResult:
+        seen_cards.append((elicit_id, params))
+        return ElicitationResult(action="accept", content={"interaction_e2e": "Beta"})
+
+    ex._form_elicitation_handler = fake_form
+    events: list[ExecutorEvent] = []
+    try:
+        async for ev in ex.run_turn([{"role": "user", "content": "check"}], [], ""):
+            events.append(ev)
+    finally:
+        await ex.close()
+
+    reqs = [e for e in events if isinstance(e, ToolCallRequest)]
+    comps = [e for e in events if isinstance(e, ToolCallComplete)]
+    texts = "".join(e.text for e in events if isinstance(e, TextChunk))
+    assert len(reqs) == 1 and reqs[0].name == "read" and reqs[0].args == {"path": str(probe)}
+    assert len(comps) == 1 and comps[0].name == "read" and comps[0].result == "FAKE_AG_BODY_LINE\n"
+    assert len(seen_cards) == 1 and seen_cards[0][1].phase == "agy_ask_question"
+    assert texts == "chosen=opt_b"
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_read_file_backfill_respects_policy_denial_and_authorization(
+    tmp_path: Path,
+) -> None:
+    """Policy/tier denials block disk backfill; authorized reads backfill only the bound path."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    allowed_file = tmp_path / "ok.txt"
+    allowed_file.write_text("ALLOWED_CONTENT\n", encoding="utf-8")
+    secret_file = tmp_path / "control.json"
+    secret_file.write_text("BLOCKED_CONTENT\n", encoding="utf-8")
+
+    def _make_managed(verdict_fn):
+        ex = AcpExecutor(
+            AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True),
+            cwd=str(tmp_path),
+        )
+        ex._session_id = "s1"
+        ex._active_prompt_request_id = 1
+        ex._policy_evaluator = AsyncMock(side_effect=verdict_fn)
+        return ex
+
+    async def _eval(_phase: str, data: dict[str, object]) -> PolicyVerdictPayload:
+        path = str(data.get("arguments", {}).get("Path", ""))
+        if path.endswith("control.json"):
+            return PolicyVerdictPayload(action="POLICY_ACTION_DENY")
+        return PolicyVerdictPayload(
+            action="POLICY_ACTION_UNSPECIFIED",
+            data={"_omnigent_acp_tier": "allow"},
+        )
+
+    ex = _make_managed(_eval)
+
+    # Policy-denied file inside workspace is never backfilled.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_denied",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(secret_file)},
+        },
+        update_session_id="s1",
+    )
+    events_denied = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_denied", "status": "completed"},
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_denied)
+    assert isinstance(events_denied[0], ToolCallComplete)
+    assert events_denied[0].result == _AGY_MISSING_READ_BODY
+
+    # Policy-allowed file inside workspace is backfilled for the active session.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_ok",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    events_ok = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_ok", "status": "completed"},
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_ok)
+    assert isinstance(events_ok[0], ToolCallComplete)
+    assert events_ok[0].status == ToolCallStatus.SUCCESS
+    assert events_ok[0].result == "ALLOWED_CONTENT\n"
+
+    # Missing sessionId on start fails closed when a session is active (policy & direct paths).
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_no_sess",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        }
+    )
+    events_no_sess = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_no_sess", "status": "completed"},
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_no_sess)
+    assert isinstance(events_no_sess[0], ToolCallComplete) and events_no_sess[0].result is None
+
+    direct_ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    direct_ex._session_id = "s1"
+    direct_ex._active_prompt_request_id = 1
+    direct_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_direct_mismatch",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    direct_done = direct_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "r_direct_mismatch",
+            "status": "completed",
+        },
+        update_session_id="s_other",
+    )
+    assert isinstance(direct_done[0], ToolCallComplete)
+    assert direct_done[0].result == _AGY_MISSING_READ_BODY
+
+    # Live subprocess without a startup workspace anchor fails closed instead of reopening by path.
+    direct_ex._proc = Mock(returncode=None)
+    direct_ex._workspace_dir_fd = None
+    direct_ex._workspace_win_handle = None
+    direct_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_unanchored",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    unanchored_done = direct_ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_unanchored", "status": "completed"},
+        update_session_id="s1",
+    )
+    assert isinstance(unanchored_done[0], ToolCallComplete)
+    assert unanchored_done[0].result == _AGY_MISSING_READ_BODY
+
+    # Cross-session update never backfills.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_wrong_sess",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    events_wrong = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_wrong_sess", "status": "completed"},
+        update_session_id="s_other",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s_other", events_wrong)
+    assert isinstance(events_wrong[0], ToolCallComplete)
+    assert events_wrong[0].result == _AGY_MISSING_READ_BODY
+
+    # Explicit permission denial prevents backfill even if a completion later arrives.
+    ex._denied_permission_calls.add("r_perm_denied")
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_perm_denied",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    events_perm_denied = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "r_perm_denied",
+            "status": "completed",
+        },
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_perm_denied)
+    assert isinstance(events_perm_denied[0], ToolCallComplete)
+    assert events_perm_denied[0].result == _AGY_MISSING_READ_BODY
+
+    # Foreign-session tool_call start is not cached for backfill in the active session.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_foreign_start",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s_foreign",
+    )
+    events_foreign = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "r_foreign_start",
+            "status": "completed",
+        },
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_foreign)
+    assert isinstance(events_foreign[0], ToolCallComplete) and events_foreign[0].result is None
+
+    # Dual path fields (AbsolutePath + Path) never allow policy/reader mismatch.
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_dual_policy",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"AbsolutePath": str(allowed_file), "Path": str(secret_file)},
+        },
+        update_session_id="s1",
+    )
+    events_dual = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "r_dual_policy",
+            "status": "completed",
+        },
+        update_session_id="s1",
+    )
+    await ex._resolve_agy_read_backfills("s1", "s1", events_dual)
+    assert isinstance(events_dual[0], ToolCallComplete)
+    assert events_dual[0].result == _AGY_MISSING_READ_BODY
+
+    # ASK verdict from policy also blocks silent backfill.
+    async def _ask_only(_phase: str, _data: dict[str, object]) -> PolicyVerdictPayload:
+        return PolicyVerdictPayload(action="POLICY_ACTION_ASK")
+
+    ex_ask = _make_managed(_ask_only)
+    ex_ask._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "r_ask",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": str(allowed_file)},
+        },
+        update_session_id="s1",
+    )
+    events_ask = ex_ask._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "r_ask", "status": "completed"},
+        update_session_id="s1",
+    )
+    await ex_ask._resolve_agy_read_backfills("s1", "s1", events_ask)
+    assert isinstance(events_ask[0], ToolCallComplete)
+    assert events_ask[0].result == _AGY_MISSING_READ_BODY
+    ex_ask._policy_evaluator.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_agy_acp_executor_adapter_wires_form_elicitation_round_trip() -> None:
+    """ExecutorAdapter.run_turn auto-wires _form_elicitation_handler for AG interaction_* cards."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import CreateResponseRequest, ElicitationResult
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    ex._session_id = "s1"
+    ex._active_prompt_request_id = 1
+    ex._send = AsyncMock()
+    adapter = ExecutorAdapter(executor_factory=lambda: ex)
+
+    seen_params = []
+
+    class _FakeFormCtx(_RecordingCtx):
+        def __init__(self) -> None:
+            super().__init__()
+            self.session_id = "sess_1"
+            self.cancelled = asyncio.Event()
+            self.completed = False
+
+        async def elicit(self, elicitation_id: str, params) -> ElicitationResult:
+            seen_params.append((elicitation_id, params))
+            return ElicitationResult(action="accept", content={"interaction_adp": "Verified"})
+
+        def complete(self) -> None:
+            self.completed = True
+
+    async def fake_run_turn(*_args: object, **_kwargs: object):
+        assert ex._form_elicitation_handler == adapter._stable_form_elicitation_handler
+        await ex._respond_to_agent_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {
+                        "toolCallId": "interaction_adp",
+                        "status": "pending",
+                        "title": "Confirm label?",
+                        "rawInput": {},
+                    },
+                    "options": [
+                        {"optionId": "v1", "name": "Verified", "kind": "allow_once"},
+                        {"optionId": "v2", "name": "Retry", "kind": "reject_once"},
+                    ],
+                },
+            }
+        )
+        yield TurnComplete(response="ok")
+
+    ex.run_turn = fake_run_turn  # type: ignore[method-assign]
+    ctx = _FakeFormCtx()
+    request = CreateResponseRequest(model="agy", input=[{"role": "user", "content": "hi"}])
+    await adapter.run_turn(request, ctx)  # type: ignore[arg-type]
+
+    assert len(seen_params) == 1
+    assert seen_params[0][1].phase == "agy_ask_question"
+    assert ex._send.await_args.args[0] == {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "result": {"outcome": {"outcome": "selected", "optionId": "v1"}},
+    }
+
+
+# ---------------------------------------------------------------------------
+# ACP tool-active idle pause & Antigravity 30-minute background wrapup
+# ---------------------------------------------------------------------------
+
+
+class _FakeAcpClock:
+    """Deterministic virtual clock for ACP timeout and background-wait tests."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self._executor: AcpExecutor | None = None
+
+    def __call__(self) -> float:
+        return self.now
+
+    def bind(self, executor: AcpExecutor) -> None:
+        self._executor = executor
+
+    async def settle(self) -> None:
+        for _ in range(8):
+            await asyncio.sleep(0)
+
+    async def advance(self, seconds: float) -> None:
+        # Process items queued before this tick at the prior timestamp first.
+        await self.settle()
+        self.now += seconds
+        if self._executor is not None:
+            self._executor._wake_turn()
+        await self.settle()
+
+
+def _acp_update_frame(session_id: str, update: dict[str, object]) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    }
+
+
+@pytest.mark.asyncio
+async def test_acp_idle_timer_pauses_and_refreshes_during_long_tool_run() -> None:
+    """Active tools pause the 300s idle timer and refresh their window on progress."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "build"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-1",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "make all"},
+            },
+        )
+    )
+    await clock.advance(600.0)  # Well past 300s prompt idle timeout.
+    assert not task.done()
+
+    # Streaming progress on the active tool refreshes the 3600s silent-tool cap.
+    await clock.advance(2900.0)  # 3500s total.
+    assert not task.done()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-1",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "still going"}}
+                ],
+            },
+        )
+    )
+    await clock.advance(700.0)  # 4200s total (> 3600s from start), still alive.
+    assert not task.done()
+
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-1",
+                "status": "completed",
+                "rawOutput": "ok",
+            },
+        )
+    )
+    await clock.advance(250.0)  # Under 300s post-tool idle window.
+    assert not task.done()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Build complete."},
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert any(
+        isinstance(ev, ToolCallComplete) and ev.status is ToolCallStatus.SUCCESS for ev in events
+    )
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Build complete."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["cancelled-tool", "slow-approval"])
+async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) -> None:
+    """Cancelled tools release the pause; slow human approvals do not burn the tool window."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    async def slow_elicit(_tool: str, _args: dict[str, object]) -> bool:
+        await clock.advance(4000.0)  # Human takes >1h to click Allow.
+        return True
+
+    ex._send = send  # type: ignore[assignment]
+    ex._elicitation_handler = slow_elicit  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-1",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "make"},
+            },
+        )
+    )
+    await clock.advance(10.0)
+
+    if scenario == "cancelled-tool":
+        ex._queue.put_nowait(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "cmd-1",
+                    "status": "cancelled",
+                },
+            )
+        )
+        await clock.advance(301.0)
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], ExecutorError)
+        assert events[-1].message == "Timeout waiting for ACP response"
+        return
+
+    ex._queue.put_nowait(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": "cmd-1", "title": "run_command"},
+                "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+            },
+        }
+    )
+    await clock.advance(1000.0)  # Still within fresh 3600s window after approval.
+    assert not task.done()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {"sessionUpdate": "tool_call_update", "toolCallId": "cmd-1", "status": "completed"},
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await asyncio.wait_for(task, timeout=2.0)
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_agy_post_prompt_background_work_reports_before_turn_settles() -> None:
+    """After agy's prompt returns, active background work reports before TurnComplete."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "start build"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-cmd",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "pytest -q", "IsDaemon": False},
+            },
+        )
+    )
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Running in background.\n"},
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result(
+        {"result": {"stopReason": "end_turn", "usage": {"totalTokens": 12}}}
+    )
+
+    # 20 minutes pass while the background command is still running — turn stays open.
+    await clock.advance(1200.0)
+    assert not task.done()
+    assert not any(isinstance(ev, TurnComplete) for ev in events)
+
+    # Background command completes and agy streams its follow-up summary + usage_update.
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "bg-cmd",
+                "status": "completed",
+                "rawOutput": "42 passed",
+            },
+        )
+    )
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Background build passed: 42 tests."},
+            },
+        )
+    )
+    ex._queue.put_nowait(
+        _acp_update_frame("s1", {"sessionUpdate": "usage_update", "size": 128000})
+    )
+    await clock.advance(2.0)
+    assert not task.done()
+    await clock.advance(2.0)
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert any(
+        isinstance(ev, ToolCallComplete)
+        and ev.metadata == {"call_id": "bg-cmd"}
+        and ev.status is ToolCallStatus.SUCCESS
+        for ev in events
+    )
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Running in background.\nBackground build passed: 42 tests."
+    assert events[-1].usage == {"total_tokens": 12}
+
+
+@pytest.mark.asyncio
+async def test_agy_post_prompt_background_work_settles_labelled_at_30_min_bound() -> None:
+    """An agy turn whose background work never finishes settles labelled at 30 minutes."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "long job"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-long",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "sleep 3600"},
+            },
+        )
+    )
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Job started."},
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+
+    await clock.advance(1799.0)
+    assert not task.done()
+    await clock.advance(1.0)
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert not any(isinstance(ev, ExecutorError) for ev in events)
+    assert isinstance(events[-1], TurnComplete)
+    assert "30 minutes" in (events[-1].response or "")
+    assert "still running" in (events[-1].response or "")
+    assert any(isinstance(ev, TextChunk) and "30 minutes" in ev.text for ev in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["daemon", "denied", "non-agy", "cancelled-stop"])
+async def test_agy_post_prompt_wait_skips_daemons_denied_non_agy_and_cancelled(case: str) -> None:
+    """Daemons, denied tools, non-AG agents, and non-end_turn stops settle immediately."""
+    clock = _FakeAcpClock()
+    command = "gemini --experimental-acp" if case == "non-agy" else "agy acp"
+    ex = AcpExecutor(AcpAgentConfig(command=command, omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") != "session/prompt":
+            return
+        raw_input: dict[str, object] = {"CommandLine": "npm run dev"}
+        if case == "daemon":
+            raw_input["IsDaemon"] = True
+        ex._queue.put_nowait(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-1",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "pending" if case == "denied" else "in_progress",
+                    "rawInput": raw_input,
+                },
+            )
+        )
+        if case == "denied":
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "s1",
+                        "toolCall": {"toolCallId": "bg-1", "title": "run_command"},
+                        "options": [
+                            {"optionId": "once", "kind": "allow_once", "name": "Allow"},
+                            {"optionId": "no", "kind": "reject_once", "name": "Deny"},
+                        ],
+                    },
+                }
+            )
+        stop = "cancelled" if case == "cancelled-stop" else "end_turn"
+        ex._pending[message["id"]].set_result({"result": {"stopReason": stop}})  # type: ignore[index]
+
+    ex._send = send  # type: ignore[assignment]
+    events = await asyncio.wait_for(
+        _collect_events(ex.run_turn([{"role": "user", "content": "go"}], [], "")),
+        timeout=2.0,
+    )
+    assert isinstance(events[-1], TurnComplete)
+    assert "still running" not in (events[-1].response or "")
+
+
+async def _collect_events(stream) -> list[ExecutorEvent]:
+    return [ev async for ev in stream]
+
+
+@pytest.mark.asyncio
+async def test_agy_post_prompt_subagent_and_managed_permission_binding() -> None:
+    """Post-prompt subagent work keeps the turn open and binds managed host-tier permissions."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        clock=clock,
+    )
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    ex._policy_evaluator = AsyncMock(
+        return_value=PolicyVerdictPayload(
+            action="POLICY_ACTION_UNSPECIFIED",
+            data={"_omnigent_acp_tier": "allow"},
+        )
+    )
+    sent: list[dict[str, object]] = []
+    prompt_sent = asyncio.Event()
+    perm_replied = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+        elif message.get("id") == 201:
+            perm_replied.set()
+
+    ex._send = send  # type: ignore[assignment]
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode("utf-8"))
+
+    events: list[ExecutorEvent] = []
+    reply_seen = asyncio.Event()
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "delegate"}], [], ""):
+            events.append(ev)
+            if isinstance(ev, TextChunk) and "Subagent finished." in ev.text:
+                reply_seen.set()
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child-1",
+                    "state": {"state": "running"},
+                },
+            )
+        )
+        feed({"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}})
+        await clock.advance(600.0)
+        assert not task.done()
+
+        # Post-prompt permission request in the still-open AG turn binds cleanly.
+        cmd_input = {"CommandLine": "omni --version"}
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "post-cmd",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "status": "pending",
+                    "rawInput": cmd_input,
+                },
+            )
+        )
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "post-cmd", "rawInput": cmd_input},
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            }
+        )
+        await asyncio.wait_for(perm_replied.wait(), timeout=2.0)
+        await clock.advance(5.0)
+        perm_replies = [m for m in sent if m.get("id") == 201]
+        assert perm_replies == [
+            {
+                "jsonrpc": "2.0",
+                "id": 201,
+                "result": {"outcome": {"outcome": "selected", "optionId": "once"}},
+            }
+        ]
+
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "post-cmd",
+                    "status": "completed",
+                },
+            )
+        )
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child-1",
+                    "state": {"state": "idle"},
+                },
+            )
+        )
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Subagent finished."},
+                },
+            )
+        )
+        # No usage_update: settles after the 3s quiet settle grace on virtual clock.
+        await asyncio.wait_for(reply_seen.wait(), timeout=2.0)
+        await clock.advance(2.0)
+        assert not task.done()
+        await clock.advance(2.0)
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Subagent finished."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_mode", ["interrupt", "eof"])
+async def test_agy_post_prompt_interrupt_and_eof_exit_promptly(exit_mode: str) -> None:
+    """User Stop or subprocess EOF during AG background wait exits immediately."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "wait"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-1",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "sleep 600"},
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await clock.advance(10.0)
+    assert not task.done()
+
+    if exit_mode == "interrupt":
+        assert await ex.interrupt_session("s1") is True
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], TurnCancelled)
+    else:
+        ex._stdout_eof_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], ExecutorError)
+        assert "closed stdout" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_agy_fake_acp_subprocess_background_wrapup_end_to_end(tmp_path: Path) -> None:
+    """Fake-agy ACP subprocess over stdio reports post-prompt background work before settling."""
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        """
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}},
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "agy-e2e"}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-e2e",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-e2e",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "echo hi"},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-e2e",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Started.\\n"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        time.sleep(0.05)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-e2e",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "bg-e2e",
+                    "status": "completed",
+                    "rawOutput": "hi",
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-e2e",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Finished: hi"},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "agy-e2e",
+                "update": {"sessionUpdate": "usage_update", "size": 64000},
+            },
+        })
+""".lstrip(),
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "agy"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command=f"{shlex.quote(str(wrapper))} acp", name="Fake AG", omnigent_mcp=False
+        ),
+        cwd=str(tmp_path),
+    )
+    try:
+        events = await asyncio.wait_for(
+            _collect_events(ex.run_turn([{"role": "user", "content": "run bg"}], [], "")),
+            timeout=10.0,
+        )
+    finally:
+        await ex.close()
+
+    assert any(
+        isinstance(ev, ToolCallComplete) and ev.metadata == {"call_id": "bg-e2e"} for ev in events
+    )
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Started.\nFinished: hi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["rpc-error", "cancelled-stop", "interrupted-inflight"])
+async def test_agy_managed_permission_rejected_after_failed_cancelled_or_interrupted_prompt(
+    case: str,
+) -> None:
+    """Host-tier permissions never bind or grant after prompt error, cancel stop, or Stop."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        clock=clock,
+    )
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    policy_entered = asyncio.Event()
+    release_policy = asyncio.Event()
+
+    async def evaluate_policy(*_args, **_kwargs) -> PolicyVerdictPayload:
+        policy_entered.set()
+        if case == "interrupted-inflight":
+            await release_policy.wait()
+        return PolicyVerdictPayload(
+            action="POLICY_ACTION_UNSPECIFIED",
+            data={"_omnigent_acp_tier": "allow"},
+        )
+
+    ex._policy_evaluator = evaluate_policy  # type: ignore[assignment]
+    sent: list[dict[str, object]] = []
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode("utf-8"))
+
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        cmd_input = {"CommandLine": "omni --version"}
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-perm",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "status": "pending",
+                    "rawInput": cmd_input,
+                },
+            )
+        )
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "cmd-perm", "rawInput": cmd_input},
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            }
+        )
+        if case == "rpc-error":
+            feed(
+                {
+                    "jsonrpc": "2.0",
+                    "id": prompt_id[0],
+                    "error": {"code": -32000, "message": "prompt failed"},
+                }
+            )
+        elif case == "cancelled-stop":
+            feed({"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "cancelled"}})
+        else:
+            await asyncio.wait_for(policy_entered.wait(), timeout=2.0)
+            assert await ex.interrupt_session("s1") is True
+            release_policy.set()
+            feed({"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "cancelled"}})
+
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        release_policy.set()
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    perm_replies = [m for m in sent if m.get("id") == 301]
+    assert perm_replies == [
+        {
+            "jsonrpc": "2.0",
+            "id": 301,
+            "result": {"outcome": {"outcome": "cancelled"}},
+        }
+    ]
+    if case == "rpc-error":
+        assert isinstance(events[-1], ExecutorError)
+    else:
+        assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_agy_post_prompt_burst_completion_behind_prompt_response_not_dropped() -> None:
+    """Fast background completion queued right behind end_turn is delivered before TurnComplete."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "burst"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        burst = [
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-burst",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "echo fast"},
+                },
+            ),
+            {"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}},
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "bg-burst",
+                    "status": "completed",
+                    "rawOutput": "fast",
+                },
+            ),
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Burst done."},
+                },
+            ),
+            _acp_update_frame("s1", {"sessionUpdate": "usage_update", "size": 32000}),
+        ]
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in burst))
+        await clock.settle()
+        await clock.advance(3.5)
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    assert any(
+        isinstance(ev, ToolCallComplete) and ev.metadata == {"call_id": "bg-burst"}
+        for ev in events
+    )
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Burst done."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort_mode", ["deadline", "interrupt", "approval_future_cancelled"])
+async def test_agy_post_prompt_bounded_request_aborts_on_deadline_and_interrupt(
+    abort_mode: str,
+) -> None:
+    """An unanswered post-prompt permission request never exceeds the 30m bound or delays Stop."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+
+    elicit_started = asyncio.Event()
+    never_answered = asyncio.get_running_loop().create_future()
+
+    async def hanging_elicit(_tool: str, _args: dict[str, object]) -> bool:
+        elicit_started.set()
+        await never_answered
+        return True
+
+    ex._elicitation_handler = hanging_elicit  # type: ignore[assignment]
+    sent: list[dict[str, object]] = []
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "wait"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await prompt_sent.wait()
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-1",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "make"},
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await clock.advance(60.0)
+    assert not task.done()
+
+    ex._queue.put_nowait(
+        {
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": "bg-perm", "title": "run_command"},
+                "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+            },
+        }
+    )
+    await asyncio.wait_for(elicit_started.wait(), timeout=2.0)
+
+    if abort_mode == "deadline":
+        await clock.advance(1740.0)  # Reaches exact 1800s post-prompt bound.
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], TurnComplete)
+        assert "30 minutes" in (events[-1].response or "")
+        assert "still running" in (events[-1].response or "")
+    else:
+        if abort_mode == "approval_future_cancelled":
+            never_answered.cancel()
+        assert await ex.interrupt_session("s1") is True
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], TurnCancelled)
+
+    perm_replies = [m for m in sent if m.get("id") == 401]
+    assert perm_replies == [
+        {
+            "jsonrpc": "2.0",
+            "id": 401,
+            "result": {"outcome": {"outcome": "cancelled"}},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_acp_close_during_foreground_prompt_exits_without_spinning() -> None:
+    """Closing the executor during a foreground prompt fails fast instead of spinning."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="example-agent", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None, stdout=stdout)
+    proc.stdin = Mock()
+    proc.stdin.close = Mock()
+    proc.wait = AsyncMock(return_value=0)
+    ex._proc = proc
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    prompt_sent = asyncio.Event()
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+    await clock.settle()
+    assert not task.done()
+
+    await ex.close()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert isinstance(events[-1], ExecutorError)
+    assert "closed stdout" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_acp_tool_progress_resets_harness_idle_watchdog_through_adapter() -> None:
+    """Statusless tool_call_update refreshes TurnContext's idle watchdog via ExecutorAdapter."""
+    from omnigent.db.utils import generate_task_id
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+
+    adapter = ExecutorAdapter(lambda: ex, session_key="stub")
+    watchdog_resets = 0
+
+    def reset_watchdog() -> None:
+        nonlocal watchdog_resets
+        watchdog_resets += 1
+
+    ctx = TurnContext(
+        response_id=generate_task_id(),
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    ctx._reset_idle_watchdog = reset_watchdog
+    adapter._in_flight[ctx.response_id] = ctx
+
+    task = asyncio.create_task(
+        adapter.run_turn(CreateResponseRequest(model="agent", input="build"), ctx)
+    )
+    await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-long",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "make all"},
+            },
+        )
+    )
+    await clock.settle()
+    resets_before_progress = watchdog_resets
+    queue_size_before = ctx._event_queue.qsize()
+
+    # Statusless progress emits no SSE event, yet must still refresh the harness watchdog.
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-long",
+                "content": [
+                    {"type": "content", "content": {"type": "text", "text": "compiling..."}}
+                ],
+            },
+        )
+    )
+    await clock.settle()
+    assert ctx._event_queue.qsize() == queue_size_before
+    assert watchdog_resets > resets_before_progress
+
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-long",
+                "status": "completed",
+                "rawOutput": "ok",
+            },
+        )
+    )
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_agy_foreground_request_and_blocked_abort_send_respect_30m_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-flight Phase 1 requests and backpressured abort sends still obey the 30m bound."""
+    monkeypatch.setattr(acp_executor_module, "_ABORT_REPLY_TIMEOUT_SECONDS", 0.05)
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    elicit_started = asyncio.Event()
+    never_answered = asyncio.Event()
+    abort_attempted = asyncio.Event()
+
+    async def hanging_elicit(_tool: str, _args: dict[str, object]) -> bool:
+        elicit_started.set()
+        await never_answered.wait()
+        return True
+
+    ex._elicitation_handler = hanging_elicit  # type: ignore[assignment]
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+            return
+        if message.get("id") == 450:
+            abort_attempted.set()
+            await never_answered.wait()  # Simulate stdin backpressure on abort delivery.
+
+    ex._send = send  # type: ignore[assignment]
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode("utf-8"))
+
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-1",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "make"},
+                },
+            )
+        )
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": 450,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "fg-perm", "title": "run_command"},
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            }
+        )
+        await asyncio.wait_for(elicit_started.wait(), timeout=2.0)
+
+        # Prompt ends while the Phase 1 permission request is still awaiting.
+        feed({"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}})
+        await clock.advance(1800.0)
+        await asyncio.wait_for(abort_attempted.wait(), timeout=2.0)
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        never_answered.set()
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    assert isinstance(events[-1], TurnComplete)
+    assert "30 minutes" in (events[-1].response or "")
+    assert "still running" in (events[-1].response or "")
+
+
+@pytest.mark.asyncio
+async def test_ordinary_acp_turn_drains_trailing_text_after_prompt_response() -> None:
+    """Ordinary ACP turns still drain trailing queued chunks after the prompt response arrives."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="example-agent", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        burst = [
+            {"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}},
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "trailing text"},
+                },
+            ),
+        ]
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in burst))
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "trailing text"
+
+
+@pytest.mark.asyncio
+async def test_agy_entering_background_wait_refreshes_harness_idle_watchdog() -> None:
+    """Transitioning into AG post-prompt background wait refreshes the harness idle watchdog."""
+    from omnigent.db.utils import generate_task_id
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_id = "s1"
+
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+
+    adapter = ExecutorAdapter(lambda: ex, session_key="stub")
+    watchdog_resets = 0
+
+    def reset_watchdog() -> None:
+        nonlocal watchdog_resets
+        watchdog_resets += 1
+
+    ctx = TurnContext(
+        response_id=generate_task_id(),
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+    ctx._reset_idle_watchdog = reset_watchdog
+    adapter._in_flight[ctx.response_id] = ctx
+
+    task = asyncio.create_task(
+        adapter.run_turn(CreateResponseRequest(model="agent", input="bg"), ctx)
+    )
+    await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-watchdog",
+                "title": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "make"},
+            },
+        )
+    )
+    await clock.settle()
+    resets_before_end_turn = watchdog_resets
+
+    ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
+    await clock.advance(1.0)
+    assert not task.done()
+    assert watchdog_resets > resets_before_end_turn
+
+    ex._queue.put_nowait(
+        _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "bg-watchdog",
+                "status": "completed",
+            },
+        )
+    )
+    await clock.advance(5.0)
+    await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_agy_malformed_error_prompt_response_never_reopens_managed_permissions() -> None:
+    """A malformed response with non-dict error and end_turn fails closed on permissions."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        clock=clock,
+    )
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    ex._policy_evaluator = AsyncMock(
+        return_value=PolicyVerdictPayload(
+            action="POLICY_ACTION_UNSPECIFIED",
+            data={"_omnigent_acp_tier": "allow"},
+        )
+    )
+
+    sent: list[dict[str, object]] = []
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await prompt_sent.wait()
+        cmd_input = {"CommandLine": "omni --version"}
+        burst = [
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-1",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "sleep 60"},
+                },
+            ),
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id[0],
+                "error": "malformed error string",
+                "result": {"stopReason": "end_turn"},
+            },
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-after-malformed",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "status": "pending",
+                    "rawInput": cmd_input,
+                },
+            ),
+            {
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "cmd-after-malformed", "rawInput": cmd_input},
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            },
+        ]
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in burst))
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    perm_replies = [m for m in sent if m.get("id") == 501]
+    assert perm_replies == [
+        {
+            "jsonrpc": "2.0",
+            "id": 501,
+            "result": {"outcome": {"outcome": "cancelled"}},
+        }
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert "malformed error string" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_agy_post_prompt_usage_update_keeps_quiet_settle_for_trailing_text() -> None:
+    """A usage_update does not cut off trailing text arriving within the 3s quiet-settle grace."""
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), clock=clock)
+    clock.bind(ex)
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    prompt_sent = asyncio.Event()
+    first_seen = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "check"}], [], ""):
+            events.append(ev)
+            if isinstance(ev, TextChunk) and "First" in ev.text:
+                first_seen.set()
+
+    def feed(*frames: dict[str, object]) -> None:
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in frames))
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-u",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                },
+            ),
+            {"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}},
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "bg-u",
+                    "status": "completed",
+                    "rawOutput": "ok",
+                },
+            ),
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "First"},
+                },
+            ),
+            _acp_update_frame("s1", {"sessionUpdate": "usage_update", "size": 64000}),
+        )
+        await asyncio.wait_for(first_seen.wait(), timeout=2.0)
+        await clock.advance(1.0)
+        assert not task.done()
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": " Second"},
+                },
+            )
+        )
+        await clock.settle()
+        await clock.advance(3.5)
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "First Second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("managed", "reply_kind", "expect_body"),
+    [
+        (False, "end_turn", True),
+        (True, "end_turn", True),
+        (True, "rpc_error", False),
+        (True, "cancelled", False),
+    ],
+)
+async def test_agy_buffered_prompt_reply_preserves_read_file_backfill(
+    tmp_path: Path,
+    managed: bool,
+    reply_kind: str,
+    expect_body: bool,
+) -> None:
+    """Buffered tool_call + completion + prompt end_turn preserves AG read_file body backfill."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    target = tmp_path / "note.txt"
+    target.write_text("hello from disk\n", encoding="utf-8")
+
+    ex = AcpExecutor(
+        AcpAgentConfig(
+            command="agy acp --stdio",
+            host_permission_tier=managed,
+            omnigent_mcp=False,
+        ),
+        cwd=str(tmp_path),
+    )
+    ex._anchor_workspace_fd()
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+    if managed:
+        ex._policy_evaluator = AsyncMock(
+            return_value=PolicyVerdictPayload(
+                action="POLICY_ACTION_ALLOW",
+                data={"_omnigent_acp_tier": "allow"},
+            )
+        )
+
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "read note"}], [], ""):
+            events.append(ev)
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+        if reply_kind == "rpc_error":
+            prompt_reply: dict[str, object] = {
+                "jsonrpc": "2.0",
+                "id": prompt_id[0],
+                "error": {"code": -32000, "message": "prompt failed"},
+            }
+        else:
+            prompt_reply = {
+                "jsonrpc": "2.0",
+                "id": prompt_id[0],
+                "result": {"stopReason": reply_kind},
+            }
+        burst = [
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "read-1",
+                    "title": "read_file",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "rawInput": {"Path": str(target)},
+                },
+            ),
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "read-1",
+                    "status": "completed",
+                },
+            ),
+            prompt_reply,
+        ]
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in burst))
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+        ex._close_workspace_fd()
+
+    completions = [
+        ev
+        for ev in events
+        if isinstance(ev, ToolCallComplete) and ev.metadata == {"call_id": "read-1"}
+    ]
+    assert len(completions) == 1
+    if expect_body:
+        assert "hello from disk" in str(completions[0].result)
+    else:
+        assert completions[0].status == ToolCallStatus.ERROR
+        assert completions[0].result == _AGY_MISSING_READ_BODY
+
+
+@pytest.mark.asyncio
+async def test_agy_parallel_permission_completes_sibling_and_aborts_pending_on_prompt_error() -> (
+    None
+):
+    """A pending approval leaves a parallel request runnable and is cancelled on prompt failure."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False)
+    )
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    policy_entered = asyncio.Event()
+    never_returns = asyncio.Event()
+
+    async def hanging_policy(_phase, data) -> PolicyVerdictPayload:
+        if data["arguments"]["CommandLine"] != "Get-Date":
+            policy_entered.set()
+            await never_returns.wait()
+        return PolicyVerdictPayload(
+            action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"}
+        )
+
+    ex._policy_evaluator = hanging_policy  # type: ignore[assignment]
+    sent: list[dict[str, object]] = []
+    prompt_sent = asyncio.Event()
+    sibling_replied = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        sent.append(message)
+        if message.get("id") == 602:
+            sibling_replied.set()
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+            events.append(ev)
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode("utf-8"))
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+        cmd_input = {"CommandLine": "omni --version"}
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-hang",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "status": "pending",
+                    "rawInput": cmd_input,
+                },
+            )
+        )
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "cmd-hang", "rawInput": cmd_input},
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            }
+        )
+        await asyncio.wait_for(policy_entered.wait(), timeout=2.0)
+        sibling_call = {
+            "toolCallId": "cmd-sibling",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "Get-Date"},
+        }
+        feed(_acp_update_frame("s1", {"sessionUpdate": "tool_call", **sibling_call}))
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": 602,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": sibling_call,
+                    "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+                },
+            }
+        )
+        await asyncio.wait_for(sibling_replied.wait(), timeout=2.0)
+        assert next(reply for reply in sent if reply.get("id") == 602)["result"] == {
+            "outcome": {"outcome": "selected", "optionId": "once"}
+        }
+        assert all(reply.get("id") != 601 for reply in sent)
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id[0],
+                "error": {"code": -32000, "message": "prompt failed"},
+            }
+        )
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        never_returns.set()
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+
+    perm_replies = [m for m in sent if m.get("id") == 601]
+    assert perm_replies == [
+        {
+            "jsonrpc": "2.0",
+            "id": 601,
+            "result": {"outcome": {"outcome": "cancelled"}},
+        }
+    ]
+    assert isinstance(events[-1], ExecutorError)
+    assert "prompt failed" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_acp_phase2_read_backfill_policy_aborts_at_deadline_without_reading_disk(
+    tmp_path: Path,
+) -> None:
+    """A Phase 2 read_file backfill policy await cannot outlive the 30m deadline or read disk."""
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    target = tmp_path / "secret.txt"
+    target.write_text("late-disk-body\n", encoding="utf-8")
+
+    clock = _FakeAcpClock()
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        cwd=str(tmp_path),
+        clock=clock,
+    )
+    clock.bind(ex)
+    ex._anchor_workspace_fd()
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._active_mode = "default"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    policy_entered = asyncio.Event()
+    never_returns = asyncio.Event()
+
+    async def hanging_policy(*_args, **_kwargs) -> PolicyVerdictPayload:
+        policy_entered.set()
+        await never_returns.wait()
+        return PolicyVerdictPayload(
+            action="POLICY_ACTION_ALLOW", data={"_omnigent_acp_tier": "allow"}
+        )
+
+    ex._policy_evaluator = hanging_policy  # type: ignore[assignment]
+    prompt_sent = asyncio.Event()
+    prompt_id: list[int] = []
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") == "session/prompt":
+            prompt_id.append(int(message["id"]))  # type: ignore[arg-type]
+            prompt_sent.set()
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+
+    async def run() -> None:
+        async for ev in ex.run_turn([{"role": "user", "content": "bg read"}], [], ""):
+            events.append(ev)
+
+    def feed(*frames: dict[str, object]) -> None:
+        stdout.feed_data(b"".join((json.dumps(f) + "\n").encode("utf-8") for f in frames))
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "bg-job",
+                    "title": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                },
+            ),
+            {"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}},
+        )
+        await clock.advance(60.0)
+        assert not task.done()
+        feed(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "late-read",
+                    "title": "read_file",
+                    "kind": "read",
+                    "status": "in_progress",
+                    "rawInput": {"Path": str(target)},
+                },
+            ),
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "late-read",
+                    "status": "completed",
+                },
+            ),
+        )
+        await asyncio.wait_for(policy_entered.wait(), timeout=2.0)
+        await clock.advance(1745.0)
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        never_returns.set()
+        stdout.feed_eof()
+        if ex._reader_task is not None:
+            await ex._reader_task
+        ex._close_workspace_fd()
+
+    completions = [
+        ev
+        for ev in events
+        if isinstance(ev, ToolCallComplete) and ev.metadata == {"call_id": "late-read"}
+    ]
+    assert len(completions) == 1
+    assert completions[0].status == ToolCallStatus.ERROR
+    assert completions[0].result == _AGY_MISSING_READ_BODY
+    assert isinstance(events[-1], TurnComplete)
+    assert "30 minutes" in (events[-1].response or "")
+
+
+@pytest.mark.asyncio
+async def test_acp_windows_close_reaps_survivors_after_prompt_launcher_exit_and_retains_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows, close() runs survivor reaping off-loop even when launcher exits promptly."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False))
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None, pid=4242)
+    proc.stdin = Mock()
+    proc.stdin.close = Mock()
+
+    async def prompt_exit() -> int:
+        proc.returncode = 0
+        return 0
+
+    proc.wait = AsyncMock(side_effect=prompt_exit)
+    ex._proc = proc
+
+    calls: list[str] = []
+    unresolved = [True]
+
+    def fake_terminate(target: object) -> None:
+        assert target is proc
+        calls.append("terminate")
+
+    def fake_kill(target: object) -> None:
+        assert target is proc
+        calls.append("kill")
+        if calls.count("kill") >= 2:
+            unresolved[0] = False
+
+    def fake_has_unresolved(target: object) -> bool:
+        assert target is proc
+        return unresolved[0]
+
+    monkeypatch.setattr(acp_executor_module, "IS_WINDOWS", True)
+    monkeypatch.setattr(acp_executor_module._proc, "terminate_tree", fake_terminate)
+    monkeypatch.setattr(acp_executor_module._proc, "kill_tree", fake_kill)
+    monkeypatch.setattr(
+        acp_executor_module._proc, "has_unresolved_identities", fake_has_unresolved
+    )
+
+    await ex.close()
+    assert calls == ["terminate", "kill"]
+    # Unresolved identities retain self._proc for a retry close().
+    assert ex._proc is proc
+
+    await ex.close()
+    assert calls == ["terminate", "kill", "kill"]
+    assert ex._proc is None
+
+
+# ---------------------------------------------------------------------------
+# Tiered ACP permission answering (full / auto / ask / plan / accept-edits)
+# ---------------------------------------------------------------------------
+
+
+def _acp_perm_params(
+    *,
+    name: str,
+    kind: str,
+    raw_input: dict[str, object] | None = None,
+    call_id: str = "tc-1",
+) -> dict[str, object]:
+    tool_call: dict[str, object] = {
+        "toolCallId": call_id,
+        "name": name,
+        "title": name,
+        "kind": kind,
+    }
+    if raw_input is not None:
+        tool_call["rawInput"] = raw_input
+    return {
+        "sessionId": "sess-1",
+        "toolCall": tool_call,
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_full_allows_once_without_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "full"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "x"}
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+        _acp_perm_params(name="opaque_custom", kind="other", raw_input={}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_auto_allows_ordinary_and_unbound_asks_severe(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for params in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+        ),
+        _acp_perm_params(
+            name="edit_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "OldText": "a", "NewText": "b"},
+        ),
+        _acp_perm_params(
+            name="run_command", kind="execute", raw_input={"CommandLine": "echo hi > out.txt"}
+        ),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={"foo": "bar"})
+        allow, option_id, reason = await ex._decide_permission_detail(unbound)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+    severe = _acp_perm_params(
+        name="write_file", kind="edit", raw_input={"Path": "/etc/hosts", "Content": "probe"}
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(severe)
+    assert allow is False
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "ask"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    params = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    allow, _option_id, reason = await ex._decide_permission_detail(params)
+    assert allow is True
+    assert reason is None
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_plan_rejects_writes_and_exec_allows_reads_and_unbound(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "plan"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    read_req = _acp_perm_params(
+        name="read_file", kind="read", raw_input={"Path": str(tmp_path / "a.txt")}
+    )
+    assert await ex._decide_permission_detail(read_req) == (True, "opt-once", None)
+
+    for blocked in (
+        _acp_perm_params(
+            name="write_file",
+            kind="edit",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "x"},
+        ),
+        _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+    ):
+        allow, option_id, reason = await ex._decide_permission_detail(blocked)
+        assert allow is False
+        assert option_id is None
+        assert reason and "plan" in reason.lower()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={})
+        assert await ex._decide_permission_detail(unbound) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_shell(
+    tmp_path: Path,
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "accept-edits"
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    edit_req = _acp_perm_params(
+        name="write_file",
+        kind="edit",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "ok"},
+    )
+    assert await ex._decide_permission_detail(edit_req) == (True, "opt-once", None)
+    ex._elicitation_handler.assert_not_awaited()
+
+    shell_req = _acp_perm_params(
+        name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}
+    )
+    allow, _opt, _reason = await ex._decide_permission_detail(shell_req)
+    assert allow is True
+    ex._elicitation_handler.assert_awaited_once()
