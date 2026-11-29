@@ -6986,7 +6986,9 @@ async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
     )
     monkeypatch.setattr("omnigent.runner.app._session_payload_for_host_spawn_check", snapshot)
     applied: list[str] = []
-    monkeypatch.setattr(agy, "apply_agy_permission_tier", lambda _dir, mode: applied.append(mode))
+    monkeypatch.setattr(
+        agy, "apply_agy_permission_tier", lambda _dir, mode, **kw: applied.append(mode)
+    )
     app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
     sid = "conv_agy_tier"
     async with _runner_client(
@@ -7004,6 +7006,81 @@ async def test_antigravity_tier_transaction_keeps_confirmed_state_or_blocks(
         assert changed.status_code == 200, changed.text
         assert changed.json() == {"permission_mode": tier}
     assert applied == [tier]
+
+
+async def test_antigravity_live_permission_mode_change_drives_auto_pane_switch(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    """Live runner permission_mode_change drives the 4-mode cycle and updates settings."""
+    from omnigent.harnesses.antigravity_native import bridge as agy
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(agy, "agy_supports_auto_mode", lambda command=None: True)
+    sid = "conv_agy_live_auto"
+    bridge_dir = agy.bridge_dir_for_bridge_id(sid)
+    settings_path = agy.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(
+        json.dumps({"agentMode": "auto", "permissions": {"allow": ["mcp(omnigent/*)"]}}),
+        encoding="utf-8",
+    )
+    server_labels = {"omnigent.antigravity_native.permission_tier": "auto"}
+    panes = [
+        "? for shortcuts    Gemini 4 Neon · high",
+        "? for shortcuts    accept-edits · Gemini 4 Neon · high",
+        "? for shortcuts    auto · Gemini 4 Neon · high",
+        "? for shortcuts    plan · Gemini 4 Neon · high",
+    ]
+    state = {"index": 2}
+
+    async def snapshot(*a, **kw):
+        return {"labels": dict(server_labels), "terminal_launch_args": []}
+
+    def send_keys(_dir, *sent):
+        assert sent == ("BTab",)
+        state["index"] = (state["index"] + 1) % len(panes)
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._session_payload_for_host_spawn_check", snapshot
+    )
+    monkeypatch.setattr("omnigent.runner.app._session_payload_for_host_spawn_check", snapshot)
+    monkeypatch.setattr(
+        agy,
+        "read_tmux_info",
+        lambda _dir: {"socket_path": "/opt/work/tmux.sock", "tmux_target": "0"},
+    )
+    monkeypatch.setattr(agy, "_agy_control_pane", lambda _dir: panes[state["index"]])
+    monkeypatch.setattr(agy, "send_interaction_keys_via_tui", send_keys)
+
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(
+        app, permission_harness="antigravity-native", permission_snapshot={"labels": server_labels}
+    ) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+
+        to_edits = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "permission_mode_change", "permission_mode": "accept-edits"},
+        )
+        assert to_edits.status_code == 200, to_edits.text
+        assert agy.parse_agy_agent_mode(panes[state["index"]]) == "accept-edits"
+        edits_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert edits_settings["toolPermission"] == "request-review"
+        assert "agentMode" not in edits_settings
+
+        server_labels["omnigent.antigravity_native.permission_tier"] = "accept-edits"
+        back_auto = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "permission_mode_change", "permission_mode": "auto"},
+        )
+        assert back_auto.status_code == 200, back_auto.text
+        assert agy.parse_agy_agent_mode(panes[state["index"]]) == "auto"
+        auto_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert auto_settings["agentMode"] == "auto"
+        assert "toolPermission" not in auto_settings
 
 
 @pytest.mark.parametrize("previous,target", [("auto", "ask"), ("ask", "full"), ("full", "ask")])

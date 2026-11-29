@@ -7081,8 +7081,16 @@ async def test_auto_create_antigravity_strips_server_mode_and_falls_back_when_au
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.harnesses.antigravity_native import launch as launch_mod
 
-    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", lambda command=None: False)
+    probed_commands: list[str | None] = []
+
+    def _probe(command: str | None = None) -> bool:
+        probed_commands.append(command)
+        return False
+
+    monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/opt/work/bin/agy")
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", _probe)
     calls: list[dict[str, Any]] = []
     session_id = "agy-auto-fallback-test"
     await _run_antigravity_auto_create(
@@ -7091,12 +7099,20 @@ async def test_auto_create_antigravity_strips_server_mode_and_falls_back_when_au
         session_id=session_id,
         snapshot={
             "labels": {bridge_mod.AGY_PERMISSION_TIER_LABEL_KEY: "auto"},
-            "terminal_launch_args": ["--mode", "auto", "--some-passthrough"],
+            "terminal_launch_args": ["--mode", "auto", "--some-passthrough", "--", "keep-pos"],
         },
         candidate_ports=[],
         build_agy_launch_calls=calls,
     )
-    assert calls[0]["extra_args"] == ("--some-passthrough", "--mode", "accept-edits")
+    assert probed_commands == ["/opt/work/bin/agy"]
+    assert calls[0]["command"] == "/opt/work/bin/agy"
+    assert calls[0]["extra_args"] == (
+        "--some-passthrough",
+        "--mode",
+        "accept-edits",
+        "--",
+        "keep-pos",
+    )
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id(session_id)
     settings = json.loads(
         (bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json").read_text()

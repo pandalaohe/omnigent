@@ -13913,14 +13913,13 @@ def _spec_config_flag_explicitly_enabled(spec: AgentSpec, key: str) -> bool:
 def _stamp_antigravity_permission_tier(
     labels: dict[str, str], launch_args: list[str] | None, *, tier: str
 ) -> list[str]:
-    from omnigent.harnesses.antigravity_native.bridge import strip_agy_tier_launch_args
+    from omnigent.harnesses.antigravity_native.bridge import replace_agy_tier_launch_args
     from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
 
     tier = normalize_permission_tier(tier, harness="antigravity-native", legacy=False)
-    args = list(strip_agy_tier_launch_args(launch_args or ()))
+    tier_args = ("--dangerously-skip-permissions",) if tier == "full" else ()
+    args = list(replace_agy_tier_launch_args(launch_args or (), tier_args))
     labels[AGY_PERMISSION_TIER_LABEL_KEY] = tier
-    if tier == "full":
-        args.append("--dangerously-skip-permissions")
     return args
 
 

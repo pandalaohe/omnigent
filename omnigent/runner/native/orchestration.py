@@ -8618,9 +8618,9 @@ async def _auto_create_antigravity_terminal(
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
         prepare_bridge_dir,
+        replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
         seed_isolated_agy_home,
-        strip_agy_tier_launch_args,
         write_bridge_state,
         write_mcp_config,
         write_tmux_target,
@@ -8742,26 +8742,31 @@ async def _auto_create_antigravity_terminal(
     with contextlib.suppress(RuntimeError):
         agy_cmd = agy_binary_path()
     supports_auto = (
-        await asyncio.to_thread(agy_supports_auto_mode, agy_cmd) if tier == "auto" else None
+        await asyncio.to_thread(agy_supports_auto_mode, agy_cmd if agy_cmd is not None else "")
+        if tier == "auto"
+        else None
     )
     await asyncio.to_thread(
         apply_agy_permission_tier, bridge_dir, tier, supports_auto=supports_auto
     )
-    # The resolved tier is the single source for skip-permissions and --mode flags;
-    # persisted args from the server or an earlier tier must not survive a later launch.
-    persisted_args = strip_agy_tier_launch_args(terminal_launch_args)
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
+    launch_kwargs: dict[str, Any] = {}
+    if agy_cmd is not None:
+        launch_kwargs["command"] = agy_cmd
     launch = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=persisted_args + tuple(agy_tier_launch_args(tier, supports_auto=supports_auto)),
+        extra_args=replace_agy_tier_launch_args(
+            terminal_launch_args, agy_tier_launch_args(tier, supports_auto=supports_auto)
+        ),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         catalog_models=catalog_models,
+        **launch_kwargs,
     )
     model_warning = await launch.check_subscription_model()
     env_overrides.update(launch.env)

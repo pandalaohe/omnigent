@@ -415,6 +415,49 @@ def agy_gemini_dir(bridge_dir: Path) -> Path:
     return agy_home_dir(bridge_dir) / ".gemini"
 
 
+# Value-taking options reported by ``agy --help`` plus the two hidden options
+# Omnigent owns. Shared with launch.py so flag scanners respect option values.
+AGY_OPTIONS_WITH_VALUE = frozenset(
+    {
+        "--add-dir",
+        "--agent",
+        "--conversation",
+        "--csrf_token",
+        "--effort",
+        "--gemini_dir",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "--print-timeout",
+        "--project",
+        "--settings",
+    }
+)
+
+
+def _launch_args_has_skip_permissions(launch_args: Sequence[str]) -> bool:
+    """Return whether ``--dangerously-skip-permissions`` appears as a flag before ``--``."""
+    idx = 0
+    while idx < len(launch_args):
+        arg = launch_args[idx]
+        if arg == "--":
+            return False
+        if arg == "--dangerously-skip-permissions":
+            return True
+        if (
+            arg in AGY_OPTIONS_WITH_VALUE
+            and idx + 1 < len(launch_args)
+            and launch_args[idx + 1] != "--"
+        ):
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
 def resolve_agy_permission_tier(
     labels: Mapping[str, object] | None, launch_args: Sequence[str]
 ) -> PermissionTier:
@@ -422,14 +465,14 @@ def resolve_agy_permission_tier(
     tier = labels.get(AGY_PERMISSION_TIER_LABEL_KEY) if labels else None
     if labels is not None and AGY_PERMISSION_TIER_LABEL_KEY in labels:
         return normalize_permission_tier(tier, harness="antigravity-native", legacy=True)
-    return "full" if "--dangerously-skip-permissions" in launch_args else "ask"
+    return "full" if _launch_args_has_skip_permissions(launch_args) else "ask"
 
 
 # Windows 11 24H2 (build 26100) is the minimum Windows build where agy's
 # terminal sandbox and Auto mode are available (agy 1.4.4+).
 _WINDOWS_AUTO_MODE_MIN_BUILD = 26100
 _AGY_HELP_MODE_OPTIONS_RE = re.compile(r"--mode\b[^\n]*\(([^)]+)\)")
-_AGY_AUTO_MODE_CLI_CACHE: dict[tuple[str, int, int], bool | None] = {}
+_AGY_AUTO_MODE_CLI_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def _platform_supports_agy_auto_mode() -> bool:
@@ -444,6 +487,8 @@ def _platform_supports_agy_auto_mode() -> bool:
 
 def _agy_cli_supports_auto_mode(command: str) -> bool | None:
     """Probe ``agy --help`` to verify whether ``--mode`` accepts ``auto``."""
+    if not command:
+        return False
     cache_key: tuple[str, int, int] | None = None
     with contextlib.suppress(OSError):
         resolved = Path(command)
@@ -467,49 +512,65 @@ def _agy_cli_supports_auto_mode(command: str) -> bool | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    if proc.returncode != 0:
+        return None
     output = f"{proc.stdout}\n{proc.stderr}"
     match = _AGY_HELP_MODE_OPTIONS_RE.search(output)
-    result: bool | None = None
-    if match is not None:
-        modes = {item.strip() for item in match.group(1).split(",")}
-        result = "auto" in modes
+    if match is None:
+        return None
+    modes = {item.strip() for item in match.group(1).split(",")}
+    result = "auto" in modes
     if cache_key is not None:
         _AGY_AUTO_MODE_CLI_CACHE[cache_key] = result
     return result
 
 
 def agy_supports_auto_mode(command: str | None = None) -> bool:
-    """Return whether agy on this host supports ``--mode auto``."""
+    """Return whether agy on this host supports ``--mode auto``.
+
+    When *command* is given, positive CLI ``--help`` evidence is required so an
+    older binary or inconclusive probe falls back safely to ``accept-edits``.
+    """
     if not _platform_supports_agy_auto_mode():
         return False
     if command is not None:
-        cli_supported = _agy_cli_supports_auto_mode(command)
-        if cli_supported is not None:
-            return cli_supported
+        return _agy_cli_supports_auto_mode(command) is True
     return True
 
 
 def strip_agy_tier_launch_args(args: Sequence[str]) -> tuple[str, ...]:
     """Remove tier-owned flags (``--dangerously-skip-permissions``, ``--mode``) before ``--``."""
-    cleaned: list[str] = []
+    return replace_agy_tier_launch_args(args, ())
+
+
+def replace_agy_tier_launch_args(args: Sequence[str], tier_args: Sequence[str]) -> tuple[str, ...]:
+    """Strip tier-owned flags before ``--`` and insert *tier_args* before ``--``."""
+    before_sep: list[str] = []
+    after_sep: list[str] = []
     idx = 0
     while idx < len(args):
         arg = args[idx]
         if arg == "--":
-            cleaned.extend(args[idx:])
+            after_sep.extend(args[idx:])
             break
         if arg == "--dangerously-skip-permissions" or arg.startswith("--mode="):
             idx += 1
             continue
         if arg == "--mode":
-            if idx + 1 < len(args) and args[idx + 1] != "--":
+            if idx + 1 < len(args) and args[idx + 1] != "--" and not args[idx + 1].startswith("-"):
                 idx += 2
             else:
                 idx += 1
             continue
-        cleaned.append(arg)
+        before_sep.append(arg)
+        if arg in AGY_OPTIONS_WITH_VALUE and idx + 1 < len(args) and args[idx + 1] != "--":
+            before_sep.append(args[idx + 1])
+            idx += 2
+            continue
         idx += 1
-    return tuple(cleaned)
+    before_sep.extend(tier_args)
+    before_sep.extend(after_sep)
+    return tuple(before_sep)
 
 
 def agy_tier_launch_args(tier: str, *, supports_auto: bool | None = None) -> list[str]:
@@ -3061,7 +3122,12 @@ def _switch_agy_permission_tier(
     """Configure agy's own live TUI settings for *tier* (no guard hook or blocked fence)."""
     if tier not in AGY_PERMISSION_TIERS or previous not in AGY_PERMISSION_TIERS:
         raise ValueError("Unknown antigravity permission tier")
-    _require_agy_idle(bridge_dir)
+    idle_pane = _require_agy_idle(bridge_dir)
+    observed_mode = parse_agy_agent_mode(idle_pane)
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    prior_settings_text = (
+        settings_path.read_text(encoding="utf-8") if settings_path.exists() else None
+    )
     snapshot_path = bridge_dir / "agy_user_settings.json"
     user_on = False
     if snapshot_path.exists():
@@ -3073,6 +3139,7 @@ def _switch_agy_permission_tier(
     is_full, was_full = tier == "full", previous == "full"
     mode = _agy_tier_agent_mode(tier, supports_auto=supports_auto)
     previous_mode = _agy_tier_agent_mode(previous, supports_auto=supports_auto)
+    rollback_mode = observed_mode if observed_mode is not None else previous_mode
     steps: list[tuple[str, str, str]] = []
     if is_full and not was_full:
         steps.extend(
@@ -3088,8 +3155,8 @@ def _switch_agy_permission_tier(
                 ("Non-Workspace Access", "on" if user_on else "off", "on"),
             ]
         )
-    if mode != previous_mode or not steps:
-        steps.append(("mode", mode, previous_mode))
+    if mode != rollback_mode or mode != previous_mode or not steps:
+        steps.append(("mode", mode, rollback_mode))
 
     auto_unavailable = False
 
@@ -3123,8 +3190,13 @@ def _switch_agy_permission_tier(
         try:
             for component, _, old in reversed(attempted):
                 apply(component, old)
-            effective_supports_auto = False if auto_unavailable else supports_auto
-            apply_agy_permission_tier(bridge_dir, previous, supports_auto=effective_supports_auto)
+            if prior_settings_text is not None:
+                _write_agy_permission_file(settings_path, prior_settings_text)
+            else:
+                effective_supports_auto = False if auto_unavailable else supports_auto
+                apply_agy_permission_tier(
+                    bridge_dir, previous, supports_auto=effective_supports_auto
+                )
         except (OSError, RuntimeError, ValueError) as undo:
             detail = str(undo)
             try:
