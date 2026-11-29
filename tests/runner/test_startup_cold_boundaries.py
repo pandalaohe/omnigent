@@ -100,7 +100,9 @@ async def test_harness_refusal_precedes_spawn_and_replacement_teardown(
         )
         manager._entries["session"] = entry
     if reason == "model":
-        env = {"HARNESS_PI_MODEL": "next"}
+        # Pi switches models in-process; exercise model-change respawn on a fixed-env harness.
+        manager._entries["session"].harness = "claude-sdk"
+        harness, env = "claude-sdk", {"HARNESS_CLAUDE_SDK_MODEL": "next"}
     elif reason == "acp":
         manager._entries["session"].harness = "acp"
         harness, env = "acp", {"HARNESS_ACP_COMMAND": "next"}

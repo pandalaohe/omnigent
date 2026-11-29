@@ -4130,6 +4130,7 @@ async function switchTier(target, revision) {
   fs.writeFileSync(statePath, JSON.stringify(state));
   fs.writeFileSync(path.join(inboxDir, `00${revision}-tier.json`), JSON.stringify({
     id: `switch-${revision}`, type: "permission_tier_change",
+    transaction_id: `switch-${revision}`,
     target_tier: target, expected_revision: revision,
   }));
   pollInbox();

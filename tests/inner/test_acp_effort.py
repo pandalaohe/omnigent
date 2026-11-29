@@ -471,9 +471,15 @@ async def test_review_minor1_unseen_model_clear_uses_evidence_or_actionable_refu
     else:
         assert not executor._effort_overridden
     assert isinstance(events[-1], TurnComplete)
-    assert executor._rpc.await_count == 2
-    assert executor._rpc.await_args is not None
-    assert executor._rpc.await_args.args[1]["value"] == expected
+    if source == "echo":
+        # The model-switch echo already applied the target default effort, so no
+        # redundant effort RPC is sent.
+        assert executor._rpc.await_count == 1
+        assert executor.live_settings()["effort"] == expected
+    else:
+        assert executor._rpc.await_count == 2
+        assert executor._rpc.await_args is not None
+        assert executor._rpc.await_args.args[1]["value"] == expected
     executor._send.assert_awaited_once()
 
 
@@ -558,8 +564,20 @@ def test_review_nit_b_full_config_state_replaces_removed_ids(executor):
 @pytest.mark.asyncio
 async def test_review_nit_c_no_configured_default_keeps_previous_model(executor):
     executor._note_config_options(options())
-    executor._rpc = AsyncMock(return_value={"result": {"configOptions": options("model-b")}})
+
+    async def set_model(_method, params):
+        return {"result": {"configOptions": options(params["value"])}}
+
+    executor._rpc = AsyncMock(side_effect=set_model)
     await executor._apply_model_override("fresh-session", "model-b")
+    # Without a configured default, clearing falls back to the observed initial model.
+    await executor._apply_model_override("fresh-session", None)
+    assert executor._active_model == "model-a"
+    assert executor._rpc.await_count == 2
+
+    # When neither a configured default nor an observed initial model exists, keep current.
+    await executor._apply_model_override("fresh-session", "model-b")
+    executor._initial_model = None
     await executor._apply_model_override("fresh-session", None)
     assert executor._active_model == "model-b"
-    assert executor._rpc.await_count == 1
+    assert executor._rpc.await_count == 3
