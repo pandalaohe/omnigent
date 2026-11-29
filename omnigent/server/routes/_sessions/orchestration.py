@@ -277,6 +277,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _logger,
     _managed_launch_tasks,
     _MirroredToolCall,
+    _model_catalog_scope,
     _model_options_cache,
     _model_options_inflight,
     _model_options_stale,
@@ -21022,7 +21023,11 @@ async def _get_session_snapshot(
         )
         if not model_options and allow_host_fill:
             model_options = await _cached_codex_sdk_model_options(
-                request, conv, catalog_host_id, canonicalize_harness(harness)
+                request,
+                conv,
+                catalog_host_id,
+                canonicalize_harness(harness),
+                _model_catalog_scope.get(session_id),
             )
         if not conv.reported_model and canonicalize_harness(harness) == "acp":
             live_options = _acp_effort_options_cache.get(session_id) or model_options

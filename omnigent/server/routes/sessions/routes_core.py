@@ -1519,7 +1519,7 @@ def register_core_routes(
             return {
                 "models": cached
                 or await _cached_codex_sdk_model_options(
-                    request, conv, catalog_host_id, catalog_harness
+                    request, conv, catalog_host_id, catalog_harness, catalog_scope
                 )
             }
 
@@ -1615,10 +1615,10 @@ def register_core_routes(
         except HTTPException:
             if refresh == "auto" and not cached:
                 fallback = await _cached_codex_sdk_model_options(
-                    request, conv, catalog_host_id, catalog_harness
+                    request, conv, catalog_host_id, catalog_harness, catalog_scope
                 )
-                if fallback and _model_catalog_scope.get(session_id) == catalog_scope:
-                    return {"models": _model_options_cache.get(session_id) or fallback}
+                if fallback:
+                    return {"models": fallback}
             if _model_catalog_scope.get(session_id) == catalog_scope:
                 _model_catalog_error[session_id] = "Model refresh failed; retry"
             raise
