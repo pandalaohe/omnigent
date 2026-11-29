@@ -35,6 +35,18 @@ import {
   readBoundedRangeBytes,
   type PdfRangeSource,
 } from "@/shell/pdfRangeHelpers";
+import {
+  decodeRangeChunk,
+  evictLargeTextFirstScreen,
+  getCachedLargeTextFirstScreen,
+  isBinaryProbeBytes,
+  LARGE_TEXT_FIRST_SCREEN_BYTES,
+  largeTextCacheKey,
+  largeTextThresholdForPath,
+  rememberLargeTextFirstScreen,
+  type LargeTextFirstScreen,
+  type TextRangeProbeResult,
+} from "@/shell/largeTextHelpers";
 import { useChatStore } from "@/store/chatStore";
 
 // The primary workspace environment is always "default".  This hook targets
@@ -1058,5 +1070,339 @@ export function useBinaryFilePreview(
       }
       return newData;
     },
+  });
+}
+
+export type { LargeTextFirstScreen, TextRangeProbeResult };
+
+export type LargeTextRangeFetchResult =
+  | {
+      status: "ok";
+      bytes: Uint8Array<ArrayBuffer>;
+      start: number;
+      end: number;
+      totalBytes: number;
+      etag?: string;
+    }
+  | { status: "stale" };
+
+/**
+ * Fetch one bounded byte range for `LargeTextViewer` via PRV-005's `?download=true`
+ * HTTP `206` route, enforcing `If-Range` so a file mutated on disk returns `"stale"`
+ * immediately instead of downloading or splicing mismatched bytes.
+ */
+export async function fetchLargeTextByteRange(
+  url: string,
+  start: number,
+  end: number,
+  {
+    etag,
+    expectedTotalBytes,
+    signal,
+  }: { etag: string; expectedTotalBytes: number; signal?: AbortSignal },
+): Promise<LargeTextRangeFetchResult> {
+  if (start < 0 || end < start || !isStrongEtag(etag) || expectedTotalBytes <= 0) {
+    throw new Error(`Invalid byte range request: ${start}-${end}`);
+  }
+  const headers: Record<string, string> = {
+    Range: `bytes=${start}-${end}`,
+    "If-Range": etag,
+  };
+  const res = await authenticatedFetch(url, { headers, signal });
+  if (res.status === 200 || res.status === 416) {
+    // 200 on an If-Range request (or 416 past EOF) means the file changed on
+    // disk; cancel the body immediately so a 50 MB file is never downloaded.
+    cancelResponseBody(res);
+    return { status: "stale" };
+  }
+  if (res.status !== 206) {
+    cancelResponseBody(res);
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  const headerEtag = res.headers?.get("etag")?.trim();
+  if (!isStrongEtag(headerEtag) || headerEtag !== etag) {
+    cancelResponseBody(res);
+    return { status: "stale" };
+  }
+  const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
+  if (!parsed) {
+    cancelResponseBody(res);
+    throw new Error("Byte range response was missing a valid Content-Range header.");
+  }
+  if (parsed.total !== expectedTotalBytes) {
+    cancelResponseBody(res);
+    return { status: "stale" };
+  }
+  const expectedEnd = Math.min(end, expectedTotalBytes - 1);
+  const expected = parsed.end - parsed.start + 1;
+  if (parsed.start !== start || parsed.end !== expectedEnd || expected <= 0) {
+    cancelResponseBody(res);
+    throw new Error("Byte range response did not match requested bounds.");
+  }
+  const { bytes, exceeded } = await readBoundedRangeBytes(res, expected, signal);
+  if (exceeded || bytes.byteLength !== expected) {
+    throw new Error("Byte range response size mismatch.");
+  }
+  return {
+    status: "ok",
+    bytes,
+    start: parsed.start,
+    end: parsed.end,
+    totalBytes: parsed.total,
+    etag: isStrongEtag(headerEtag) ? headerEtag : etag,
+  };
+}
+
+/**
+ * Probe the first 32 KiB of a workspace text file via `?download=true&wake=false`
+ * using HTTP `Range: bytes=0-32767`.
+ *
+ * - Files above the path's threshold (`256 KiB` plain text/log, `2 MiB` code
+ *   and previewable formats) with a strong `ETag` return `{ kind: "large-text", source }`
+ *   so the viewer paints a read-only first screen in milliseconds without
+ *   fetching 10 MiB JSON or mounting Monaco.
+ * - Large binary files return `{ kind: "large-binary" }` without downloading 10 MiB.
+ * - Small valid UTF-8 files fitting inside the 32 KiB probe (or empty `416 bytes *\/0`)
+ *   return `{ kind: "small", fileContent }` (strictly decoded with BOM preserved)
+ *   so `useFileContent` resolves from the seeded cache in one single round-trip.
+ * - Sleeping runners (`503`), directories (`400`), unexpected `200`s, missing/weak
+ *   ETags, invalid UTF-8 small files, or non-text preview MIME symlinks fall back
+ *   cleanly to `useFileContent`.
+ */
+export async function fetchWorkspaceTextRangeProbe(
+  conversationId: string,
+  path: string,
+  { signal, cached }: { signal?: AbortSignal; cached?: LargeTextFirstScreen } = {},
+): Promise<TextRangeProbeResult> {
+  const url = workspaceFileUrl(conversationId, path, { download: "true", wake: "false" });
+  const cacheKey = largeTextCacheKey(conversationId, path);
+  const headers: Record<string, string> = {
+    Range: `bytes=0-${LARGE_TEXT_FIRST_SCREEN_BYTES - 1}`,
+  };
+  const sentValidator = cached && isStrongEtag(cached.etag) ? cached.etag : undefined;
+  if (sentValidator) {
+    headers["If-None-Match"] = sentValidator;
+  }
+
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, { headers, signal });
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      throw err;
+    }
+    if (cached !== undefined) {
+      // Preserve an already-mounted large-text view on transient reload errors
+      // instead of unmounting it into the ordinary full-file read.
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+    return { kind: "fallback" };
+  }
+
+  if (res.status === 304) {
+    cancelResponseBody(res);
+    const response304Etag = res.headers?.get("etag")?.trim();
+    if (
+      cached !== undefined &&
+      sentValidator !== undefined &&
+      (!response304Etag || response304Etag === sentValidator)
+    ) {
+      rememberLargeTextFirstScreen(cacheKey, cached);
+      return { kind: "large-text", source: cached };
+    }
+    return { kind: "fallback" };
+  }
+
+  if (res.status === 416) {
+    cancelResponseBody(res);
+    if (isEmptyContentRangeHeader(res.headers?.get("content-range"))) {
+      evictLargeTextFirstScreen(cacheKey);
+      return {
+        kind: "small",
+        fileContent: {
+          object: "session.environment.filesystem.file_content",
+          path,
+          content_type: res.headers?.get("content-type") ?? "text/plain",
+          encoding: "utf-8",
+          content: "",
+          bytes: 0,
+          truncated: false,
+        },
+      };
+    }
+    return { kind: "fallback" };
+  }
+
+  if (!res.ok) {
+    cancelResponseBody(res);
+    if (cached !== undefined && res.status >= 500) {
+      throw new Error(`${res.status} ${res.statusText}`);
+    }
+    return { kind: "fallback" };
+  }
+
+  const rawContentType = res.headers?.get("content-type");
+  // A text-named symlink targeting an image/PDF/3D model must keep the normal
+  // MIME-first binary preview routing in CodeViewer.
+  if (rawContentType && resolveBinaryPreviewKind(path, rawContentType) !== null) {
+    cancelResponseBody(res);
+    evictLargeTextFirstScreen(cacheKey);
+    return { kind: "fallback" };
+  }
+
+  // Unexpected 200 (server ignored Range) or any non-206 status falls back to
+  // the regular file-content endpoint without reading an unbounded body.
+  if (res.status !== 206) {
+    cancelResponseBody(res);
+    return { kind: "fallback" };
+  }
+
+  const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
+  const expected = parsed ? parsed.end - parsed.start + 1 : 0;
+  if (!parsed || parsed.start !== 0 || expected <= 0 || expected > LARGE_TEXT_FIRST_SCREEN_BYTES) {
+    cancelResponseBody(res);
+    return { kind: "fallback" };
+  }
+
+  let probeRead: { bytes: Uint8Array<ArrayBuffer>; exceeded: boolean };
+  try {
+    probeRead = await readBoundedRangeBytes(res, expected, signal);
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      throw err;
+    }
+    return { kind: "fallback" };
+  }
+  if (probeRead.exceeded || probeRead.bytes.byteLength !== expected) {
+    return { kind: "fallback" };
+  }
+
+  const threshold = largeTextThresholdForPath(path);
+  const isEof = parsed.end + 1 >= parsed.total;
+  const isBinary = isBinaryProbeBytes(probeRead.bytes, isEof);
+
+  if (isBinary) {
+    evictLargeTextFirstScreen(cacheKey);
+    if (parsed.total > threshold) {
+      return { kind: "large-binary" };
+    }
+    return { kind: "fallback" };
+  }
+
+  if (parsed.total <= threshold) {
+    evictLargeTextFirstScreen(cacheKey);
+    if (isEof) {
+      // Strictly validate the entire small body (not just the 8 KiB sniff
+      // window) and preserve a leading BOM so seeded editor bytes match the
+      // existing file-content endpoint identically.
+      if (probeRead.bytes.includes(0)) {
+        return { kind: "fallback" };
+      }
+      try {
+        const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          probeRead.bytes,
+        );
+        return {
+          kind: "small",
+          fileContent: {
+            object: "session.environment.filesystem.file_content",
+            path,
+            content_type: rawContentType,
+            encoding: "utf-8",
+            content,
+            bytes: parsed.total,
+            truncated: false,
+          },
+        };
+      } catch {
+        return { kind: "fallback" };
+      }
+    }
+    return { kind: "small" };
+  }
+
+  // Follow-up Range requests rely on strong ETag + If-Range revision safety.
+  const rawEtag = res.headers?.get("etag")?.trim();
+  if (!isStrongEtag(rawEtag)) {
+    evictLargeTextFirstScreen(cacheKey);
+    return { kind: "fallback" };
+  }
+
+  const decoded = decodeRangeChunk(probeRead.bytes, {
+    isStartOfFile: true,
+    isEof: false,
+    trimIncompleteLastLine: true,
+  });
+  const nextByteOffset =
+    decoded.consumedBytes > 0 ? decoded.consumedBytes : probeRead.bytes.byteLength;
+  const source: LargeTextFirstScreen = {
+    url,
+    totalBytes: parsed.total,
+    initialText: decoded.text,
+    initialEndsWithNewline: decoded.endsWithNewline,
+    nextByteOffset,
+    etag: rawEtag,
+  };
+  rememberLargeTextFirstScreen(cacheKey, source);
+  return { kind: "large-text", source };
+}
+
+/**
+ * Probe a workspace text file's initial 32 KiB via HTTP Range (`206`) before
+ * firing the full JSON `useFileContent` query.
+ *
+ * Reuses the 32-entry first-screen LRU as `placeholderData` so reopening a
+ * recent large log paints immediately on frame 0 while revalidating via
+ * `If-None-Match`. Seeds `["file-content", serverId, path]` when a small file
+ * (`<= 32 KiB` or empty) completes in the probe itself.
+ */
+export function useLargeTextPreview(
+  conversationId: string | undefined,
+  path: string | null,
+  options: { visible?: boolean } = {},
+) {
+  const serverId = isTempConvId(conversationId) ? undefined : conversationId;
+  const runnerOnline = useSessionRunnerOnline(serverId);
+  const serveable = useWorkspaceServeable(serverId);
+  const queryClient = useQueryClient();
+  const cacheKey = serverId && path ? largeTextCacheKey(serverId, path) : null;
+  const lruHit = cacheKey ? getCachedLargeTextFirstScreen(cacheKey) : undefined;
+  const cachedFileContent =
+    serverId && path
+      ? queryClient.getQueryData<FileContentResponse>(["file-content", serverId, path])
+      : undefined;
+  const hasCachedFileContent =
+    cachedFileContent !== undefined &&
+    !cachedFileContent.truncated &&
+    cachedFileContent.bytes <= largeTextThresholdForPath(path!);
+
+  const enabled =
+    !!serverId && !!path && serveable !== false && runnerOnline !== false && !hasCachedFileContent;
+
+  return useQuery<TextRangeProbeResult>({
+    queryKey: ["file-large-text-probe", serverId, path],
+    queryFn: async ({ signal }) => {
+      await fileWritesSettled(serverId!, path!);
+      signal.throwIfAborted();
+      const cachedSource = cacheKey ? getCachedLargeTextFirstScreen(cacheKey) : undefined;
+      const result = await fetchWorkspaceTextRangeProbe(serverId!, path!, {
+        signal,
+        cached: cachedSource,
+      });
+      if (result.kind === "small" && result.fileContent) {
+        queryClient.setQueryData<FileContentResponse>(
+          ["file-content", serverId, path],
+          result.fileContent,
+          { updatedAt: Date.now() },
+        );
+      }
+      return result;
+    },
+    enabled,
+    staleTime: 5_000,
+    gcTime: BINARY_PREVIEW_GC_MS,
+    retry: false,
+    refetchOnWindowFocus: options.visible ? "always" : false,
+    placeholderData: enabled && lruHit ? { kind: "large-text", source: lruHit } : undefined,
   });
 }

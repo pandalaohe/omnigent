@@ -105,6 +105,7 @@ import {
   fetchFileContent,
   useBinaryFilePreview,
   useFileContent,
+  useLargeTextPreview,
 } from "@/hooks/useFileContent";
 import { useHostSshTarget } from "@/hooks/useHostSshTarget";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -636,14 +637,84 @@ function FileViewerBody({
   // ?download=true instead of the capped JSON+base64 preview envelope;
   // standalone HTML previews read their own artifact resource on demand.
   const isRawBinaryPreview = isRawBinaryPreviewPath(path);
+  // Per-visit escape hatch and reconnect latch: once the regular editor opens
+  // (explicitly via Edit/Open in editor, or via offline/fallback read), stay on
+  // the editor for this visit so a runner reconnect cannot unmount unsaved work.
+  // Navigating to another file or conversation resets the latch cleanly.
+  const [largeTextVisit, setLargeTextVisit] = useState({ conversationId, path });
+  const [editorLatchedFor, setEditorLatchedFor] = useState<{
+    conversationId: string;
+    path: string;
+  } | null>(null);
+  if (largeTextVisit.conversationId !== conversationId || largeTextVisit.path !== path) {
+    setLargeTextVisit({ conversationId, path });
+    if (editorLatchedFor !== null) setEditorLatchedFor(null);
+  }
+  const editorLatched =
+    editorLatchedFor?.conversationId === conversationId && editorLatchedFor.path === path;
+  const canProbeLargeText =
+    !isVideoFile(path) &&
+    !isRawBinaryPreview &&
+    !isBinaryPath(path) &&
+    !isSpreadsheetPath(path) &&
+    !isDeletedFile &&
+    !artifactPreview &&
+    !(effectiveDiffActive && changedFile) &&
+    !editorLatched &&
+    linkedCommentId === undefined &&
+    !initialCommentIdRef.current &&
+    !filePosition &&
+    !positionRequested &&
+    !sshTarget;
+  const largeTextProbe = useLargeTextPreview(conversationId, canProbeLargeText ? path : null, {
+    visible: onScreen,
+  });
+  const largeTextSource =
+    canProbeLargeText && largeTextProbe.data?.kind === "large-text"
+      ? largeTextProbe.data.source
+      : undefined;
+  const largeBinaryActive = canProbeLargeText && largeTextProbe.data?.kind === "large-binary";
+  const largeTextActive = largeTextSource !== undefined;
+  const largeTextLoading = canProbeLargeText && largeTextProbe.isLoading && !largeTextActive;
+  const deferFileContentForProbe = largeTextLoading || largeTextActive || largeBinaryActive;
   const fileQuery = useFileContent(
     conversationId,
-    isVideoFile(path) || isRawBinaryPreview || isDeletedFile || artifactPreview ? null : path,
+    isVideoFile(path) ||
+      isRawBinaryPreview ||
+      isDeletedFile ||
+      artifactPreview ||
+      deferFileContentForProbe
+      ? null
+      : path,
     {
       visible: onScreen,
       ...(sshTarget ? { sshTarget } : {}),
     },
   );
+  useEffect(() => {
+    if (
+      !editorLatched &&
+      !largeTextActive &&
+      !largeBinaryActive &&
+      fileQuery.data !== undefined &&
+      !isVideoFile(path) &&
+      !isRawBinaryPreview &&
+      !isDeletedFile &&
+      !artifactPreview
+    ) {
+      setEditorLatchedFor({ conversationId, path });
+    }
+  }, [
+    artifactPreview,
+    conversationId,
+    editorLatched,
+    fileQuery.data,
+    isDeletedFile,
+    isRawBinaryPreview,
+    largeBinaryActive,
+    largeTextActive,
+    path,
+  ]);
   const binaryQuery = useBinaryFilePreview(
     conversationId,
     isRawBinaryPreview && !isDeletedFile ? path : null,
@@ -652,7 +723,11 @@ function FileViewerBody({
     },
   );
   const activeFileQuery = isRawBinaryPreview ? binaryQuery : fileQuery;
-  const hasFileData = fileQuery.data !== undefined || binaryQuery.data !== undefined;
+  const hasFileData =
+    fileQuery.data !== undefined ||
+    binaryQuery.data !== undefined ||
+    largeTextActive ||
+    largeBinaryActive;
 
   // Build the navigable file list from all changed files (including deleted),
   // sorted the same way FilesPanel sorts its flat view so the "X/N" index
@@ -1457,7 +1532,9 @@ function FileViewerBody({
       !isPdf &&
       !isVideo &&
       !isModel &&
-      !isBinary);
+      !isBinary &&
+      !largeTextActive &&
+      !largeBinaryActive);
   // Cmd+F must open find-in-file only while the file viewer is the surface the
   // user is working in. The viewer stays mounted beside the chat, so `open`
   // alone can't tell them apart, and reading `document.activeElement` at
@@ -1889,9 +1966,10 @@ function FileViewerBody({
       onSelect: () => setRevokeOpen(true),
     });
   }
-  // One wrap preference covers the source editor and the diff. Other views
-  // (rich Markdown, previews, the Shiki source view) already wrap.
-  if (isMonacoFindSurface && (diffViewActive || !isDeletedFile)) {
+  // One wrap preference covers the source editor, the large-text viewer, and
+  // the diff. Other views (rich Markdown, previews, the Shiki source view)
+  // already wrap.
+  if ((isMonacoFindSurface || largeTextActive) && (diffViewActive || !isDeletedFile)) {
     settingsMenu.push({
       key: "wrap-lines",
       label: "Wrap lines",
@@ -2427,7 +2505,10 @@ function FileViewerBody({
         <div
           ref={contentAreaRef}
           onScroll={handleContentScroll}
-          className="flex-1 overflow-y-auto min-w-0"
+          className={cn(
+            "flex-1 min-h-0 min-w-0",
+            largeTextActive ? "flex flex-col overflow-hidden" : "overflow-y-auto",
+          )}
         >
           <RenderErrorBoundary
             name="this file"
@@ -2518,6 +2599,27 @@ function FileViewerBody({
                 path={path}
                 fileQuery={fileQuery}
                 binaryQuery={isRawBinaryPreview ? binaryQuery : undefined}
+                largeText={
+                  largeTextSource
+                    ? {
+                        source: largeTextSource,
+                        onOpenInEditor: () => {
+                          setEditorLatchedFor({ conversationId, path });
+                          clearPreviewRequest();
+                          if (isDataTablePath(path)) {
+                            setDeepLinkBiasPath(path);
+                          } else if (lang === "markdown") {
+                            setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                          } else if (isNotebookPath(path) || lang === "html") {
+                            setPreviewableViewMode("source");
+                          }
+                        },
+                        onReload: () => largeTextProbe.refetch(),
+                      }
+                    : undefined
+                }
+                largeTextLoading={largeTextLoading}
+                largeBinary={largeBinaryActive}
                 onDirtyChange={handleDirtyChange}
                 onSaveStatusChange={setSaveStatus}
                 comments={openComments}

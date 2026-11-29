@@ -50,6 +50,9 @@ vi.mock("./CodeViewer", () => ({
     onSetActiveSelection,
     onFrameChange,
     onAnnotateControlChange,
+    largeText,
+    largeTextLoading,
+    largeBinary,
     comments,
     previewKey,
   }: {
@@ -67,6 +70,13 @@ vi.mock("./CodeViewer", () => ({
     }) => void;
     onFrameChange?: (frame: { path: string; source: string } | null) => void;
     onAnnotateControlChange?: (control: { on: boolean; toggle: () => void } | null) => void;
+    largeText?: {
+      source: { totalBytes: number; initialText: string };
+      onOpenInEditor: () => void;
+      onReload: () => void;
+    };
+    largeTextLoading?: boolean;
+    largeBinary?: boolean;
     comments?: Comment[];
     previewKey?: number;
   }) => {
@@ -80,7 +90,15 @@ vi.mock("./CodeViewer", () => ({
         data-search-open={String(!!searchOpen)}
         data-preview-key={String(previewKey ?? "")}
         data-wrap-lines={String(!!wrapLines)}
+        data-large-text={String(!!largeText)}
+        data-large-text-loading={String(!!largeTextLoading)}
+        data-large-binary={String(!!largeBinary)}
       >
+        <button
+          type="button"
+          aria-label="open in editor"
+          onClick={() => largeText?.onOpenInEditor()}
+        />
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
         <button
           type="button"
@@ -238,6 +256,7 @@ vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
   ...(await importOriginal<typeof fileContentModule>()),
   useFileContent: vi.fn(() => ({ data: { content: "", path: "file1.py" } })),
   useBinaryFilePreview: vi.fn(() => ({ data: undefined })),
+  useLargeTextPreview: vi.fn(() => ({ data: { kind: "fallback" }, isLoading: false })),
 }));
 
 vi.mock("@/hooks/useFileDiff", () => ({
@@ -4533,4 +4552,111 @@ it("keeps grid file viewers independent of shared URL parameters and copies a se
   expect(copied.pathname).toBe("/c/conv_1");
   expect(copied.searchParams.get("file")).toBe("file1.py");
   expect(copied.searchParams.has("comment")).toBe(false);
+});
+
+describe("FileViewer large text fast first screen", () => {
+  it("defers useFileContent, opens source editor on demand, resets on A->B->A, and latches open editors against reconnect", async () => {
+    const fileContentMod = await import("@/hooks/useFileContent");
+    const useLargeTextPreviewMock = vi.mocked(fileContentMod.useLargeTextPreview);
+    const useFileContentMockLocal = vi.mocked(fileContentMod.useFileContent);
+    const largeProbeResult = {
+      data: {
+        kind: "large-text" as const,
+        source: {
+          url: "/v1/sessions/conv_1/resources/environments/default/filesystem/logs/big.log?download=true&wake=false",
+          totalBytes: 50 * 1024 * 1024,
+          initialText: "line 1\nline 2\n",
+          initialEndsWithNewline: true,
+          nextByteOffset: 14,
+          etag: '"etag-50m"',
+        },
+      },
+      isLoading: false,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>;
+    useLargeTextPreviewMock.mockReturnValue(largeProbeResult);
+
+    try {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      useFileContentMockLocal.mockClear();
+      const view = renderViewer({ open: true, path: "logs/big.log" });
+
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "true");
+      // While the large-text fast view is active, useFileContent is gated off (path = null).
+      expect(useFileContentMockLocal).toHaveBeenLastCalledWith("conv_1", null, expect.any(Object));
+
+      // Clicking Open in editor opts out of the fast view and activates useFileContent.
+      fireEvent.click(screen.getByRole("button", { name: "open in editor" }));
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "false");
+      expect(useFileContentMockLocal).toHaveBeenLastCalledWith(
+        "conv_1",
+        "logs/big.log",
+        expect.any(Object),
+      );
+
+      // Navigating away (A -> B) and back (B -> A) resets the per-visit opt-out.
+      view.rerender(viewerTree({ open: true, path: "other.log" }));
+      view.rerender(viewerTree({ open: true, path: "logs/big.log" }));
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "true");
+
+      // Clicking Edit on a large CSV steers directly to source mode rather than table preview.
+      view.rerender(viewerTree({ open: true, path: "data/huge.csv" }));
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "true");
+      fireEvent.click(screen.getByRole("button", { name: "open in editor" }));
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "false");
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
+    } finally {
+      useLargeTextPreviewMock.mockReturnValue({
+        data: { kind: "fallback" },
+        isLoading: false,
+      } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>);
+    }
+  });
+
+  it("latches an already-opened editor so a runner reconnect probe cannot unmount it", async () => {
+    const fileContentMod = await import("@/hooks/useFileContent");
+    const useLargeTextPreviewMock = vi.mocked(fileContentMod.useLargeTextPreview);
+    const useFileContentMockLocal = vi.mocked(fileContentMod.useFileContent);
+
+    // Runner initially offline: probe disabled -> fallback/regular editor opens.
+    useLargeTextPreviewMock.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>);
+    try {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      const view = renderViewer({ open: true, path: "logs/offline.log" });
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "false");
+
+      // Runner reconnects and probe would return large-text: editor must stay mounted.
+      useLargeTextPreviewMock.mockReturnValue({
+        data: {
+          kind: "large-text",
+          source: {
+            url: "/v1/sessions/conv_1/resources/environments/default/filesystem/logs/offline.log?download=true&wake=false",
+            totalBytes: 5 * 1024 * 1024,
+            initialText: "line 1\n",
+            initialEndsWithNewline: true,
+            nextByteOffset: 7,
+            etag: '"etag-5m"',
+          },
+        },
+        isLoading: false,
+        refetch: vi.fn(),
+      } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>);
+      view.rerender(viewerTree({ open: true, path: "logs/offline.log" }));
+      expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-large-text", "false");
+      expect(useFileContentMockLocal).toHaveBeenLastCalledWith(
+        "conv_1",
+        "logs/offline.log",
+        expect.any(Object),
+      );
+    } finally {
+      useLargeTextPreviewMock.mockReturnValue({
+        data: { kind: "fallback" },
+        isLoading: false,
+      } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>);
+    }
+  });
 });

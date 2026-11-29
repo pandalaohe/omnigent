@@ -35,7 +35,9 @@ import {
   FILE_CONTENT_POLL_MAX_BYTES,
   FILE_CONTENT_POLL_MS,
   FilePreviewTooLargeError,
+  fetchLargeTextByteRange,
   fetchWorkspaceBinaryPreview,
+  fetchWorkspaceTextRangeProbe,
   fetchWorkspaceVideoBlob,
   fileContentPollInterval,
   fileContentToBlob,
@@ -43,8 +45,10 @@ import {
   triggerBrowserDownload,
   useBinaryFilePreview,
   useFileContent,
+  useLargeTextPreview,
 } from "./useFileContent";
 import type { FileContentResponse } from "./useFileContent";
+import { clearLargeTextFirstScreenCache } from "@/shell/largeTextHelpers";
 import { useWriteFileContent } from "./useWriteFileContent";
 
 const onlineMock = vi.mocked(useSessionRunnerOnline);
@@ -117,6 +121,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearLargeTextFirstScreenCache();
   vi.unstubAllGlobals();
   // restore (not just reset) so any `vi.spyOn` a test installs is removed even
   // if that test threw before its own cleanup — otherwise a leaked
@@ -1893,5 +1898,299 @@ describe("weak ETag / 304 conditional polling", () => {
     );
     expect(requestHeader(3, "if-none-match")).toBe('W/"4-200-7"');
     expect(result.current.data?.blob).toBe(firstBlob);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Large text Range probe & byte-range reader
+// ---------------------------------------------------------------------------
+
+describe("fetchWorkspaceTextRangeProbe & fetchLargeTextByteRange", () => {
+  const enc = new TextEncoder();
+
+  function trackCancelledResponse(
+    status: number,
+    headers: Record<string, string>,
+  ): { response: Response; cancelSpy: ReturnType<typeof vi.fn> } {
+    const cancelSpy = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode("unused-body"));
+      },
+      cancel: cancelSpy,
+    });
+    return { response: new Response(stream, { status, headers }), cancelSpy };
+  }
+
+  it("returns large-text first screen for a 50 MB log via 32 KiB 206 Range and revalidates with 304", async () => {
+    const firstChunk = enc.encode("2026-11-29 INFO line 1\n2026-11-29 INFO line 2\npartial-tail");
+    const total = 50 * 1024 * 1024;
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(firstChunk, {
+          status: 206,
+          headers: {
+            "content-type": "text/plain",
+            "content-range": `bytes 0-${firstChunk.byteLength - 1}/${total}`,
+            etag: '"strong-50m"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(notModifiedResponse({ ETag: '"strong-50m"' }))
+      .mockResolvedValueOnce(notModifiedResponse())
+      .mockResolvedValueOnce(notModifiedResponse({ ETag: '"other-etag"' }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "runner_unavailable" } }), { status: 503 }),
+      );
+
+    const probed = await fetchWorkspaceTextRangeProbe("conv_log", "logs/server.log");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/v1/sessions/conv_log/resources/environments/default/filesystem/logs/server.log?download=true&wake=false",
+    );
+    expect(requestHeader(0, "range")).toBe("bytes=0-32767");
+    expect(probed.kind).toBe("large-text");
+    if (probed.kind !== "large-text") throw new Error("expected large-text");
+    expect(probed.source.totalBytes).toBe(total);
+    expect(probed.source.initialText).toBe("2026-11-29 INFO line 1\n2026-11-29 INFO line 2\n");
+    expect(probed.source.initialEndsWithNewline).toBe(true);
+    expect(probed.source.nextByteOffset).toBe(
+      enc.encode("2026-11-29 INFO line 1\n2026-11-29 INFO line 2\n").byteLength,
+    );
+    expect(probed.source.etag).toBe('"strong-50m"');
+
+    // Second probe with cached strong ETag sends If-None-Match and reuses cached object on 304.
+    const revalidated = await fetchWorkspaceTextRangeProbe("conv_log", "logs/server.log", {
+      cached: probed.source,
+    });
+    expect(requestHeader(1, "if-none-match")).toBe('"strong-50m"');
+    expect(revalidated).toEqual({ kind: "large-text", source: probed.source });
+
+    // Unsolicited 304 without a sent validator must fall back.
+    const unsolicited304 = await fetchWorkspaceTextRangeProbe("conv_log", "logs/server.log");
+    expect(unsolicited304).toEqual({ kind: "fallback" });
+
+    // 304 carrying a contradictory ETag must not reuse the cached head.
+    const conflicting304 = await fetchWorkspaceTextRangeProbe("conv_log", "logs/server.log", {
+      cached: probed.source,
+    });
+    expect(conflicting304).toEqual({ kind: "fallback" });
+
+    // Transient 503 during revalidation of an already-mounted cached source throws
+    // so TanStack Query preserves the mounted preview instead of unmounting it.
+    await expect(
+      fetchWorkspaceTextRangeProbe("conv_log", "logs/server.log", { cached: probed.source }),
+    ).rejects.toThrow(/503/);
+  });
+
+  it("seeds small UTF-8 files (preserving BOM) and falls back on invalid UTF-8 past 8 KiB", async () => {
+    const bomBody = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode("console.log(1);\n")]);
+    const invalidAt8500 = new Uint8Array(9 * 1024).fill(0x41);
+    invalidAt8500[8500] = 0xff;
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(bomBody, {
+          status: 206,
+          headers: {
+            "content-type": "text/javascript",
+            "content-range": `bytes 0-${bomBody.byteLength - 1}/${bomBody.byteLength}`,
+            etag: '"small-bom"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(invalidAt8500, {
+          status: 206,
+          headers: {
+            "content-type": "text/plain",
+            "content-range": `bytes 0-${invalidAt8500.byteLength - 1}/${invalidAt8500.byteLength}`,
+            etag: '"bad-utf8"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 416,
+          headers: { "content-range": "bytes */0", "content-type": "text/plain" },
+        }),
+      );
+
+    const small = await fetchWorkspaceTextRangeProbe("conv_s", "src/index.js");
+    expect(small.kind).toBe("small");
+    if (small.kind !== "small") throw new Error("expected small");
+    expect(small.fileContent?.content).toBe("\uFEFFconsole.log(1);\n");
+    expect(small.fileContent?.bytes).toBe(bomBody.byteLength);
+
+    // Invalid UTF-8 at offset 8500 (past 8 KiB sniff window) must NOT seed U+FFFD.
+    const corrupted = await fetchWorkspaceTextRangeProbe("conv_s", "weird.txt");
+    expect(corrupted).toEqual({ kind: "fallback" });
+
+    const empty = await fetchWorkspaceTextRangeProbe("conv_s", "empty.log");
+    expect(empty.kind).toBe("small");
+    if (empty.kind !== "small") throw new Error("expected small");
+    expect(empty.fileContent?.content).toBe("");
+    expect(empty.fileContent?.bytes).toBe(0);
+  });
+
+  it("detects large binary files, requires strong ETag for large-text, and cancels unexpected 200", async () => {
+    const binBytes = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]);
+    const big200 = trackCancelledResponse(200, {
+      "content-type": "text/plain",
+      "content-length": "52428800",
+    });
+    const noEtagChunk = enc.encode("line 1\nline 2\n");
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(binBytes, {
+          status: 206,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-range": `bytes 0-${binBytes.byteLength - 1}/${5 * 1024 * 1024}`,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "runner_unavailable" } }), { status: 503 }),
+      )
+      .mockResolvedValueOnce(big200.response)
+      .mockResolvedValueOnce(
+        new Response(noEtagChunk, {
+          status: 206,
+          headers: {
+            "content-type": "text/plain",
+            "content-range": `bytes 0-${noEtagChunk.byteLength - 1}/${5 * 1024 * 1024}`,
+            etag: 'W/"weak-etag"',
+          },
+        }),
+      );
+
+    expect(await fetchWorkspaceTextRangeProbe("conv_b", "dump.dat")).toEqual({
+      kind: "large-binary",
+    });
+    expect(await fetchWorkspaceTextRangeProbe("conv_b", "asleep.log")).toEqual({
+      kind: "fallback",
+    });
+    expect(await fetchWorkspaceTextRangeProbe("conv_b", "legacy.log")).toEqual({
+      kind: "fallback",
+    });
+    expect(big200.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(await fetchWorkspaceTextRangeProbe("conv_b", "weak.log")).toEqual({
+      kind: "fallback",
+    });
+  });
+
+  it("fetchLargeTextByteRange enforces If-Range, matching strong ETag, expected totalBytes, and requested extent", async () => {
+    const stale200 = trackCancelledResponse(200, { "content-length": "52428800" });
+    const missingEtag206 = trackCancelledResponse(206, {
+      "content-range": "bytes 100-107/52428800",
+    });
+    const changedTotal = trackCancelledResponse(206, {
+      "content-range": "bytes 100-107/52429000",
+      etag: '"etag-v1"',
+    });
+    const shortExtent = trackCancelledResponse(206, {
+      "content-range": "bytes 100-102/52428800",
+      etag: '"etag-v1"',
+    });
+    fetchMock
+      .mockResolvedValueOnce(stale200.response)
+      .mockResolvedValueOnce(missingEtag206.response)
+      .mockResolvedValueOnce(changedTotal.response)
+      .mockResolvedValueOnce(shortExtent.response)
+      .mockResolvedValueOnce(
+        new Response(enc.encode("chunk-2\n"), {
+          status: 206,
+          headers: {
+            "content-range": "bytes 100-107/52428800",
+            etag: '"etag-v1"',
+          },
+        }),
+      );
+
+    const url =
+      "/v1/sessions/s1/resources/environments/default/filesystem/a.log?download=true&wake=false";
+    const opts = { etag: '"etag-v1"', expectedTotalBytes: 52428800 };
+
+    expect(await fetchLargeTextByteRange(url, 100, 200, opts)).toEqual({ status: "stale" });
+    expect(stale200.cancelSpy).toHaveBeenCalledTimes(1);
+    expect(requestHeader(0, "if-range")).toBe('"etag-v1"');
+
+    // Follow-up 206 missing a matching strong ETag must be treated as stale.
+    expect(await fetchLargeTextByteRange(url, 100, 107, opts)).toEqual({ status: "stale" });
+    expect(missingEtag206.cancelSpy).toHaveBeenCalledTimes(1);
+
+    // Changed totalBytes in Content-Range must be treated as stale even if ETag matched.
+    expect(await fetchLargeTextByteRange(url, 100, 107, opts)).toEqual({ status: "stale" });
+    expect(changedTotal.cancelSpy).toHaveBeenCalledTimes(1);
+
+    // Truncated 206 extent on the same total must reject instead of pretending to be EOF.
+    await expect(fetchLargeTextByteRange(url, 100, 107, opts)).rejects.toThrow(
+      /did not match requested bounds/i,
+    );
+    expect(shortExtent.cancelSpy).toHaveBeenCalledTimes(1);
+
+    const ok = await fetchLargeTextByteRange(url, 100, 107, opts);
+    expect(ok.status).toBe("ok");
+    if (ok.status === "ok") {
+      expect(new TextDecoder().decode(ok.bytes)).toBe("chunk-2\n");
+    }
+  });
+
+  it("useLargeTextPreview seeds file-content cache for small files and serves LRU placeholder on reopen", async () => {
+    onlineMock.mockReturnValue(true);
+    hostOnlineMock.mockReturnValue(true);
+    stubChatStore();
+
+    const smallBody = enc.encode("hello world\n");
+    const bigHead = enc.encode("log line 1\nlog line 2\n");
+    const total50m = 50 * 1024 * 1024;
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(smallBody, {
+          status: 206,
+          headers: {
+            "content-type": "text/plain",
+            "content-range": `bytes 0-${smallBody.byteLength - 1}/${smallBody.byteLength}`,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(bigHead, {
+          status: 206,
+          headers: {
+            "content-type": "text/plain",
+            "content-range": `bytes 0-${bigHead.byteLength - 1}/${total50m}`,
+            etag: '"big-1"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(notModifiedResponse({ ETag: '"big-1"' }));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result: smallHook } = renderHook(() => useLargeTextPreview("conv_hook", "small.txt"), {
+      wrapper: stableWrap(qc),
+    });
+    await waitFor(() => expect(smallHook.current.data?.kind).toBe("small"));
+    expect(
+      qc.getQueryData<FileContentResponse>(["file-content", "conv_hook", "small.txt"])?.content,
+    ).toBe("hello world\n");
+
+    const { result: bigHook1, unmount } = renderHook(
+      () => useLargeTextPreview("conv_hook", "big.log"),
+      { wrapper: stableWrap(qc) },
+    );
+    await waitFor(() => expect(bigHook1.current.data?.kind).toBe("large-text"));
+    unmount();
+
+    // Fresh QueryClient (simulating reopen): LRU paints immediately on frame 0 as placeholderData.
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result: bigHook2 } = renderHook(() => useLargeTextPreview("conv_hook", "big.log"), {
+      wrapper: stableWrap(qc2),
+    });
+    expect(bigHook2.current.data?.kind).toBe("large-text");
+    if (bigHook2.current.data?.kind === "large-text") {
+      expect(bigHook2.current.data.source.initialText).toBe("log line 1\nlog line 2\n");
+    }
   });
 });

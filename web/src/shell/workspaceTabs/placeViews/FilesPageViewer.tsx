@@ -23,7 +23,8 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
-import { useFileContent } from "@/hooks/useFileContent";
+import { useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
+import { isVideoFile } from "@/lib/video";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
@@ -35,6 +36,8 @@ import {
   isModelFile,
   isPdfFile,
 } from "@/shell/codeViewerHelpers";
+import { isSpreadsheetPath } from "@/shell/dataTable";
+import { LargeTextViewer } from "@/shell/LargeTextViewer";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
@@ -104,7 +107,46 @@ export function FilesPageViewer({
       />
     </TooltipProvider>
   );
-  const file = useFileContent(conversationId, path, { visible: active });
+  const [largeTextVisit, setLargeTextVisit] = useState({ conversationId, path });
+  const [editorLatchedFor, setEditorLatchedFor] = useState<{
+    conversationId: string;
+    path: string;
+  } | null>(null);
+  const [largeSearchOpen, setLargeSearchOpen] = useState(false);
+  const [largeWrapLines, setLargeWrapLines] = useState(false);
+  if (largeTextVisit.conversationId !== conversationId || largeTextVisit.path !== path) {
+    setLargeTextVisit({ conversationId, path });
+    if (editorLatchedFor !== null) setEditorLatchedFor(null);
+    if (largeSearchOpen) setLargeSearchOpen(false);
+  }
+  const editorLatched =
+    editorLatchedFor?.conversationId === conversationId && editorLatchedFor.path === path;
+  const canProbeLargeText =
+    commentId === undefined &&
+    position === undefined &&
+    !editorLatched &&
+    !showsInFileViewer(path, null) &&
+    !isVideoFile(path) &&
+    !isSpreadsheetPath(path);
+  const largeTextProbe = useLargeTextPreview(conversationId, canProbeLargeText ? path : null, {
+    visible: active,
+  });
+  const largeTextSource =
+    canProbeLargeText && largeTextProbe.data?.kind === "large-text"
+      ? largeTextProbe.data.source
+      : undefined;
+  const largeBinaryActive = canProbeLargeText && largeTextProbe.data?.kind === "large-binary";
+  const largeTextLoading = canProbeLargeText && largeTextProbe.isLoading && !largeTextSource;
+  const file = useFileContent(
+    conversationId,
+    largeTextLoading || largeTextSource !== undefined || largeBinaryActive ? null : path,
+    { visible: active },
+  );
+  useEffect(() => {
+    if (!editorLatched && !largeTextSource && !largeBinaryActive && file.data !== undefined) {
+      setEditorLatchedFor({ conversationId, path });
+    }
+  }, [conversationId, editorLatched, file.data, largeBinaryActive, largeTextSource, path]);
   const contentType = file.data?.content_type;
   // Markdown, media and binaries show in the app's viewer, under the same toolbar as text.
   const rich =
@@ -148,7 +190,28 @@ export function FilesPageViewer({
       </div>
       <div className={cn("flex min-h-0 flex-1 flex-col", WORKSPACE_SIDEBAR_LAYOUT.content)}>
         {/* A failed refresh keeps the last content, so an open editor and its edits stay. */}
-        {file.isError && !file.data ? (
+        {largeTextSource ? (
+          <LargeTextViewer
+            path={path}
+            source={largeTextSource}
+            canEdit={permissionLevel == null || permissionLevel >= 2}
+            wrapLines={largeWrapLines}
+            onToggleWrap={() => setLargeWrapLines((prev) => !prev)}
+            panelOpen={active}
+            searchOpen={largeSearchOpen}
+            setSearchOpen={setLargeSearchOpen}
+            onOpenInEditor={() => setEditorLatchedFor({ conversationId, path })}
+            onReload={() => largeTextProbe.refetch()}
+          />
+        ) : largeBinaryActive ? (
+          <div className="flex flex-1 items-center justify-center p-8 text-muted-foreground text-ui">
+            Preview not available for binary files.
+          </div>
+        ) : largeTextLoading ? (
+          <div className="flex flex-1 items-center justify-center">
+            <Spinner aria-label={`Loading ${path}`} />
+          </div>
+        ) : file.isError && !file.data ? (
           <UnreadableFile viewer={viewerProps} message={file.error.message} />
         ) : !file.data ? (
           <div className="flex flex-1 items-center justify-center">
