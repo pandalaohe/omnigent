@@ -14,6 +14,7 @@ import {
   castAskUserQuestionPayload,
   exitPlanModePlan,
 } from "./askUserQuestion";
+import { mcpAppFromItem } from "./mcpAppResource";
 import {
   type AnyBlock,
   type BlockContext,
@@ -462,6 +463,8 @@ function answerEnd(
 
 function itemToBlock(item: ConversationItem, agentName?: string | null): AnyBlock | null {
   const data = item as unknown as Record<string, unknown>;
+  const app = mcpAppFromItem(data);
+  if (app) return { type: "mcp_app", ctx: ctxFor(item), app };
   // Task markers place and fold like sub-agent markers, so they share the notice kind.
   if (readSubagentActivity(data) || readTaskActivity(data)) {
     return {

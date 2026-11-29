@@ -13,20 +13,29 @@ import pytest
 
 
 @pytest.fixture
-def demo_mcp(tmp_path):
+def demo_mcp(tmp_path, request):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     root = Path(__file__).resolve().parents[2]
+    apps = getattr(request, "param", None) == "apps"
+    script = "apps_demo.py" if apps else "demo_service.py"
+    args = (
+        []
+        if apps
+        else [
+            "--redirect-uri",
+            "http://localhost/v1/connections/mcp-tracker/callback",
+        ]
+    )
     with (tmp_path / "demo.log").open("w+") as log:
         process = subprocess.Popen(
             [
                 sys.executable,
-                str(root / "examples/mcp-registry/demo_service.py"),
+                str(root / "examples/mcp-registry" / script),
                 "--port",
                 str(port),
-                "--redirect-uri",
-                "http://localhost/v1/connections/mcp-tracker/callback",
+                *args,
             ],
             stdout=log,
             stderr=log,
@@ -35,7 +44,8 @@ def demo_mcp(tmp_path):
         try:
             for _ in range(100):
                 try:
-                    if httpx.get(url + "/health", timeout=0.2).status_code == 200:
+                    health = httpx.get(url + ("/mcp" if apps else "/health"), timeout=0.2)
+                    if health.status_code in ({405, 406} if apps else {200}):
                         break
                 except httpx.HTTPError:
                     # Connection/read failures are expected while the server starts.

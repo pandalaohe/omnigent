@@ -14,9 +14,12 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 from fastapi import FastAPI
-from pydantic import ValidationError
+from mcp import ClientSession
+from mcp.types import CallToolResult, TextContent, TextResourceContents, Tool
+from pydantic import AnyUrl, ValidationError
 
 from omnigent.server.auth import AuthProvider
+from omnigent.server.mcp_apps import read_tool_app
 from omnigent.server.mcp_registry import (
     McpRegistry,
     McpRegistryConfig,
@@ -45,6 +48,48 @@ def service(**kwargs) -> McpService:
 def test_unknown_default_service_is_rejected():
     with pytest.raises(ValueError, match="Unknown default MCP services: missing"):
         McpRegistryConfig(services=[service()], default_services=["missing"])
+
+
+@pytest.mark.asyncio
+async def test_app_read_rejects_unapproved_html():
+    uri = AnyUrl("ui://status/pilot.html")
+    session = AsyncMock(spec=ClientSession)
+    session.list_tools.return_value = SimpleNamespace(
+        tools=[Tool(name="read_ticket", inputSchema={}, _meta={"ui": {"resourceUri": str(uri)}})]
+    )
+    session.read_resource.return_value = SimpleNamespace(
+        contents=[
+            TextResourceContents(
+                uri=uri, mimeType="text/html;profile=mcp-app", text="<p>Another status</p>"
+            )
+        ]
+    )
+    assert await read_tool_app(session, "read_ticket") is None
+    session.read_resource.assert_awaited_once_with(uri)
+
+
+@pytest.mark.asyncio
+async def test_app_transport_cleanup_failure_keeps_completed_tool_result(monkeypatch):
+    from omnigent.server import mcp_registry
+
+    result = CallToolResult(content=[TextContent(type="text", text="Completed")])
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.call_tool.return_value = result
+
+    @asynccontextmanager
+    async def channel(*_args, **_kwargs):
+        yield None, None, None
+        raise TimeoutError
+
+    monkeypatch.setattr(mcp_registry, "streamable_http_client", channel)
+    monkeypatch.setattr(mcp_registry, "ClientSession", Mock(return_value=session))
+    monkeypatch.setattr(mcp_registry, "read_tool_app", AsyncMock(return_value="<p>View</p>"))
+    entry = service(auth="none", apps_enabled=True)
+    registry = McpRegistry(McpRegistryConfig(services=[entry]), None)
+    assert await registry.execute(
+        entry.id, "alice", SimpleNamespace(), tool="read_ticket", with_app=True
+    ) == (result, None)
 
 
 @pytest.fixture

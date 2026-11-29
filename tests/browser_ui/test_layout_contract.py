@@ -430,6 +430,28 @@ def test_session_chat_layout(
         ).to_have_count(0)
         assert_layout(shell, "session-chat-workspace-closed", Path(output_path))
 
+    # Open Find in chat via the header trigger (works identically on 390px phone and desktop)
+    # and verify the floating find bar clears the header without horizontal overflow.
+    find_trigger = page.get_by_role("button", name="Find in chat")
+    expect(find_trigger).to_be_visible()
+    find_trigger.click()
+    find_bar = page.get_by_test_id("chat-find-bar")
+    expect(find_bar).to_be_visible()
+    expect(find_bar).to_be_in_viewport(ratio=1)
+    find_input = page.get_by_role("textbox", name="Find in conversation")
+    expect(find_input).to_be_focused()
+    find_input.fill("Turn")
+    expect(page.get_by_test_id("chat-find-count")).not_to_have_text("")
+    assert_layout(find_bar, "session-chat-find-bar", Path(output_path))
+    find_box = find_bar.bounding_box()
+    header_box = find_trigger.bounding_box()
+    assert find_box is not None and header_box is not None
+    assert find_box["x"] >= 0
+    assert find_box["x"] + find_box["width"] <= width
+    assert find_box["y"] >= header_box["y"] + header_box["height"] - 2
+    page.keyboard.press("Escape")
+    expect(find_bar).to_have_count(0)
+
 
 _APPROVAL_OFFER = (
     "[System: approval offered. A session in your tree is waiting on this prompt. "

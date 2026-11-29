@@ -1528,4 +1528,38 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
       expect(screen.queryByRole("button", { name: "Model resolution warning" })).toBeNull();
     },
   );
+
+  it.each([false, true])(
+    "renders the Find in chat header trigger and dispatches omnigent:chat-find (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      const onFind = vi.fn();
+      window.addEventListener("omnigent:chat-find", onFind);
+      try {
+        renderHeader({
+          sidebarOpen: !mobile,
+          conversationId: "conv-find-header",
+          conversationTitle: "Find header session",
+        });
+        const btn = screen.getByRole("button", { name: "Find in chat" });
+        fireEvent.click(btn);
+        expect(onFind).toHaveBeenCalledTimes(1);
+      } finally {
+        window.removeEventListener("omnigent:chat-find", onFind);
+      }
+    },
+  );
+
+  it("hides Find in chat on landing (no conversationId) and in settings mode", () => {
+    const landing = renderHeader({ sidebarOpen: true, conversationId: undefined });
+    expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+    landing.unmount();
+
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv-settings",
+      settingsMode: true,
+    });
+    expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+  });
 });

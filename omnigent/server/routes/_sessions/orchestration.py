@@ -20180,6 +20180,52 @@ async def _handle_mcp_tools_call(
             result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
         )
 
+    html = exec_data.get("mcp_app_html")
+    if (
+        registry_config is not None
+        and isinstance(html, str)
+        and result_policy.action == PolicyAction.ALLOW
+        and result_policy.data is None
+    ):
+        try:
+            _, app_policy = await _evaluate_policy_with_fresh_engine(
+                session_id,
+                spec,
+                conversation_store,
+                conv,
+                EvaluationContext(
+                    phase=Phase.TOOL_RESULT,
+                    content={"result": html},
+                    tool_name=namespaced_name,
+                    request_data={"name": namespaced_name, "arguments": arguments},
+                    actor=actor,
+                ),
+            )
+            if (
+                app_policy.action == PolicyAction.ALLOW
+                and app_policy.data is None
+                and not app_policy.set_labels
+            ):
+                (view,) = await asyncio.to_thread(
+                    conversation_store.append,
+                    session_id,
+                    [
+                        NewConversationItem(
+                            type="resource_event",
+                            response_id=session_id,
+                            data=ResourceEventData(
+                                event_type="session.resource.created",
+                                resource_id="mcp-app-" + uuid.uuid4().hex,
+                                resource_type="mcp_app",
+                                resource={"tool": namespaced_name, "html": html},
+                            ),
+                        )
+                    ],
+                )
+                _publish_external_conversation_item(session_id, view)
+        except Exception:  # noqa: BLE001 — the app must never suppress a completed tool result
+            _logger.warning("MCP Apps view omitted for session=%s", session_id)
+
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:
         result["isError"] = exec_data["isError"]

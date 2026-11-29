@@ -3114,6 +3114,19 @@ body {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }
 
+/* Find-in-chat matches on screen (painted by useChatFindHighlight). */
+::highlight(chat-find) {
+  background-color: color-mix(in oklch, var(--warning) 35%, transparent);
+}
+::highlight(chat-find-current) {
+  background-color: color-mix(in oklch, var(--warning) 75%, transparent);
+}
+[data-chat-find-active] {
+  outline: 2px solid color-mix(in oklch, var(--warning) 60%, transparent);
+  outline-offset: 2px;
+  border-radius: 0.75rem;
+}
+
 /* TipTap editor prose styling */
 .tiptap-md-content .ProseMirror {
   outline: none;

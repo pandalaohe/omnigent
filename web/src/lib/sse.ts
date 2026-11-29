@@ -1,4 +1,5 @@
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
+import { mcpAppFromItem } from "./mcpAppResource";
 import { parseTerminalAccess } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_sse.py.
 //
@@ -26,6 +27,7 @@ import type {
   ElicitationRequest,
   ElicitationResolved,
   ErrorEvent,
+  McpAppEvent,
   MessageDone,
   ReasoningDone,
   NativeToolCall,
@@ -1519,6 +1521,11 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
   const itemId = String(rec.id ?? "");
   const responseId = String(rec.response_id ?? "");
   const messageId = typeof data.message_id === "string" ? data.message_id : undefined;
+
+  const app = mcpAppFromItem(rec);
+  if (app && itemId && responseId) {
+    return { type: "mcp_app", app, itemId, responseId } satisfies McpAppEvent;
+  }
 
   if (itemType === "function_call") {
     const argsStr = String(rec.arguments ?? "{}");

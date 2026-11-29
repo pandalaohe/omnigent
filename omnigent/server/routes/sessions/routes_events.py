@@ -1574,8 +1574,9 @@ if TYPE_CHECKING:
 # Inputs that can start a turn: each counts as in flight until its request
 # ends, and is refused while ``/clear`` moves the session.
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
+_MCP_APP_MESSAGE_TYPE = "mcp_app_message"
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
-_IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+_IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE, _MCP_APP_MESSAGE_TYPE}
 
 
 def _legacy_side_chat_attachment(
@@ -1866,7 +1867,9 @@ def register_events_routes(
             event.data.pop("_input_approval_wait_seconds", None)
         if events and (
             request.headers.get("X-Omnigent-Permission-Tiers") != "1"
-            or any(event.type in {"message", "approval"} for event in events)
+            or any(
+                event.type in {"message", "approval", _MCP_APP_MESSAGE_TYPE} for event in events
+            )
         ):
             from omnigent.server.permission_tiers import require_permission_protocol
 
@@ -2595,6 +2598,24 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+            )
+        if body.type == _MCP_APP_MESSAGE_TYPE:
+            if conv.archived or conv.labels.get(SUCCEEDED_BY_LABEL_KEY):
+                raise OmnigentError("The MCP App's session has ended", code=ErrorCode.CONFLICT)
+            text = body.data.get("text")
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text) > 2000
+                or any(not char.isprintable() and char not in "\n\t" for char in text)
+                or any(line.lstrip().startswith(("!", "/", "<")) for line in text.splitlines())
+            ):
+                raise OmnigentError(
+                    "MCP Apps accept plain chat text", code=ErrorCode.INVALID_INPUT
+                )
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": text}]},
             )
         if conv.labels.get(SUCCEEDED_BY_LABEL_KEY):
             target_id = await asyncio.to_thread(
