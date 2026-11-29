@@ -739,6 +739,32 @@ describe("Composer status line (branch + context ring)", () => {
       llmModel: "route-b/model-x",
     });
 
+    // Even before the pool query settles, an official-pool cached entry must never flash.
+    const officialKey = JSON.stringify(["host_a1b2", "codex", "codex-native", "route-b/model-x"]);
+    localStorage.setItem(
+      USAGE_CONTEXT_STORAGE_KEY,
+      JSON.stringify({
+        version: 6,
+        showProviderUsageLimits: true,
+        overrides: {},
+        lastProviderUsageLimits: {
+          [officialKey]: {
+            provider: "Codex",
+            scope: "Codex",
+            pool: "pool-a",
+            capturedAt: Math.floor(Date.now() / 1000),
+            windows: [{ label: "w", ariaLabel: "weekly", usedPercent: 98 }],
+          },
+        },
+      }),
+    );
+    const pendingRender = renderComposer({
+      modelPickerKind: "codex",
+      codexRateLimits: null,
+    });
+    expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+    pendingRender.unmount();
+
     // When the routed pool has no reading, the stale official cache must not appear.
     const { unmount } = renderComposer({
       modelPickerKind: "codex",
@@ -752,8 +778,9 @@ describe("Composer status line (branch + context ring)", () => {
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
     unmount();
 
-    // When pool-b reports its own windows, those numbers appear with the pool scope.
-    renderComposer({
+    // When pool-b reports its own windows, those numbers appear with the pool scope
+    // and switching to an unmapped pool immediately drops them.
+    const routedRender = renderComposer({
       modelPickerKind: "codex",
       codexRateLimits: {
         captured_at: Math.floor(Date.now() / 1000),
@@ -777,6 +804,18 @@ describe("Composer status line (branch + context ring)", () => {
       "aria-label",
       "Codex Pool B usage: 5 hour 14% used, weekly 27% used",
     );
+    routedRender.unmount();
+
+    renderComposer({
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        captured_at: 0,
+        limits: [],
+        pool: null,
+        provider_usage_limits: null,
+      },
+    });
+    expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
   });
 
   it("keeps a bound host visible in the shared toolbar without an empty footer", () => {

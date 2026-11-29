@@ -6,13 +6,14 @@ import {
 } from "@/lib/providerUsageLimits";
 import {
   providerUsageLimitsForSource,
+  usageContextProviderUsageKey,
   writeLastProviderUsageLimits,
   type UsageContextPreferences,
 } from "@/lib/usageContextPreferences";
 
 /**
  * Prefer a fresh provider reading, otherwise retain the last user-synced
- * reading for this exact Host/agent/harness/model source.
+ * reading for this exact Host/agent/harness/model (and resolved pool) source.
  */
 export function useStableProviderUsageLimits({
   preferences,
@@ -32,13 +33,14 @@ export function useStableProviderUsageLimits({
   model?: string | null;
 }): ProviderUsageLimitsSnapshot | null {
   const source = { agentName, harness, pool, model };
+  const storageKey = usageContextProviderUsageKey(sourceKey, pool);
   const matchingFresh = providerUsageLimitsMatchesSource(fresh, source) ? fresh : null;
-  const cached = providerUsageLimitsForSource(preferences, sourceKey);
+  const cached = providerUsageLimitsForSource(preferences, storageKey);
   const matchingCached = providerUsageLimitsMatchesSource(cached, source) ? cached : null;
 
   useEffect(() => {
-    if (matchingFresh) writeLastProviderUsageLimits(preferences, sourceKey, matchingFresh);
-  }, [matchingFresh, preferences, sourceKey]);
+    if (matchingFresh) writeLastProviderUsageLimits(preferences, storageKey, matchingFresh);
+  }, [matchingFresh, preferences, storageKey]);
 
   return matchingFresh ?? matchingCached;
 }

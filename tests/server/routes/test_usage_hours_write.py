@@ -947,6 +947,23 @@ def test_ag_acp_and_antigravity_native_attribute_usage_hours_to_same_ag_account(
     assert rows[0].input_tokens == 3_500_000
     assert rows[0].cost_usd == pytest.approx(3.5)
 
+    # Pre-upgrade historical native:ag-acp rows also fold into the AG account on read.
+    hours.add_turn(
+        _OWNER,
+        "native:ag-acp",
+        _this_hour(),
+        "gemini-4-neon",
+        _HOST,
+        "unknown",
+        input_tokens=400_000,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=0,
+        total_tokens=400_000,
+        cost_usd=0.4,
+        priced=True,
+    )
+
     now = float(_this_hour() + 60)
     service = AgentQuotaService(
         SqlAlchemyConversationStore(db_uri),
@@ -969,6 +986,8 @@ def test_ag_acp_and_antigravity_native_attribute_usage_hours_to_same_ag_account(
         now=now,
     )
     activity = service.activity(_OWNER, range_key="today", now=now)
+    account_ids = {item["account"] for item in activity["accounts"]}
+    assert "ag-acp" not in account_ids
     ag_entry = next(item for item in activity["accounts"] if item["account"] == "ag-host")
-    assert ag_entry["totals"]["tokens"] == 3_500_000
-    assert ag_entry["totals"]["cost_usd"] == pytest.approx(3.5)
+    assert ag_entry["totals"]["tokens"] == 3_900_000
+    assert ag_entry["totals"]["cost_usd"] == pytest.approx(3.9)

@@ -1822,33 +1822,37 @@ class AgentQuotaService:
 
         if context.pool is not None:
             return canonical_pool(context.pool, model_groups)
+
+        def _is_routed(pin: str | None) -> bool:
+            if not isinstance(pin, str) or not pin.strip():
+                return False
+            route, sep, name = pin.strip().partition("/")
+            return bool(sep and route and name)
+
+        active_pins = (context.model_override, context.model, context.reported_model)
         if (
             isinstance(context.saved_pool, str)
             and context.slot_active
             and (context.model_override is None or context.model_override == context.saved_model)
+            and not (_is_routed(context.model) and context.model != context.saved_model)
         ):
             return canonical_pool(context.saved_pool, model_groups)
-        for pinned in (
-            context.model_override,
-            context.saved_model,
-            context.model,
-            context.reported_model,
-        ):
+        for pinned in active_pins:
             mapped = codex_route_pool(choice, pinned, "codex", model_groups)
             if mapped is not None:
                 return mapped
+        for pinned in active_pins:
+            if _is_routed(pinned) and (
+                not isinstance(context.saved_pool, str) or pinned != context.saved_model
+            ):
+                return None
+        mapped_saved = codex_route_pool(choice, context.saved_model, "codex", model_groups)
+        if mapped_saved is not None:
+            return mapped_saved
         if isinstance(context.saved_pool, str):
             return canonical_pool(context.saved_pool, model_groups)
-        for pinned in (
-            context.model_override,
-            context.saved_model,
-            context.model,
-            context.reported_model,
-        ):
-            if isinstance(pinned, str) and pinned.strip():
-                route, sep, name = pinned.partition("/")
-                if sep and route and name:
-                    return None
+        if _is_routed(context.saved_model):
+            return None
         effective_model = (
             context.model
             if context.model is not None
@@ -2153,7 +2157,7 @@ class AgentQuotaService:
                 context = replace(context, host_id=host_id)
             if clean_model is not None and (
                 not context.model
-                or ("/" in clean_model and "/" not in (context.model or ""))
+                or "/" in clean_model
                 or (context.model_override is None and context.reported_model is None)
             ):
                 context = replace(context, model=clean_model)

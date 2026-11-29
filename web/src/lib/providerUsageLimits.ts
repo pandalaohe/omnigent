@@ -114,11 +114,12 @@ export function providerUsageLimitsMatchesSource(
   const provider = snapshot.provider.toLowerCase();
   if (identity.includes("codex")) {
     if (!provider.includes("codex")) return false;
-    if (source.pool !== undefined) {
-      if (source.pool === null) return false;
-      return snapshot.pool === source.pool;
+    if (source.pool !== undefined || snapshot.pool !== undefined) {
+      return (
+        typeof source.pool === "string" && source.pool.length > 0 && snapshot.pool === source.pool
+      );
     }
-    if (isRoutedModelName(source.model) && !snapshot.pool) return false;
+    if (isRoutedModelName(source.model)) return false;
     return true;
   }
   if (identity.includes("claude")) return provider.includes("claude");

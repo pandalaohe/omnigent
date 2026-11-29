@@ -472,6 +472,21 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
         model_override="model-x",
         labels={CHOICE_LABEL: '{"pool":"pool-b","model":"model-x"}'},
     )
+    stale_pin_unmapped_conv = conv_store.create_conversation(
+        title="stale-official-pin-now-unmapped",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="other-route/model-x",
+        labels={CHOICE_LABEL: '{"pool":"pool-a","model":"model-x"}'},
+    )
+    other_host_conv = conv_store.create_conversation(
+        title="other-host",
+        harness_override="codex-native",
+        host_id="3" * 32,
+        workspace="/opt/work/project",
+        model_override="model-x",
+    )
     ag_conv = conv_store.create_conversation(
         title="ag-acp",
         harness_override="ag-acp",
@@ -582,28 +597,95 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
             "pool": "pool-a",
         }
 
-        # Unmapped external route and non-Codex sessions stay isolated from official.
-        unmapped_res = await client.get(
-            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
-            params={"session_id": unmapped_conv.id, "model": "other-route/model-x"},
-        )
-        assert unmapped_res.status_code == 200
-        assert unmapped_res.json() == {
-            "rate_limits": None,
-            "provider_usage_limits": None,
-            "pool": None,
-        }
+        # Unmapped external route, stale official pin on unmapped route, other-host
+        # sessions, and non-Codex sessions stay isolated from official.
+        for sid, query_model in (
+            (unmapped_conv.id, "other-route/model-x"),
+            (stale_pin_unmapped_conv.id, "other-route/model-x"),
+            (other_host_conv.id, "model-x"),
+            (ag_conv.id, None),
+        ):
+            params = {"session_id": sid}
+            if query_model is not None:
+                params["model"] = query_model
+            res = await client.get(f"/v1/hosts/{_HOST_ID}/codex-rate-limits", params=params)
+            assert res.status_code == 200
+            assert res.json() == {
+                "rate_limits": None,
+                "provider_usage_limits": None,
+                "pool": None,
+            }
 
-        ag_res = await client.get(
+        for missing_id in ("f" * 32, "nonexistent_session_id"):
+            missing_res = await client.get(
+                f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+                params={"session_id": missing_id, "model": "model-x"},
+            )
+            assert missing_res.status_code == 404
+
+
+async def test_codex_rate_limits_denies_missing_and_private_sessions_identically(
+    db_uri: str,
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Missing and unauthorized sessions return identical 404s (no existence oracle)."""
+    from unittest.mock import MagicMock
+
+    from omnigent.server.auth import LEVEL_OWNER
+
+    app, registry, _host_store, conv_store = multi_user_app
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        status = 404 if exc.code == ErrorCode.NOT_FOUND else 403
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+    app.state.agent_quota_service = AgentQuotaService(
+        conv_store, None, None, registry, _host_store
+    )
+    _host_store.upsert_on_connect(_HOST_ID, "bob-host", "bob")
+    registry.register(
+        _HOST_ID,
+        MagicMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="bob-host",
+            codex_rate_limits={"captured_at": int(time.time()), "limits": []},
+        ),
+        owner="bob",
+    )
+
+    alice_conv = conv_store.create_conversation(
+        title="alice-private",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="model-x",
+    )
+    app.state.permission_store.grant("alice", alice_conv.id, LEVEL_OWNER)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"X-Test-User": "bob"}
+        private_res = await client.get(
             f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
-            params={"session_id": ag_conv.id},
+            params={"session_id": alice_conv.id, "model": "model-x"},
+            headers=headers,
         )
-        assert ag_res.status_code == 200
-        assert ag_res.json() == {
-            "rate_limits": None,
-            "provider_usage_limits": None,
-            "pool": None,
-        }
+        missing_uuid_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": "f" * 32, "model": "model-x"},
+            headers=headers,
+        )
+        missing_bad_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": "missing_session_id", "model": "model-x"},
+            headers=headers,
+        )
+        assert private_res.status_code == 404
+        assert missing_uuid_res.status_code == 404
+        assert missing_bad_res.status_code == 404
+        assert private_res.json() == missing_uuid_res.json() == missing_bad_res.json()
 
 
 async def test_claude_usage_frame_becomes_a_host_tagged_claude_reading(db_uri: str) -> None:

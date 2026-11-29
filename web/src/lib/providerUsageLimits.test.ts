@@ -202,13 +202,14 @@ describe("provider usage limits", () => {
     ).toBeNull();
   });
 
-  it("rejects cached Codex snapshots from another pool or untagged official cache", () => {
+  it("rejects cached Codex snapshots from another pool, untagged official cache, or before pool resolution", () => {
     const officialCached = {
       provider: "Codex",
       scope: "Codex",
       capturedAt: 1_900_000_000,
       windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: 98 }],
     };
+    const officialPoolCached = { ...officialCached, pool: "pool-a" };
     const routedCached = { ...officialCached, scope: "Pool B", pool: "pool-b" };
 
     expect(
@@ -218,6 +219,28 @@ describe("provider usage limits", () => {
         pool: "pool-b",
       }),
     ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        model: "route-b/model-x",
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        model: "model-x",
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        pool: "pool-a",
+        model: "model-x",
+      }),
+    ).toBe(true);
     expect(
       providerUsageLimitsMatchesSource(routedCached, {
         agentName: "codex",

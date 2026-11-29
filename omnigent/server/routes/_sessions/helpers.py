@@ -3214,7 +3214,6 @@ def native_account_id(
     harness: str | None,
     *,
     host_capabilities: Sequence[str] | None = None,
-    acp_command: str | None = None,
 ) -> str:
     """
     The usage account id for usage Omnigent recorded itself.
@@ -3227,7 +3226,6 @@ def native_account_id(
     :param harness: Harness name, e.g. ``"codex-native"`` or ``"ag-acp"``.
     :param host_capabilities: Optional connected-host capabilities used to
         identify host-advertised Antigravity ACP slugs.
-    :param acp_command: Optional explicit ACP command override.
     :returns: The account id, e.g. ``"native:antigravity"``.
     """
     from omnigent.harness_aliases import canonicalize_harness
@@ -3239,7 +3237,6 @@ def native_account_id(
     product = quota_product_for_harness(
         harness,
         host_capabilities=host_capabilities,
-        acp_command=acp_command,
     )
     return f"{NATIVE_ACCOUNT_PREFIX}{product or canonicalize_harness(harness) or harness}"
 
@@ -3372,10 +3369,7 @@ def _record_usage_hours(
         from omnigent.db.account_authority import target_account_scope
 
         host_id = conv.host_id or ""
-        try:
-            harness = _resolve_harness(conv, preserve_acp_namespace=True)
-        except TypeError:
-            harness = _resolve_harness(conv)
+        harness = _resolve_harness(conv, preserve_acp_namespace=True)
         host_capabilities = _usage_host_capabilities(host_id, owner_id)
         with target_account_scope(owner_id, generation):
             record_turn_usage(

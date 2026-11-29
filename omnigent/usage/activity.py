@@ -79,10 +79,13 @@ def attributed_rows(
     for account, record in sorted(accounts.items()):
         if record.get("product"):
             linked.setdefault(str(record["product"]), account)
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
+
     for row in rows:
         target = row.account_id
         if target.startswith("native:"):
-            product = target.removeprefix("native:")
+            raw_product = target.removeprefix("native:")
+            product = quota_product_for_harness(raw_product) or raw_product
             matches = meters.get((product, row.model), set())
             if matches:
                 meter = next(iter(matches)) if len(matches) == 1 else None

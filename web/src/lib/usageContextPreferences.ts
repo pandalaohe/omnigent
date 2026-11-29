@@ -436,6 +436,42 @@ export function usageContextSourceKey(source: {
   ]);
 }
 
+export function usageContextProviderUsageKey(sourceKey: string, pool?: string | null): string {
+  const normalizedPool = typeof pool === "string" ? pool.trim() : "";
+  if (!normalizedPool) return sourceKey;
+  const source = usageContextSourceFromKey(sourceKey);
+  if (!source) return sourceKey;
+  return JSON.stringify([
+    source.hostId,
+    source.agentName,
+    source.harness,
+    source.model,
+    "pool",
+    normalizedPool,
+  ]);
+}
+
+function usageContextSourceFromProviderUsageKey(key: string): UsageContextSource | null {
+  const exact = usageContextSourceFromKey(key);
+  if (exact) return exact;
+  try {
+    const parts: unknown = JSON.parse(key);
+    if (
+      !Array.isArray(parts) ||
+      parts.length !== 6 ||
+      parts.some((part) => typeof part !== "string") ||
+      parts[4] !== "pool" ||
+      !(parts[5] as string).trim()
+    ) {
+      return null;
+    }
+    const [hostId, agentName, harness, model] = parts as [string, string, string, string];
+    return { hostId, agentName, harness, model };
+  } catch {
+    return null;
+  }
+}
+
 /** Recover a displayable exact-source tuple from a persisted source key. */
 export function usageContextSourceFromKey(sourceKey: string): UsageContextSource | null {
   try {
@@ -802,7 +838,7 @@ export function usageContextRecordedEntries(
   return [
     ...usageContextSavedEntries(preferences),
     ...readings.flatMap((key) => {
-      const source = usageContextSourceFromKey(key);
+      const source = usageContextSourceFromProviderUsageKey(key);
       if (!source?.agentName || !source.harness) return [];
       const { agentName, harness, model } = source;
       return [{ agentName, harness, model }];

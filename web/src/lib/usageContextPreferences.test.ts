@@ -21,6 +21,7 @@ import {
   resolveUsageContext,
   usageContextLevelKey,
   usageContextLevelLabel,
+  usageContextProviderUsageKey,
   usageContextRecordFromKey,
   usageContextSettingsHref,
   usageContextSourceFromKey,
@@ -964,5 +965,46 @@ describe("saved context levels", () => {
       expect(text).not.toContain("·");
       expect(text).not.toContain("override");
     }
+  });
+
+  it("namespaces cached provider usage by pool without dropping recorded entries", () => {
+    const baseKey = usageContextSourceKey({
+      hostId: "host-a",
+      agentName: "codex",
+      harness: "codex-native",
+      model: "model-x",
+    });
+    const poolAKey = usageContextProviderUsageKey(baseKey, "pool-a");
+    const poolBKey = usageContextProviderUsageKey(baseKey, "pool-b");
+    expect(poolAKey).not.toBe(baseKey);
+    expect(poolBKey).not.toBe(poolAKey);
+    expect(usageContextProviderUsageKey(baseKey, null)).toBe(baseKey);
+
+    const prefs = normalizeUsageContextPreferences({
+      version: 6,
+      lastProviderUsageLimits: {
+        [poolAKey]: {
+          provider: "Codex",
+          scope: "Codex",
+          pool: "pool-a",
+          capturedAt: 1_900_000_000,
+          windows: [{ label: "w", ariaLabel: "weekly", usedPercent: 98 }],
+        },
+        [poolBKey]: {
+          provider: "Codex",
+          scope: "Pool B",
+          pool: "pool-b",
+          capturedAt: 1_900_000_010,
+          windows: [{ label: "w", ariaLabel: "weekly", usedPercent: 27 }],
+        },
+      },
+    });
+    expect(providerUsageLimitsForSource(prefs, poolAKey)?.pool).toBe("pool-a");
+    expect(providerUsageLimitsForSource(prefs, poolBKey)?.pool).toBe("pool-b");
+    expect(usageContextRecordedEntries(prefs)).toContainEqual({
+      agentName: "codex",
+      harness: "codex-native",
+      model: "model-x",
+    });
   });
 });

@@ -717,12 +717,9 @@ describe("useCodexRateLimits", () => {
     );
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    expect(result.current.data).toEqual({
-      captured_at: 0,
-      limits: [],
-      pool: "pool-b",
-      provider_usage_limits: null,
-    });
+    expect(result.current.data?.pool).toBe("pool-b");
+    expect(result.current.data?.limits).toEqual([]);
+    expect(result.current.data?.provider_usage_limits).toBeNull();
   });
 });
 
