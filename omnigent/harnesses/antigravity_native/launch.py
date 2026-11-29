@@ -53,7 +53,12 @@ from omnigent._windows_launcher import (
     windows_launch_spec,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harnesses.antigravity_native.bridge import split_agy_effort_suffix
+from omnigent.harnesses.antigravity_native.bridge import (
+    AGY_OPTIONS_WITH_VALUE as _AGY_OPTIONS_WITH_VALUE,
+)
+from omnigent.harnesses.antigravity_native.bridge import (
+    split_agy_effort_suffix,
+)
 from omnigent.inner._subprocess_lifecycle import terminate_direct_subprocess
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
 from omnigent.util.reasoning_effort import EFFORT_ALIASES, clamp_antigravity_effort
@@ -85,28 +90,6 @@ _AGY_INSTALL_HINT = (
     "Install agy via the Antigravity installer script:\n"
     "  curl -fsSL https://antigravity.google/cli/install.sh | bash\n"
     "Then restart your shell so ~/.local/bin is on PATH."
-)
-# Value-taking options reported by ``agy --help`` plus the two hidden options
-# Omnigent owns. Their following token stays opaque even when it resembles one
-# of the model/effort flags extracted below.
-_AGY_OPTIONS_WITH_VALUE = frozenset(
-    {
-        "--add-dir",
-        "--agent",
-        "--conversation",
-        "--csrf_token",
-        "--effort",
-        "--gemini_dir",
-        "--input-format",
-        "--json-schema",
-        "--log-file",
-        "--mode",
-        "--model",
-        "--output-format",
-        "--print-timeout",
-        "--project",
-        "--settings",
-    }
 )
 
 
@@ -489,15 +472,28 @@ def build_agy_launch(
         if effort is not None:
             argv.extend(["--effort", effort])
         skip_permissions_seen = False
-        for idx, arg in enumerate(extra_args):
+        idx = 0
+        while idx < len(extra_args):
+            arg = extra_args[idx]
             if arg == "--":
                 argv.extend(extra_args[idx:])
                 break
             if arg == _SKIP_PERMISSIONS_FLAG:
-                if skip_permissions_seen:
-                    continue
-                skip_permissions_seen = True
+                if not skip_permissions_seen:
+                    argv.append(arg)
+                    skip_permissions_seen = True
+                idx += 1
+                continue
             argv.append(arg)
+            if (
+                arg in _AGY_OPTIONS_WITH_VALUE
+                and idx + 1 < len(extra_args)
+                and extra_args[idx + 1] != "--"
+            ):
+                argv.append(extra_args[idx + 1])
+                idx += 2
+                continue
+            idx += 1
         model_arg = extra_model if extra_model is not None else model_arg
     else:
         if model_arg is not None:

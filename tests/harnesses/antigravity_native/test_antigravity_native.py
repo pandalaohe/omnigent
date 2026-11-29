@@ -789,18 +789,26 @@ async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A stored skip flag whose tier label is no longer full must not reach agy."""
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", lambda command=None: True)
     launch_calls = await _record_launch_and_record_args(
         monkeypatch,
         tmp_path,
         snapshot=_confirmed_permission_snapshot(
             "auto", terminal_launch_args=["--dangerously-skip-permissions"]
         ),
-        antigravity_args=(),
+        antigravity_args=("--mode", "--add-dir", "/opt/work/extra", "--", "positional"),
     )
     assert len(launch_calls) == 1
     extra_args = launch_calls[0]["extra_args"]
     assert "--dangerously-skip-permissions" not in extra_args
-    assert list(extra_args) == ["--mode", "accept-edits"]
+    assert list(extra_args) == [
+        "--add-dir",
+        "/opt/work/extra",
+        "--mode",
+        "auto",
+        "--",
+        "positional",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -867,6 +875,7 @@ async def test_launch_and_record_uses_server_tier_for_headless_launch(
         captured_args.extend(body["spec"]["args"])
         return httpx.Response(200, json={"id": "terminal_antigravity_main", "metadata": {}})
 
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", lambda command=None: True)
     async with _mock_client(_capture_handler) as client:
         await _mod._launch_and_record(
             client,
@@ -881,7 +890,7 @@ async def test_launch_and_record_uses_server_tier_for_headless_launch(
         )
 
     assert "--dangerously-skip-permissions" not in captured_args
-    assert captured_args[captured_args.index("--mode") + 1] == "accept-edits"
+    assert captured_args[captured_args.index("--mode") + 1] == "auto"
     assert captured_args[captured_args.index("--effort") + 1] == "high"
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_headless_test")
     assert not (bridge_dir / "permission_tier").exists()
@@ -942,6 +951,7 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
         captured_env.update(body["spec"]["env"])
         return httpx.Response(200, json={"id": "terminal_antigravity_main", "metadata": {}})
 
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", lambda command=None: True)
     async with _mock_client(_capture_handler) as client:
         await _mod._launch_and_record(
             client,

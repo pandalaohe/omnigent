@@ -239,8 +239,11 @@ def legacy_permission_tier(
     key = tier_label_key(harness)
     if key in labels:
         return normalize_permission_tier(labels[key], harness=harness, legacy=True)
-    if harness == "antigravity-native" and "--dangerously-skip-permissions" in launch_args:
-        return "full"
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native.bridge import _launch_args_has_skip_permissions
+
+        if _launch_args_has_skip_permissions(launch_args):
+            return "full"
     return "ask"
 
 

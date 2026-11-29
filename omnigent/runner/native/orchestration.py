@@ -8612,18 +8612,20 @@ async def _auto_create_antigravity_terminal(
         AntigravityNativeBridgeState,
         agy_gemini_dir,
         agy_home_dir,
+        agy_supports_auto_mode,
         agy_tier_launch_args,
         apply_agy_permission_tier,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
         prepare_bridge_dir,
+        replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
         seed_isolated_agy_home,
         write_bridge_state,
         write_mcp_config,
         write_tmux_target,
     )
-    from omnigent.harnesses.antigravity_native.launch import build_agy_launch
+    from omnigent.harnesses.antigravity_native.launch import agy_binary_path, build_agy_launch
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 
     if server_client is None:
@@ -8736,24 +8738,35 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir(bridge_dir),
         launch_env={**os.environ, **env_overrides},
     )
-    await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, tier)
-    # The resolved tier is the single source for the skip-permissions flag; a
-    # copy persisted in the launch args must not survive a later non-full tier.
-    persisted_args = tuple(
-        arg for arg in terminal_launch_args if arg != "--dangerously-skip-permissions"
+    agy_cmd: str | None = None
+    with contextlib.suppress(RuntimeError):
+        agy_cmd = agy_binary_path()
+    supports_auto = (
+        await asyncio.to_thread(agy_supports_auto_mode, agy_cmd if agy_cmd is not None else "")
+        if tier == "auto"
+        else None
+    )
+    await asyncio.to_thread(
+        apply_agy_permission_tier, bridge_dir, tier, supports_auto=supports_auto
     )
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
+    launch_kwargs: dict[str, Any] = {}
+    if agy_cmd is not None:
+        launch_kwargs["command"] = agy_cmd
     launch = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=persisted_args + tuple(agy_tier_launch_args(tier)),
+        extra_args=replace_agy_tier_launch_args(
+            terminal_launch_args, agy_tier_launch_args(tier, supports_auto=supports_auto)
+        ),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         catalog_models=catalog_models,
+        **launch_kwargs,
     )
     model_warning = await launch.check_subscription_model()
     env_overrides.update(launch.env)

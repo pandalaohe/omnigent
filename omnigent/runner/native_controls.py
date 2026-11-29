@@ -2150,12 +2150,14 @@ def build_native_controls(
             AGY_PERMISSION_TIERS,
             AGY_SWITCH_STEP_TIMEOUT_S,
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            agy_supports_auto_mode,
             apply_agy_permission_tier,
             bridge_dir_for_bridge_id,
             read_tmux_info,
             resolve_agy_permission_tier,
             switch_agy_permission_tier,
         )
+        from omnigent.harnesses.antigravity_native.launch import agy_binary_path
         from omnigent.runner.native.orchestration import _session_payload_for_host_spawn_check
 
         if mode not in AGY_PERMISSION_TIERS:
@@ -2187,7 +2189,18 @@ def build_native_controls(
                     timeout_s=AGY_SWITCH_STEP_TIMEOUT_S,
                 )
             else:
-                await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
+                if mode == "auto":
+                    agy_cmd: str | None = None
+                    with contextlib.suppress(RuntimeError):
+                        agy_cmd = agy_binary_path()
+                    supports_auto = await asyncio.to_thread(
+                        agy_supports_auto_mode, agy_cmd if agy_cmd is not None else ""
+                    )
+                    await asyncio.to_thread(
+                        apply_agy_permission_tier, bridge_dir, mode, supports_auto=supports_auto
+                    )
+                else:
+                    await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, mode)
         except (RuntimeError, ValueError, OSError) as exc:
             return JSONResponse(
                 status_code=503,

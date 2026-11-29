@@ -7018,15 +7018,15 @@ async def test_codex_forwarder_survives_old_owner_cleanup_after_pane_transfer(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tier,expected_args,tool_permission",
+    "tier,expected_args,tool_permission,agent_mode",
     [
-        ("ask", (), "request-review"),
-        ("plan", ("--mode", "plan"), "request-review"),
-        ("accept-edits", ("--mode", "accept-edits"), "request-review"),
-        ("auto-strict", ("--mode", "accept-edits"), "request-review"),
-        ("auto-standard", ("--mode", "accept-edits"), "request-review"),
-        ("auto-relaxed", ("--mode", "accept-edits"), "request-review"),
-        ("full", ("--dangerously-skip-permissions",), "always-proceed"),
+        ("ask", (), "request-review", None),
+        ("plan", ("--mode", "plan"), "request-review", None),
+        ("accept-edits", ("--mode", "accept-edits"), "request-review", None),
+        ("auto-strict", ("--mode", "auto"), None, "auto"),
+        ("auto-standard", ("--mode", "auto"), None, "auto"),
+        ("auto-relaxed", ("--mode", "auto"), None, "auto"),
+        ("full", ("--dangerously-skip-permissions",), "always-proceed", None),
     ],
 )
 async def test_auto_create_antigravity_applies_server_tier_and_effort(
@@ -7035,9 +7035,11 @@ async def test_auto_create_antigravity_applies_server_tier_and_effort(
     tier: str,
     expected_args: tuple[str, ...],
     tool_permission: str | None,
+    agent_mode: str | None,
 ) -> None:
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
 
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", lambda command=None: True)
     calls: list[dict[str, Any]] = []
     session_id = "agy-tier-test"
     model_options = [
@@ -7068,5 +7070,52 @@ async def test_auto_create_antigravity_applies_server_tier_and_effort(
         (bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json").read_text()
     )
     assert settings.get("toolPermission") == tool_permission
+    assert settings.get("agentMode") == agent_mode
     assert settings["permissions"]["allow"] == ["mcp(omnigent/*)"]
     assert not (bridge_mod.agy_gemini_dir(bridge_dir) / "config" / "hooks.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_strips_server_mode_and_falls_back_when_auto_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.harnesses.antigravity_native import launch as launch_mod
+
+    probed_commands: list[str | None] = []
+
+    def _probe(command: str | None = None) -> bool:
+        probed_commands.append(command)
+        return False
+
+    monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/opt/work/bin/agy")
+    monkeypatch.setattr(bridge_mod, "agy_supports_auto_mode", _probe)
+    calls: list[dict[str, Any]] = []
+    session_id = "agy-auto-fallback-test"
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        snapshot={
+            "labels": {bridge_mod.AGY_PERMISSION_TIER_LABEL_KEY: "auto"},
+            "terminal_launch_args": ["--mode", "auto", "--some-passthrough", "--", "keep-pos"],
+        },
+        candidate_ports=[],
+        build_agy_launch_calls=calls,
+    )
+    assert probed_commands == ["/opt/work/bin/agy"]
+    assert calls[0]["command"] == "/opt/work/bin/agy"
+    assert calls[0]["extra_args"] == (
+        "--some-passthrough",
+        "--mode",
+        "accept-edits",
+        "--",
+        "keep-pos",
+    )
+    bridge_dir = bridge_mod.bridge_dir_for_bridge_id(session_id)
+    settings = json.loads(
+        (bridge_mod.agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json").read_text()
+    )
+    assert settings.get("toolPermission") == "request-review"
+    assert "agentMode" not in settings
