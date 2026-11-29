@@ -84,11 +84,12 @@ def copied_permission_labels(
         legacy_permission_tier,
     )
 
-    if target_harness not in TIER_HARNESSES:
+    copied_tier_harnesses = frozenset((*TIER_HARNESSES, "antigravity-native"))
+    if target_harness not in copied_tier_harnesses:
         return {}
     assert target_harness is not None
     inherited = None
-    if source_harness in TIER_HARNESSES:
+    if source_harness in copied_tier_harnesses:
         assert source_harness is not None
         try:
             inherited = legacy_permission_tier(
@@ -101,7 +102,7 @@ def copied_permission_labels(
                 f"Source permission tier requires recovery: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
     tier = creation_permission_tier(harness=target_harness, inherited=inherited)
-    return ConfirmedPermissionState(tier, 1, "blocked").labels(target_harness)
+    return ConfirmedPermissionState(tier, 1, "ready").labels(target_harness)
 
 
 def carries_native_history(agent: Agent) -> bool:
@@ -187,6 +188,7 @@ def copy_session(
     up_to_response_id: str | None = None,
     copy_model_settings: bool = True,
     copy_inference_snapshot: bool = True,
+    copy_journal: bool = True,
     terminal_launch_args: list[str] | None = None,
     override_terminal_launch_args: bool = False,
 ) -> Conversation:
@@ -213,6 +215,8 @@ def copy_session(
     :param copy_model_settings: Keep the source's model and effort.
     :param copy_inference_snapshot: Keep the source's saved provider binding;
         a copy on another agent resolves its own instead.
+    :param copy_journal: Copy the source's journal, under the fork rule.
+        ``False`` starts the copy with none.
     :param terminal_launch_args: Launch args for the copy, used when
         *override_terminal_launch_args* is set.
     :param override_terminal_launch_args: Use *terminal_launch_args* instead
@@ -244,6 +248,7 @@ def copy_session(
         agent_id=agent_id,
         copy_model_settings=copy_model_settings,
         copy_inference_snapshot=copy_inference_snapshot,
+        copy_journal=copy_journal,
         override_terminal_launch_args=terminal_launch_args,
         override_terminal_launch_args_set=override_terminal_launch_args,
         dropped_label_keys=_NEVER_COPIED_LABEL_KEYS | dropped_label_keys,

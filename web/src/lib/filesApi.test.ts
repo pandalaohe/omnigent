@@ -5,7 +5,8 @@ vi.mock("./host", () => ({
   isDatabricksWorkspace: vi.fn(() => false),
 }));
 
-vi.mock("./identity", () => ({
+vi.mock(import("./identity"), async (importOriginal) => ({
+  ...(await importOriginal()),
   authenticatedFetch: vi.fn(),
   authenticatedRequestHeaders: vi.fn(),
   handleUnauthorizedResponse: vi.fn(),
@@ -17,7 +18,8 @@ import {
   authenticatedRequestHeaders,
   handleUnauthorizedResponse,
 } from "./identity";
-import { uploadFile } from "./filesApi";
+import { deleteSessionFile, uploadFile } from "./filesApi";
+import { SLICE_KEY_HEADER } from "./routingKey";
 
 /** Minimal XHR the upload path drives, so tests can script status + progress. */
 class FakeXHR {
@@ -132,6 +134,25 @@ describe("uploadFile", () => {
     );
     const uploaded = await promise;
     expect(uploaded.filename).toBe("stored.png");
+  });
+
+  it("reuses the upload on the default replica once when host routing misses", async () => {
+    vi.mocked(authenticatedRequestHeaders).mockResolvedValue(
+      new Headers({ [SLICE_KEY_HEADER]: "host-key", "X-Forwarded-Email": "user@example.com" }),
+    );
+    const promise = uploadFile("s1", new File(["bytes"], "document.txt"));
+    const first = await nextXhr();
+    expect(first.requestHeaders[SLICE_KEY_HEADER.toLowerCase()]).toBe("host-key");
+    first.respond(400, JSON.stringify({ error: { code: "wrong_replica" } }));
+
+    await vi.waitFor(() => expect(FakeXHR.instances).toHaveLength(2));
+    const retry = FakeXHR.instances[1];
+    expect(retry.requestHeaders).toEqual({ "x-forwarded-email": "user@example.com" });
+    expect(retry.sentBody).toBe(first.sentBody);
+    retry.respond(201, JSON.stringify({ id: "file_1" }));
+
+    await expect(promise).resolves.toMatchObject({ id: "file_1" });
+    expect(FakeXHR.instances).toHaveLength(2);
   });
 
   it("reports the upload fraction as it progresses", async () => {
@@ -286,6 +307,30 @@ describe("uploadFile via the embedded host transport", () => {
     await expect(uploadFile("s1", new File(["bytes"], "clip.mp4"))).rejects.toMatchObject({
       status: 415,
       message: "Unsupported attachment type",
+    });
+  });
+});
+
+describe("deleteSessionFile", () => {
+  it("encodes both resource identifiers and accepts an empty response", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
+
+    await expect(deleteSessionFile("session/1", "file/1")).resolves.toBeUndefined();
+
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      "/v1/sessions/session%2F1/resources/files/file%2F1",
+      { method: "DELETE" },
+    );
+  });
+
+  it("preserves the server's deletion error", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify({ detail: "Cannot delete this file" }), { status: 403 }),
+    );
+
+    await expect(deleteSessionFile("session_1", "file_1")).rejects.toMatchObject({
+      message: "Cannot delete this file",
+      status: 403,
     });
   });
 });

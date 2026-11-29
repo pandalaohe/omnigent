@@ -21,6 +21,7 @@ import {
   type LayeredOptions,
 } from "./layeredValues";
 import {
+  ACP_HOST_TIER_OPTIONS,
   sessionDefaultModeOptions,
   sessionModeHandler,
   type HarnessCapabilityMap,
@@ -172,7 +173,12 @@ export function callingPermissionOptions(
   capabilities?: HarnessCapabilityMap,
   acpOptions?: readonly PermissionOption[],
 ): PermissionOption[] {
-  if (harness === "acp" || harness.startsWith("acp:")) return [...(acpOptions ?? [])];
+  if (
+    harness === "acp" ||
+    harness.startsWith("acp:") ||
+    capabilities?.[harness]?.integration_mode === "acp-subprocess"
+  )
+    return [...(acpOptions ?? []), ...ACP_HOST_TIER_OPTIONS];
   const declared = capabilities?.[harness]?.session_modes?.permission?.options;
   if (declared && declared !== "per-model")
     return declared.filter((row) => row.contexts.includes("default"));
@@ -366,7 +372,6 @@ export function resolveProjectInheritedField(
   agentId: string | null,
   capabilities?: HarnessCapabilityMap,
 ): { value: string | null; source: ProjectDefaultSource } {
-  const projectHost = config.calling_defaults?.[hostId]?.harnesses;
   const parent = callingDefaultParent(harness, capabilities);
   const candidates: [string | undefined, ProjectDefaultSource][] = [];
   if (field === "model" && agentId && agentId === config.agent_id) {
@@ -378,7 +383,6 @@ export function resolveProjectInheritedField(
     "master",
   ]);
   if (parent) {
-    candidates.push([projectHost?.[parent]?.[field], "project_host_native"]);
     candidates.push([
       resolveCallingMasterField(master, hostId, parent, field, capabilities).value as
         string | undefined,

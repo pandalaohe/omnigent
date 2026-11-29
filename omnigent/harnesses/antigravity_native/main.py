@@ -143,6 +143,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from omnigent.inner import _proc
 from omnigent.native._native_resume_hint import echo_native_resume_hint
 from omnigent.native.native_bridge_common import clear_agent_instructions_preamble
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
@@ -248,12 +249,22 @@ def parse_agy_models_output(text: str) -> list[dict[str, object]]:
 
 def list_agy_model_options(*, timeout_s: float = 15.0) -> list[dict[str, object]]:
     """Read the account's catalog from its real Gemini directory."""
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+    cmd_argv, shim_env = windows_launch_spec(agy_binary_path())
+    probe_env = merge_shim_env(None, shim_env)
     completed = subprocess.run(
-        [agy_binary_path(), f"--gemini_dir={Path.home() / '.gemini'}", "models"],
+        [
+            *cmd_argv,
+            f"--gemini_dir={Path.home() / '.gemini'}",
+            "models",
+        ],
         capture_output=True,
         text=True,
         check=False,
         timeout=timeout_s,
+        env=probe_env,
+        **_proc.no_window_kwargs(),
     )
     if completed.returncode != 0:
         raise RuntimeError(f"agy models failed (exit {completed.returncode})")
@@ -1068,31 +1079,6 @@ async def _launch_and_record(
         raise click.ClickException("Invalid Antigravity terminal_launch_args in session snapshot.")
     launch_args = tuple(raw_launch_args) if isinstance(raw_launch_args, list) else antigravity_args
     tier = resolve_agy_permission_tier(labels if isinstance(labels, dict) else None, launch_args)
-    from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        HostPermissionState,
-        evaluate_host_tool,
-        write_host_permission_state,
-    )
-
-    revision, host_id = snapshot.get("permission_tier_revision"), snapshot.get("host_id")
-    if (
-        snapshot.get("permission_tiers_capability") is not True
-        or snapshot.get("permission_tier_state") != "ready"
-        or snapshot.get("permission_tier") != tier
-        or not isinstance(labels, dict)
-        or labels.get(AGY_PERMISSION_TIER_LABEL_KEY) != tier
-        or type(revision) is not int
-        or revision < 1
-        or not isinstance(host_id, str)
-        or not host_id
-        or not isinstance(snapshot.get("workspace"), str)
-        or Path(snapshot["workspace"]).resolve() != Path.cwd().resolve()
-    ):
-        raise click.ClickException(
-            "Permission state requires controlled recovery with a permission-tiers-v1 runner."
-        )
     # The resolved tier is the single source for the skip-permissions flag: a
     # copy in the passthrough args must not survive a later non-full tier; the
     # persisted snapshot args only resolve the tier, never reach agy.
@@ -1171,23 +1157,6 @@ async def _launch_and_record(
     # is up would be silently lost (#1494). Disable it in the isolated dir agy reads
     # under --gemini_dir, never the user's real ~/.gemini.
     await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, tier)
-    state = HostPermissionState(
-        session_id, host_id, str(Path.cwd().resolve()), tier, revision, "ready"
-    )
-    if tier != "full":
-        from omnigent import permission_tiers
-
-        probe = evaluate_host_tool(
-            state,
-            "report_result",
-            {},
-            control_paths=(str(bridge_dir), str(Path(permission_tiers.__file__).parent)),
-        )
-        if probe.action != permission_tiers.Verdict.ALLOW:
-            raise click.ClickException("Permission guard or fixed rules are unavailable.")
-    await asyncio.to_thread(
-        write_host_permission_state, bridge_dir / HOST_PERMISSION_STATE_FILE, state
-    )
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
@@ -1215,7 +1184,14 @@ async def _launch_and_record(
         launch_env={**os.environ, **env_overrides},
     )
     # Lead the args so the flag is never swallowed by a later positional.
-    argv = [command, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *launch.argv[1:]]
+    from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
+
+    cmd_argv, shim_env = windows_launch_spec(command)
+    if shim_env:
+        merged_overrides = merge_shim_env(env_overrides, shim_env)
+        if merged_overrides is not None:
+            env_overrides = merged_overrides
+    argv = [*cmd_argv, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *launch.argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
 
     argv = wrap_agy_gateway_launch(argv, env_overrides)
@@ -1513,16 +1489,34 @@ async def _cold_start_agy_conversation(
             exc_info=True,
         )
         return
-    # Persist the real id (replacing the placeholder) so ``read_bridge_state``
-    # returns it and the reader/executor address the cold-started conversation.
-    # Offloaded (file I/O).
-    if not await asyncio.to_thread(update_conversation_id, bridge_dir, cascade_id):
+    # Refuse to replace a real id: the concurrent reader may have adopted the
+    # TUI-minted cascade meanwhile, and the headless phantom must not clobber it.
+    if not await asyncio.to_thread(
+        update_conversation_id,
+        bridge_dir,
+        cascade_id,
+        expect_placeholder=True,
+        expected_state=state,
+    ):
+        state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+        if state is not None and not is_placeholder_conversation_id(state.conversation_id):
+            _logger.info(
+                "Antigravity cold-start: bridge state already binds conversation %s for "
+                "session %s (the reader adopted it meanwhile); discarding cold-start "
+                "cascade %s.",
+                state.conversation_id,
+                session_id,
+                cascade_id,
+            )
+            return
         _logger.warning(
             "Antigravity cold-start: could not persist cold-started conversation id %s for "
-            "session %s (no bridge state to update); the reader will stay on the placeholder id.",
+            "session %s (no bridge state to update, or the binding changed concurrently); "
+            "the reader will stay on the placeholder id.",
             cascade_id,
             session_id,
         )
+        return
     # Do NOT record this cold-start cascade as the session's external_session_id:
     # it is the headless ``StartCascade`` bootstrap that the agy TUI never shows.
     # The TUI mints its OWN cascade on the first typed turn, which the read driver

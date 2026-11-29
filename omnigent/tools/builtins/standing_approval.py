@@ -36,7 +36,7 @@ class SysStandingApprovalTool(Tool):
                         "kinds": {
                             "type": "array",
                             "maxItems": 32,
-                            "items": {"type": "string", "minLength": 1, "maxLength": 120},
+                            "items": {"type": "string", "minLength": 1, "maxLength": 240},
                         },
                         "source": {"type": "string", "maxLength": 256},
                     },

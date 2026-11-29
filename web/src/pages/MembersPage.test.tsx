@@ -7,7 +7,7 @@
 // table + actions), and useServerInfo (accounts_enabled toggles the
 // manage-vs-read-only surface — the latter is the OIDC case).
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,26 +15,41 @@ import { MembersPage } from "./MembersPage";
 import type { AccountListEntry } from "@/lib/accountsApi";
 import * as accountsApi from "@/lib/accountsApi";
 import * as identity from "@/lib/identity";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 
 const mocks = vi.hoisted(() => ({
   accountsEnabled: true,
   loginUrl: null as string | null,
   serverVersion: "0.3.0.dev0" as string | null,
   singleUser: false,
+  bootFallback: false,
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({
-    accounts_enabled: mocks.accountsEnabled,
-    login_url: mocks.loginUrl,
-    server_version: mocks.serverVersion,
-    single_user: mocks.singleUser,
-  }),
+  useServerInfo: () =>
+    mocks.bootFallback
+      ? SERVER_INFO_OFFLINE_FALLBACK
+      : {
+          accounts_enabled: mocks.accountsEnabled,
+          login_url: mocks.loginUrl,
+          server_version: mocks.serverVersion,
+          single_user: mocks.singleUser,
+        },
 }));
-vi.mock("@/lib/identity", () => ({
+const identityUpdates = vi.hoisted(() => new Set<() => void>());
+
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof identity>()),
   resolveIdentity: vi.fn(),
   getCurrentIsAdmin: vi.fn(),
+  getCurrentUserId: vi.fn(),
+  subscribeIdentity: (listener: () => void) => {
+    identityUpdates.add(listener);
+    return () => identityUpdates.delete(listener);
+  },
 }));
+
+beforeEach(() => identityUpdates.clear());
 vi.mock("@/lib/accountsApi", () => ({
   listUsers: vi.fn(),
   createInvite: vi.fn(),
@@ -66,6 +81,7 @@ beforeEach(() => {
   mocks.loginUrl = null;
   mocks.serverVersion = "0.3.0.dev0";
   mocks.singleUser = false;
+  mocks.bootFallback = false;
   vi.mocked(identity.resolveIdentity).mockResolvedValue("admin");
   vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
   vi.mocked(accountsApi.listUsers).mockResolvedValue([]);
@@ -90,10 +106,51 @@ afterEach(() => {
 });
 
 describe("MembersPage gating", () => {
+  it("waits through the boot fallback before reading admin access", async () => {
+    mocks.bootFallback = true;
+    vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
+    const page = renderPage();
+    await act(async () => {});
+    expect(identity.getCurrentIsAdmin).not.toHaveBeenCalled();
+    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+
+    mocks.bootFallback = false;
+    vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
+    page.rerender(
+      <MemoryRouter>
+        <MembersPage />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(accountsApi.listUsers).toHaveBeenCalledOnce());
+  });
+
   it("shows a loading state until the identity probe resolves", () => {
     vi.mocked(identity.resolveIdentity).mockReturnValue(new Promise(() => {})); // never resolves
     renderPage();
     expect(screen.getByText("Loading…")).toBeInTheDocument();
+  });
+
+  it("loads members when identity recovers while the page stays open", async () => {
+    vi.mocked(identity.resolveIdentity).mockResolvedValue(null);
+    vi.mocked(identity.getCurrentUserId).mockReturnValue(null);
+    vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
+    const view = renderPage();
+    await waitFor(() => expect(identity.resolveIdentity).toHaveBeenCalled());
+    expect(accountsApi.listUsers).not.toHaveBeenCalled();
+
+    vi.mocked(identity.getCurrentUserId).mockReturnValue("admin");
+    vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(true);
+    act(() => {
+      for (const listener of identityUpdates) listener();
+    });
+
+    expect(await screen.findByRole("button", { name: /Invite member/ })).toBeInTheDocument();
+    act(() => {
+      for (const listener of identityUpdates) listener();
+    });
+    expect(accountsApi.listUsers).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(identityUpdates.size).toBe(0);
   });
 
   it("blocks non-admins with a permission message and never lists users", async () => {
@@ -163,8 +220,10 @@ describe("MembersPage actions", () => {
     await waitFor(() => expect(accountsApi.resetUserPassword).toHaveBeenCalledWith("bob"));
     // The new password renders in a readonly, copyable input.
     expect(await screen.findByDisplayValue("fresh-pw-123")).toBeInTheDocument();
-    await userInput.click(screen.getByRole("button", { name: "Copy" }));
-    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+    expect(screen.getByDisplayValue("fresh-pw-123")).toHaveAccessibleName("New password for bob");
+    const copy = screen.getByRole("button", { name: "Copy password" });
+    await userInput.click(copy);
+    expect(copy).toHaveTextContent("Copied");
   });
 
   it("deletes a user through the confirmation dialog and refreshes the list", async () => {
@@ -195,6 +254,24 @@ describe("MembersPage actions", () => {
     await waitFor(() => expect(accountsApi.createInvite).toHaveBeenCalledWith(false));
     // The single-use invite URL renders in a readonly, copyable input.
     expect(await screen.findByDisplayValue(/register\?invite=tok/)).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/register\?invite=tok/)).toHaveAccessibleName("Invite URL");
+    expect(screen.getByRole("button", { name: "Copy invite URL" })).toBeVisible();
+  });
+
+  it("renders the invite and member rows from their Settings catalog entries", async () => {
+    vi.mocked(accountsApi.listUsers).mockResolvedValue([user({ id: "bob" })]);
+    renderPage();
+    await screen.findByText("bob");
+
+    expect(document.querySelector('[data-settings-item="members-invite"]')).not.toBeNull();
+    expect(document.querySelector('[data-settings-item="members-list"]')).not.toBeNull();
+    expect(
+      document.querySelector('[data-settings-control="members-invite:invite"]'),
+    ).toHaveAttribute("aria-label", "Invite member");
+    const bobRow = screen.getByText("bob").closest("tr")!;
+    expect(bobRow.querySelector('[data-settings-row-action="resetPassword"]')).not.toBeNull();
+    expect(bobRow.querySelector('[data-settings-row-action="remove"]')).not.toBeNull();
+    expect(document.querySelector('[data-settings-region="members-list:members"]')).not.toBeNull();
   });
 });
 
@@ -238,6 +315,7 @@ describe("MembersPage under OIDC (read-only)", () => {
 
     // No invite button, no per-row Reset/Remove, and a read-only notice.
     expect(screen.queryByRole("button", { name: /Invite member/ })).toBeNull();
+    expect(document.querySelector('[data-settings-item="members-invite"]')).toBeNull();
     expect(within(bobRow).queryByRole("button", { name: /Reset/ })).toBeNull();
     expect(within(bobRow).queryByRole("button", { name: /Remove/ })).toBeNull();
     expect(screen.getByText(/added on first sign-in/)).toBeInTheDocument();

@@ -1,6 +1,7 @@
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode, useLayoutEffect, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -146,6 +147,7 @@ function viewTree({
   sandboxOffline = false,
   isLoading = false,
   isFetching = false,
+  onShownTerminalKeys,
 }: {
   terminals: TerminalInfo[];
   isNativeWrapper?: boolean;
@@ -161,6 +163,7 @@ function viewTree({
   sandboxOffline?: boolean;
   isLoading?: boolean;
   isFetching?: boolean;
+  onShownTerminalKeys?: (keys: readonly string[]) => void;
 }) {
   useTerminalsMock.mockReturnValue({ terminals, isLoading, isFetching, error: null });
   return (
@@ -174,6 +177,7 @@ function viewTree({
         lastTaskError={lastTaskError}
         onResume={onResume}
         sandboxOffline={sandboxOffline}
+        onShownTerminalKeys={onShownTerminalKeys}
       />
     </TerminalFirstContextProvider>
   );
@@ -191,6 +195,114 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+describe("MainTerminalView — the terminals it shows", () => {
+  const REPL_KEY = `terminal:${REPL_TERMINAL.id}`;
+  const SHELL_KEY = `terminal:${BASH_SHELL.id}`;
+  const rendered = () =>
+    screen.queryAllByTestId("terminal-view").map((view) => `terminal:${view.dataset.terminalId}`);
+
+  it("reports the shell it was opened on, then the agent's terminal once hidden, then none", async () => {
+    const shown = vi.fn();
+    const props = { terminals: [REPL_TERMINAL, BASH_SHELL], onShownTerminalKeys: shown };
+    const { rerender, unmount } = renderView({ ...props, initialTerminalKey: SHELL_KEY });
+    expect(shown).toHaveBeenLastCalledWith([SHELL_KEY]);
+    await waitFor(() => expect(rendered()).toEqual([SHELL_KEY]));
+
+    rerender(viewTree({ ...props, initialTerminalKey: SHELL_KEY, visible: false }));
+    expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
+    await waitFor(() => expect(rendered()).toEqual([REPL_KEY]));
+
+    unmount();
+    expect(shown).toHaveBeenLastCalledWith([]);
+  });
+
+  it("reports nothing while the list is empty, and the terminal a late list brings", async () => {
+    const shown = vi.fn();
+    const { rerender } = renderView({
+      terminals: [],
+      initialTerminalKey: SHELL_KEY,
+      onShownTerminalKeys: shown,
+    });
+    expect(shown).toHaveBeenLastCalledWith([]);
+    // Only the agent's terminal is listed yet: the view shows it, not the shell it waits for.
+    rerender(
+      viewTree({
+        terminals: [REPL_TERMINAL],
+        initialTerminalKey: SHELL_KEY,
+        onShownTerminalKeys: shown,
+      }),
+    );
+    expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
+    await waitFor(() => expect(rendered()).toEqual([REPL_KEY]));
+  });
+
+  it("tells a listener that replaces another the terminals it shows, and the one it replaced none", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = renderView({ terminals: [REPL_TERMINAL], onShownTerminalKeys: first });
+    expect(first).toHaveBeenLastCalledWith([REPL_KEY]);
+
+    rerender(viewTree({ terminals: [REPL_TERMINAL], onShownTerminalKeys: second }));
+    expect(first).toHaveBeenLastCalledWith([]);
+    expect(second).toHaveBeenCalledExactlyOnceWith([REPL_KEY]);
+
+    // Dropping the listener tells it none, too.
+    rerender(viewTree({ terminals: [REPL_TERMINAL] }));
+    expect(second).toHaveBeenLastCalledWith([]);
+    expect(first).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports before a layout effect after it runs, so a view beside it can act before paint", () => {
+    let heard: readonly string[] | null = null;
+    let heardByProbe: readonly string[] | null = null;
+    function Probe() {
+      useLayoutEffect(() => {
+        heardByProbe = heard;
+      });
+      return null;
+    }
+    useTerminalsMock.mockReturnValue({
+      terminals: [REPL_TERMINAL],
+      isLoading: false,
+      isFetching: false,
+      error: null,
+    });
+    render(
+      <>
+        {viewTree({
+          terminals: [REPL_TERMINAL],
+          onShownTerminalKeys: (keys) => {
+            heard = keys;
+          },
+        })}
+        <Probe />
+      </>,
+    );
+    expect(heardByProbe).toEqual([REPL_KEY]);
+  });
+
+  it("tells a listener nothing more while the terminals it shows stay the same", () => {
+    const shown = vi.fn();
+    const { rerender } = renderView({ terminals: [REPL_TERMINAL], onShownTerminalKeys: shown });
+    // A refetched list: new objects, the same terminals.
+    rerender(viewTree({ terminals: [{ ...REPL_TERMINAL }], onShownTerminalKeys: shown }));
+    rerender(viewTree({ terminals: [{ ...REPL_TERMINAL }], onShownTerminalKeys: shown }));
+    expect(shown).toHaveBeenCalledExactlyOnceWith([REPL_KEY]);
+  });
+
+  it("ends on the terminals it shows through StrictMode's mount, unmount and mount again", () => {
+    const shown = vi.fn();
+    render(
+      <StrictMode>
+        {viewTree({ terminals: [REPL_TERMINAL], onShownTerminalKeys: shown })}
+      </StrictMode>,
+    );
+    // The simulated unmount reports none; the remount reports the agent's terminal again.
+    expect(shown.mock.calls.map(([keys]) => keys)).toContainEqual([]);
+    expect(shown).toHaveBeenLastCalledWith([REPL_KEY]);
+  });
 });
 
 describe("MainTerminalView — automatic recovery", () => {
@@ -505,6 +617,77 @@ describe("MainTerminalView — terminal-first SDK sessions", () => {
     // hidden in shell view — ConnectionIndicator gates on isShellView).
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     expect(setView).toHaveBeenCalledWith("chat");
+  });
+
+  it("merges Back to chat and Agent access into one compact header row on phones", () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    vi.stubGlobal("matchMedia", (query: string) => {
+      const maxWidth = query.match(/max-width:\s*(\d+(?:\.\d+)?)px/);
+      const matches = maxWidth ? 390 <= Number(maxWidth[1]) : false;
+      return {
+        matches,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const setView = vi.fn();
+    const zshShell: TerminalInfo = {
+      id: "terminal_zsh_u1",
+      name: "zsh",
+      session: "u-0a0de7d8",
+      running: true,
+      agentTier: "read_write",
+      instanceId: "inst-1",
+    };
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, zshShell],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+            setView,
+          })}
+        </QueryClientProvider>,
+      );
+
+      const view = screen.getByTestId("main-terminal-view");
+      expect(view).toHaveAttribute("data-phone-shell-header", "");
+      expect(view.className).toContain(
+        "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]",
+      );
+      const header = screen.getByTestId("phone-shell-header");
+      expect(header.className).toContain("h-11");
+      expect(header).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
+      expect(header).toContainElement(screen.getByText("zsh"));
+      expect(header).toContainElement(screen.getByRole("radiogroup", { name: "Agent access" }));
+      expect(screen.getAllByRole("radiogroup", { name: "Agent access" })).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+      expect(setView).toHaveBeenCalledWith("chat");
+
+      // Narrow Electron windows disable the mobile layout policy and keep desktop chrome.
+      cleanup();
+      vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+      render(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, zshShell],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+            setView,
+          })}
+        </QueryClientProvider>,
+      );
+      expect(screen.queryByTestId("phone-shell-header")).toBeNull();
+      expect(screen.getByTestId("main-terminal-view")).not.toHaveAttribute(
+        "data-phone-shell-header",
+      );
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("never substitutes an open user shell for the agent terminal", () => {
@@ -924,12 +1107,14 @@ describe("MainTerminalView — split panes", () => {
       visible = true,
       readOnly = false,
       onResume,
+      onShownTerminalKeys,
     }: {
       isFetching?: boolean;
       listCompleteAt?: number;
       visible?: boolean;
       readOnly?: boolean;
       onResume?: () => void | Promise<void>;
+      onShownTerminalKeys?: (keys: readonly string[]) => void;
     } = {},
   ) {
     useTerminalsMock.mockReturnValue({
@@ -949,6 +1134,7 @@ describe("MainTerminalView — split panes", () => {
             visible={visible}
             readOnly={readOnly}
             onResume={onResume}
+            onShownTerminalKeys={onShownTerminalKeys}
             splittable
           />
         </TerminalFirstContextProvider>
@@ -966,6 +1152,32 @@ describe("MainTerminalView — split panes", () => {
     expect(agentPane).toHaveAttribute("data-active", "false");
     expect(bashPane).toHaveAttribute("data-active", "true");
     expect(screen.getByRole("separator", { name: "Resize terminal panes" })).toBeInTheDocument();
+  });
+
+  it("reports each pane's terminal, leaving out a pane whose terminal isn't listed", async () => {
+    const GONE_KEY = "terminal:terminal_gone_s9";
+    writeSessionWorkspaceState("conv_split_report", {
+      terminalSplit: {
+        layout: {
+          axis: "columns",
+          ratio: 0.5,
+          children: [AGENT_KEY, { axis: "rows", ratio: 0.5, children: [BASH_KEY, GONE_KEY] }],
+        },
+        focusedKey: BASH_KEY,
+      },
+    });
+    const shown = vi.fn();
+    const { rerender } = render(
+      splitTree("conv_split_report", [REPL_TERMINAL, BASH_SHELL], true, {
+        onShownTerminalKeys: shown,
+      }),
+    );
+    expect(shown).toHaveBeenLastCalledWith([AGENT_KEY, BASH_KEY]);
+    await waitFor(() => expect(screen.getAllByTestId("terminal-view")).toHaveLength(2));
+
+    // The agent's terminal goes while its shell stays: the split keeps showing the shell.
+    rerender(splitTree("conv_split_report", [BASH_SHELL], true, { onShownTerminalKeys: shown }));
+    expect(shown).toHaveBeenLastCalledWith([BASH_KEY]);
   });
 
   it("keeps the split shell mounted and usable while recovering its missing agent", async () => {

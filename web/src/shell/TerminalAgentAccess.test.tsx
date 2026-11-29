@@ -253,6 +253,63 @@ it("does not grant a replacement instance from an old response", async () => {
   ).toMatchObject({ instanceId: "instance-b", agentAccess: false });
   view.dispose();
 });
+it("merges leading shell chrome and compact access controls on a single phone line", async () => {
+  const terminal: TerminalInfo = { ...root, elevated: false, agentTier: "read_write" };
+  vi.mocked(authenticatedFetch).mockResolvedValue(
+    Response.json({
+      ...resource("instance-a", false),
+      metadata: { ...resource("instance-a", false).metadata, elevated: false, agent_tier: "off" },
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(terminalsQueryKey("session-a"), [terminal]);
+  const view = render(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={terminal}
+        compact
+        leading={<button type="button">Back to chat</button>}
+      />
+    </QueryClientProvider>,
+  );
+  const header = screen.getByTestId("phone-shell-header");
+  expect(header.className).toContain("h-11");
+  expect(header).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
+  expect(header).toContainElement(screen.getByRole("radiogroup", { name: "Agent access" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Off" }));
+  await waitFor(() =>
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      "/v1/sessions/session-a/resources/terminals/terminal_shell_key",
+      expect.objectContaining({
+        method: "PATCH",
+        body: '{"agent_tier":"off","instance_id":"instance-a"}',
+      }),
+    ),
+  );
+  view.unmount();
+
+  // Rare notices render outside the 44 px header bar so they remain accessible without expanding it.
+  const elevatedWrite: TerminalInfo = { ...root, elevated: true, agentTier: "read_write" };
+  const noticeView = render(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={elevatedWrite}
+        compact
+        leading={<button type="button">Back to chat</button>}
+      />
+    </QueryClientProvider>,
+  );
+  const elevatedHeader = screen.getByTestId("phone-shell-header");
+  expect(elevatedHeader.className).toContain("h-11");
+  const warning = screen.getByText("The agent can run administrator commands in this terminal.");
+  expect(warning).toBeVisible();
+  expect(elevatedHeader).not.toContainElement(warning);
+  noticeView.unmount();
+  client.clear();
+});
+
 it("closes a stale confirmation when its displayed instance changes", () => {
   const view = mount();
   fireEvent.click(screen.getByRole("switch"));

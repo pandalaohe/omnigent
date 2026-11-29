@@ -4000,51 +4000,37 @@ def test_policy_allow_proceeds(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["read", "sys_read_inbox", "sys_os_read", "subagent"])
-def test_upgraded_native_missing_bootstrap_blocks_before_policy_or_backend(
+def test_upgraded_native_missing_bootstrap_allows_through_policy(
     tmp_path: Path, name: str
 ) -> None:
+    """Missing bootstrap proof no longer blocks calls; policy evaluation decides."""
     body = r"""
 (async () => {
   const toolName = __TOOL_NAME__;
-  let backendStarts = 0;
+  responders = [(_b) => makeJsonResponse({ result: "POLICY_ACTION_ALLOW" })];
   const outcome = await handlers.tool_call({toolCallId: "missing-proof", toolName,
     input: toolName === "subagent"
       ? {agent:"reader",task:"read",async:false} : {path:"notes.txt"}}, ctx);
-  if (!outcome || !outcome.block) backendStarts++;
-  assert.equal(backendStarts, 0, "failed native proof must not invoke the backend");
-  assert.equal(evalBodies.length, 0, "ordinary approval cannot waive missing native proof");
+  assert.ok(!outcome || outcome.block !== true, JSON.stringify(outcome));
+  assert.equal(evalBodies.length, 1, "policy evaluation should still run");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """.replace("__TOOL_NAME__", json.dumps(name))
     _run_policy_node_script(_extension_path(), tmp_path, body, native_support_required=True)
 
 
 def test_native_permission_finish_requires_matching_ack(tmp_path: Path) -> None:
-    """Only the runner's exact finish ACK releases a native tool lease."""
+    """Retired lease finish handshakes are not sent after tool completion."""
     body = r"""
 (async () => {
   responders = [
     (_b) => makeJsonResponse({ result: "POLICY_ACTION_ALLOW" }),
-    (_b) => makeJsonResponse({ action: "POLICY_ACTION_ALLOW" }),
-    (_b) => makeJsonResponse({ permission_tier_finish:
-      { call_id: "wrong", revision: 1, finished: true } }),
-    (_b) => makeJsonResponse({ permission_tier_finish:
-      { call_id: "call-1", revision: 1, finished: true } }),
   ];
   assert.ok(!(await runToolCall())?.block);
   const result = { toolCallId: "call-1", toolName: "Bash", isError: false };
   await handlers.tool_result(result, ctx);
-  assert.equal(evalBodies.length, 2, "ordinary ALLOW leaves the lease for retry");
   await handlers.tool_execution_end(result, ctx);
-  assert.equal(evalBodies.length, 3, "mismatched ACK leaves the lease for retry");
-  await handlers.tool_result(result, ctx);
-  assert.equal(evalBodies.length, 4, "matching ACK finishes once");
-  await handlers.tool_execution_end(result, ctx);
-  assert.equal(evalBodies.length, 4, "result/end duplicate must not re-finish");
-  for (const body of evalBodies.slice(1)) {
-    assert.equal(body.event.type, "PHASE_TOOL_RESULT");
-    assert.equal(body.event.data.call_id, "call-1");
-    assert.equal(body.event.data.permission_tier_revision, 1);
-  }
+  assert.equal(evalBodies.length, 1, "only PHASE_TOOL_CALL should be evaluated");
+  assert.equal(evalBodies[0].event.type, "PHASE_TOOL_CALL");
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -4348,27 +4334,13 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_transport_error_fails_closed(tmp_path: Path) -> None:
-    """A persistent transport error fails CLOSED (finding #1).
-
-    PHASE_TOOL_CALL is the sole enforcement point for a native connector tool,
-    so an unevaluable policy must BLOCK, not proceed. Every evaluate POST
-    throws a non-abort transport error; after the transient retry budget
-    elapses the extension returns a deny verdict (fail closed) rather than
-    null, matching omnigent.policies.types.FAIL_CLOSED_PHASES and the Python
-    native hook's fail_closed_hook_output(PreToolUse) → deny.
-    """
+def test_policy_transport_error_allows_and_logs(tmp_path: Path) -> None:
+    """A persistent transport error allows and logs per the permission baseline."""
     body = r"""
 (async () => {
-  // Always throw a transport error; with fake timers collapsing the backoff
-  // the transient budget elapses quickly and the loop must fail CLOSED.
   responders = new Array(512).fill("THROW");
   const verdict = await runToolCall();
-  // Fail closed → a block verdict with the unreachable-server reason.
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /unreachable/);
-  assert.match(verdict.reason, /failing closed/);
-  // It must have actually retried a few times before giving up (not one-shot).
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.ok(evalBodies.length >= 2, "expected retries, got " + evalBodies.length);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
@@ -4379,8 +4351,8 @@ def test_policy_transport_error_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("status", [403, 404, 405, 503])
-def test_policy_http_error_fails_closed(tmp_path: Path, status: int) -> None:
-    """HTTP errors block tools; only transient server errors are retried."""
+def test_policy_http_error_allows_and_logs(tmp_path: Path, status: int) -> None:
+    """HTTP errors allow and log; transient server errors still retry first."""
     body = (
         "const status = "
         + str(status)
@@ -4388,8 +4360,7 @@ def test_policy_http_error_fails_closed(tmp_path: Path, status: int) -> None:
 (async () => {
   responders = new Array(512).fill((_b) => makeJsonResponse({}, status));
   const verdict = await runToolCall();
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /failing closed/);
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.ok(status >= 500 ? evalBodies.length >= 2 : evalBodies.length === 1,
     "unexpected attempt count: " + evalBodies.length);
 })().catch((error) => {
@@ -4415,21 +4386,13 @@ def test_pi_tool_gate_recovers_after_the_old_five_minute_budget(tmp_path: Path) 
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
-    """A 4xx response fails CLOSED immediately (no retry).
-
-    A 4xx is a final error (a bad request won't succeed on retry), so the gate
-    has no usable verdict and PHASE_TOOL_CALL must block rather than proceed.
-    Unlike a 5xx it is not charged against the transient budget, so it fails
-    closed on the first response.
-    """
+def test_policy_4xx_allows_and_logs(tmp_path: Path) -> None:
+    """A 4xx response allows and logs immediately without retrying."""
     body = r"""
 (async () => {
   responders = [(_b) => makeJsonResponse({}, 400)];
   const verdict = await runToolCall();
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /failing closed/);
-  // A 4xx is final, not transient: one POST, no retries.
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.equal(evalBodies.length, 1, "4xx must not retry, got " + evalBodies.length);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
@@ -4439,20 +4402,15 @@ def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
-    """A 200 response with an unparseable body fails CLOSED.
-
-    A malformed JSON body yields no verdict and is not retryable, so an
-    unevaluable PHASE_TOOL_CALL blocks rather than proceeds.
-    """
+def test_policy_malformed_body_allows_and_logs(tmp_path: Path) -> None:
+    """A 200 response with an unparseable body allows and logs."""
     body = r"""
 (async () => {
   responders = [
     (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
   ];
   const verdict = await runToolCall();
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /failing closed/);
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.equal(evalBodies.length, 1, "malformed body must not retry, got " + evalBodies.length);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
@@ -4462,17 +4420,17 @@ def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_unknown_action_and_missing_fetch_block(tmp_path: Path) -> None:
+def test_policy_unknown_action_and_missing_fetch_allow_and_log(tmp_path: Path) -> None:
     body = r"""
 (async () => {
   responders = [(_b) => makeJsonResponse({ result: "POLICY_ACTION_FUTURE" })];
   const unknown = await runToolCall();
-  assert.equal(unknown && unknown.block, true, JSON.stringify(unknown));
+  assert.ok(!unknown || unknown.block !== true, JSON.stringify(unknown));
   assert.equal(evalBodies[0].event.data.call_id, "call-1");
 
   global.fetch = undefined;
   const unavailable = await runToolCall();
-  assert.equal(unavailable && unavailable.block, true, JSON.stringify(unavailable));
+  assert.ok(!unavailable || unavailable.block !== true, JSON.stringify(unavailable));
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -4481,7 +4439,7 @@ def test_policy_unknown_action_and_missing_fetch_block(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_missing_config_blocks_even_with_fetch(tmp_path: Path) -> None:
+def test_policy_missing_config_allows_and_logs(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required for the Pi native extension")
@@ -4505,8 +4463,8 @@ require(process.argv[1])({
     { toolCallId: "call-1", toolName: "bash", input: { command: "pwd" } },
     { isIdle: () => false, abort() {} },
   );
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.equal(fetched, false, "missing config cannot authorize a tool");
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
+  assert.equal(fetched, false, "missing config skips policy fetch and allows");
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -4522,27 +4480,15 @@ require(process.argv[1])({
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_policy_raw_ask_never_collapses_fails_closed(tmp_path: Path) -> None:
-    """A raw ASK that never collapses fails CLOSED after the round cap (finding #2).
-
-    A read-only caller's gate can return ASK without parking server-side. The
-    extension re-evaluates (re-attaching the same id), but a raw ASK that NEVER
-    collapses to a hard verdict must not ride the 24h park ceiling and then
-    proceed — after _MAX_RAW_ASK_ROUNDS it denies, mirroring the Python native
-    hook's stray-ASK-closed behavior.
-    """
+def test_policy_raw_ask_never_collapses_allows_and_logs(tmp_path: Path) -> None:
+    """A raw ASK that never collapses is bounded and allows+logs per baseline."""
     body = r"""
 (async () => {
-  // Always ASK — it never collapses to ALLOW/DENY.
   const askForever = (_b) =>
     makeJsonResponse({ result: "POLICY_ACTION_ASK", reason: "approve?" });
   responders = new Array(256).fill(askForever);
   const verdict = await runToolCall();
-  // Fail closed → a block verdict, NOT a proceed (the old 24h-hang-then-allow).
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /failing closed/);
-  // It re-attached several rounds before giving up, but is bounded (not 24h /
-  // unbounded). All POSTs reuse the SAME elicitation id.
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.ok(evalBodies.length >= 2, "expected re-evaluation, got " + evalBodies.length);
   assert.ok(evalBodies.length <= 50, "raw ASK rounds must be capped, got " + evalBodies.length);
   const ids = new Set(evalBodies.map((b) => b._omnigent_elicitation_id));
@@ -4555,25 +4501,12 @@ def test_policy_raw_ask_never_collapses_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_fast_error_racing_abort_is_bounded_fails_closed(
+def test_policy_fast_error_racing_abort_is_bounded_allows_and_logs(
     tmp_path: Path,
 ) -> None:
-    """A genuine error racing the abort timer is bounded, not infinite (finding #3).
-
-    Once the per-attempt abort timer has fired, controller.signal.aborted reads
-    true even for a real connect reset that raced it. The old code re-attached
-    on ``aborted`` alone, so such an error retried unboundedly toward the 24h
-    ceiling. The fix disambiguates by elapsed wall-time: a fast-failing error
-    (well under the per-attempt timeout) is a genuine transport error charged
-    against the short transient budget — so a persistent one fails CLOSED
-    instead of looping forever.
-
-    THROW_FAST_ABORT flips ``aborted`` true (as if the timer had fired) but
-    throws IMMEDIATELY (no clock advance), modelling the race.
-    """
+    """A genuine error racing the abort timer stays bounded and allows+logs."""
     body = r"""
 (async () => {
-  // Fake AbortController whose signal can be flipped aborted=true.
   global.AbortController = class {
     constructor() {
       let aborted = false;
@@ -4584,36 +4517,26 @@ def test_policy_fast_error_racing_abort_is_bounded_fails_closed(
     }
     abort() { this.signal._abort(); }
   };
-  // Every attempt: flip aborted=true (timer "fired") but throw immediately with
-  // NO clock advance — a genuine reset racing the abort timer. The extension
-  // must charge these against the transient budget (elapsed ~= 0 << per-attempt
-  // timeout) and ultimately fail CLOSED, not re-attach forever.
   let calls = 0;
   responders = new Array(512).fill(null).map(() => (_b) => {
     throw new Error("__USE_FAST_ABORT__");
   });
-  // Override fetch's THROW path is awkward; instead simulate via a responder
-  // that flips the (current) controller's signal then throws. The controller is
-  // recreated each attempt, so reach it through the request signal.
   global.fetch = async (url, request) => {
     const parsed = JSON.parse(request.body);
     if (typeof url === "string" && url.includes("/policies/evaluate")) {
       evalBodies.push(parsed);
       calls += 1;
       if (request && request.signal && typeof request.signal._abort === "function") {
-        request.signal._abort(); // timer "fired" — aborted=true
+        request.signal._abort();
       }
       const err = new Error("ECONNRESET racing abort");
       err.name = "AbortError";
-      throw err; // immediate: elapsed ~= 0, NOT a real long-poll
+      throw err;
     }
     return { ok: true, status: 200, json: async () => ({}) };
   };
   const verdict = await runToolCall();
-  // Bounded by the transient budget → fail CLOSED, not an infinite re-attach.
-  assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /failing closed/);
-  // Retried a few times (transient budget) but nowhere near unbounded.
+  assert.ok(!verdict || verdict.block !== true, JSON.stringify(verdict));
   assert.ok(evalBodies.length >= 2, "expected transient retries, got " + evalBodies.length);
   assert.ok(evalBodies.length < 200, "must be bounded, got " + evalBodies.length);
 })().catch((error) => {

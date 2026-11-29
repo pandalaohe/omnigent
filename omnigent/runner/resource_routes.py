@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
 import logging
 import mimetypes
 import os
+import re
 import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
@@ -18,11 +20,13 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.inner.terminal import TerminalInstance
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import RangeNotSatisfiable
 
 from omnigent._platform import normalize_interactive_shells
 from omnigent.entities.session_resources import (
@@ -64,6 +68,7 @@ from omnigent.runner.native import (
     _is_runner_owned_codex_terminal,
     _log_terminal_lookup_miss,
     _publish_tmux_target_for_bridge,
+    _readvertise_live_claude_tmux_target,
     _resolved_spec_workdir,
     _unwrap_resolved_spec,
 )
@@ -84,6 +89,7 @@ from omnigent.spec.types import AgentSpec
 from omnigent.terminals.conpty_bridge import bridge_terminal_to_websocket
 from omnigent.terminals.user_shells import user_shell_terminals
 from omnigent.terminals.ws_common import WS_CLOSE_TERMINAL_NOT_FOUND
+from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -148,6 +154,27 @@ async def _read_file_in_root(root: str, relative_path: str) -> str:
 
     data = await asyncio.to_thread(_read)
     return data.decode("utf-8", errors="replace")
+
+
+def _download_byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """Resolve one byte range; ignore malformed and multipart ranges."""
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", header.strip(), re.IGNORECASE)
+    if match is None or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    try:
+        start = int(first) if first else 0
+        end = int(last) if last else size - 1
+    except ValueError:
+        return None
+    if first:
+        if last and end < start:
+            return None
+    else:
+        start, end = max(0, size - end), size - 1
+    if start >= size or start > end:
+        raise RangeNotSatisfiable(size)
+    return start, min(end + 1, size)
 
 
 class _EnsureCommentRelayStartedFn(Protocol):
@@ -948,6 +975,44 @@ def register_resource_routes(
             content=session_resource_view_to_dict(resource_view),
         )
 
+    async def _readvertise_live_claude_pane(
+        conv_id: str, instance: TerminalInstance, terminal_registry: TerminalRegistry
+    ) -> None:
+        """Restore a live Claude pane's missing or stale ``tmux.json`` before a turn.
+
+        The relay binding already knows the bridge dir; the session labels
+        (a server round trip) are the fallback. Best-effort.
+        """
+        from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
+
+        binding = _session_comment_relays.get(conv_id)
+        if binding is not None:
+            bridge_dir = binding.bridge_dir
+        else:
+            try:
+                bridge_id = await _claude_native_bridge_id_for_session(
+                    server_client=server_client,
+                    session_id=conv_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.warning(
+                    "could not resolve the claude bridge dir for conv=%s; skipping re-advertise",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+                return
+            bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        await asyncio.to_thread(
+            _readvertise_live_claude_tmux_target,
+            bridge_dir,
+            instance,
+            terminal_registry=terminal_registry,
+            session_id=conv_id,
+        )
+
     async def _ensure_native_terminal_for_turn(
         conv_id: str, harness_name: str | None, *, lifecycle_locked: bool = False
     ) -> None:
@@ -983,6 +1048,9 @@ def register_resource_routes(
             return
         instance = terminal_registry.get_native(conv_id, terminal_name, "main")
         if instance is not None and await instance.is_alive():
+            if terminal_name == "claude":
+                # A live pane still needs its advertisement for message delivery.
+                await _readvertise_live_claude_pane(conv_id, instance, terminal_registry)
             if terminal_name != "codex":
                 return
             terminal_id = terminal_resource_id("codex", "main")
@@ -1460,7 +1528,7 @@ def register_resource_routes(
         after: str | None = Query(default=None),
         before: str | None = Query(default=None),
         order: str = Query(default="desc", pattern="^(asc|desc)$"),
-    ) -> JSONResponse:
+    ) -> Response:
         await _require_os_env(session_id)
         return await _fs_list_or_read(
             session_id,
@@ -1650,6 +1718,10 @@ def register_resource_routes(
             )
         return registry
 
+    # A browser abandons a slow listing but its git status keeps running, so
+    # refetches would pile up on the slow-IO pool; concurrent ones share a scan.
+    changes_scans: FreshCallCoalescer[tuple[str, str], list[dict[str, Any]]] = FreshCallCoalescer()
+
     @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/changes")
     async def list_filesystem_changes(
         session_id: str,
@@ -1659,19 +1731,19 @@ def register_resource_routes(
 
         agent_spec = await _require_os_env(session_id)
         await _ensure_session_registered(session_id)
-        session_registry = await _changes_registry(session_id, environment_id, agent_spec)
-        try:
+
+        async def scan() -> list[dict[str, Any]]:
+            # Resolved when the scan starts, so a multi-repository Git budget
+            # does not run down while the request waits its turn.
+            session_registry = await _changes_registry(session_id, environment_id, agent_spec)
+            if session_registry is None:
+                return []
             # git status can take seconds; keep it off the loop (relay probes)
             # and off the default pool (native message delivery).
-            raw_changes = (
-                await run_slow_io(
-                    session_registry.list_changed_files,
-                    session_id,
-                    limit=10_000,
-                )
-                if session_registry is not None
-                else []
-            )
+            return await run_slow_io(session_registry.list_changed_files, session_id, limit=10_000)
+
+        try:
+            raw_changes = await changes_scans.run((session_id, environment_id), scan)
         except GitStatusUnavailable as exc:
             return JSONResponse(
                 status_code=500,
@@ -1687,6 +1759,7 @@ def register_resource_routes(
                 "modified_at": rec.get("modified_at"),
                 "lines_added": rec.get("lines_added"),
                 "lines_removed": rec.get("lines_removed"),
+                "untracked_lines": rec.get("untracked_lines"),
                 **(
                     {"repository_root": rec["repository_root"]} if "repository_root" in rec else {}
                 ),
@@ -1872,11 +1945,13 @@ def register_resource_routes(
         pr_url: str | None = None,
         server_tracked: bool = False,
         default_pr_url: str | None = None,
+        allow_cached: bool = False,
     ) -> JSONResponse:
         return await _github_call(
             session_id,
-            "pr_info",
+            "cached_pr_info",
             pr_url=pr_url,
+            allow_cached=allow_cached,
             server_tracked=server_tracked,
             default_pr_url=default_pr_url,
         )
@@ -1948,6 +2023,25 @@ def register_resource_routes(
             session_id,
             "pr_commit_diff",
             commit_sha=commit_sha,
+            pr_url=pr_url,
+            server_tracked=server_tracked,
+            default_pr_url=default_pr_url,
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/github/compare-diff")
+    async def read_github_compare_diff(
+        session_id: str,
+        pr_url: str | None = None,
+        server_tracked: bool = False,
+        default_pr_url: str | None = None,
+        head_sha: str | None = None,
+        from_sha: str | None = None,
+    ) -> JSONResponse:
+        return await _github_call(
+            session_id,
+            "pr_compare_diff",
+            head_sha=head_sha,
+            from_sha=from_sha,
             pr_url=pr_url,
             server_tracked=server_tracked,
             default_pr_url=default_pr_url,
@@ -2049,6 +2143,21 @@ def register_resource_routes(
             **_server_tracking_fields(body),
             merge_method=body.get("merge_method"),
             expected_head=body.get("expected_head"),
+        )
+
+    @app.post("/v1/sessions/{session_id}/resources/github/merge-as")
+    async def merge_github_pr_as_route(session_id: str, request: Request) -> JSONResponse:
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("pr_url"), str):
+            raise HTTPException(status_code=400, detail="Expected a pull request URL")
+        return await _github_call(
+            session_id,
+            "merge_pr_as",
+            pr_url=body["pr_url"],
+            **_server_tracking_fields(body),
+            merge_method=body.get("merge_method"),
+            expected_head=body.get("expected_head"),
+            account=body.get("account"),
         )
 
     @app.post("/v1/sessions/{session_id}/resources/github/disable-auto-merge")
@@ -2208,6 +2317,7 @@ def register_resource_routes(
         session_id: str,
         environment_id: str,
         relative_path: str,
+        request: Request,
         limit: int = Query(default=20, ge=1, le=1000),
         after: str | None = Query(default=None),
         before: str | None = Query(default=None),
@@ -2221,13 +2331,17 @@ def register_resource_routes(
     ) -> Response:
         await _require_os_env(session_id)
         follow_outward_links = scope == "reach"
+        if_none_match = request.headers.get("if-none-match")
         if download:
             return await _fs_download(
                 session_id,
                 environment_id,
                 relative_path,
                 within=within,
+                range_header=request.headers.get("range"),
+                if_range_header=request.headers.get("if-range"),
                 follow_outward_links=follow_outward_links,
+                if_none_match=if_none_match,
             )
         return await _fs_list_or_read(
             session_id,
@@ -2238,6 +2352,7 @@ def register_resource_routes(
             before=before,
             order=order,
             follow_outward_links=follow_outward_links,
+            if_none_match=if_none_match,
         )
 
     async def _read_editor_text(fs: CallerProcessFilesystem, relative_path: str) -> str | None:
@@ -2399,15 +2514,28 @@ def register_resource_routes(
             },
         )
 
+    def _download_etag(fobj: Any) -> str | None:
+        try:
+            st = os.fstat(fobj.fileno())
+        except (AttributeError, OSError, ValueError):
+            return None
+        # Include st_ctime_ns so preserved-mtime in-place rewrites rotate the ETag.
+        return (
+            f'"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}"'
+        )
+
     async def _fs_download(
         session_id: str,
         environment_id: str,
         path: str,
         *,
         within: str | None = None,
+        range_header: str | None = None,
+        if_range_header: str | None = None,
         follow_outward_links: bool = False,
-    ) -> StreamingResponse:
-        """Serve a file's complete bytes as an attachment.
+        if_none_match: str | None = None,
+    ) -> Response:
+        """Serve complete or ranged file bytes from the authorized descriptor.
 
         The read path inlines content in a JSON envelope, so it caps at
         ``_MAX_READ_BYTES``. A download streams from a descriptor and needs
@@ -2419,27 +2547,88 @@ def register_resource_routes(
         :param path: Path within the environment, or an absolute path.
         :param within: Bundle root the resolved path must fall strictly
             inside (``""`` = environment root); refused otherwise.
+        :param range_header: An optional HTTP byte range for media seeking.
+        :param if_range_header: Optional ``If-Range`` entity validator; when
+            present and not matching the opened file's ``ETag``, the full
+            resource is served with ``200`` instead of ``206``.
         :param follow_outward_links: Admit a workspace symlink whose target
             lies outside the workspace but within the environment's reach.
+        :param if_none_match: Optional ``If-None-Match`` validator; returns
+            ``304 Not Modified`` without reading file bytes when current.
         :returns: The file streamed with ``Content-Disposition: attachment``
-            and, when *within* was enforced, ``X-Omnigent-Within: enforced``.
+            and, when *within* was enforced, ``X-Omnigent-Within: enforced``,
+            or ``304 Not Modified``.
         :raises InvalidPath: If the path names a directory.
         :raises FilesystemPathNotFound: If nothing the caller may see exists
             at the path.
         """
         from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+        from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
 
         await _ensure_session_registered(session_id)
         agent_spec = await _resolve_session_agent_spec(session_id)
         env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
         fs = CallerProcessFilesystem(env, follow_outward_links=follow_outward_links)
         fobj, resolved, size = await fs.open_download(path, within=within)
+        media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+
+        weak_etag: str | None = None
+        strong_etag: str | None = None
+        try:
+            st = os.fstat(fobj.fileno())
+        except (AttributeError, OSError, io.UnsupportedOperation):
+            st = None
+        if st is not None:
+            # Take stream length and ETags from one post-probe fstat so a
+            # concurrent append cannot pair a newer ETag with an older size.
+            size = st.st_size
+            weak_etag = workspace_file_etag(st)
+            strong_etag = _download_etag(fobj)
+        is_ranged = range_header is not None or if_range_header is not None
+        response_etag = strong_etag if is_ranged else weak_etag
+        if response_etag is not None and if_none_match_matches(if_none_match, response_etag):
+            fobj.close()
+            not_modified_headers = {
+                "ETag": response_etag,
+                "Cache-Control": "no-store",
+            }
+            if within is not None:
+                not_modified_headers["X-Omnigent-Within"] = "enforced"
+            return Response(status_code=304, headers=not_modified_headers)
+
+        headers = {"Accept-Ranges": "bytes"}
+        if response_etag is not None:
+            headers["ETag"] = response_etag
+        if within is not None:
+            # The server rejects responses from runners that ignore confinement.
+            headers["X-Omnigent-Within"] = "enforced"
+        effective_range_header = range_header
+        if if_range_header is not None and (
+            strong_etag is None or if_range_header.strip() != strong_etag
+        ):
+            effective_range_header = None
+        try:
+            byte_range = (
+                _download_byte_range(effective_range_header, size)
+                if effective_range_header
+                else None
+            )
+        except RangeNotSatisfiable:
+            fobj.close()
+            headers["Content-Range"] = f"bytes */{size}"
+            return Response(status_code=416, headers=headers, media_type=media_type)
+        start, end = byte_range if byte_range is not None else (0, size)
+        length = end - start
+        if byte_range is not None:
+            headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
 
         async def _chunks() -> AsyncIterator[bytes]:
             # Stop at the size announced in Content-Length so a file growing
             # underneath the download cannot overrun the response.
-            remaining = size
+            remaining = length
             try:
+                if start:
+                    await asyncio.to_thread(fobj.seek, start)
                 while remaining > 0:
                     chunk = await asyncio.to_thread(fobj.read, min(64 * 1024, remaining))
                     if not chunk:
@@ -2450,10 +2639,18 @@ def register_resource_routes(
                             "Download of %s aborted: file shrank while streaming "
                             "(sent %d of %d announced bytes)",
                             resolved.name,
-                            size - remaining,
-                            size,
+                            length - remaining,
+                            length,
                         )
                         raise RuntimeError(f"{resolved.name} shrank during download")
+                    if byte_range is not None and strong_etag is not None:
+                        current_etag = await asyncio.to_thread(_download_etag, fobj)
+                        if current_etag != strong_etag:
+                            _logger.warning(
+                                "Range download of %s aborted: file changed while streaming",
+                                resolved.name,
+                            )
+                            raise RuntimeError(f"{resolved.name} changed during range download")
                     remaining -= len(chunk)
                     yield chunk
             finally:
@@ -2467,19 +2664,18 @@ def register_resource_routes(
             if quoted == resolved.name
             else f"attachment; filename*=utf-8''{quoted}"
         )
-        headers = {
-            "Content-Length": str(size),
-            "Content-Disposition": disposition,
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        }
-        if within is not None:
-            # The server refuses a bundle response without this: an older
-            # runner ignores the ``within`` query and answers unconfined.
-            headers["X-Omnigent-Within"] = "enforced"
+        headers.update(
+            {
+                "Content-Length": str(length),
+                "Content-Disposition": disposition,
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            }
+        )
         return StreamingResponse(
             _chunks(),
-            media_type=mimetypes.guess_type(resolved.name)[0] or "application/octet-stream",
+            status_code=206 if byte_range is not None else 200,
+            media_type=media_type,
             headers=headers,
         )
 
@@ -2493,7 +2689,8 @@ def register_resource_routes(
         before: str | None = None,
         order: str = "desc",
         follow_outward_links: bool = False,
-    ) -> JSONResponse:
+        if_none_match: str | None = None,
+    ) -> Response:
         from omnigent.runner.environment_filesystem import _MAX_READ_BYTES, CallerProcessFilesystem
 
         await _ensure_session_registered(session_id)
@@ -2531,7 +2728,14 @@ def register_resource_routes(
             )
 
         # File previews need every line within the byte cap.
-        content = await fs.read(path, max_bytes=_MAX_READ_BYTES)
+        content, etag = await fs.read_conditional(
+            path, max_bytes=_MAX_READ_BYTES, if_none_match=if_none_match
+        )
+        if content is None:
+            not_modified_headers = {"Cache-Control": "private, no-cache"}
+            if etag is not None:
+                not_modified_headers["ETag"] = etag
+            return Response(status_code=304, headers=not_modified_headers)
         content_type_guess, _ = mimetypes.guess_type(path)
         payload: dict[str, object] = {
             "object": "session.environment.filesystem.file_content",
@@ -2548,7 +2752,8 @@ def register_resource_routes(
 
             payload["encoding"] = "base64"
             payload["content"] = base64.b64encode(content.data).decode()
-        return JSONResponse(status_code=200, content=payload)
+        response_headers = {"ETag": etag, "Cache-Control": "private, no-cache"} if etag else None
+        return JSONResponse(status_code=200, content=payload, headers=response_headers)
 
     def _fs_entry_to_dict(entry: FilesystemEntry) -> dict[str, object]:
         from omnigent.runner.environment_filesystem import entry_payload

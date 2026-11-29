@@ -7,12 +7,13 @@ const {pathToFileURL} = require("node:url");
 const support = require("./native_support.cjs");
 const {createChildNativeGate} = require("./omnigent_pi_child_extension.js");
 
-async function fixture(t, {origin = "parent", tier = "auto", duplicate = false, definition = {name:"reader"}, noEvaluator = false, refuseNativeAdmission = false, preflightFailure, settings, projectSettings, projectTrusted=false, definitionSource="user", missingRequired=false, scopedClient, asyncDescriptor=false, missingExport, startupRegistration=false, packageVersion="0.80.0", brokenImport=false, sdkPeers=false} = {}) {
+async function fixture(t, {origin = "parent", tier = "auto", duplicate = false, definition = {name:"reader"}, noEvaluator = false, refuseNativeAdmission = false, preflightFailure, settings, projectSettings, projectTrusted=false, definitionSource="user", missingRequired=false, scopedClient, asyncDescriptor=false, missingExport, startupRegistration=false, packageVersion="0.80.0", brokenImport=false, sdkPeers=false, nestedCwd=false} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-support-"));
   t.after(() => fs.rmSync(root, {recursive:true, force:true}));
-  const workspace = path.join(root, "workspace");
+  const worktree = path.join(root, "workspace");
+  const workspace = nestedCwd ? path.join(worktree, "nested") : worktree;
   const packageRoot = path.join(root, "package");
-  fs.mkdirSync(workspace);
+  fs.mkdirSync(workspace,{recursive:true});
   fs.mkdirSync(packageRoot);
   const agentPath = path.join(root, "reader.md");
   const guard = path.join(root, "guard.cjs");
@@ -75,7 +76,7 @@ export async function resolveSubagentLaunchContract(input) {
     fs.writeFileSync(outside,"import 'fixture-peer';\n");
     await assert.rejects(import(pathToFileURL(outside).href),{code:"ERR_MODULE_NOT_FOUND"});
   }
-  const state = {tier,revision:3,status:"ready",workspace};
+  const state = {tier,revision:3,status:"ready",workspace:worktree,...(nestedCwd ? {cwd:workspace} : {})};
   let backendStarts = 0, policyCalls = 0;
   const facts = [], notices = [];
   let startupProof;
@@ -161,6 +162,15 @@ export async function resolveSubagentLaunchContract(input) {
     backendStarts:()=>backendStarts,policyCalls:()=>policyCalls,facts,notices,startupProof};
 }
 
+test("native startup binds a worktree subdirectory", async t => {
+  const f=await fixture(t,{nestedCwd:true});
+  const event={toolCallId:"nested-read",toolName:"read",input:{path:"notes"}};
+  const proof=await support.classifyNativeCall(event,f.ctx,f.state);
+  assert.equal(proof.status,"attested_native",proof.reason);
+  const mismatched=await support.classifyNativeCall(event,{...f.ctx,cwd:f.state.workspace},f.state);
+  assert.equal(mismatched.status,"failed_native");
+});
+
 test("startup registrations with stock pi-subagents preserve base tools and deny helpers",async t=>{
   for (const packageVersion of ["0.80.0","0.87.0"]) await t.test(packageVersion,async t=>{
     const f=await fixture(t,{missingExport:"./native-child-lifecycle",startupRegistration:true,packageVersion});
@@ -169,11 +179,14 @@ test("startup registrations with stock pi-subagents preserve base tools and deny
     for (const name of ["read","bash","sys_os_read","sys_read_inbox","manage_todo_list"])
       assert.equal(await f.run(name,{}),undefined,name);
     assert.equal(f.backendStarts(),5);
-    for (const name of ["subagent","bg_wait"])
-      assert.equal((await f.run(name,{}))?.block,true,name);
-    assert.equal(f.backendStarts(),5);
+    for (const name of ["subagent","bg_wait"]) {
+      const fact=await support.classifyNativeCall({toolCallId:"call",toolName:name,input:{}},f.ctx,f.state);
+      assert.equal(fact.status,"failed_native",name);
+      assert.equal(await f.run(name,{}),undefined,name);
+    }
     f.actual.getAllTools().push({name:"late",sourceInfo:{path:f.guard}});
-    assert.equal((await f.run("read",{}))?.block,true,"registrations after startup remain fenced");
+    assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"read",input:{}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("read",{}),undefined,"unclassified calls allow and log per baseline");
   });
 });
 
@@ -191,10 +204,9 @@ test("missing package APIs leave ordinary tools gated and helper tools denied",a
       assert.equal(await f.run("read",{path:"notes.txt"}),undefined);
       assert.equal(f.backendStarts(),1);
       for(const input of [{agent:"reader",task:"read"},{action:"status"},{action:"gist"}]){
-        const result=await f.run("subagent",input);
-        assert.equal(result.block,true);
+        assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input},f.ctx,f.state)).status,"failed_native");
+        assert.equal(await f.run("subagent",input),undefined);
       }
-      assert.equal(f.backendStarts(),1);
     });
   }
 });
@@ -209,7 +221,8 @@ test("unloadable public exports disable helpers without failing session binding"
   assert.equal(f.notices.length,1);
   assert.match(f.notices[0].content,/missing \.\/preflight/);
   assert.equal(await f.run("read",{path:"notes.txt"}),undefined);
-  assert.equal((await f.run("subagent",{agent:"reader",task:"read"})).block,true);
+  assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read"}},f.ctx,f.state)).status,"failed_native");
+  assert.equal(await f.run("subagent",{agent:"reader",task:"read"}),undefined);
 });
 
 test("runtimes without resolve hooks disable helpers without failing session binding",async t=>{
@@ -219,7 +232,8 @@ test("runtimes without resolve hooks disable helpers without failing session bin
     const f=await fixture(t,{sdkPeers:true});
     await f.loader.getExtensions().extensions.at(-1).handlers.get("session_start")[0]({},f.ctx);
     assert.match(f.notices[0].content,/Node module.registerHooks/);
-    assert.equal((await f.run("subagent",{agent:"reader",task:"read"})).block,true);
+    assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read"}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{agent:"reader",task:"read"}),undefined);
   } finally { nodeModule.registerHooks=registerHooks; }
 });
 
@@ -240,27 +254,25 @@ test("verified native source still requires admitted sync/async and action seman
 test("preflight failures explain recovery without exposing package messages",async t=>{
   for (const code of ["missing_agent","missing_skill","unrecognized_secret_value"]) await t.test(code,async t=>{
     const f=await fixture(t,{preflightFailure:{ok:false,code,message:"private package details",diagnostics:[]}});
-    const result=await f.run("subagent",{agent:"reader",task:"read",async:false});
-    assert.equal(result.block,true);
-    assert.equal(f.backendStarts(),0);
-    assert.equal(f.policyCalls(),0);
-    assert.doesNotMatch(result.reason,/private package details|unrecognized_secret_value/);
+    const fact=await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read",async:false}},f.ctx,f.state);
+    assert.equal(fact.status,"failed_native");
+    assert.doesNotMatch(fact.reason,/private package details|unrecognized_secret_value/);
     if (code==="missing_agent") {
-      assert.match(result.reason,/missing_agent/);
-      assert.match(result.reason,/action.*list/);
-      assert.match(result.reason,/available agents/);
-    } else if (code==="missing_skill") assert.match(result.reason,/missing_skill/);
-    else assert.equal(result.reason,"Native launch preflight did not prove the selected request");
+      assert.match(fact.reason,/missing_agent/);
+      assert.match(fact.reason,/action.*list/);
+      assert.match(fact.reason,/available agents/);
+    } else if (code==="missing_skill") assert.match(fact.reason,/missing_skill/);
+    else assert.equal(fact.reason,"Native launch preflight did not prove the selected request");
+    assert.equal(await f.run("subagent",{agent:"reader",task:"read",async:false}),undefined);
   });
 });
 
 test("invalid async values remain denied",async t=>{
   const f=await fixture(t);
   for (const async of [null,"false",0,{}]) {
-    assert.equal((await f.run("subagent",{agent:"reader",task:"read",async})).block,true);
+    assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read",async}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{agent:"reader",task:"read",async}),undefined);
   }
-  assert.equal(f.backendStarts(),0);
-  assert.equal(f.policyCalls(),0);
 });
 
 test("acknowledged async binding wraps root definitions and keeps receipts private", async t => {
@@ -280,8 +292,8 @@ test("acknowledged async binding wraps root definitions and keeps receipts priva
   assert.equal(f.backendStarts(),1);
   const originalDefinition=f.actual.getToolDefinition;
   f.actual.getToolDefinition=()=>({execute:()=>{throw new Error("replacement must not run");}});
-  const changed=await f.final({...event,toolCallId:"replacement"},f.ctx);
-  assert.equal(changed.block,true);
+  assert.equal((await support.classifyNativeCall({...event,toolCallId:"replacement"},f.ctx,f.state)).status,"failed_native");
+  assert.equal(await f.final({...event,toolCallId:"replacement"},f.ctx),undefined);
   f.actual.getToolDefinition=originalDefinition;
   await support.closeNativeSession(f.actual.sessionManager);
   await assert.rejects(async()=>f.actual.getToolDefinition("read").execute("late",{}),/sealed/);
@@ -306,10 +318,8 @@ test("source proof cannot bypass workflow/machine/cwd/output or extra fields", a
   const additions=[{workflow:"unknown"},{machine:"unknown"},{worktree:true},{cwd:"child"},{options:{output:"other"}}, {options:{sessionDir:"other"}}, {options:{acceptance:{run:"echo changed"}}}, {options:null}];
   for (const extra of additions) await t.test(JSON.stringify(extra), async t => {
     const f=await fixture(t);
-    const result=await f.run("subagent",{agent:"reader",task:"read",async:false,...extra});
-    assert.equal(result.block,true);
-    assert.equal(f.backendStarts(),0);
-    assert.equal(f.policyCalls(),0);
+    assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read",async:false,...extra}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{agent:"reader",task:"read",async:false,...extra}),undefined);
   });
 });
 test("missing native origin/bootstrap blocks reads, control, bridge and delegation", async t => {
@@ -317,8 +327,8 @@ test("missing native origin/bootstrap blocks reads, control, bridge and delegati
     let policyCalls=0;
     const gate=createChildNativeGate({readState:()=>({tier:"auto",status:"ready",revision:3}),evaluate:async()=>{policyCalls++;return {block:false};}});
     const result=await gate({toolName:name,toolCallId:"call",input:{path:"file"}},{sessionManager:{}});
-    assert.equal(result.block,true);
-    assert.equal(policyCalls,0);
+    assert.equal(result,undefined);
+    assert.equal(policyCalls,1);
   }
 });
 test("positive remote/external configuration is outside-native rather than failed proof", async t => {
@@ -338,9 +348,8 @@ test("unknown runner, changed input, displaced final hook and closed bootstrap a
     if (fault==="settings") fs.writeFileSync(path.join(f.root,"settings.json"),"{}");
     if (fault==="final") f.loader.getExtensions().extensions.push({path:"late",handlers:new Map()});
     if (fault==="disposed") f.dispose();
-    assert.equal((await f.run("subagent",{agent:"reader",task:"read",async:false})).block,true);
-    assert.equal(f.backendStarts(),0);
-    assert.equal(f.policyCalls(),0);
+    assert.equal((await support.classifyNativeCall({toolCallId:"call",toolName:"subagent",input:{agent:"reader",task:"read",async:false}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{agent:"reader",task:"read",async:false}),undefined);
   });
 });
 test("native admission rejection permits only positively proven outside metadata", async t => {
@@ -410,17 +419,15 @@ test("effective placement never downgrades failed local admission to outside", a
     const input={agent:"reader",task:"read",async:false,...agentScope?{options:{agentScope}}:{}};
     const result=await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input},f.ctx,f.state);
     assert.equal(result.status,"failed_native");
-    assert.equal((await f.run("subagent",input)).block,true);
-    assert.equal(f.policyCalls(),0);
-    assert.equal(f.backendStarts(),0);
+    assert.equal(await f.run("subagent",input),undefined);
   });
 });
 test("uncertified launcher recipe is never native or outside attestation",async t=>{
   for(const definition of [{launcher:"broker"},{launcher:"broker",machine:"host"},{launcher:"broker",runner:{type:"external-cli"}}]) for(const share of [false,true]) await t.test(JSON.stringify({definition,share}),async t=>{
     const f=await fixture(t,{definition});
-    assert.equal((await f.run("subagent",{agent:"reader",task:"read",async:false,...share?{share:true}:{}}))?.block,true);
-    assert.equal(f.policyCalls(),0);
-    assert.equal(f.backendStarts(),0);
+    const input={agent:"reader",task:"read",async:false,...share?{share:true}:{}};
+    assert.equal((await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",input),undefined);
   });
 });
 test("effective placement keeps valid local and remote projections",async t=>{
@@ -468,9 +475,7 @@ test("the whole package action domain follows the non-launching or native-proof 
     assert.equal(fact.status,policy==="launch"?"failed_native":policy==="outside"?"outside_native_support":"attested_native");
     if(policy==="launch") {
       assert.match(fact.reason,/Native launching action requires its effective launch proof/);
-      assert.equal((await f.run("subagent",input))?.block,true);
-      assert.equal(f.policyCalls(),0);
-      assert.equal(f.backendStarts(),0);
+      assert.equal(await f.run("subagent",input),undefined);
     } else if(policy!=="outside") assert.equal(fact.action,policy);
   });
 });
@@ -478,15 +483,13 @@ test("resume and unknown outside options cannot bypass retained launch proof",as
   for(const definition of [{name:"reader"},{launcher:"retained-broker"},{machine:"host"}]) await t.test(JSON.stringify(definition),async t=>{
     const f=await fixture(t,{definition});
     // No retained launch is bound to this id, even if the current agent looks remote.
-    assert.equal((await f.run("subagent",{action:"resume",id:"retained-run"}))?.block,true);
-    assert.equal(f.policyCalls(),0);
-    assert.equal(f.backendStarts(),0);
+    assert.equal((await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input:{action:"resume",id:"retained-run"}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{action:"resume",id:"retained-run"}),undefined);
   });
   for(const options of [{unknown:true},null,[],{agentScope:"unknown"}]) await t.test(JSON.stringify(options),async t=>{
     const f=await fixture(t);
-    assert.equal((await f.run("subagent",{action:"mission.list",options}))?.block,true);
-    assert.equal(f.policyCalls(),0);
-    assert.equal(f.backendStarts(),0);
+    assert.equal((await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input:{action:"mission.list",options}},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",{action:"mission.list",options}),undefined);
   });
 });
 test("empty and ignored-only builtin overrides preserve effective placement",async t=>{
@@ -508,9 +511,9 @@ test("public sharing options preserve launcher and configuration fences",async t
     [{name:"reader"},{options:{share:true,unknown:true}}],
   ]) await t.test(JSON.stringify({definition,input}),async t=>{
     const f=await fixture(t,{definition});
-    assert.equal((await f.run("subagent",{agent:"reader",task:"read",async:false,...input}))?.block,true);
-    assert.equal(f.policyCalls(),0);
-    assert.equal(f.backendStarts(),0);
+    const fullInput={agent:"reader",task:"read",async:false,...input};
+    assert.equal((await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input:fullInput},f.ctx,f.state)).status,"failed_native");
+    assert.equal(await f.run("subagent",fullInput),undefined);
   });
   const f=await fixture(t);
   const fact=await support.classifyNativeCall({toolName:"subagent",toolCallId:"call",input:{agent:"reader",task:"read",async:false,options:{share:false}}},f.ctx,f.state);

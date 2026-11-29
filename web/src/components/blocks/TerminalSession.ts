@@ -61,6 +61,21 @@ import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
 import { attachImeHeuristic, type Detached } from "./imeAnchor";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
+import {
+  type ConnectionState,
+  isTerminalProcessExitedClose,
+  isUnexpectedTerminalClose,
+  WS_CLOSE_TERMINAL_NOT_FOUND,
+  WS_CLOSE_WRONG_REPLICA,
+} from "@/lib/terminalCloseCodes";
+
+export {
+  type ConnectionState,
+  isTerminalProcessExitedClose,
+  isUnexpectedTerminalClose,
+  WS_CLOSE_TERMINAL_NOT_FOUND,
+  WS_CLOSE_WRONG_REPLICA,
+};
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
 // Smallest grid the tmux bridge forwards (control_bridge.MIN_FORWARDED_COLS/ROWS).
@@ -99,11 +114,16 @@ function terminalFontOptions({ sizePx, family, weight }: CodeFont) {
   };
 }
 
-// WebSocket close codes (RFC 6455 reserves 4xxx).
-// 4400 signals wrong-replica routing: the keyed request reached the wrong
-// replica (the ``?omnigent_slice_key=`` doesn't match where the tunnel lives).
-// Mirrors ``ws_common.py`` ``WS_CLOSE_WRONG_REPLICA``.
-export const WS_CLOSE_WRONG_REPLICA = 4400;
+/** Default timeout waiting for a liveness ``pong`` after returning to foreground. */
+export const LIVENESS_PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Outcome of {@link TerminalSession.probeLiveness}:
+ * - ``"alive"``: matching ``pong`` arrived (or legacy endpoint without ping support).
+ * - ``"dead"``: an OPEN socket timed out or failed to send — half-open drop, safe to redial.
+ * - ``"closed"``: the socket is closing/closed/disposed so its close event is authoritative.
+ */
+export type LivenessProbeResult = "alive" | "dead" | "closed";
 
 /**
  * Return an xterm `ITheme` object matched to the app's light or dark palette.
@@ -235,66 +255,25 @@ function sameOriginSessionLink(uri: string): string | null {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-/**
- * Lifecycle state of the bridge, surfaced to React for the
- * connecting / closed / error overlays.
- *
- * The ``closed`` variant carries the WebSocket close code alongside
- * the human-readable reason so consumers can distinguish deliberate
- * server closes (the 4xxx app codes) from transport-level drops —
- * see {@link isUnexpectedTerminalClose}.
- */
-export type ConnectionState =
-  | { kind: "connecting" }
-  | { kind: "connected" }
-  | { kind: "closed"; reason: string; code: number }
-  | { kind: "error" };
-
-/**
- * Decide whether a WebSocket close code represents a transport-level
- * drop worth auto-reconnecting, rather than a deliberate close.
- *
- * Deliberate closes — normal closure (1000), auth/policy rejections
- * (1008), and the app's own 4xxx codes (4404 terminal-not-found,
- * 4405 terminal-detached, 4500 internal error; see
- * ``omnigent/terminals/ws_common.py``) — mean the server decided the
- * attach should end, so re-dialing would either loop on the same
- * answer or resurrect a terminal the user intentionally left.
- *
- * Transport-shaped closes happen *to* the connection rather than
- * being decided by either end's terminal logic:
- *
- * - 1005 / 1006: the browser's own "closed without a clean app code"
- *   sentinels — 1005 is "no status code" (a Close frame with an empty
- *   payload, e.g. a fronting proxy collapsing the close of a backend
- *   that went away), 1006 is "no close frame at all" (a dead TCP
- *   connection discovered on tab thaw). Neither is a code any endpoint
- *   sets deliberately, so both are always a transport drop. A server
- *   redeploy behind an ingress surfaces as 1005 here.
- * - 1001: "going away" — a server or proxy restarting.
- * - 1012 / 1013: service restart / try again later.
- * - 1011 / 1014: server internal error / bad gateway — the fronting
- *   proxy (e.g. Databricks Apps) emits these while the backend is
- *   mid-restart. The app's OWN internal error is the explicit 4500, so
- *   a raw 1011/1014 is infrastructure, not a deliberate terminal end.
- *
- * Pure helper — exported for direct unit testing.
- *
- * :param code: The WebSocket close code from the ``close`` event,
- *     e.g. ``1006``.
- * :returns: ``true`` when the close is transport-shaped and a
- *     reconnect attempt is appropriate.
- */
-export function isUnexpectedTerminalClose(code: number): boolean {
-  return (
-    code === 1001 ||
-    code === 1005 ||
-    code === 1006 ||
-    code === 1011 ||
-    code === 1012 ||
-    code === 1013 ||
-    code === 1014
-  );
+/** Parse a server/bridge liveness ``pong`` reply and return its ping id. */
+export function parseTerminalPongMessage(message: string): string | null {
+  if (!message.includes('"pong"')) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(message);
+  } catch {
+    return null;
+  }
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    (value as { type?: unknown }).type !== "pong" ||
+    typeof (value as { id?: unknown }).id !== "string" ||
+    (value as { id: string }).id.length === 0
+  ) {
+    return null;
+  }
+  return (value as { id: string }).id;
 }
 
 /** Listener for `ConnectionState` transitions. */
@@ -479,6 +458,62 @@ function parseWindowsPtyMessage(message: string): IWindowsPty | null {
     return null;
   }
   return { backend: "conpty", buildNumber: pty.build };
+}
+
+interface ReplayPosition {
+  epoch: string;
+  received: number;
+  parsed: number;
+  through: number;
+}
+
+function parseReplayMeta(
+  message: string,
+): { epoch: string; offset: number; through: number; prelude: string | null } | null {
+  if (!message.includes('"replay_meta"')) return null;
+  try {
+    const frame: {
+      type?: unknown;
+      epoch?: unknown;
+      offset?: unknown;
+      through?: unknown;
+      prelude?: unknown;
+    } | null = JSON.parse(message);
+    if (
+      frame?.type === "replay_meta" &&
+      typeof frame.epoch === "string" &&
+      /^[0-9a-f]{32}$/.test(frame.epoch) &&
+      typeof frame.offset === "number" &&
+      Number.isSafeInteger(frame.offset) &&
+      frame.offset >= 0 &&
+      typeof frame.through === "number" &&
+      Number.isSafeInteger(frame.through) &&
+      frame.through >= frame.offset &&
+      (frame.prelude === null || typeof frame.prelude === "string")
+    ) {
+      return {
+        epoch: frame.epoch,
+        offset: frame.offset,
+        through: frame.through,
+        prelude: frame.prelude,
+      };
+    }
+  } catch {
+    // Unknown or malformed text frames are ignored.
+  }
+  return null;
+}
+
+function terminalSocket(url: string, position: ReplayPosition | null): WebSocket {
+  const endpoint = new URL(url);
+  endpoint.searchParams.set("conpty_replay", "2");
+  if (position) {
+    endpoint.searchParams.set("replay_epoch", position.epoch);
+    endpoint.searchParams.set("since_offset", String(position.parsed));
+  }
+  const socket = new WebSocket(endpoint.href);
+  socket.binaryType = "arraybuffer";
+  return socket;
 }
 
 /** Whether a clipboard event is attributable to recent input on this attach. */
@@ -704,6 +739,15 @@ class TerminalFitAddon extends FitAddon {
 }
 
 /**
+ * The width the fit holds back for the scrollbar, as xterm's fit addon reckons it: none without
+ * scrollback, else the overview ruler's width or 14px.
+ */
+export function terminalFitReserveWidth(term: Pick<Terminal, "options">): number {
+  if (term.options.scrollback === 0) return 0;
+  return term.options.overviewRuler?.width || 14;
+}
+
+/**
  * One xterm ↔ tmux WebSocket bridge tied to a single DOM container.
  *
  * The constructor performs all the setup synchronously — open the
@@ -718,17 +762,24 @@ export class TerminalSession {
   private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: TerminalFitAddon;
-  private readonly ws: WebSocket;
+  private ws: WebSocket;
+  private socketCtl = new AbortController();
   private readonly listenerCtl: AbortController;
   private readonly resizeObserver: ResizeObserver;
   private readonly dataDispose: { dispose: () => void };
   private readonly osc52Dispose: { dispose: () => void };
+  private readonly onState: ConnectionStateListener;
+  private readonly onActivity?: TerminalActivityListener;
   /** Drops xterm's replies to the queries tmux answers, once the runner lists them. */
   private queryReplies: { dispose: () => void } | null = null;
-  private readonly codexPalette: CodexTerminalPalette | null;
+  private codexPalette: CodexTerminalPalette | null;
   private readonly onClipboardRequest?: TerminalClipboardListener;
   private readonly onClipboardAction?: TerminalClipboardAction;
-  private readonly hostClipboard: HostClipboardConnection;
+  private hostClipboard: HostClipboardConnection;
+  private replayPosition: ReplayPosition | null = null;
+  private awaitingAttach = true;
+  private catchingUp = false;
+  private outputDrain: Promise<void> = Promise.resolve();
   /** Whether this visible, interactive attach may write the local clipboard. */
   private clipboardEnabled: boolean;
   /**
@@ -768,6 +819,14 @@ export class TerminalSession {
   /** Fractional touch lines carried across moves (see {@link touchScrollPayload}). */
   private touchPartialLines = 0;
   private touchSelection: TerminalTouchSelection | null = null;
+  /** True for relay endpoints (server always answers ping) or once a pong arrives. */
+  private livenessSupported: boolean;
+  private livenessProbeSeq = 0;
+  private pendingLivenessProbe: {
+    id: string;
+    promise: Promise<LivenessProbeResult>;
+    finish: (result: LivenessProbeResult) => void;
+  } | null = null;
 
   /**
    * Construct, attach to the DOM, and open the WebSocket.
@@ -800,9 +859,13 @@ export class TerminalSession {
     adaptCodexPalette = false,
     onFileLink?: TerminalFileLinkListener,
     onClipboardAction?: TerminalClipboardAction,
+    assumeLivenessSupport = false,
   ) {
     this.container = container;
+    this.onState = onState;
+    this.onActivity = onActivity;
     this.onClipboardAction = onClipboardAction;
+    this.livenessSupported = assumeLivenessSupport;
     this.codexPalette = adaptCodexPalette ? new CodexTerminalPalette() : null;
     this.clipboardEnabled = clipboardEnabled;
     this.focusOnConnect = focusOnConnect;
@@ -847,11 +910,8 @@ export class TerminalSession {
       this.term.resize(80, 24);
     }
 
-    this.ws = new WebSocket(url);
+    this.ws = terminalSocket(url, null);
     this.hostClipboard = new HostClipboardConnection(this.ws);
-    // Default is Blob, which forces an async read per chunk. ArrayBuffer
-    // keeps the path synchronous and matches xterm.js's preferred input.
-    this.ws.binaryType = "arraybuffer";
 
     // AbortController-scoped listeners so the cleanup's ws.close()
     // can't fire stale `close`/`error` events into the next mount —
@@ -906,86 +966,14 @@ export class TerminalSession {
       { capture: true, signal },
     );
 
-    this.ws.addEventListener(
-      "open",
-      () => {
-        // Send the size first so tmux re-renders at the right
-        // dimensions before the user sees the default 80×24 followed
-        // by a reflow.
-        this.sendResize();
-        if (this.focusOnConnect) this.term.focus();
-        onState({ kind: "connected" });
-      },
-      { signal },
-    );
-
-    // Throttle activity notifications so rapid output (e.g. `yes`, large
-    // `cat`) doesn't re-arm the 1.5 s idle timer on every WS frame.
-    let lastActivityTs = 0;
-    this.ws.addEventListener(
-      "message",
-      (ev) => {
-        if (ev.data instanceof ArrayBuffer) {
-          const bytes = new Uint8Array(ev.data);
-          this.term.write(this.codexPalette?.write(bytes) ?? bytes);
-          const now = performance.now();
-          if (now - lastActivityTs > 300) {
-            lastActivityTs = now;
-            onActivity?.();
-          }
-        } else if (typeof ev.data === "string") {
-          if (this.hostClipboard.receive(ev.data)) return;
-          const windowsPty = parseWindowsPtyMessage(ev.data);
-          if (windowsPty) {
-            // ConPTY's resize/reflow contract differs from a POSIX PTY.
-            this.term.options.windowsPty = windowsPty;
-            this.imeAnchor ??= attachImeHeuristic(this.term);
-          } else {
-            const text = parseTerminalClipboardMessage(ev.data);
-            if (text !== null) this.requestClipboardWrite(text);
-          }
-          const tmuxAnswers = parseTmuxRepliesMessage(ev.data);
-          if (tmuxAnswers !== null) {
-            this.queryReplies?.dispose();
-            this.queryReplies =
-              tmuxAnswers.size > 0 ? suppressRepliesTmuxSends(this.term, tmuxAnswers) : null;
-            if (!this.fit.tmuxBacked) {
-              this.fit.tmuxBacked = true;
-              this.sendResize();
-            }
-          }
-          // Unknown text frames stay ignored for protocol forward compatibility.
-        }
-      },
-      { signal },
-    );
-
-    this.ws.addEventListener(
-      "close",
-      (ev) => {
-        this.touchSelection?.cancel();
-        this.hostClipboard.close();
-        onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
-      },
-      { signal },
-    );
-
-    this.ws.addEventListener(
-      "error",
-      () => {
-        this.touchSelection?.cancel();
-        this.hostClipboard.close();
-        onState({ kind: "error" });
-      },
-      { signal },
-    );
+    this.listenToSocket();
 
     const sendInput = (d: string) => {
       onInput?.();
       // Stamp before the readyState guard so clipboard trust still reflects
       // local input during a momentary WebSocket hiccup.
       this.lastUserInputAt = performance.now();
-      if (this.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.canPaste()) return;
       this.ws.send(INPUT_ENCODER.encode(d));
     };
     this.imeInput = new TerminalImeInput(this.term);
@@ -1364,7 +1352,12 @@ export class TerminalSession {
   }
 
   canPaste(): boolean {
-    return !this.disposed && this.ws.readyState === WebSocket.OPEN;
+    return (
+      !this.disposed &&
+      !this.awaitingAttach &&
+      !this.catchingUp &&
+      this.ws.readyState === WebSocket.OPEN
+    );
   }
 
   pastesBracketed(): boolean {
@@ -1413,6 +1406,56 @@ export class TerminalSession {
     return Boolean(active && this.term.element?.contains(active));
   }
 
+  /** Paste without Enter, waiting briefly for safe multiline input support. */
+  pasteCommand(text: string, onResult: (error: string | null) => void): () => void {
+    const command = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+    const hasControlCharacters = Array.from(command).some((char) => {
+      const code = char.charCodeAt(0);
+      return (code < 32 && code !== 9 && code !== 10) || (code >= 127 && code <= 159);
+    });
+    if (hasControlCharacters || !this.canPaste()) {
+      onResult(
+        hasControlCharacters
+          ? "This command contains terminal control characters."
+          : "The shell is not connected. Nothing was sent.",
+      );
+      return () => {};
+    }
+    let finished = false;
+    let listener: { dispose: () => void } | undefined;
+    let timer: number | undefined;
+    const { signal } = this.socketCtl;
+    const cancel = () => {
+      finished = true;
+      listener?.dispose();
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    };
+    const tryPaste = () => {
+      if (
+        finished ||
+        this.catchingUp ||
+        (/[\n\t]/.test(command) && !this.term.modes.bracketedPasteMode)
+      )
+        return;
+      cancel();
+      if (!this.canPaste()) {
+        onResult("The shell disconnected. Nothing was sent.");
+        return;
+      }
+      this.term.paste(command);
+      onResult(null);
+    };
+    listener = this.term.onWriteParsed(tryPaste);
+    timer = window.setTimeout(() => {
+      cancel();
+      onResult("The shell is not ready to safely paste this command. Nothing was sent.");
+    }, 5000);
+    signal.addEventListener("abort", cancel, { once: true });
+    tryPaste();
+    return cancel;
+  }
+
   /**
    * Update the terminal's code font without reconnecting —
    * mirrors {@link setTheme}, mutating options in place. A new glyph size
@@ -1428,6 +1471,272 @@ export class TerminalSession {
   }
 
   /**
+   * Verify that an open WebSocket still reaches the server/bridge.
+   *
+   * Resolves ``"closed"`` whenever the socket is disposed or no longer OPEN so
+   * the close event's code remains authoritative (never racing a deliberate
+   * 4404/4405/4403/1000 close). Resolves ``"dead"`` only when an OPEN socket
+   * fails to send or times out waiting for a matching ``pong`` while still
+   * OPEN. Concurrent calls coalesce onto one probe. Older direct-attach
+   * runners that ignore ``ping`` leave ``livenessSupported`` false so healthy
+   * connections are never churned.
+   */
+  probeLiveness(timeoutMs = LIVENESS_PROBE_TIMEOUT_MS): Promise<LivenessProbeResult> {
+    if (this.disposed || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve("closed");
+    }
+    if (!this.livenessSupported) {
+      return Promise.resolve("alive");
+    }
+    if (this.pendingLivenessProbe !== null) {
+      return this.pendingLivenessProbe.promise;
+    }
+    const id = `probe-${++this.livenessProbeSeq}`;
+    let finishProbe: (result: LivenessProbeResult) => void = () => {};
+    const promise = new Promise<LivenessProbeResult>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(
+        () =>
+          finishProbe(!this.disposed && this.ws.readyState === WebSocket.OPEN ? "dead" : "closed"),
+        timeoutMs,
+      );
+      finishProbe = (result: LivenessProbeResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.pendingLivenessProbe?.id === id) {
+          this.pendingLivenessProbe = null;
+        }
+        resolve(result);
+      };
+    });
+    this.pendingLivenessProbe = { id, promise, finish: finishProbe };
+    try {
+      this.ws.send(JSON.stringify({ type: "ping", id }));
+    } catch {
+      finishProbe(!this.disposed && this.ws.readyState === WebSocket.OPEN ? "dead" : "closed");
+    }
+    return promise;
+  }
+
+  private sendLivenessInitPing(): void {
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type: "ping", id: "init" }));
+    } catch {
+      /* noop */
+    }
+  }
+
+  private finishLivenessProbe(result: LivenessProbeResult): void {
+    this.pendingLivenessProbe?.finish(result);
+  }
+
+  /** Move a replay-capable ConPTY attach to a new transport without replacing xterm. */
+  reconnect(resolve: () => Promise<{ url: string; isRelay: boolean }>): boolean {
+    if (this.disposed || !this.replayPosition) return false;
+    this.socketCtl.abort();
+    this.finishLivenessProbe("closed");
+    this.touchSelection?.cancel();
+    this.cancelBarWrites();
+    this.hostClipboard.close();
+    this.lastUserInputAt = 0;
+    this.ws.close();
+    const controller = new AbortController();
+    this.socketCtl = controller;
+    this.awaitingAttach = true;
+    this.catchingUp = false;
+    this.lastSentSize = null;
+    // Messages on the old transport are detached. Drain what xterm already
+    // accepted so the new transport starts at the last parsed byte.
+    void Promise.all([resolve(), this.outputDrain])
+      .then(([{ url, isRelay }]) => {
+        if (controller.signal.aborted) return;
+        this.ws = terminalSocket(url, this.replayPosition);
+        this.hostClipboard = new HostClipboardConnection(this.ws);
+        this.livenessSupported = isRelay;
+        this.listenToSocket();
+      })
+      .catch(() => {
+        if (!controller.signal.aborted)
+          this.onState({ kind: "closed", reason: "Reconnect failed", code: 1006 });
+      });
+    return true;
+  }
+
+  private listenToSocket(): void {
+    const socket = this.ws;
+    const { signal } = this.socketCtl;
+    let legacyConpty = false;
+    socket.addEventListener(
+      "open",
+      () => {
+        if (signal.aborted) return;
+        this.sendLivenessInitPing();
+      },
+      { signal },
+    );
+
+    // Throttle activity notifications so rapid output (e.g. `yes`, large
+    // `cat`) doesn't re-arm the 1.5 s idle timer on every WS frame.
+    let lastActivityTs = 0;
+    socket.addEventListener(
+      "message",
+      (ev) => {
+        if (signal.aborted) return;
+        if (ev.data instanceof ArrayBuffer) {
+          const bytes = new Uint8Array(ev.data);
+          if (this.awaitingAttach && !this.catchingUp && !legacyConpty && !this.replayPosition) {
+            // Legacy tmux can omit the capability frame before its first output.
+            this.finishAttach();
+          }
+          if (!bytes.length) return;
+          this.writeSocketOutput(socket, signal, bytes);
+          const now = performance.now();
+          if (now - lastActivityTs > 300) {
+            lastActivityTs = now;
+            this.onActivity?.();
+          }
+        } else if (typeof ev.data === "string") {
+          const replay = parseReplayMeta(ev.data);
+          if (replay) {
+            this.catchingUp = true;
+            if (replay.prelude !== null) this.resetOutput(replay.prelude);
+            const { epoch, offset, through } = replay;
+            const position = { epoch, received: offset, parsed: offset, through };
+            this.replayPosition = position;
+            if (offset === through) {
+              void this.outputDrain.then(() => {
+                if (this.replayPosition === position) this.finishReplay(signal);
+              });
+            }
+            return;
+          }
+          const pongId = parseTerminalPongMessage(ev.data);
+          if (pongId !== null) {
+            this.livenessSupported = true;
+            if (this.pendingLivenessProbe?.id === pongId) {
+              this.pendingLivenessProbe.finish("alive");
+            }
+            return;
+          }
+          if (this.hostClipboard.receive(ev.data)) return;
+          const windowsPty = parseWindowsPtyMessage(ev.data);
+          if (windowsPty) {
+            legacyConpty = true;
+            // ConPTY's resize/reflow contract differs from a POSIX PTY.
+            this.term.options.windowsPty = windowsPty;
+            this.imeAnchor ??= attachImeHeuristic(this.term);
+          } else {
+            const text = parseTerminalClipboardMessage(ev.data);
+            if (text !== null) this.requestClipboardWrite(text);
+          }
+          const tmuxAnswers = parseTmuxRepliesMessage(ev.data);
+          if (tmuxAnswers !== null) {
+            if (this.awaitingAttach && this.replayPosition) {
+              this.replayPosition = null;
+              this.resetOutput();
+            }
+            this.queryReplies?.dispose();
+            this.queryReplies =
+              tmuxAnswers.size > 0 ? suppressRepliesTmuxSends(this.term, tmuxAnswers) : null;
+            if (!this.fit.tmuxBacked) {
+              this.fit.tmuxBacked = true;
+              this.sendResize();
+            }
+            this.finishAttach();
+          }
+          // Unknown text frames stay ignored for protocol forward compatibility.
+        }
+      },
+      { signal },
+    );
+
+    socket.addEventListener(
+      "close",
+      (ev) => {
+        if (signal.aborted) return;
+        this.finishLivenessProbe("closed");
+        this.touchSelection?.cancel();
+        this.hostClipboard.close();
+        this.clearFittedSize();
+        this.onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
+      },
+      { signal },
+    );
+
+    socket.addEventListener(
+      "error",
+      () => {
+        if (signal.aborted) return;
+        this.finishLivenessProbe("closed");
+        this.touchSelection?.cancel();
+        this.hostClipboard.close();
+        this.onState({ kind: "error" });
+      },
+      { signal },
+    );
+  }
+
+  private resetOutput(prelude = ""): void {
+    if (this.codexPalette) this.codexPalette = new CodexTerminalPalette();
+    // Cancel a partial escape and reset both the screen and parser before replay.
+    this.outputDrain = new Promise((resolve) => {
+      this.term.write(INPUT_ENCODER.encode(`\x18\x1bc${prelude}`), resolve);
+    });
+  }
+
+  private finishAttach(): void {
+    if (!this.awaitingAttach) return;
+    this.awaitingAttach = false;
+    this.sendResize();
+    if (this.focusOnConnect) this.term.focus();
+    this.onState({ kind: "connected" });
+  }
+
+  private finishReplay(signal: AbortSignal): void {
+    if (signal.aborted || !this.catchingUp || this.ws.readyState !== WebSocket.OPEN) return;
+    this.catchingUp = false;
+    if (this.awaitingAttach) this.finishAttach();
+    else this.sendResize();
+  }
+
+  private writeSocketOutput(socket: WebSocket, signal: AbortSignal, bytes: Uint8Array): void {
+    if (this.awaitingAttach && !this.catchingUp) {
+      // An older runner can ignore the negotiation and send a new full seed.
+      this.catchingUp = true;
+      if (this.replayPosition) this.resetOutput();
+      this.replayPosition = null;
+      const output = this.codexPalette?.write(bytes) ?? bytes;
+      this.outputDrain = new Promise((resolve) => {
+        this.term.write(output, () => {
+          resolve();
+          this.finishReplay(signal);
+        });
+      });
+      return;
+    }
+    const output = this.codexPalette?.write(bytes) ?? bytes;
+    const replay = this.replayPosition;
+    if (!replay) {
+      this.term.write(output);
+      return;
+    }
+    const offset = replay.received + bytes.byteLength;
+    replay.received = offset;
+    this.outputDrain = new Promise((resolve) => {
+      this.term.write(output, () => {
+        replay.parsed = offset;
+        resolve();
+        if (!signal.aborted && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "output_ack", offset }));
+          if (this.replayPosition === replay && offset >= replay.through) this.finishReplay(signal);
+        }
+      });
+    });
+  }
+
+  /**
    * Tear down the bridge. Order matters: abort listeners FIRST so
    * the cleanup's ``ws.close()`` can't fire a stale ``close``
    * event into the next mount.
@@ -1438,14 +1747,17 @@ export class TerminalSession {
    */
   dispose(): void {
     if (this.disposed) return;
+    this.finishLivenessProbe("closed");
     this.hostClipboard.close();
     this.disposed = true;
     this.touchSelection?.dispose();
     this.cancelBarWrites();
     this.listenerCtl.abort();
+    this.socketCtl.abort();
     this.resizeObserver.disconnect();
     this.imeInput.dispose();
     this.imeAnchor?.detach();
+    this.clearFittedSize();
     this.dataDispose.dispose();
     this.stickyListeners.clear();
     this.osc52Dispose.dispose();
@@ -1517,8 +1829,15 @@ export class TerminalSession {
     return this.container.getClientRects().length > 0;
   }
 
+  /** A closed or disposed session has no fitted size to say. */
+  private clearFittedSize(): void {
+    delete this.container.dataset.terminalCols;
+    delete this.container.dataset.terminalRows;
+    delete this.container.dataset.terminalFitReserveWidth;
+  }
+
   private sendResize(): void {
-    if (this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.canPaste()) return;
     // Keep the last real size while hidden; the ResizeObserver re-fits once
     // the surface is laid out again.
     if (!this.hasLayoutBox()) return;
@@ -1529,6 +1848,10 @@ export class TerminalSession {
       return;
     }
     const { cols, rows } = this.term;
+    // The container says its fitted size in cells, so a layout around it can measure in cells.
+    this.container.dataset.terminalCols = String(cols);
+    this.container.dataset.terminalRows = String(rows);
+    this.container.dataset.terminalFitReserveWidth = String(terminalFitReserveWidth(this.term));
     // Skip a no-op resize: the WS-open handler and the ResizeObserver both
     // call this on mount, and a transient re-fit can land the same size. On
     // the control transport an unchanged size is a wasted round-trip (tmux

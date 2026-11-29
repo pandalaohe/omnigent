@@ -1,4 +1,8 @@
 import { cn } from "@/lib/utils";
+import {
+  nativeDefaultPermissionMode,
+  supportsDelegatedSessionPermission,
+} from "@/lib/nativeHarnessModes";
 import { pickerTriggerClass } from "./pickerStyles";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { Label } from "./Label";
@@ -7,6 +11,22 @@ import type { TriggerWorkerSettings } from "./triggerTemplates";
 import type { useScheduledHarnessSettings } from "./useScheduledHarnessSettings";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Button } from "@/components/ui/button";
+
+export const INHERITED_PERMISSION_LABEL = "Same as polling session";
+
+/** Whether matching sessions without a mode of their own run in the polling session's. */
+export function inheritsPollingPermission(
+  settings: ReturnType<typeof useScheduledHarnessSettings>,
+  permissionModesSupported: boolean,
+  pollingPermissionMode: string,
+): boolean {
+  return (
+    permissionModesSupported &&
+    pollingPermissionMode !== "" &&
+    settings.permissions.some((option) => option.value === pollingPermissionMode)
+  );
+}
 
 export function TriggerWorkerHarnessField({
   value,
@@ -32,7 +52,9 @@ export function TriggerWorkerHarnessField({
       <Select
         value={agentId}
         disabled={disabled}
-        onValueChange={(nextAgentId) => onChange({ agentId: nextAgentId, model: "", effort: "" })}
+        onValueChange={(nextAgentId) =>
+          onChange({ agentId: nextAgentId, model: "", effort: "", permissionMode: "" })
+        }
         componentId="tasks.scheduled.worker_harness"
         onOpenChange={onSelectOpenChange}
       >
@@ -64,28 +86,71 @@ export function TriggerWorkerHarnessField({
 export function TriggerWorkerSettingsFields({
   value,
   settings,
+  permissionModesSupported = false,
   taskSession = false,
+  creating = false,
+  followsPolling = false,
+  pollingPermissionMode = "",
   disabled,
   onChange,
   onSelectOpenChange,
 }: {
   value: TriggerWorkerSettings;
   settings: ReturnType<typeof useScheduledHarnessSettings>;
+  /** The server applies a session's requested permission mode. */
+  permissionModesSupported?: boolean;
   /** Every match goes to one task session, so changes wait for the next one. */
   taskSession?: boolean;
+  /** The automation is being created, so no sessions exist yet. */
+  creating?: boolean;
+  /** The values still mirror the polling session's settings. */
+  followsPolling?: boolean;
+  /** The polling session's mode, which workers without their own mode run in. */
+  pollingPermissionMode?: string;
   disabled: boolean;
   onChange: (value: TriggerWorkerSettings) => void;
   onSelectOpenChange: (open: boolean) => void;
 }) {
+  const permissions = permissionModesSupported
+    ? settings.permissions.filter((option) =>
+        supportsDelegatedSessionPermission(settings.harness, option.value),
+      )
+    : [];
+  // The call would be refused when the server can't apply a saved mode, or (for a
+  // hand-written prompt) the harness has no such mode, so offer to drop it.
+  const canApplyMode =
+    permissionModesSupported &&
+    supportsDelegatedSessionPermission(settings.harness, value.permissionMode);
+  const unappliedMode = canApplyMode ? "" : value.permissionMode;
+  const pollingInherited = inheritsPollingPermission(
+    settings,
+    permissionModesSupported,
+    pollingPermissionMode,
+  );
+  // An omitted mode follows the polling session's, so a chosen Default names the harness's own.
+  // For Codex, the explicit Ask for approval preset overrides user configuration.
+  const defaultMode =
+    settings.harness === "codex-native" ? "default" : nativeDefaultPermissionMode(settings.harness);
+  const chosenDefault =
+    permissionModesSupported &&
+    supportsDelegatedSessionPermission(settings.harness, defaultMode ?? "")
+      ? (defaultMode ?? "")
+      : "";
+  const unappliedLabel =
+    settings.permissions.find((option) => option.value === unappliedMode)?.label ??
+    (unappliedMode === "default" ? "Default" : unappliedMode);
   return (
     <div className="space-y-3" data-testid="task-worker-settings">
       <ModelEffortFields
         model={value.model}
         effort={value.effort}
-        permissionMode=""
+        permissionMode={value.permissionMode}
         speed=""
-        settings={{ ...settings, permissions: [], speedOptions: [] }}
+        settings={{ ...settings, permissions, speedOptions: [] }}
         disabled={disabled}
+        idPrefix="task-worker"
+        inheritedPermissionLabel={pollingInherited ? INHERITED_PERMISSION_LABEL : undefined}
+        defaultPermissionMode={chosenDefault}
         onModelChange={(model) =>
           onChange({
             ...value,
@@ -96,20 +161,50 @@ export function TriggerWorkerSettingsFields({
           })
         }
         onEffortChange={(effort) => onChange({ ...value, effort })}
-        onPermissionModeChange={() => {}}
+        onPermissionModeChange={(permissionMode) => onChange({ ...value, permissionMode })}
         onSpeedChange={() => {}}
         onSelectOpenChange={onSelectOpenChange}
       />
+      {unappliedMode && (
+        <div
+          className="flex items-center justify-between gap-3"
+          data-testid="task-worker-permission-unapplied"
+        >
+          <p className="text-sm text-destructive">
+            Matching sessions are set to start in {unappliedLabel},{" "}
+            {permissionModesSupported
+              ? "which this harness doesn't offer here"
+              : "which this server can't apply"}
+            , so they won&apos;t start.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={disabled}
+            data-testid="task-worker-permission-clear"
+            onClick={() => onChange({ ...value, permissionMode: "" })}
+          >
+            Clear
+          </Button>
+        </div>
+      )}
       {settings.blockedReason && (
         <p role="alert" className="text-sm text-destructive">
           {settings.blockedReason}
         </p>
       )}
       <p className="text-sm text-muted-foreground">
-        {taskSession
-          ? "Applies to the next task session. The current task session and the polling session keep their settings; archive the task session so the next match starts one with these. "
-          : "Applies to new sessions started for matching items. Existing sessions, including the polling session, keep their settings. "}
+        {creating && taskSession && "The task session started for the first match uses these. "}
+        {creating && !taskSession && "Each session started for a matching item uses these. "}
+        {!creating &&
+          (taskSession
+            ? "Applies to the next task session. The current task session and the polling session keep their settings; archive the task session so the next match starts one with these. "
+            : "Applies to new sessions started for matching items. Existing sessions, including the polling session, keep their settings. ")}
+        {followsPolling && "They match the polling session until you change them. "}
         Default uses the selected harness&apos;s configuration.
+        {pollingInherited && " Pick another mode so they don't run in the polling session's."}
+        {permissions.length > 0 && " Modes that skip approval aren't available here."}
       </p>
     </div>
   );

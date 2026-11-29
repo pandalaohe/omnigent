@@ -17,12 +17,16 @@ import {
 import {
   ArrowUpIcon,
   CheckIcon,
+  ChevronRightIcon,
+  ChevronUpIcon,
   CopyIcon,
   CornerDownRightIcon,
   FileTextIcon,
   Link2Icon,
   Loader2Icon,
+  PencilIcon,
   SplitIcon,
+  SquareTerminalIcon,
   XIcon,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -39,7 +43,15 @@ import {
   type MessageResponseProps,
 } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
-import { SessionMentionPill } from "@/components/blocks/ChatMarkdown";
+import { renderLocalReviewComment } from "./LocalReviewCommentPreview";
+import { omitIncompleteLocalReviewComment } from "@/lib/localReviewComments";
+import { DesignRequestBody } from "@/components/BrowserPane/designTools/DesignRequestMessage";
+import {
+  clipDesignRequest,
+  parseDesignRequest,
+  type DesignRequest,
+} from "@/components/BrowserPane/designTools/parseDesignRequest";
+import { SessionMessageLabel } from "@/components/blocks/SessionMessageCard";
 import {
   BlockRenderer,
   FilePathAwareMessageResponse,
@@ -54,10 +66,11 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { PeerMessageView } from "@/components/blocks/PeerMessage";
-import { SubagentActivityMessage } from "@/components/blocks/SubagentActivityMessage";
+import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
+  runtimeNoticeMessage,
   stripAutomationContext,
 } from "@/lib/systemMessage";
 import { parsePeerMessage } from "@/lib/peerMessage";
@@ -67,7 +80,14 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
+import { formatMessageTimestamp } from "@/lib/relativeTime";
+import { throttleAnimations } from "@/lib/throttledAnimations";
 import { cn } from "@/lib/utils";
+import {
+  splitKnownSlashCommand,
+  splitNativeShellCommand,
+  usePublishedComposerCommands,
+} from "@/components/composer/composerHighlight";
 import {
   readableSentText,
   replaceSentMentions,
@@ -75,29 +95,34 @@ import {
   withSessionMentionHint,
 } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
-import { splitSessionMessageOrigin } from "@/lib/sessionMessageOrigin";
-import { useSessionLabel } from "@/hooks/useSessionLabel";
-import type { ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
+import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
+import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
   ATTACHMENT_UPLOAD_FAILED,
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
   hasPendingOwnElicitation,
   imagePreview,
+  isPendingBlockingElicitation,
   isTextBlock,
 } from "@/lib/blocks";
 import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
-import { getCurrentAuthorId } from "@/lib/identity";
+import { isCommandListed } from "@/store/paletteCommands";
+import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
+import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
+import { interfaceText } from "@/lib/interfaceText";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
 import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
 import {
+  dismissNativePendingInput,
   retryFailedAttachmentSend,
   useChatStore,
   withoutFailedInputs,
   type PendingUserMessage,
 } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
+import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import {
   ConversationScopeContext,
@@ -118,12 +143,17 @@ import { formatBytes } from "@/shell/fileStatusUtils";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/components/SessionImage";
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
+import { EditSentMessageContext } from "@/components/chat/editSentMessage";
 import { buildMessageDeepLink } from "@/lib/messageDeepLink";
 import { copyText } from "@/lib/clipboard";
 import { copyMarkdown } from "@/lib/copyMarkdown";
+import { codexAsyncQuestionReplyText } from "@/lib/codexAsyncQuestionReply";
 import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useFoldAssistantNarration } from "@/lib/foldNarrationPreferences";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import type { BackgroundTaskInfo, PendingInput, SessionStatus } from "@/lib/types";
 import {
   TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
@@ -144,12 +174,36 @@ export const SessionSharedContext = createContext(false);
 /** A user message's raw text, minus runtime context and any sender prefix. */
 function userMessageBody(content: MessageContentBlock[]): string {
   const text = stripAutomationContext(joinTextBlocks(content));
-  return splitSessionMessageOrigin(text)?.body ?? text;
+  return codexAsyncQuestionReplyText(splitSessionMessageOrigin(text)?.body ?? text);
+}
+
+/** The sending session of a user message another session sent, or null. */
+export function userMessageOrigin(content: MessageContentBlock[]): SessionMessageOrigin | null {
+  const text = stripAutomationContext(joinTextBlocks(content));
+  const origin = splitSessionMessageOrigin(text);
+  if (origin || !text.startsWith("[Peer message from session ")) return origin;
+  const peer = parsePeerMessage(text);
+  return peer ? { sourceId: peer.senderId, body: peer.body } : null;
+}
+
+export function isSessionMessageBubble(bubble: Bubble): boolean {
+  return (
+    bubble.kind === "user" &&
+    bubble.shellCommand === undefined &&
+    userMessageOrigin(bubble.content) !== null
+  );
 }
 
 /** A user message's text for reading and copying: mention markers become ``@name``. */
 export function extractUserText(content: MessageContentBlock[]): string {
   return readableSentText(userMessageBody(content)).trimEnd();
+}
+
+/** What Copy puts on the clipboard for a user message: a shell command keeps its `!`. */
+export function userBubbleCopyText(bubble: Extract<Bubble, { kind: "user" }>): string {
+  return bubble.shellCommand !== undefined
+    ? `!${bubble.shellCommand}`
+    : extractUserText(bubble.content);
 }
 
 /** A user message's text for rendering: mention markers become inline pills. */
@@ -168,22 +222,59 @@ function SessionMessageOriginLine({
   sourceId: string;
   currentSessionId: string | null;
 }) {
-  const label = useSessionLabel(sourceId, currentSessionId);
   return (
-    <div
-      data-testid="message-origin"
-      className="mb-1 flex items-center gap-1 text-xs text-muted-foreground"
+    <SessionMessageLabel
+      sessionId={sourceId}
+      currentSessionId={currentSessionId}
+      verb="From"
+      icon={CornerDownRightIcon}
+      testId="message-origin"
+    />
+  );
+}
+
+/** A collapsed message from another session: its sender and first line, expandable. */
+function CollapsedSessionMessage({
+  bubble,
+  origin,
+  text,
+  currentSessionId,
+  onExpand,
+}: {
+  bubble: Extract<Bubble, { kind: "user" }>;
+  origin: SessionMessageOrigin;
+  text: string;
+  currentSessionId: string | null;
+  onExpand: () => void;
+}) {
+  const preview = text.split("\n").find((line) => line.trim().length > 0) ?? "";
+  return (
+    <Message
+      from="user"
+      data-testid="message-bubble"
+      data-role="user"
+      data-user-message-id={bubble.itemId}
+      data-message-id={bubble.itemId}
+      className="max-w-[640px]"
     >
-      <CornerDownRightIcon className="size-3 shrink-0" />
-      <span>From</span>
-      {label ? (
-        <SessionMentionPill id={sourceId} isSubagent={label.isSubagent}>
-          @{label.title}
-        </SessionMentionPill>
-      ) : (
-        <span>another session</span>
-      )}
-    </div>
+      <div
+        data-testid="collapsed-session-message"
+        className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
+      >
+        <SessionMessageOriginLine sourceId={origin.sourceId} currentSessionId={currentSessionId} />
+        <button
+          type="button"
+          onClick={onExpand}
+          aria-expanded={false}
+          aria-label="Show message"
+          data-testid="expand-session-message"
+          className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <span className="min-w-0 truncate">{preview}</span>
+          <ChevronRightIcon className="size-3 shrink-0" />
+        </button>
+      </div>
+    </Message>
   );
 }
 
@@ -309,12 +400,14 @@ export function buildPendingBubbles(
       // No server item id yet; tempId keeps React keys stable until promotion.
       itemId: p.tempId,
       pending: true,
+      ...(p.canDismiss ? { dismissiblePendingId: p.pendingId ?? p.tempId } : {}),
       ...((p.sentMidTurn && p.posted === true && sendingSinceMs === undefined) || p.received
         ? { awaitingAgent: true }
         : {}),
       ...(p.stillSending && p.posted !== true && !p.received ? { stillSending: true } : {}),
       ...(sendingSinceMs === undefined ? {} : { sendingSinceMs }),
       ...(p.uploadProgress ? { uploadProgress: p.uploadProgress } : {}),
+      ...(p.posted === true ? { accepted: true } : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
@@ -385,9 +478,9 @@ export function withUncommittedUserBubbles(
     committed,
     buildUndeliveredBubbles(failedInputs, selfAuthor),
   );
-  const pending = withoutFailedInputs(pendingUserMessages, failedInputs);
-  if (pending.length === 0) return withUndelivered;
-  return mergePendingBubbles(withUndelivered, buildPendingBubbles(pending, selfAuthor));
+  const uncommitted = withoutFailedInputs(pendingUserMessages, failedInputs);
+  if (uncommitted.length === 0) return withUndelivered;
+  return mergePendingBubbles(withUndelivered, buildPendingBubbles(uncommitted, selfAuthor));
 }
 
 // A committed bubble that exists ONLY to render one or more
@@ -586,16 +679,22 @@ export function backgroundAgentsLabel(agents: readonly BackgroundTaskInfo[]): st
 
 /**
  * Whether the agent's own turn is in progress — server `running`/`waiting`, or
- * a local send in flight.
+ * a local send in flight. Shared by the transcript's working shimmer and the
+ * composer's background-task tally, so the two surfaces never disagree.
  */
 export function computeIsTurnActive(sessionStatus: SessionStatus, localSending: boolean): boolean {
   return computeIsWorking(sessionStatus) || localSending;
 }
 
-function useAgentTurnActive(): boolean {
+export function useAgentTurnActive(): boolean {
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const localSending = useChatStore((s) => s.status === "streaming");
   return computeIsTurnActive(sessionStatus, localSending);
+}
+
+/** Whether any elicitation card still parks the turn on the user's answer. */
+function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
+  return blocks.some(isPendingBlockingElicitation);
 }
 
 /**
@@ -690,7 +789,7 @@ export function WorkingIndicator() {
     );
   }
   // Background shells outliving a finished turn keep the session in progress,
-  // but the agent isn't thinking: show a plain spinner instead of the shimmer.
+  // but the agent isn't thinking: show the static terminal glyph, not a spinner.
   // The main composer's pill announces the count; side chats have no pill.
   if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking)) {
     const label = `${bgCount} background task${bgCount === 1 ? "" : "s"} running`;
@@ -704,7 +803,7 @@ export function WorkingIndicator() {
         <Message from="assistant" data-testid="background-tasks-indicator" aria-hidden="true">
           <MessageContent>
             <div className="flex items-center gap-1.5 py-0.5 text-muted-foreground">
-              <RunningDot className="size-3.5" />
+              <SquareTerminalIcon aria-hidden strokeWidth={1.5} className="size-3.5 shrink-0" />
               <span className="text-sm font-mono">{label}</span>
             </div>
           </MessageContent>
@@ -726,7 +825,7 @@ export function WorkingIndicator() {
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>
-          <div className="flex items-center gap-1.5 py-0.5">
+          <div ref={throttleAnimations} className="flex items-center gap-1.5 py-0.5">
             <BrandLogo variant="icon" className="otto-working h-4 w-auto shrink-0" />
             <Shimmer className="text-sm" duration={1.5}>
               {label}
@@ -806,7 +905,7 @@ export function shouldShowWorkingIndicator(showsWorking: boolean, bubbles: Bubbl
  */
 export function isSystemBubble(bubble: Bubble): boolean {
   if (bubble.kind !== "user") return false;
-  return isSystemUserContent(bubble.content);
+  return isSystemUserContent(bubble.content, bubble.runtimeNotice);
 }
 
 function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
@@ -850,21 +949,7 @@ function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
 
 function formatBubbleTimestamp(epochSeconds: number | undefined): string | null {
   if (epochSeconds === undefined || epochSeconds === 0) return null;
-  const d = new Date(epochSeconds * 1000);
-  const now = new Date();
-  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  if (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  ) {
-    return time;
-  }
-  const date = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  if (d.getFullYear() !== now.getFullYear()) {
-    return `${d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}, ${time}`;
-  }
-  return `${date}, ${time}`;
+  return formatMessageTimestamp(epochSeconds);
 }
 
 // Memoized so a streaming delta (which rebuilds the whole bubble array) only
@@ -913,7 +998,7 @@ export const BubbleView = memo(
       );
     }
     if (bubble.kind === "subagent_activity") {
-      return <SubagentActivityMessage data={bubble.data} />;
+      return <ActivityNotice data={bubble.data} />;
     }
     if (bubble.kind === "routing_decision") {
       return (
@@ -1015,6 +1100,30 @@ const USER_MESSAGE_REMARK_REHYPE_OPTIONS: MessageResponseProps["remarkRehypeOpti
   },
 };
 
+/** A user message's text as Markdown, as the bubble renders it. */
+function UserMessageMarkdown({ text, leadingCommand }: { text: string; leadingCommand?: string }) {
+  return (
+    <FilePathAwareMessageResponse
+      className="text-message"
+      breaks
+      mode="static"
+      linkPullRequestRefs
+      remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
+      renderLocalReviewComment={renderLocalReviewComment}
+      leadingCommand={leadingCommand}
+    >
+      {text}
+    </FilePathAwareMessageResponse>
+  );
+}
+
+/** A design-tool message's card, its words rendered like any user message's. */
+function DesignRequestCard({ request }: { request: DesignRequest }) {
+  return (
+    <DesignRequestBody request={request} words={<UserMessageMarkdown text={request.request} />} />
+  );
+}
+
 /**
  * Copy a deep link to this message (``?message=<id>`` on the session URL).
  * Same confirmation UX as {@link useCopyMessage}.
@@ -1086,9 +1195,12 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
       : isMobile
         ? // Hidden actions take no room on phones; a tap on the message reveals them.
           "hidden"
-        : "opacity-40 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 mobile-app:[@media(hover:none)]:opacity-40 mobile-app:[@media(pointer:coarse)]:opacity-40",
+        : "opacity-40 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
   };
 }
+
+// How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
+const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
 function PendingSendIndicator({ sinceMs }: { sinceMs?: number }) {
   const [now, setNow] = useState(Date.now);
@@ -1128,17 +1240,33 @@ function UserBubble({
   const sessionId = sourceSessionId ?? scopedSessionId;
   // Author labels only matter once the session is shared with someone else.
   const isSessionShared = useContext(SessionSharedContext);
+  const editSentMessage = useContext(EditSentMessageContext);
+  const [dismissing, setDismissing] = useState(false);
+  const dismissibleId = bubble.pending && editSentMessage !== null && bubble.dismissiblePendingId;
   // - input_image: `imagePreview` picks the variant — an uploaded file, an
   //   imported inline data URI, an in-flight upload chip, or a placeholder
   //   for a block carrying neither.
   // - input_file: always render as a chip (non-image files can't be
   //   previewed inline).
-  const isShellCommand = bubble.shellCommand !== undefined;
-  const text = isShellCommand ? `!${bubble.shellCommand}` : extractUserText(bubble.content);
+  const published = usePublishedComposerCommands(sessionId);
+  const text = userBubbleCopyText(bubble);
+  // The backend classifies the raw block, before sender and context wrappers
+  // are stripped for display.
+  const rawText =
+    bubble.content.length === 1 && bubble.content[0]?.type === "input_text"
+      ? bubble.content[0].text
+      : null;
+  // An optimistic `!cmd` has no shellCommand until the terminal mirror lands.
+  const isShellCommand =
+    bubble.shellCommand !== undefined ||
+    (bubble.pending === true &&
+      published?.nativeShell != null &&
+      rawText !== null &&
+      splitNativeShellCommand(rawText, published.nativeShell) !== null);
   const annotation = isShellCommand ? null : parseAnnotationMessage(text);
-  const origin = isShellCommand
-    ? null
-    : splitSessionMessageOrigin(stripAutomationContext(joinTextBlocks(bubble.content)));
+  const origin = isShellCommand ? null : userMessageOrigin(bubble.content);
+  const collapsesOrigin = usePeerSessionMessageDisplay() === "collapse" && origin !== null;
+  const [originExpanded, setOriginExpanded] = useState(false);
   const images = bubble.content.filter((c): c is ImageContentBlock => c.type === "input_image");
   const fileChips = bubble.content.filter(
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
@@ -1163,35 +1291,78 @@ function UserBubble({
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
     useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
-  const { isLinkCopied, handleCopyLink } = useCopyMessageLink(
-    bubble.pending ? null : bubble.itemId,
-  );
+  const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
   const isLong = renderedText.length > COLLAPSE_THRESHOLD;
   const [isCollapsed, setIsCollapsed] = useState(isLong);
   const findReveal = useContext(ChatFindRevealContext);
-  const findRevealed = isLong && findReveal?.bubbleKey === bubbleKey(bubble);
+  const bubbleFindMatch = findReveal?.bubbleKey === bubbleKey(bubble);
+  const findRevealed = isLong && bubbleFindMatch;
   const [shownExpanded, setShownExpanded] = useRevealedOpen(findRevealed, !isCollapsed, (next) =>
     setIsCollapsed(!next),
   );
+  const [shownOriginExpanded, setShownOriginExpanded] = useRevealedOpen(
+    collapsesOrigin && bubbleFindMatch,
+    originExpanded,
+    setOriginExpanded,
+  );
   const effectiveCollapsed = isLong && !shownExpanded;
-  // Runtime-injected `[System: ...]` notifications ride in on role=user. When
-  // the content is a pure system marker, swap in a muted centered indicator.
-  // A review-comments message is a real turn even without images, so it skips
-  // the peer/system sniffing and renders as cards below.
-  if (!origin && annotation === null && images.length === 0 && fileChips.length === 0) {
-    // Checked before parseSystemMessage: a peer envelope is a real turn
-    // input (the receiving agent replies to it), never a `[System: ...]`
-    // marker, even though both ride in on role=user.
+  const visibleText = effectiveCollapsed
+    ? omitIncompleteLocalReviewComment(sliceByCodePoint(renderedText, COLLAPSE_THRESHOLD))
+    : renderedText;
+  // Another session's message reaches the agent as plain input, and attachments or a reply
+  // quote make a send an ordinary message, so none of these is a command.
+  const command =
+    !isShellCommand &&
+    origin === null &&
+    published &&
+    images.length === 0 &&
+    fileChips.length === 0 &&
+    !REPLY_QUOTE_PARAGRAPH.test(renderedText)
+      ? splitKnownSlashCommand(visibleText, published.commandNames)
+      : null;
+  // Parsed from the rendered text, so its words keep their mention pills.
+  const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
+  if (origin && collapsesOrigin && !shownOriginExpanded) {
+    return (
+      <CollapsedSessionMessage
+        bubble={bubble}
+        origin={origin}
+        text={text.startsWith("[Peer message from session ") ? origin.body : text}
+        currentSessionId={sessionId ?? null}
+        onExpand={() => setShownOriginExpanded(true)}
+      />
+    );
+  }
+  // Render intact peer envelopes and pure runtime notifications in their existing rows.
+  if (annotation === null && images.length === 0 && fileChips.length === 0) {
+    // The server's runtime-notice mark wins over text shape.
+    if (bubble.runtimeNotice) return <SystemMessageView message={runtimeNoticeMessage(text)} />;
     const peerMessage = parsePeerMessage(text);
-    if (peerMessage) return <PeerMessageView message={peerMessage} />;
-    const parsed = parseSystemMessage(text);
-    if (parsed) return <SystemMessageView message={parsed} />;
+    if (peerMessage) {
+      return (
+        <PeerMessageView
+          message={peerMessage}
+          onCollapse={collapsesOrigin ? () => setShownOriginExpanded(false) : undefined}
+        />
+      );
+    }
+    if (!origin) {
+      const parsed = parseSystemMessage(text);
+      if (parsed) return <SystemMessageView message={parsed} />;
+    }
   }
   // Badge OTHER contributors' messages only (never your own).
   const author = bubble.createdBy;
   const showAuthorBadge = shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
+  // Edit copies the text of a message you sent, shared session or not; single-user
+  // messages carry no author. A pending message counts once the server has it.
+  const canEdit =
+    editSentMessage !== null &&
+    (!bubble.pending || bubble.accepted === true) &&
+    (author === undefined || author === getCurrentUserId()) &&
+    text.trim().length > 0;
 
   return (
     <Message
@@ -1237,10 +1408,24 @@ function UserBubble({
             }
           >
             {origin && (
-              <SessionMessageOriginLine
-                sourceId={origin.sourceId}
-                currentSessionId={sessionId ?? null}
-              />
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <SessionMessageOriginLine
+                  sourceId={origin.sourceId}
+                  currentSessionId={sessionId ?? null}
+                />
+                {collapsesOrigin && (
+                  <button
+                    type="button"
+                    onClick={() => setShownOriginExpanded(false)}
+                    aria-expanded
+                    aria-label="Collapse message"
+                    data-testid="collapse-session-message"
+                    className="text-muted-foreground transition-colors hover:text-foreground"
+                  >
+                    <ChevronUpIcon className="size-3" />
+                  </button>
+                )}
+              </div>
             )}
             {/* Keep text and attachments in authored order. Collapsed prompts send
                 only COLLAPSE_THRESHOLD text characters to Markdown and clip at max-h-64. */}
@@ -1257,30 +1442,44 @@ function UserBubble({
                   />
                 );
               let budget = effectiveCollapsed ? COLLAPSE_THRESHOLD : Number.POSITIVE_INFINITY;
+              let renderedTextBlock = false;
               const blocks = keyedContent.map(({ block, key }) => {
                 if (isTextBlock(block)) {
                   const full = isShellCommand
                     ? block.text
                     : userMarkdownText([block], taggedSessions);
                   if (!full.trim() || budget <= 0) return null;
-                  const visible = budget < full.length ? sliceByCodePoint(full, budget) : full;
-                  budget -= visible.length;
+                  const clipped = budget < full.length;
+                  const prefix = clipped ? sliceByCodePoint(full, budget) : full;
+                  budget -= prefix.length;
+                  const visible =
+                    clipped && !isShellCommand ? omitIncompleteLocalReviewComment(prefix) : prefix;
                   if (isShellCommand)
                     return (
                       <pre key={key} className="whitespace-pre-wrap break-words font-mono text-sm">
                         <code>{visible}</code>
                       </pre>
                     );
+                  const isFirstTextBlock = !renderedTextBlock;
+                  renderedTextBlock = true;
+                  if (designRequest) {
+                    return isFirstTextBlock ? (
+                      <DesignRequestCard
+                        key={key}
+                        request={
+                          effectiveCollapsed
+                            ? clipDesignRequest(designRequest, COLLAPSE_THRESHOLD)
+                            : designRequest
+                        }
+                      />
+                    ) : null;
+                  }
                   return (
-                    <FilePathAwareMessageResponse
+                    <UserMessageMarkdown
                       key={key}
-                      className="text-message"
-                      breaks
-                      mode="static"
-                      remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
-                    >
-                      {visible}
-                    </FilePathAwareMessageResponse>
+                      text={visible}
+                      leadingCommand={isFirstTextBlock ? command?.token : undefined}
+                    />
                   );
                 }
                 if (block.type === "input_image") {
@@ -1359,7 +1558,7 @@ function UserBubble({
           <PendingSendIndicator sinceMs={bubble.sendingSinceMs} />
         )}
         {visibilityToggle}
-        <div className="flex max-w-full items-center justify-end gap-3 pt-1">
+        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
           {/* Outside the hover-revealed actions: a mid-turn message can wait
               minutes behind a long tool call and must not look delivered. */}
           {awaitingAgent && (
@@ -1370,6 +1569,29 @@ function UserBubble({
             >
               The agent will read this after its current step
             </span>
+          )}
+          {dismissibleId && sessionId && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="shrink-0 text-muted-foreground"
+              title={interfaceText("dismissPendingInputHint")}
+              disabled={dismissing}
+              onClick={async (event) => {
+                event.stopPropagation();
+                setDismissing(true);
+                try {
+                  await dismissNativePendingInput(sessionId, dismissibleId);
+                } catch {
+                  showToast(interfaceText("dismissPendingInputFailed"));
+                } finally {
+                  setDismissing(false);
+                }
+              }}
+            >
+              {interfaceText("dismissPendingInput")}
+            </Button>
           )}
           <div
             id={actionsId}
@@ -1398,13 +1620,28 @@ function UserBubble({
               <MessageAction
                 tooltip={isLinkCopied ? "Copied!" : "Copy link"}
                 size="icon-xxs"
-                className="[@media(pointer:coarse)]:size-8"
+                className="max-md:size-8"
                 data-testid="copy-message-link"
                 disabled={bubble.pending}
                 onClick={handleCopyLink}
               >
                 {isLinkCopied ? <CheckIcon size={14} /> : <Link2Icon size={14} />}
               </MessageAction>
+              {canEdit && (
+                <MessageAction
+                  tooltip="Edit and resend"
+                  size="icon-xxs"
+                  className="max-md:size-8"
+                  onClick={() =>
+                    editSentMessage({
+                      text: isShellCommand ? text : userMessageBody(bubble.content),
+                    })
+                  }
+                  componentId="chat.message.edit_user"
+                >
+                  <PencilIcon size={14} />
+                </MessageAction>
+              )}
             </MessageActions>
           </div>
         </div>
@@ -1445,9 +1682,7 @@ function AssistantBubble({
   const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationId = sessionId ?? scopedConversationId ?? activeConversationId;
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
-  const rootHasPendingElicitation = useChatStore((s) =>
-    s.blocks.some((b) => b.type === "elicitation" && b.status === "pending" && b.asyncKind == null),
-  );
+  const rootHasPendingElicitation = useChatStore((s) => hasPendingElicitationBlock(s.blocks));
   // Archive/library viewers (readOnly) never show a live status regardless of
   // scope — there's no session to be pending on.
   const sessionStatus = readOnly
@@ -1461,9 +1696,7 @@ function AssistantBubble({
   const hasPendingElicitation = readOnly
     ? false
     : scopedConversationId
-      ? scopedState.blocks.some(
-          (b) => b.type === "elicitation" && b.status === "pending" && b.asyncKind == null,
-        )
+      ? hasPendingElicitationBlock(scopedState.blocks)
       : rootHasPendingElicitation;
   // Getter computes the markdown lazily at click time.
   const { isCopied, handleCopy } = useCopyMessage(
@@ -1473,8 +1706,10 @@ function AssistantBubble({
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(bubble.responseId);
   const flashing = useChatStore((s) => s.flashItemId === bubble.responseId);
   const foldNarration = useFoldAssistantNarration();
+  const workflowsEnabled = isFeatureEnabled(useServerInfo(), "workflows");
   // null outside AppShell's provider (isolated tests) → hide the action.
   const forkDialog = useForkDialog();
+  const forkAvailability = forkFromResponseAvailability(forkDialog, bubble.lifecycle);
   const queryClient = useContext(QueryClientContext);
   const handleRetryError = useCallback(
     async (item: Extract<RenderItem, { kind: "error" }>) => {
@@ -1502,11 +1737,13 @@ function AssistantBubble({
           current.sessionStatus === "running" ||
           current.sessionStatus === "waiting" ||
           current.pendingUserMessages.length > 0 ||
-          current.blocks.some((block) => block.type === "elicitation" && block.status === "pending")
+          current.blocks.some(isPendingBlockingElicitation)
         ) {
           throw new Error("Wait for the current turn to finish before retrying");
         }
+        const endPlanStop = supersedePlanStop(conversationId);
         await continueFailedTurn(conversationId);
+        endPlanStop();
         return;
       }
       try {
@@ -1545,6 +1782,7 @@ function AssistantBubble({
     showsWorking,
     defaultExpanded: bubble.defaultExpanded,
     foldNarration,
+    workflowsEnabled,
   });
 
   // Elicitation cards want full chat-column width to match the composer.
@@ -1645,7 +1883,7 @@ function AssistantBubble({
                   <MessageAction
                     tooltip="Copy"
                     size="icon-xxs"
-                    className="[@media(pointer:coarse)]:size-8"
+                    className="max-md:size-8"
                     onClick={handleCopy}
                     componentId="chat.message.copy_assistant"
                   >
@@ -1655,7 +1893,7 @@ function AssistantBubble({
                 {/* Fork from this response: clone the session with history
                     truncated after this turn. Hidden while streaming and when
                     the session can't be forked. */}
-                {!readOnly && forkDialog?.canFork && bubble.lifecycle !== "streaming" && (
+                {!readOnly && forkDialog && isCommandListed(forkAvailability) && (
                   <DisabledActionTooltip reason={forkDialog.disabledReason} label="Fork from here">
                     <MessageAction
                       tooltip={forkDialog.disabledReason ? undefined : "Fork from here"}
@@ -1697,7 +1935,7 @@ function AssistantBubble({
         )}
         {trailingNotices.map((notice, index) =>
           notice.kind === "subagent_activity" ? (
-            <SubagentActivityMessage
+            <ActivityNotice
               key={notice.itemId ?? `subagent-activity-${index}`}
               data={notice.data}
             />

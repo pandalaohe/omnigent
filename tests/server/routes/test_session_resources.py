@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
+import ntpath
 import re
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
@@ -18,11 +21,13 @@ from urllib.parse import quote
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID, Conversation, ConversationItem, PagedList
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
+from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_token
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime import (
     _globals,
@@ -39,7 +44,14 @@ from omnigent.server.auth import (
     LEVEL_READ,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes._gzip_route import (
+    GZIP_COMPRESSLEVEL,
+    GZIP_MINIMUM_SIZE,
+    SKIP_GZIP_STATE_KEY,
+    _StateAwareGZipResponder,
+)
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.standing_approval import StandingApprovalService
@@ -513,6 +525,11 @@ class _FakeRunnerRouter:
         self.client = client
         self.resource_calls: list[str] = []
         self.resource_conversations: list[Conversation | None] = []
+
+    def client_for_session_control(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> _RoutedRunner:
+        return self.client_for_session_resources(conversation_id, conversation=conversation)
 
     def client_for_session_resources(
         self,
@@ -1330,6 +1347,158 @@ async def test_list_terminals_without_runner_advert_leaves_payload_untouched(
     assert resp.status_code == 200
     (item,) = resp.json()["data"]
     assert "direct_attach_url" not in item["metadata"]
+
+
+_DIRECT_ACCESS_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_DIRECT_ACCESS_URL = f"/v1/sessions/{_DIRECT_ACCESS_SESSION}/workspace/direct-access"
+_DIRECT_ACCESS_KEY = "direct-access-test-key-0123456789abcdef"
+
+
+def _offer_direct_access(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    flag: bool = True,
+    host: bool = True,
+    socket: bool = True,
+    sandbox: str | None = "none",
+) -> None:
+    """Bind the canned session to a host; each keyword can break one precondition."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    if flag:
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.WORKSPACE_DIRECT_ACCESS}))
+    conv = app.state.test_conversation_store._conversations[_DIRECT_ACCESS_SESSION]
+    conv.host_id = "host_direct"
+    conv.workspace = "/workspace"
+    if host:
+        app.state.test_host_registry.register(
+            conv.host_id,
+            object(),  # type: ignore[arg-type]
+            HostHelloFrame(
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="direct",
+                workspace_socket="/tmp/omnigent-workspace-t/workspace.sock" if socket else None,
+                workspace_token_key=_DIRECT_ACCESS_KEY if socket else None,
+            ),
+            owner=None,
+        )
+    spec = _direct_access_spec(sandbox)
+    monkeypatch.setattr(sessions_module, "_load_agent_spec_for_session", lambda *_: spec)
+
+
+def _direct_access_spec(sandbox: str | None) -> Any:
+    """An agent spec that is unconfined for ``"none"`` and confined for ``None``."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.spec.types import AgentSpec
+
+    os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(type=sandbox) if sandbox else None)
+    return AgentSpec(spec_version=1, os_env=os_env)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_sandbox", "status"), [("none", 200), (None, 404)], ids=["unconfined", "confined"]
+)
+async def test_direct_access_for_a_hostless_child_uses_its_own_workspace_and_sandbox(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    child_sandbox: str | None,
+    status: int,
+) -> None:
+    """A sub-agent runs on its parent's host but keeps its own workspace and spec."""
+    import dataclasses
+
+    from omnigent.server.routes import sessions as sessions_module
+
+    _offer_direct_access(app, monkeypatch)
+    conversations = app.state.test_conversation_store._conversations
+    parent = conversations[_DIRECT_ACCESS_SESSION]
+    child = dataclasses.replace(
+        parent,
+        id="child_session",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        root_conversation_id=parent.id,
+        host_id=None,
+        workspace="/workspace/child",
+    )
+    conversations[child.id] = child
+    specs = {parent.id: _direct_access_spec("none"), child.id: _direct_access_spec(child_sandbox)}
+    monkeypatch.setattr(
+        sessions_module, "_load_agent_spec_for_session", lambda conv, *_: specs[conv.id]
+    )
+
+    resp = await client.post(f"/v1/sessions/{child.id}/workspace/direct-access")
+
+    assert resp.status_code == status, resp.text
+    if status == 200:
+        grant = verify_token(_DIRECT_ACCESS_KEY, resp.json()["token"], host_id="host_direct")
+        assert grant == WorkspaceGrant(session_id=child.id, workspace="/workspace/child")
+
+
+@pytest.mark.asyncio
+async def test_direct_access_gives_the_owner_a_token_the_host_accepts(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-user mode is owner mode; the token names this session's workspace."""
+    _offer_direct_access(app, monkeypatch)
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["host_id"] == "host_direct"
+    assert body["socket_path"] == "/tmp/omnigent-workspace-t/workspace.sock"
+    assert verify_token(_DIRECT_ACCESS_KEY, body["token"], host_id="host_direct") == (
+        WorkspaceGrant(session_id=_DIRECT_ACCESS_SESSION, workspace="/workspace")
+    )
+    assert 0 < body["expires_at"] - time.time() <= TOKEN_TTL_S
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken",
+    [{"flag": False}, {"host": False}, {"socket": False}, {"sandbox": None}],
+    ids=["flag-off", "host-offline", "host-without-socket", "confined-session"],
+)
+async def test_direct_access_refuses_when_a_precondition_fails(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: dict[str, Any],
+) -> None:
+    """Every refusal is a 404, so the client keeps using the server route."""
+    _offer_direct_access(app, monkeypatch, **broken)
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 404, resp.text
+    assert "token" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_direct_access_readdresses_a_host_on_another_replica(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host live on another replica gets the wrong-replica retry signal, not a 404."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import WrongReplicaError
+
+    _offer_direct_access(app, monkeypatch, host=False)
+    app.state.host_store = SimpleNamespace(get_host=lambda _host_id: object())
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources.host_absent_error",
+        lambda _host: WrongReplicaError("host is on another replica", host_id="host_direct"),
+    )
+
+    resp = await client.post(_DIRECT_ACCESS_URL)
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "wrong_replica"
 
 
 @pytest.mark.asyncio
@@ -3743,6 +3912,82 @@ async def test_github_info_proxies_to_runner(client: httpx.AsyncClient) -> None:
     ) in fake_runner.calls
 
 
+@pytest.mark.asyncio
+async def test_only_a_github_info_poll_lets_the_runner_answer_from_its_previous_read(
+    client: httpx.AsyncClient,
+) -> None:
+    """A client's poll forwards ``allow_cached``; other reads ask the runner for a fresh one."""
+    runner = _FakeRunnerClient(payload={"object": "session.github.info", "available": True})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github"
+
+    polled = await client.get(path, params={"allow_cached": "true"})
+    plain = await client.get(path)
+
+    assert (polled.status_code, plain.status_code) == (200, 200)
+    assert runner.get_params == [{"allow_cached": True}, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{}, {"allow_cached": "true"}], ids=["one-shot", "poll"])
+async def test_github_info_serves_a_tunnelled_runners_late_answer_unchanged(
+    client: httpx.AsyncClient, params: dict[str, str]
+) -> None:
+    """A runner answer that arrives over the tunnel late and in parts is served unchanged."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        ResponseBodyFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+
+    class _QuietRunnerSocket:
+        async def send_text(self, data: str) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[])
+    registry.register("runner_one", _QuietRunnerSocket(), hello)
+    runner_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, "runner_one"),
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    )
+    set_runner_router(_FakeRunnerRouter(runner_client))  # type: ignore[arg-type]
+    payload = {"object": "session.github.info", "available": True, "pr": None}
+
+    read = asyncio.create_task(
+        client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github", params=params)
+    )
+    session = registry.get("runner_one")
+    assert session is not None
+    await poll_until_async(lambda: len(session.in_flight) == 1, timeout_s=budget(5))
+    request_id = next(iter(session.in_flight))
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one",
+        ResponseHeadFrame(
+            id=request_id, status=200, headers=[["content-type", "application/json"]]
+        ),
+    )
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one", ResponseBodyFrame(id=request_id, body=json.dumps(payload), encoding="utf-8")
+    )
+    registry.route_response_frame("runner_one", ResponseEndFrame(id=request_id))
+    resp = await asyncio.wait_for(read, timeout=budget(5))
+    await runner_client.aclose()
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    assert not session.in_flight
+
+
 def _pr_app(db_uri: str, **router_options: Any) -> FastAPI:
     """App whose sessions keep their pull requests in a real SQLite store."""
     SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
@@ -3870,6 +4115,25 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
 
 
 @pytest.mark.asyncio
+async def test_a_cached_runner_answer_does_not_replace_a_newer_stored_state(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    """A runner answer from an earlier read is stored as of when that read began."""
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    merged = {**_pr_info(), "pr": {**_pr_info()["pr"], "state": "MERGED"}}  # type: ignore[dict-item]
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=merged)))  # type: ignore[arg-type]
+    assert (await pr_client.get(path)).status_code == 200
+
+    cached = {**_pr_info(), "cache_age_s": 60.0}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=cached)))  # type: ignore[arg-type]
+    answered = await pr_client.get(path)
+    assert answered.status_code == 200, answered.text
+    assert "cache_age_s" not in answered.json()
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert listed.json()["data"][0]["state"] == "MERGED"
+
+
+@pytest.mark.asyncio
 async def test_linking_checks_the_session_limit_before_asking_the_host(
     pr_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3949,6 +4213,41 @@ async def test_a_listed_session_is_imported_from_its_runner_in_the_background(
 
 
 @pytest.mark.asyncio
+async def test_background_pr_refreshes_and_plain_reads_ask_the_runner_for_a_fresh_read(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """Only a client's poll may take the runner's earlier read; refreshes after turns may not."""
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    conversation_store._conversations[_PR_SESSION].runner_id = "runner_pr"
+    refresher = PullRequestRefresher()
+    app = _sessions_app(conversation_store, pull_request_refresher=refresher)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_OnlineRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        refresher.request(_PR_SESSION)
+        await asyncio.sleep(0)
+        while refresher._running:
+            await asyncio.gather(*refresher._running.values())
+        plain = await client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
+    assert plain.status_code == 200, plain.text
+    gets = [url for method, url in runner.calls if method == "GET"]
+    github_reads = [
+        params or {}
+        for url, params in zip(gets, runner.get_params, strict=True)
+        if url.endswith("/resources/github")
+    ]
+    assert len(github_reads) == 2
+    assert all("allow_cached" not in params for params in github_reads)
+
+
+@pytest.mark.asyncio
 async def test_pull_request_list_pages_by_url(pr_client: httpx.AsyncClient) -> None:
     set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
     await pr_client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
@@ -4004,7 +4303,7 @@ async def test_unlink_on_the_wrong_replica_asks_the_client_to_re_address(
 @pytest.mark.parametrize(
     ("level", "list_status", "unlink_status"),
     # Without a grant the session reads as missing.
-    [(None, 404, 404), (LEVEL_READ, 200, 403), (LEVEL_EDIT, 200, 200)],
+    [(None, 404, 404), (LEVEL_READ, 200, 403), (LEVEL_EDIT, 200, 403), (LEVEL_OWNER, 200, 200)],
 )
 async def test_stored_pull_request_routes_check_session_access(
     runner_globals_reset: None,
@@ -4158,11 +4457,16 @@ def test_pr_attachments_fit_one_tunnel_frame() -> None:
 
 
 @pytest.mark.asyncio
-async def test_github_merge_relays_the_runner_refusal(client: httpx.AsyncClient) -> None:
+@pytest.mark.parametrize(
+    ("route", "extra"), [("merge", {}), ("merge-as", {"account": "personal"})]
+)
+async def test_github_merge_relays_the_runner_refusal(
+    client: httpx.AsyncClient, route: str, extra: dict[str, str]
+) -> None:
     """A refused merge keeps the runner's status and message, with the PR edit wait."""
     from omnigent.server.routes.sessions import routes_resources
 
-    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/merge"
+    path = f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/{route}"
     detail = "The pull request's branch changed since the panel loaded."
     fake_runner = _FakeRunnerClient(responses={path: (400, {"detail": detail})})
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
@@ -4178,6 +4482,7 @@ async def test_github_merge_relays_the_runner_refusal(client: httpx.AsyncClient)
         "pr_url": "https://github.com/acme/widgets/pull/17",
         "merge_method": "merge",
         "expected_head": "a" * 40,
+        **extra,
     }
 
     resp = await client.post(path, json={**body, "admin": True})
@@ -4187,6 +4492,29 @@ async def test_github_merge_relays_the_runner_refusal(client: httpx.AsyncClient)
     assert timeouts == [routes_resources._PR_EDIT_PROXY_TIMEOUT_S]
     # Only the known fields are forwarded.
     assert fake_runner.post_json_calls == [(path, body)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [None, "", " ", 7])
+async def test_github_merge_as_requires_an_account(
+    client: httpx.AsyncClient, account: object
+) -> None:
+    """Without an account to bind, merge-as is refused, never sent as a plain merge."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/merge-as"
+    fake_runner = _FakeRunnerClient(payload={"object": "session.github.pr_merge"})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    body = {
+        "pr_url": "https://github.com/acme/widgets/pull/17",
+        "merge_method": "merge",
+        "expected_head": "a" * 40,
+        "account": account,
+    }
+
+    resp = await client.post(path, json=body)
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Expected an account to merge as"
+    assert fake_runner.post_json_calls == []
 
 
 @pytest.mark.asyncio
@@ -4247,6 +4575,25 @@ async def test_github_commit_diff_forwards_the_commit_to_the_runner(
         "GET",
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/commit-diff",
     ) in fake_runner.calls
+
+
+@pytest.mark.asyncio
+async def test_github_compare_diff_forwards_both_commits_to_the_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /resources/github/compare-diff proxies the head and the picked commit."""
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github/compare-diff"
+    payload = {"object": "session.github.pr_diff", "patch": "through head\n"}
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    head, start = "a" * 40, "c" * 40
+
+    resp = await client.get(path, params={"head_sha": head, "from_sha": start})
+
+    assert resp.status_code == 200
+    assert resp.json() == payload
+    assert {"head_sha": head, "from_sha": start} in fake_runner.get_params
+    assert ("GET", path) in fake_runner.calls
 
 
 @pytest.mark.asyncio
@@ -4939,6 +5286,52 @@ async def test_filesystem_read_proxies_to_runner(
     assert resp.json()["content"] == "hello world"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows_single_slash", [True, False])
+@pytest.mark.parametrize(
+    ("path", "query", "status"),
+    [
+        ("", {"scope": "workspace"}, 200),
+        ("", {"scope": "workspace", "base": "host"}, 400),
+        ("/sample.png", {"scope": "workspace", "base": "host"}, 400),
+        ("/C:/workspace/sample.png", {"scope": "workspace"}, 400),
+        ("/sample.png", {"scope": "reach"}, 422),
+    ],
+)
+async def test_filesystem_workspace_scope_validates_the_request(
+    client: httpx.AsyncClient,
+    path: str,
+    query: dict[str, str],
+    status: int,
+    windows_single_slash: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not windows_single_slash:
+        # Python 3.13+ does not consider a single leading slash Windows-absolute.
+        original_isabs = ntpath.isabs
+        monkeypatch.setattr(
+            ntpath,
+            "isabs",
+            lambda path: (
+                original_isabs(path) and not (path.startswith("/") and not path.startswith("//"))
+            ),
+        )
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    response = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        f"/filesystem{path}",
+        params=query,
+    )
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.headers["X-Omnigent-File-Scope"] == "workspace"
+        assert response.headers["Access-Control-Expose-Headers"] == "X-Omnigent-File-Scope"
+    else:
+        assert fake_runner.calls == []
+        assert "X-Omnigent-File-Scope" not in response.headers
+
+
 @contextlib.asynccontextmanager
 async def _runner_app_client(runner: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     """Route session resources to a stub runner app over a real httpx client.
@@ -4967,9 +5360,13 @@ _DOWNLOAD_URL = (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "workspace"])
+@pytest.mark.parametrize("range_header", [None, "bytes=4096-8191", "bytes=16384-"])
 async def test_filesystem_download_streams_runner_attachment(
     client: httpx.AsyncClient,
     tmp_path: Path,
+    scope: str | None,
+    range_header: str | None,
 ) -> None:
     """``?download=true`` forwards the runner's attachment and headers verbatim.
 
@@ -4999,14 +5396,440 @@ async def test_filesystem_download_streams_runner_attachment(
         )
 
     async with _runner_app_client(runner):
-        resp = await client.get(_DOWNLOAD_URL)
+        resp = await client.get(
+            _DOWNLOAD_URL + (f"&scope={scope}" if scope else ""),
+            headers={"Range": range_header} if range_header else {},
+        )
+
+    assert seen == [("data/big.bin", True, scope or "reach")]
+    if range_header == "bytes=16384-":
+        assert resp.status_code == 416
+        assert resp.headers["content-range"] == f"bytes */{len(payload)}"
+        return
+    assert resp.status_code == (206 if range_header else 200)
+    expected = payload[4096:8192] if range_header else payload
+    assert resp.content == expected
+    assert resp.headers["content-disposition"] == 'attachment; filename="big.bin"'
+    assert resp.headers["content-length"] == str(len(expected))
+    assert resp.headers["accept-ranges"] == "bytes"
+    expose_headers = {
+        h.strip().lower() for h in resp.headers.get("access-control-expose-headers", "").split(",")
+    }
+    assert "accept-ranges" in expose_headers
+    if range_header:
+        assert resp.headers["content-range"] == f"bytes 4096-8191/{len(payload)}"
+        assert "content-range" in expose_headers
+    if scope == "workspace":
+        assert "x-omnigent-file-scope" in expose_headers
+    assert "content-encoding" not in resp.headers
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers.get("X-Omnigent-File-Scope") == scope
+
+
+@pytest.mark.asyncio
+async def test_filesystem_download_wake_false_serves_byte_range(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """``?download=true&wake=false`` answers Range requests with 206 and uncompressed bytes."""
+    payload = bytes(range(256)) * 64
+    (tmp_path / "report.pdf").write_bytes(payload)
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> FileResponse:
+        del session_id, environment_id, relative_path
+        return FileResponse(
+            tmp_path / "report.pdf",
+            filename="report.pdf",
+            media_type="application/pdf",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async with _runner_app_client(runner):
+        resp = await client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+            "/filesystem/report.pdf?download=true&wake=false",
+            headers={"Range": "bytes=0-4095", "Accept-Encoding": "gzip, deflate, br"},
+        )
+
+    assert resp.status_code == 206
+    assert resp.content == payload[:4096]
+    assert resp.headers["content-range"] == f"bytes 0-4095/{len(payload)}"
+    assert resp.headers["accept-ranges"] == "bytes"
+    assert resp.headers["etag"]
+    assert resp.headers["content-length"] == "4096"
+    assert "content-encoding" not in resp.headers
+    expose_headers = {
+        h.strip().lower() for h in resp.headers.get("access-control-expose-headers", "").split(",")
+    }
+    assert {"accept-ranges", "content-range", "etag"} <= expose_headers
+
+
+@pytest.mark.asyncio
+async def test_filesystem_download_with_gzip_header_stays_uncompressed(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """``?download=true&wake=false`` streams raw bytes uncompressed even with gzip accepted."""
+    payload = bytes(range(256)) * 32
+    (tmp_path / "photo.png").write_bytes(payload)
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE)
+    async def _serve(session_id: str, environment_id: str, relative_path: str) -> FileResponse:
+        del session_id, environment_id, relative_path
+        return FileResponse(tmp_path / "photo.png", filename="photo.png", media_type="image/png")
+
+    async with _runner_app_client(runner):
+        resp = await client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+            "/filesystem/photo.png?download=true&wake=false",
+            headers={"Accept-Encoding": "gzip, deflate, br"},
+        )
 
     assert resp.status_code == 200
     assert resp.content == payload
-    assert resp.headers["content-disposition"] == 'attachment; filename="big.bin"'
-    assert resp.headers["content-length"] == str(len(payload))
-    assert resp.headers["cache-control"] == "no-store"
-    assert seen == [("data/big.bin", True, "reach")]
+    assert "content-encoding" not in resp.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("range_header", [None, "bytes=0-65535"])
+async def test_filesystem_download_wake_false_does_not_reconnect_asleep_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    range_header: str | None,
+) -> None:
+    """Passive preview downloads (``wake=false``) return 503 without waking an asleep runner."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    class _AsleepRouter(_FakeRunnerRouter):
+        def client_for_session_resources(
+            self, session_id: str, *, conversation: Conversation | None = None
+        ) -> _RoutedRunner:
+            del session_id, conversation
+            raise OmnigentError("runner disconnected", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    wake = AsyncMock()
+    monkeypatch.setattr(routes_resources, "ensure_runner_connected", wake)
+    set_runner_router(_AsleepRouter(None))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"{_DOWNLOAD_URL}&wake=false",
+        headers={"Range": range_header} if range_header else {},
+    )
+
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "runner_unavailable"
+    wake.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_filesystem_etag_304_json_and_download_through_server(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """Server proxies ``If-None-Match`` and ``304`` cleanly on both JSON and raw routes."""
+    from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
+
+    target = tmp_path / "report.md"
+    target.write_text("# Report v1\n" * 200)
+    runner = FastAPI()
+
+    @runner.get(_FS_ROUTE, response_model=None)
+    async def _serve(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        download: bool = False,
+    ) -> Response:
+        del session_id, environment_id
+        etag = workspace_file_etag(target.stat())
+        inm = request.headers.get("if-none-match")
+        if download:
+            if if_none_match_matches(inm, etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-store"},
+                )
+            return FileResponse(
+                target,
+                filename="report.md",
+                headers={"ETag": etag, "Cache-Control": "no-store"},
+            )
+        if if_none_match_matches(inm, etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "private, no-cache"},
+            )
+        body = target.read_text()
+        return JSONResponse(
+            content={
+                "object": "session.environment.filesystem.file_content",
+                "path": relative_path,
+                "content_type": "text/markdown",
+                "encoding": "utf-8",
+                "content": body,
+                "bytes": len(body.encode()),
+                "truncated": False,
+            },
+            headers={"ETag": etag, "Cache-Control": "private, no-cache"},
+        )
+
+    json_url = (
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/report.md"
+    )
+    raw_url = f"{json_url}?download=true&wake=false"
+
+    async with _runner_app_client(runner):
+        # JSON route with gzip accepted: 200 -> 304 (no body, no gzip) -> 200 on edit.
+        r1 = await client.get(json_url, headers={"Accept-Encoding": "gzip, deflate, br"})
+        assert r1.status_code == 200
+        etag1 = r1.headers["etag"]
+        assert etag1.startswith('W/"')
+        assert r1.headers["cache-control"] == "private, no-cache"
+        assert r1.headers["access-control-expose-headers"] == "ETag"
+
+        r2 = await client.get(
+            json_url,
+            headers={"If-None-Match": etag1, "Accept-Encoding": "gzip, deflate, br"},
+        )
+        assert r2.status_code == 304
+        assert r2.content == b""
+        assert r2.headers["etag"] == etag1
+        assert "content-encoding" not in r2.headers
+
+        # Raw download route: 200 -> 304 -> 200 after edit.
+        d1 = await client.get(raw_url)
+        assert d1.status_code == 200
+        assert d1.headers["etag"] == etag1
+        exposed = {
+            h.strip().lower() for h in d1.headers["access-control-expose-headers"].split(",")
+        }
+        assert "etag" in exposed
+
+        d2 = await client.get(raw_url, headers={"If-None-Match": etag1})
+        assert d2.status_code == 304
+        assert d2.content == b""
+        assert d2.headers["etag"] == etag1
+        assert d2.headers["cache-control"] == "no-store"
+
+        target.write_text("# Report v2\n" * 200)
+        r3 = await client.get(json_url, headers={"If-None-Match": etag1})
+        assert r3.status_code == 200
+        assert r3.json()["content"].startswith("# Report v2")
+        assert r3.headers["etag"] != etag1
+
+
+@pytest.mark.asyncio
+async def test_filesystem_etag_304_over_ws_tunnel(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """Conditional 304 works end-to-end over a remote ``WSTunnelTransport``."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.os_env import create_os_environment
+    from omnigent.runner import create_runner_app
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        RequestFrame,
+        decode_frame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.serve import dispatch_via_asgi
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from tests.runner.helpers import NullServerClient
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "notes.md").write_text("tunnel content v1")
+
+    os_env = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(ws), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert os_env is not None
+    reg = SessionResourceRegistry()
+    reg._primary_envs["79b22ebd2309e48fdeb450c65611d51b"] = os_env
+    runner_app = create_runner_app(
+        resource_registry=reg,
+        runner_workspace=ws,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    # Wire a real in-process WebSocket runner tunnel (WSTunnelTransport <-> dispatch_via_asgi).
+    tunnel_registry = TunnelRegistry()
+    dispatch_tasks: set[asyncio.Task[None]] = set()
+
+    class _LoopbackRunnerWS:
+        async def send_text(self, text: str) -> None:
+            frame = decode_frame(text)
+            if isinstance(frame, RequestFrame):
+                task = asyncio.create_task(
+                    dispatch_via_asgi(
+                        runner_app,
+                        frame,
+                        lambda out: _deliver_to_server(out),
+                    )
+                )
+                dispatch_tasks.add(task)
+                task.add_done_callback(dispatch_tasks.discard)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            del code, reason
+
+    async def _deliver_to_server(raw_frame: str) -> None:
+        tunnel_registry.route_response_frame("runner_t1", decode_frame(raw_frame))
+
+    tunnel_session = tunnel_registry.register(
+        "runner_t1",
+        _LoopbackRunnerWS(),  # type: ignore[arg-type]
+        HelloFrame(runner_version="1.0.0", frame_protocol_version=1, connection_id="c1"),
+    )
+
+    async def _drain_outbound() -> None:
+        while True:
+            item = await tunnel_session.outbound_queue.get()
+            if item is None:
+                return
+            await tunnel_session.ws.send_text(item.data)
+
+    drain_task = asyncio.create_task(_drain_outbound())
+
+    json_url = (
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+        "/filesystem/notes.md"
+    )
+    raw_url = f"{json_url}?download=true&wake=false"
+
+    try:
+        async with httpx.AsyncClient(
+            transport=WSTunnelTransport(tunnel_registry, "runner_t1"),
+            base_url="http://runner",
+        ) as tunneled_client:
+            set_runner_router(_FakeRunnerRouter(tunneled_client))  # type: ignore[arg-type]
+
+            t1 = await client.get(json_url)
+            assert t1.status_code == 200
+            etag = t1.headers["etag"]
+            assert etag.startswith('W/"')
+
+            t2 = await client.get(json_url, headers={"If-None-Match": etag})
+            assert t2.status_code == 304
+            assert t2.content == b""
+            assert t2.headers["etag"] == etag
+
+            tr = await client.get(raw_url, headers={"If-None-Match": etag})
+            assert tr.status_code == 304
+            assert tr.content == b""
+            assert tr.headers["etag"] == etag
+
+            (ws / "notes.md").write_text("tunnel content v2")
+            t3 = await client.get(json_url, headers={"If-None-Match": etag})
+            assert t3.status_code == 200
+            assert t3.json()["content"] == "tunnel content v2"
+            assert t3.headers["etag"] != etag
+
+            # Binary file update over the runner tunnel refreshes on ?download=true&wake=false.
+            bin_path = ws / "pic.png"
+            bin_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00v1")
+            bin_url = (
+                "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default"
+                "/filesystem/pic.png?download=true&wake=false"
+            )
+            b1 = await client.get(bin_url)
+            assert b1.status_code == 200
+            assert b1.content == b"\x89PNG\r\n\x1a\n\x00v1"
+            bin_etag1 = b1.headers["etag"]
+
+            b2 = await client.get(bin_url, headers={"If-None-Match": bin_etag1})
+            assert b2.status_code == 304
+            assert b2.content == b""
+
+            bin_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00v2-updated")
+            b3 = await client.get(bin_url, headers={"If-None-Match": bin_etag1})
+            assert b3.status_code == 200
+            assert b3.content == b"\x89PNG\r\n\x1a\n\x00v2-updated"
+            assert b3.headers["etag"] != bin_etag1
+    finally:
+        drain_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await drain_task
+
+
+@pytest.mark.asyncio
+async def test_filesystem_etag_304_asleep_host_fallback(
+    offline_env_client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Asleep-runner host fallback emits weak ETags, strips ``_etag``, and serves 304."""
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.workspace_fs import WorkspaceReader
+
+    ws = tmp_path / "offline_ws"
+    ws.mkdir()
+    (ws / "notes.md").write_text("host fallback v1")
+    reader = WorkspaceReader(ws)
+
+    async def _fake_host_read(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, workspace, session_id
+        assert op == "list_or_read"
+        return reader.list_or_read(
+            str(params.get("path", "")),
+            include_etag=bool(params.get("include_etag", False)),
+            if_none_match=params.get("if_none_match"),
+        )
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_host_read)
+    url = f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/filesystem/notes.md"
+
+    h1 = await offline_env_client.get(url)
+    assert h1.status_code == 200
+    assert h1.json()["content"] == "host fallback v1"
+    assert "_etag" not in h1.json()
+    etag = h1.headers["etag"]
+    assert etag.startswith('W/"')
+
+    h2 = await offline_env_client.get(url, headers={"If-None-Match": etag})
+    assert h2.status_code == 304
+    assert h2.content == b""
+    assert h2.headers["etag"] == etag
+
+    (ws / "notes.md").write_text("host fallback v2")
+    h3 = await offline_env_client.get(url, headers={"If-None-Match": etag})
+    assert h3.status_code == 200
+    assert h3.json()["content"] == "host fallback v2"
+    assert h3.headers["etag"] != etag
+
+    # Mixed-version legacy host ignores include_etag/if_none_match and still serves 200.
+    async def _legacy_host_read(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, op, workspace, session_id
+        return reader.list_or_read(str(params.get("path", "")))
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _legacy_host_read)
+    legacy = await offline_env_client.get(url, headers={"If-None-Match": h3.headers["etag"]})
+    assert legacy.status_code == 200
+    assert legacy.json()["content"] == "host fallback v2"
+    assert "etag" not in legacy.headers
 
 
 @pytest.mark.asyncio
@@ -8232,7 +9055,7 @@ class _ReconnectWaitRouter:
         self._reconnects = reconnects
         self.waits: list[tuple[str, float]] = []
 
-    def require_mcp_registry_support(self, conversation: Conversation) -> None:
+    def require_runtime_support(self, conversation: Conversation) -> None:
         """These reconnect fixtures have no registry MCPs."""
 
     async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> bool:
@@ -9528,6 +10351,251 @@ async def test_relay_records_codex_refusal_for_exact_peer_attempt(code: str) -> 
         pending_inputs.reset_for_tests()
 
 
+@pytest.mark.parametrize("server_copy_expired", [True, False])
+@pytest.mark.parametrize("parked_response_id", [None, "resp_" + "c" * 32])
+async def test_relay_records_queued_native_messages_reported_after_a_long_prompt_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    parked_response_id: str | None,
+    server_copy_expired: bool,
+) -> None:
+    """Messages the runner reports as not sent after a long prompt wait stay visible.
+
+    Two web messages are queued behind an unanswered native prompt. When the
+    runner's human-wait hold runs out, it reports each message as an
+    input-only failure under its own response id, carrying its content, while
+    the turn is still parked. Each must become the user message plus its
+    not-sent error under that id and be published live. That holds both when
+    the server's queued copies outlived their TTL and when they are still
+    there. The parked turn, with or without a tracked response, keeps its
+    status and response id.
+    """
+    from omnigent.runner.app import _prompt_wait_expired_failure
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    texts = ["first follow-up", "second follow-up"]
+    bodies = []
+    for text, stable_id in zip(
+        texts,
+        ["7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d", "8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e"],
+        strict=True,
+    ):
+        content = [{"type": "input_text", "text": text}]
+        pending_id = pending_inputs.record(
+            session_id, content, created_by="alice@example.com", stable_id=stable_id
+        )
+        identity = pending_inputs.delivery_attributes_for(session_id, pending_id)
+        bodies.append({"type": "message", "content": content, **identity})
+    if server_copy_expired:
+        clock["t"] += pending_inputs._TTL_S + 1
+        assert pending_inputs.snapshot_for(session_id) == []
+    failures = [_prompt_wait_expired_failure(body) for body in bodies]
+    failure_ids = [failure["response"]["id"] for failure in failures]  # type: ignore[index]
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _session_id, event: published.append(event)
+    )
+    store = _ConversationStore()
+    # No saved startup inputs: the server's only copies were the expired ones.
+    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
+    parked_turn = (
+        [
+            _sse_frame(
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": parked_response_id, "model": "claude"},
+                }
+            )
+        ]
+        if parked_response_id is not None
+        else []
+    )
+    parked_turn_ends = (
+        [
+            _sse_frame({"type": "response.output_text.delta", "delta": "all done"}),
+            _sse_frame(
+                {
+                    "type": "response.completed",
+                    "response": {"id": parked_response_id, "status": "completed"},
+                }
+            ),
+        ]
+        if parked_response_id is not None
+        else []
+    )
+    client = _ScriptedStreamingRunnerClient(
+        [
+            *parked_turn,
+            _sse_frame(
+                {"type": "session.status", "status": "running", "blocked_on": "permission prompt"}
+            ),
+            *[_sse_frame(failure) for failure in failures],
+            *parked_turn_ends,
+            "data: [DONE]\n\n",
+        ]
+    )
+
+    try:
+        await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+        recorded = [
+            (item.type, item.response_id)
+            for item in store.appended_items
+            if item.response_id in failure_ids
+        ]
+        assert recorded == [
+            ("message", failure_ids[0]),
+            ("error", failure_ids[0]),
+            ("message", failure_ids[1]),
+            ("error", failure_ids[1]),
+        ]
+        messages = [
+            item
+            for item in store.appended_items
+            if item.type == "message" and item.response_id in failure_ids
+        ]
+        assert ["".join(b["text"] for b in m.data.content) for m in messages] == texts
+        assert all(m.data.role == "user" and m.data.user_authored for m in messages)
+        assert [m.created_by for m in messages] == [
+            None if server_copy_expired else "alice@example.com"
+        ] * 2
+        assert pending_inputs.snapshot_for(session_id) == []
+        errors = [
+            item
+            for item in store.appended_items
+            if item.type == "error" and item.response_id in failure_ids
+        ]
+        assert [e.data.code for e in errors] == ["native_prompt_wait_expired"] * 2
+        # Live clients get both pairs as conversation items, like a skipped native
+        # input, never as a response terminal they would apply to the active turn.
+        consumed = [event for event in published if event.get("type") == "session.input.consumed"]
+        assert [event["data"]["cleared_pending_id"] for event in consumed] == [
+            body["pending_id"] for body in bodies
+        ]
+        assert [
+            "".join(block["text"] for block in event["data"]["data"]["content"])
+            for event in consumed
+        ] == texts
+        live_errors = [
+            event["item"]
+            for event in published
+            if event.get("type") == "response.output_item.done"
+            and event["item"].get("type") == "error"
+        ]
+        assert [(item["response_id"], item["code"]) for item in live_errors] == [
+            (failure_id, "native_prompt_wait_expired") for failure_id in failure_ids
+        ]
+        # The parked turn is untouched: no response terminal or status edge from
+        # the failures, so no client closes its turn or flips to idle.
+        terminals = [
+            event
+            for event in published
+            if event.get("type")
+            in {
+                "response.completed",
+                "response.failed",
+                "response.cancelled",
+                "response.incomplete",
+            }
+        ]
+        assert [event["response"]["id"] for event in terminals] == (
+            [parked_response_id] if parked_response_id is not None else []
+        )
+        assert [
+            event.get("status") for event in published if event.get("type") == "session.status"
+        ] == ["running"]
+        if parked_response_id is None:
+            assert sessions_module._session_status_cache.get(session_id) == "running"
+        else:
+            # Its own reply still persists under its own response id.
+            assert [
+                item.response_id
+                for item in store.appended_items
+                if item.type == "message" and item.data.role == "assistant"
+            ] == [parked_response_id]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+def test_undelivered_input_content_is_bounded_and_well_formed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runner-sent content is used only as a list of blocks within the event size limit."""
+    from omnigent.server.routes._sessions import orchestration
+
+    block = {"type": "input_text", "text": "hi"}
+    encoded_bytes = len(json.dumps([block], separators=(",", ":")).encode())
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", encoded_bytes)
+    assert orchestration._undelivered_input_content({"input_content": [block]}) == [block]
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", encoded_bytes - 1)
+    assert orchestration._undelivered_input_content({"input_content": [block]}) is None
+    for malformed in (None, [], "hi", [block, "hi"], [{"type": "input_text", "text": object()}]):
+        assert orchestration._undelivered_input_content({"input_content": malformed}) is None
+    # Non-ASCII text counts as UTF-8 bytes, as the request limit does, not escaped.
+    wide = [{"type": "input_text", "text": "\u6f22\u5b57" * 4}]
+    wide_bytes = len(json.dumps(wide, separators=(",", ":"), ensure_ascii=False).encode())
+    assert wide_bytes < len(json.dumps(wide, separators=(",", ":")).encode())
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", wide_bytes)
+    assert orchestration._undelivered_input_content({"input_content": wide}) == wide
+    monkeypatch.setattr(orchestration, "MAX_SESSION_EVENT_REQUEST_BYTES", wide_bytes - 1)
+    assert orchestration._undelivered_input_content({"input_content": wide}) is None
+
+
+@pytest.mark.asyncio
+async def test_relay_records_each_contentless_input_only_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two input-only failures with no recoverable message each keep their own error.
+
+    Neither the server's queued copy nor the runner's content survives, so no
+    user message separates them; the errors are keyed by their own response
+    ids, not their text, so the second is still stored and shown.
+    """
+    from omnigent.runner.app import _prompt_wait_expired_failure
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    session_id = "64a784c3aa907d1774f44313546947c6"
+    failures = []
+    for stable_id in ("7f3a9c1e5b2d4f6a8c0e1d2b3a4f5c6d", "8a4b0d2f6c3e5a7b9d1f2e3c4b5a6d7e"):
+        failure = _prompt_wait_expired_failure(
+            {"type": "message", "content": [], "input_stable_id": stable_id}
+        )
+        assert "input_content" not in failure
+        failures.append(failure)
+    failure_ids = [failure["response"]["id"] for failure in failures]  # type: ignore[index]
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _session_id, event: published.append(event)
+    )
+    store = _ConversationStore()
+    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
+    client = _ScriptedStreamingRunnerClient(
+        [*[_sse_frame(failure) for failure in failures], "data: [DONE]\n\n"]
+    )
+    try:
+        await _relay_runner_stream(session_id, client, store)  # type: ignore[arg-type]
+
+        assert [(item.type, item.response_id) for item in store.appended_items] == [
+            ("error", failure_id) for failure_id in failure_ids
+        ]
+        assert [
+            event["item"]["response_id"]
+            for event in published
+            if event.get("type") == "response.output_item.done"
+        ] == failure_ids
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
 async def test_turnless_setup_failure_settles_by_stable_id_without_a_second_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10685,8 +11753,15 @@ _OFFLINE_WORKSPACE = "/opt/work/project"
 class _OfflineRunnerClient:
     """Runner client whose tunnel is gone, as a sleeping agent's is."""
 
-    async def get(self, url: str, *, params: Any = None, timeout: float | None = None) -> Any:
-        del params, timeout
+    async def get(
+        self,
+        url: str,
+        *,
+        params: Any = None,
+        headers: Any = None,
+        timeout: float | None = None,
+    ) -> Any:
+        del params, headers, timeout
         raise OmnigentError(f"runner is not connected ({url})", code=ErrorCode.RUNNER_UNAVAILABLE)
 
     async def post(self, url: str, **_kwargs: Any) -> Any:
@@ -10755,6 +11830,42 @@ async def offline_env_client(offline_env_app: FastAPI) -> AsyncIterator[httpx.As
     transport = httpx.ASGITransport(app=offline_env_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
         yield c
+
+
+@pytest.mark.asyncio
+async def test_workspace_scope_keeps_host_fallback_confined(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "sample.txt").write_text("workspace content")
+    (tmp_path / "other.txt").write_text("outside content")
+    (workspace / "linked.txt").symlink_to(tmp_path / "other.txt")
+    reader = WorkspaceReader(workspace)
+
+    async def read_from_host(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["workspace"] == _OFFLINE_WORKSPACE
+        assert kwargs["op"] == "list_or_read"
+        try:
+            return reader.list_or_read(**kwargs["params"])
+        except WorkspaceReaderError as exc:
+            raise _host_filesystem.HostFsError(exc.status, exc.code, exc.message) from exc
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", read_from_host)
+    prefix = f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/filesystem"
+    response = await offline_env_client.get(f"{prefix}/sample.txt?scope=workspace")
+    assert response.status_code == 200, response.text
+    assert response.json()["content"] == "workspace content"
+    assert response.headers["X-Omnigent-File-Scope"] == "workspace"
+
+    denied = await offline_env_client.get(f"{prefix}/linked.txt?scope=workspace")
+    assert denied.status_code == 400, denied.text
+    assert "X-Omnigent-File-Scope" not in denied.headers
 
 
 @pytest.mark.asyncio
@@ -11530,6 +12641,54 @@ async def test_sibling_environment_routes_are_not_gzipped(
     assert "content-encoding" not in resp.headers
 
 
+@pytest.mark.asyncio
+async def test_skip_gzip_responder_forwards_start_before_bodies() -> None:
+    """An opted-out response is forwarded as soon as each message is sent.
+
+    Holding the start message ties the opt-out to when a Starlette version
+    flushes it; 1.8.0 drops it, so the server answers 500.
+
+    :returns: None.
+    """
+    start: Message = {
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [(b"content-type", b"application/json")],
+    }
+    first_body: Message = {
+        "type": "http.response.body",
+        "body": b"x" * (GZIP_MINIMUM_SIZE * 2),
+        "more_body": True,
+    }
+    final_body: Message = {"type": "http.response.body", "body": b"", "more_body": False}
+    # Starlette's gzip path rewrites messages in place, so compare against copies.
+    expected = copy.deepcopy([start, first_body, final_body])
+    sent: list[Message] = []
+    sent_when_start_returned: list[Message] = []
+
+    async def handler(scope: Scope, receive: Receive, send: Send) -> None:
+        scope["state"][SKIP_GZIP_STATE_KEY] = True
+        await send(start)
+        sent_when_start_returned.extend(sent)
+        await send(first_body)
+        await send(final_body)
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def record(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {"type": "http", "headers": [(b"accept-encoding", b"gzip")], "state": {}}
+    responder = _StateAwareGZipResponder(
+        handler, GZIP_MINIMUM_SIZE, GZIP_COMPRESSLEVEL, scope["state"]
+    )
+    await responder(scope, receive, record)
+
+    assert sent == expected
+    assert sent_when_start_returned == expected[:1]
+
+
 @pytest.mark.parametrize(
     "resource,op",
     [
@@ -11605,6 +12764,13 @@ async def test_selected_pr_reaches_offline_host(
             {"commit_sha": "c" * 40},
             "github_commit_diff",
             "unknown fs op: 'github_commit_diff'",
+            404,
+        ),
+        (
+            "/compare-diff",
+            {"head_sha": "a" * 40, "from_sha": "c" * 40},
+            "github_compare_diff",
+            "unknown fs op: 'github_compare_diff'",
             404,
         ),
         (
@@ -11697,6 +12863,12 @@ async def test_pr_attachment_uses_bound_session_when_runner_offline(
             {"merge_method": "squash", "expected_head": "a" * 40},
             "github_merge",
             {"merge_method": "squash", "expected_head": "a" * 40},
+        ),
+        (
+            "/merge-as",
+            {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
+            "github_merge_as",
+            {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
         ),
         ("/disable-auto-merge", {"extra": True}, "github_disable_auto_merge", {}),
     ],
@@ -11935,6 +13107,7 @@ async def test_sdk_send_rechecks_runtime_after_upload(
     assert len(file_conv_store.appended_items) == 1 + int(retained_history)
 
 
+@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4"])
 @pytest.mark.parametrize(
     ("retained_history", "host_tier", "status"),
     [
@@ -11949,6 +13122,7 @@ async def test_native_send_requires_delivery_support_for_new_types(
     file_client: httpx.AsyncClient,
     file_app: FastAPI,
     file_conv_store: _ConversationStore,
+    filename: str,
     retained_history: bool,
     host_tier: str,
     status: int,
@@ -11965,12 +13139,13 @@ async def test_native_send_requires_delivery_support_for_new_types(
     runner = _FakeRunnerClient(payload={})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     set_runner_client(runner)  # type: ignore[arg-type]
-    file_app.state.filesystem_attachment_policy = lambda: FilesystemAttachmentPolicy(
-        all_types=True
-    )
+    if filename.endswith(".gz"):
+        file_app.state.filesystem_attachment_policy = lambda: FilesystemAttachmentPolicy(
+            all_types=True
+        )
     upload = await file_client.post(
         f"/v1/sessions/{session_id}/resources/files",
-        files={"file": ("trace.gz", b"\x1f\x8b", "application/gzip")},
+        files={"file": (filename, b"data", "application/octet-stream")},
     )
     assert upload.status_code == 201, upload.text
     content = [{"type": "input_file", "file_id": upload.json()["id"]}]

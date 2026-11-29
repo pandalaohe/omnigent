@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -23,6 +25,7 @@ from fastapi import FastAPI
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID
 from omnigent.entities.environment_filesystem import (
     DirectoryNotEmpty,
+    FilesystemEntry,
     FilesystemPathNotFound,
     InvalidPath,
     PathUnreachable,
@@ -34,6 +37,10 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.environment_filesystem import CallerProcessFilesystem, search_indexed_paths
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.filesystem_registry import GitFilesystemRegistry
+from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.workspace_file_search import walk_search
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
 
 
@@ -1026,6 +1033,358 @@ async def test_download_returns_complete_file_past_read_cap(
     assert resp.headers["content-disposition"] == 'attachment; filename="big.bin"'
     assert resp.headers["x-content-type-options"] == "nosniff"
     assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["etag"].startswith('W/"')
+
+
+@pytest.mark.asyncio
+async def test_filesystem_read_and_download_weak_etag_304_lifecycle(
+    client: httpx.AsyncClient,
+    workspace: Path,
+) -> None:
+    """Both JSON and ``?download=true`` file reads emit weak ETags and honor 304."""
+    target = workspace / "hello.txt"
+    url = (
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/hello.txt"
+    )
+
+    # JSON read: 200 with ETag -> 304 with empty body -> 200 after edit.
+    first_json = await client.get(url)
+    assert first_json.status_code == 200
+    assert first_json.json()["content"] == "hello world"
+    etag = first_json.headers["etag"]
+    assert etag.startswith('W/"')
+    assert first_json.headers["cache-control"] == "private, no-cache"
+
+    unchanged_json = await client.get(url, headers={"If-None-Match": etag})
+    assert unchanged_json.status_code == 304
+    assert unchanged_json.content == b""
+    assert unchanged_json.headers["etag"] == etag
+
+    # Raw download uses the exact same weak validator and short-circuits to 304.
+    unchanged_raw = await client.get(
+        url, params={"download": "true"}, headers={"If-None-Match": etag}
+    )
+    assert unchanged_raw.status_code == 304
+    assert unchanged_raw.content == b""
+    assert unchanged_raw.headers["etag"] == etag
+    assert unchanged_raw.headers["cache-control"] == "no-store"
+
+    # Modifying the file invalidates the ETag on both routes.
+    target.write_text("hello world v2")
+    updated_raw = await client.get(
+        url, params={"download": "true"}, headers={"If-None-Match": etag}
+    )
+    assert updated_raw.status_code == 200
+    assert updated_raw.content == b"hello world v2"
+    new_etag = updated_raw.headers["etag"]
+    assert new_etag != etag
+
+    updated_json = await client.get(url, headers={"If-None-Match": etag})
+    assert updated_json.status_code == 200
+    assert updated_json.json()["content"] == "hello world v2"
+    assert updated_json.headers["etag"] == new_etag
+
+    # Directory listings carry no file ETag.
+    dir_resp = await client.get(
+        f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/filesystem/src",
+        headers={"If-None-Match": new_etag},
+    )
+    assert dir_resp.status_code == 200
+    assert "etag" not in dir_resp.headers
+
+    # Deleting the file returns 404 even when the client sends the previous ETag.
+    target.unlink()
+    deleted_json = await client.get(url, headers={"If-None-Match": new_etag})
+    assert deleted_json.status_code == 404
+    deleted_raw = await client.get(
+        url, params={"download": "true"}, headers={"If-None-Match": new_etag}
+    )
+    assert deleted_raw.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_download_etag_matches_post_probe_size_under_concurrent_append(
+    client: httpx.AsyncClient,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent append during the sandbox probe streams the full post-probe size."""
+    target = workspace / "grow.bin"
+    target.write_bytes(b"abc")
+    orig_helper_stat = CallerProcessFilesystem._helper_stat
+
+    async def _append_during_probe(
+        self: CallerProcessFilesystem, rel: str, *, probe_read: bool = False
+    ) -> dict[str, Any] | None:
+        res = await orig_helper_stat(self, rel, probe_read=probe_read)
+        with target.open("ab") as fh:
+            fh.write(b"def")
+        return res
+
+    monkeypatch.setattr(CallerProcessFilesystem, "_helper_stat", _append_during_probe)
+    url = (
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/grow.bin"
+    )
+    first = await client.get(url, params={"download": "true"})
+    assert first.status_code == 200
+    assert first.content == b"abcdef"
+    assert first.headers["content-length"] == "6"
+
+    monkeypatch.setattr(CallerProcessFilesystem, "_helper_stat", orig_helper_stat)
+    second = await client.get(
+        url,
+        params={"download": "true"},
+        headers={"If-None-Match": first.headers["etag"]},
+    )
+    assert second.status_code == 304
+    assert second.content == b""
+
+
+@pytest.mark.asyncio
+async def test_conditional_read_never_returns_304_for_masked_or_denied_file(
+    client: httpx.AsyncClient,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file hidden by the sandbox returns 404 even with a matching host ETag."""
+    from omnigent.util.http_etag import workspace_file_etag
+
+    secret = workspace / "masked.txt"
+    secret.write_text("top-secret")
+    host_etag = workspace_file_etag(secret.stat())
+    url = (
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/masked.txt"
+    )
+
+    async def _deny_helper_stat(
+        self: CallerProcessFilesystem, rel: str, *, probe_read: bool = False
+    ) -> dict[str, Any]:
+        del self, rel, probe_read
+        return {"s": 0, "m": 0, "d": False, "l": False, "r": False, "dev": 0, "ino": 0}
+
+    async def _deny_os_env(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        return {"error": "Permission denied by sandbox"}
+
+    monkeypatch.setattr(CallerProcessFilesystem, "_helper_stat", _deny_helper_stat)
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._run_os_env_async", _deny_os_env)
+
+    raw_resp = await client.get(
+        url, params={"download": "true"}, headers={"If-None-Match": host_etag}
+    )
+    assert raw_resp.status_code == 404
+
+    json_resp = await client.get(url, headers={"If-None-Match": host_etag})
+    assert json_resp.status_code == 404
+
+    # bwrap masks hidden files by bind-mounting /dev/null (a character device);
+    # the conditional reader must reject non-regular descriptors rather than
+    # serving an empty 200, and keep the full 8 KiB binary sniff under small caps.
+    from omnigent.inner.os_env import _read_conditional_impl
+
+    dev_null_res = _read_conditional_impl(Path("/dev/null"), 1024, host_etag)
+    assert "error" in dev_null_res
+    assert dev_null_res.get("not_modified") is not True
+
+    mixed = workspace / "tiny-bin.dat"
+    mixed.write_bytes(b"abc\x00def")
+    small_cap = _read_conditional_impl(mixed, max_bytes=3)
+    assert small_cap["encoding"] == "base64"
+    assert small_cap["truncated"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("range_header", "start", "end"),
+    [
+        ("bytes=0-1", 0, 2),
+        ("bytes=65530-65545", 65530, 65546),
+        ("bytes=131072-", 131072, 153600),
+        ("bytes=-16", 153584, 153600),
+        ("bytes=153590-999999", 153590, 153600),
+        ("bytes=-999999", 0, 153600),
+    ],
+)
+async def test_download_serves_byte_range(
+    client: httpx.AsyncClient, workspace: Path, range_header: str, start: int, end: int
+) -> None:
+    payload = bytes(range(256)) * 600
+    (workspace / "recording.mp4").write_bytes(payload)
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/recording.mp4",
+        params={"download": "true"},
+        headers={"Range": range_header},
+    )
+    assert response.status_code == 206
+    assert response.content == payload[start:end]
+    assert response.headers["content-length"] == str(end - start)
+    assert response.headers["content-range"] == f"bytes {start}-{end - 1}/{len(payload)}"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"] == "video/mp4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "range_header"),
+    [(b"hello", "bytes=5-"), (b"hello", "bytes=10-20"), (b"", "bytes=0-"), (b"hello", "bytes=-0")],
+)
+async def test_download_rejects_unsatisfiable_byte_range(
+    client: httpx.AsyncClient, workspace: Path, payload: bytes, range_header: str
+) -> None:
+    (workspace / "recording.mp4").write_bytes(payload)
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/recording.mp4",
+        params={"download": "true"},
+        headers={"Range": range_header},
+    )
+    assert response.status_code == 416
+    assert response.headers["content-range"] == f"bytes */{len(payload)}"
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.content == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Range": "items=0-1"},
+        {"Range": "bytes=garbage"},
+        {"Range": "bytes=3-1"},
+        {"Range": "bytes=0-1,3-4"},
+        {"Range": "bytes=0-1", "If-Range": '"different-version"'},
+    ],
+)
+async def test_download_falls_back_to_complete_file(
+    client: httpx.AsyncClient, workspace: Path, headers: dict[str, str]
+) -> None:
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/hello.txt",
+        params={"download": "true"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.content == (workspace / "hello.txt").read_bytes()
+    assert response.headers["accept-ranges"] == "bytes"
+    assert "content-range" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_download_honors_matching_if_range_and_falls_back_after_same_size_replacement(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    target = workspace / "doc.pdf"
+    target.write_bytes(b"AAAA1111BBBB2222")
+
+    probe = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=0-3"},
+    )
+    assert probe.status_code == 206
+    assert probe.content == b"AAAA"
+    etag = probe.headers["etag"]
+    assert etag.startswith('"') and etag.endswith('"')
+
+    matched = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert matched.status_code == 206
+    assert matched.content == b"1111"
+    assert matched.headers["etag"] == etag
+
+    # Replace via atomic rename with the exact same byte length (new inode).
+    replacement = workspace / "doc.pdf.tmp"
+    replacement.write_bytes(b"CCCC3333DDDD4444")
+    replacement.replace(target)
+
+    stale = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag},
+    )
+    assert stale.status_code == 200
+    assert stale.content == b"CCCC3333DDDD4444"
+    etag2 = stale.headers["etag"]
+    assert etag2 != etag
+
+    # Same-size in-place rewrite that restores the previous mtime still rotates
+    # ETag via st_ctime_ns so stale If-Range cannot splice mixed revisions.
+    st_before = target.stat()
+    with target.open("r+b") as handle:
+        handle.write(b"EEEE5555FFFF6666")
+    os.utime(target, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+    stale_in_place = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/doc.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=4-7", "If-Range": etag2},
+    )
+    assert stale_in_place.status_code == 200
+    assert stale_in_place.content == b"EEEE5555FFFF6666"
+    assert stale_in_place.headers["etag"] != etag2
+
+
+@pytest.mark.asyncio
+async def test_download_range_aborts_when_file_mutates_after_if_range_check(
+    client: httpx.AsyncClient,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent in-place rewrite between If-Range check and read aborts the 206 stream."""
+    from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+    target = workspace / "mutating.pdf"
+    target.write_bytes(b"AAAA1111BBBB2222")
+    probe = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/filesystem/mutating.pdf",
+        params={"download": "true"},
+        headers={"Range": "bytes=0-3"},
+    )
+    assert probe.status_code == 206
+    etag = probe.headers["etag"]
+
+    original_open = CallerProcessFilesystem.open_download
+
+    class _MutateBeforeRead:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._mutated = False
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def seek(self, offset: int) -> int:
+            return self._inner.seek(offset)
+
+        def read(self, size: int = -1) -> bytes:
+            if not self._mutated:
+                self._mutated = True
+                with target.open("r+b") as writer:
+                    writer.write(b"ZZZZ9999YYYY8888")
+            return self._inner.read(size)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    async def _wrapped_open(
+        self: CallerProcessFilesystem, path: str, *, within: str | None = None
+    ) -> tuple[Any, Path, int]:
+        fobj, resolved, size = await original_open(self, path, within=within)
+        return _MutateBeforeRead(fobj), resolved, size
+
+    monkeypatch.setattr(CallerProcessFilesystem, "open_download", _wrapped_open)
+    with pytest.raises(RuntimeError, match="changed during range download"):
+        await client.get(
+            "/v1/sessions/conv_test/resources/environments/default/filesystem/mutating.pdf",
+            params={"download": "true"},
+            headers={"Range": "bytes=4-7", "If-Range": etag},
+        )
 
 
 @pytest.mark.asyncio
@@ -1119,6 +1478,15 @@ async def test_download_within_sets_enforcement_header_only_when_confined(
     )
     assert enforced.status_code == 200
     assert enforced.headers["x-omnigent-within"] == "enforced"
+
+    unsatisfiable = await client.get(
+        f"{base}/bundle/notes.txt",
+        params={"download": "true", "within": "bundle"},
+        headers={"Range": "bytes=200-"},
+    )
+    assert unsatisfiable.status_code == 416
+    assert unsatisfiable.headers["x-omnigent-within"] == "enforced"
+    assert unsatisfiable.headers["content-range"] == "bytes */6"
 
     escaped = await client.get(
         f"{base}/bundle/shared/notes.txt", params={"download": "true", "within": "bundle"}
@@ -1667,7 +2035,7 @@ async def test_filesystem_changes_modified(
     resp = await client_with_registry.get(
         f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["object"] == "list"
     entries_by_path = {e["path"]: e for e in body["data"]}
@@ -1735,6 +2103,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
                 ["git", *argv], cwd=repo, env=_git_env(), check=True, capture_output=True
             )
         (repo / "same.txt").write_text(f"{name} changed\n")
+    (workspace / "alpha" / "new.txt").write_text("one\ntwo\n")
     environment = registry._primary_envs["conv_test"]
     request.addfinalizer(environment.close)
     run_git = environment.run_git
@@ -1755,12 +2124,15 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     response = await client.get(f"{base}/changes")
     assert response.status_code == 200, response.text
     entries = {entry["path"]: entry for entry in response.json()["data"]}
-    assert set(entries) == {"alpha/same.txt", "beta/same.txt", "hello.txt"}
+    assert set(entries) == {"alpha/new.txt", "alpha/same.txt", "beta/same.txt", "hello.txt"}
     assert "repository_root" not in entries["hello.txt"]
     for name in ("alpha", "beta"):
         assert entries[f"{name}/same.txt"]["repository_root"] == name
         assert entries[f"{name}/same.txt"]["lines_added"] == 1
         assert entries[f"{name}/same.txt"]["lines_removed"] == 1
+        assert entries[f"{name}/same.txt"]["untracked_lines"] is None
+    assert entries["alpha/new.txt"]["lines_added"] is None
+    assert entries["alpha/new.txt"]["untracked_lines"] == 2
     assert calls == [
         (command, workspace / name) for name in ("alpha", "beta") for command in ("status", "diff")
     ]
@@ -1796,6 +2168,232 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "git_status_failed"
     assert "Repository 'broken'" in response.json()["error"]["message"]
+
+
+# ── Concurrent /changes listings ─────────────────────────────────────────────
+
+
+def _changed_repository(root: Path) -> None:
+    """Create a repository at *root* whose committed ``same.txt`` is modified."""
+    root.mkdir()
+    (root / "same.txt").write_text("original\n")
+    for argv in (["init"], ["add", "."], ["commit", "-m", "initial"]):
+        subprocess.run(["git", *argv], cwd=root, env=_git_env(), check=True, capture_output=True)
+    (root / "same.txt").write_text("changed\n")
+
+
+def _observe_listing_arrivals(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record each /changes listing as it joins or starts a shared scan."""
+    from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
+
+    arrivals: list[object] = []
+    coalesced_run = FreshCallCoalescer.run
+
+    async def observed_run(self: Any, key: Any, call: Any) -> Any:
+        arrivals.append(key)
+        return await coalesced_run(self, key, call)
+
+    monkeypatch.setattr(FreshCallCoalescer, "run", observed_run)
+    return arrivals
+
+
+async def test_concurrent_listings_for_two_sessions_each_see_only_their_own_edits(
+    client: httpx.AsyncClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions sharing one workspace never wait on, or read, each other's listing.
+
+    Both sessions here use the runner's non-Git registry, which answers per
+    session; a listing for one must not be served by, or queue behind, the other's.
+    """
+    from omnigent.runtime.filesystem_registry import MultiRepositoryFilesystemRegistry
+
+    fs_registry = app.state.filesystem_registry
+    fs_registry.record_change("hello.txt", "modified", "conv_test")
+    fs_registry.record_change("src/main.py", "modified", "conv_other")
+    first_listing = threading.Event()
+    release = threading.Event()
+    list_changed_files = MultiRepositoryFilesystemRegistry.list_changed_files
+
+    def held_first_listing(self: Any, conversation_id: str, *, limit: int) -> Any:
+        if not first_listing.is_set():
+            first_listing.set()
+            release.wait(budget(10))
+        return list_changed_files(self, conversation_id, limit=limit)
+
+    monkeypatch.setattr(
+        MultiRepositoryFilesystemRegistry, "list_changed_files", held_first_listing
+    )
+    path = f"resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    held = asyncio.create_task(client.get(f"/v1/sessions/conv_test/{path}"))
+    try:
+        await poll_until_async(first_listing.is_set, timeout_s=budget(5))
+        other = await asyncio.wait_for(
+            client.get(f"/v1/sessions/conv_other/{path}"), timeout=budget(5)
+        )
+        assert not held.done()
+    finally:
+        release.set()
+    assert other.status_code == 200, other.text
+    assert [entry["path"] for entry in other.json()["data"]] == ["src/main.py"]
+    response = await held
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["hello.txt"]
+
+
+async def test_a_missing_environment_still_404s_while_the_default_one_scans(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """An unknown environment answers 404 at once, even mid-scan for its session."""
+    _changed_repository(workspace / "alpha")
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    status_started = threading.Event()
+    release = threading.Event()
+
+    def held_first_status(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status" and not status_started.is_set():
+            status_started.set()
+            release.wait(budget(10))
+        return run_git(argv, cwd, timeout)
+
+    monkeypatch.setattr(environment, "run_git", held_first_status)
+    base = "/v1/sessions/conv_test/resources/environments"
+    listing = asyncio.create_task(client.get(f"{base}/{DEFAULT_ENVIRONMENT_ID}/changes"))
+    try:
+        await poll_until_async(status_started.is_set, timeout_s=budget(5))
+        missing = await asyncio.wait_for(
+            client.get(f"{base}/missing-terminal/changes"), timeout=budget(5)
+        )
+        assert not listing.done()
+    finally:
+        release.set()
+    assert missing.status_code == 404, missing.text
+    assert missing.json()["error"]["code"] == "not_found"
+    response = await listing
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
+async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listing_rescans(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A scan's Git failure reaches each listing sharing it, and is not reused afterwards."""
+    _changed_repository(workspace / "alpha")
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    status_started = threading.Event()
+    release = threading.Event()
+
+    def held_first_status(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        if argv[0] == "status" and not status_started.is_set():
+            status_started.set()
+            release.wait(budget(10))
+        return run_git(argv, cwd, timeout)
+
+    monkeypatch.setattr(environment, "run_git", held_first_status)
+    arrivals = _observe_listing_arrivals(monkeypatch)
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    first = asyncio.create_task(client.get(path))
+    late: list[asyncio.Task[httpx.Response]] = []
+    try:
+        await poll_until_async(status_started.is_set, timeout_s=budget(5))
+        # Breaks the next scan; the running one already chose its repositories.
+        (workspace / "broken" / ".git").mkdir(parents=True)
+        late = [asyncio.create_task(client.get(path)) for _ in range(3)]
+        await poll_until_async(lambda: len(arrivals) == 4, timeout_s=budget(5))
+    finally:
+        release.set()
+
+    first_response = await first
+    assert first_response.status_code == 200, first_response.text
+    assert [entry["path"] for entry in first_response.json()["data"]] == ["alpha/same.txt"]
+    for response in await asyncio.gather(*late):
+        assert response.status_code == 500, response.text
+        assert response.json()["error"]["code"] == "git_status_failed"
+        assert "Repository 'broken'" in response.json()["error"]["message"]
+
+    shutil.rmtree(workspace / "broken")
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
+
+
+class _SteppedClock:
+    """Stands in for a module's ``time``; ``monotonic`` runs ``offset`` seconds ahead."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget(
+    client: httpx.AsyncClient,
+    registry: SessionResourceRegistry,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """The eight-second multi-repository budget starts when a scan starts, not on arrival.
+
+    A listing that waits out a slow scan must not fail with the budget already spent.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    _changed_repository(workspace / "alpha")
+    clock = _SteppedClock()
+    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
+    environment = registry._primary_envs["conv_test"]
+    request.addfinalizer(environment.close)
+    run_git = environment.run_git
+    diff_started = threading.Event()
+    release = threading.Event()
+
+    def long_first_diff(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = run_git(argv, cwd, timeout)
+        if argv[0] == "diff" and not diff_started.is_set():
+            diff_started.set()
+            release.wait(budget(10))
+            # The first scan's last Git call outlasts any budget set while it ran.
+            clock.offset += 9
+        return result
+
+    monkeypatch.setattr(environment, "run_git", long_first_diff)
+    arrivals = _observe_listing_arrivals(monkeypatch)
+    path = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/changes"
+    first = asyncio.create_task(client.get(path))
+    queued: asyncio.Task[httpx.Response] | None = None
+    try:
+        await poll_until_async(diff_started.is_set, timeout_s=budget(5))
+        queued = asyncio.create_task(client.get(path))
+        await poll_until_async(lambda: len(arrivals) == 2, timeout_s=budget(5))
+    finally:
+        release.set()
+
+    assert queued is not None
+    for response in await asyncio.gather(first, queued):
+        assert response.status_code == 200, response.text
+        assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
 
 
 # ── _require_os_env guard: all Phase-3 endpoints ────────────────────────────
@@ -1857,10 +2455,10 @@ async def test_filesystem_endpoints_return_404_when_spec_has_no_os_env(
         assert request.url.path == "/v1/sessions/conv_test"
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "ag_no_env"})
 
-    async def _resolver(agent_id: str, session_id: str | None = None) -> object:
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         """Return a spec with no os_env for the agent under test."""
         assert agent_id == "ag_no_env"
-        return SimpleNamespace(os_env=None)
+        return AgentSpec(spec_version=1, name="no-env", executor=ExecutorSpec(), os_env=None)
 
     server_client = httpx.AsyncClient(
         transport=httpx.MockTransport(_session_handler),
@@ -1969,6 +2567,41 @@ async def test_diff_endpoint_returns_null_before_for_new_file(
     )
     # File exists on disk → after must be its content.
     assert body["after"] == "hello world", f"Expected after='hello world', got {body['after']!r}."
+
+
+@pytest.mark.asyncio
+async def test_intent_to_add_file_is_listed_and_diffed_as_created(tmp_path: Path) -> None:
+    """A ``git add -N`` file has no HEAD version, so Changes and diff must treat it as added."""
+    env = _git_env()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True, env=env)
+    (ws / "README.md").write_text("# repo\n")
+    subprocess.run(["git", "add", "README.md"], cwd=ws, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True, env=env
+    )
+    content = "".join(f"CASE_{index} = {index}\n" for index in range(5))
+    (ws / "suite").mkdir()
+    (ws / "suite" / "new_suite.py").write_text(content)
+    subprocess.run(
+        ["git", "add", "-N", "suite/new_suite.py"],
+        cwd=ws,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    base = f"/v1/sessions/conv_ita/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_ita") as client:
+        changes = (await client.get(f"{base}/changes")).json()["data"]
+        diff = (await client.get(f"{base}/diff/suite/new_suite.py")).json()
+
+    statuses = {entry["path"]: entry["status"] for entry in changes}
+    assert statuses.get("suite/new_suite.py") == "created", changes
+    assert diff["before"] is None, diff
+    assert diff["after"] == content, diff
+    assert "baseline_state" not in diff, diff
 
 
 @pytest.mark.asyncio
@@ -2197,6 +2830,74 @@ async def test_content_search_live_workspace(
     assert not (workspace / "injected").exists()
 
 
+@pytest.mark.parametrize(
+    "case",
+    json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "web/src/lib/__fixtures__/globLists.json"
+        ).read_text(encoding="utf-8")
+    )["cases"],
+    ids=lambda case: repr(case["raw"]),
+)
+def test_split_glob_list_matches_the_web_client(case: dict[str, Any]) -> None:
+    """The web client splits globs for the workspace API as REST does here."""
+    from omnigent.runner.environment_filesystem import split_glob_list
+
+    assert split_glob_list(case["raw"]) == case["patterns"]
+
+
+# The web panel's Whole word cases, shared with its unit test, run through real ripgrep.
+_WHOLE_WORD_FIXTURE = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "web/src/lib/__fixtures__/contentSearchWholeWord.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    _WHOLE_WORD_FIXTURE["cases"],
+    ids=[case["name"] for case in _WHOLE_WORD_FIXTURE["cases"]],
+)
+async def test_content_search_whole_word_patterns(
+    client: httpx.AsyncClient, workspace: Path, case: dict[str, Any]
+) -> None:
+    (workspace / "words.txt").write_text(
+        "\n".join(_WHOLE_WORD_FIXTURE["corpus"]) + "\n", encoding="utf-8"
+    )
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/content-search",
+        params={
+            "q": case["pattern"],
+            "regex": str(case["sentRegex"]).lower(),
+            "case_sensitive": str(case["caseSensitive"]).lower(),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert [match["line"] for match in response.json()["matches"]] == case["lines"]
+
+
+@pytest.mark.asyncio
+async def test_content_search_whole_word_reports_the_word_itself(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    (workspace / "words.txt").write_text("x(needle)y\ncafe\u0301 au lait\n", encoding="utf-8")
+    endpoint = "/v1/sessions/conv_test/resources/environments/default/content-search"
+    response = await client.get(endpoint, params={"q": r"\bneedle\b", "regex": "true"})
+    match = response.json()["matches"][0]
+    assert (match["match_start"], match["match_end"]) == (2, 8)
+    # The panel's own pattern classifies the accent in ripgrep; it must consume only the accent.
+    decomposed = next(
+        case for case in _WHOLE_WORD_FIXTURE["cases"] if case["name"] == "decomposed accent"
+    )
+    response = await client.get(endpoint, params={"q": decomposed["pattern"], "regex": "true"})
+    match = response.json()["matches"][0]
+    # Offsets are UTF-16 units: the combining accent is one more unit after "cafe".
+    assert (match["match_start"], match["match_end"]) == (0, 5)
+
+
 @pytest.mark.asyncio
 async def test_content_search_limits_errors_and_hidden_files(
     client: httpx.AsyncClient, workspace: Path
@@ -2231,10 +2932,28 @@ async def test_content_search_limits_errors_and_hidden_files(
     assert len(match["text"]) <= 402
 
 
+@pytest.mark.asyncio
+async def test_content_search_keeps_matches_with_unicode_line_separators(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """Minified bundles hold U+2028, U+2029 and U+0085, which Python also reads as line breaks."""
+    text = 'var s = "a\u2028b\u2029c\u0085d";'
+    (workspace / "bundle.js").write_text(text + "\n", encoding="utf-8")
+
+    response = await client.get(
+        "/v1/sessions/conv_test/resources/environments/default/content-search",
+        params={"q": "var s"},
+    )
+
+    result = response.json()
+    assert "error" not in result, result
+    assert [match["text"] for match in result["matches"]] == [text]
+
+
 @pytest.mark.parametrize("mode", ["missing", "timeout", "long-line"])
 def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
-    """Exercise the sandbox script with controlled executables and a short deadline."""
-    from omnigent.runner.content_search import _SEARCH_SCRIPT
+    """Exercise the sandbox script with controlled executables and a bounded timeout."""
+    from omnigent.workspace_content_search import _SEARCH_SCRIPT, collect_records
 
     if mode != "missing":
         executable = tmp_path / "rg"
@@ -2249,6 +2968,7 @@ def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
         executable.chmod(0o755)
     parameters = (
         "query = 'needle'\ncase_sensitive = False\nregex = False\nlimit = 2\nglob_args = []\n"
+        "extra_args = []\nsearch_paths = ['.']\ntime_limit = 15.0\n"
     )
     timer = ""
     if mode == "timeout":
@@ -2279,7 +2999,7 @@ def test_content_search_process_boundaries(tmp_path: Path, mode: str) -> None:
         timeout=5,
         check=True,
     )
-    result = json.loads(completed.stdout)
+    result = collect_records(completed.stdout.splitlines())
     if mode == "missing":
         assert "Install ripgrep" in result["error"]
     elif mode == "timeout":
@@ -3703,6 +4423,51 @@ def test_search_indexed_paths_never_describes_a_symlink(tmp_path: Path) -> None:
     assert [(e.path, e.type, e.bytes) for e in entries] == [("real/b.md", "file", 2)]
 
 
+def test_search_indexed_paths_hands_leaf_symlinks_to_describe_link(tmp_path: Path) -> None:
+    """A leaf link goes to the caller's describer with its own lstat; a path
+    beneath a symlinked parent is still never described."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.txt").write_text("12345")
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "b-link").symlink_to(outside / "b.txt")
+    (root / "a").symlink_to(outside)
+    seen: list[tuple[str, bool]] = []
+
+    def describe(path: str, own: os.stat_result) -> FilesystemEntry:
+        seen.append((path, stat.S_ISLNK(own.st_mode)))
+        return FilesystemEntry(id=path, name=path, path=path, type="file")
+
+    entries = search_indexed_paths(root, ["b-link", "a/b.txt"], "b", describe_link=describe)
+
+    assert seen == [("b-link", True)]
+    assert [e.path for e in entries] == ["b-link"]
+
+
+def test_walk_search_hands_symlinks_to_describe_link(tmp_path: Path) -> None:
+    """Links to files and to directories go to the describer; real entries don't."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.txt").write_text("12345")
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "b-file").symlink_to(outside / "b.txt")
+    (root / "b-dir").symlink_to(outside)
+    (root / "b.md").write_text("md")
+    seen: list[str] = []
+
+    def describe(path: str, own: os.stat_result) -> FilesystemEntry:
+        assert stat.S_ISLNK(own.st_mode)
+        seen.append(path)
+        return FilesystemEntry(id=path, name=path, path=path, type="file")
+
+    entries, _ = walk_search(root, "b", [], [], 10, budget=100, describe_link=describe)
+
+    assert sorted(seen) == ["b-dir", "b-file"]
+    assert {e.path: e.bytes for e in entries} == {"b-dir": None, "b-file": None, "b.md": 2}
+
+
 @pytest.mark.asyncio
 async def test_search_follows_a_repository_created_inside_an_outer_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3989,3 +4754,31 @@ def test_download_over_the_wire_fails_instead_of_truncating(
     message = str(excinfo.value)
     assert str(_DOWNLOAD_CHUNK) in message
     assert str(_SHRINK_SIZE) in message
+
+
+@pytest.mark.parametrize("directory", ["", "tree"])
+async def test_runner_listing_matches_the_host_reader(
+    client: httpx.AsyncClient, workspace: Path, directory: str
+) -> None:
+    """The workspace API lists through the host's reader, so it must answer like the runner."""
+    from omnigent.workspace_fs import WorkspaceReader
+
+    tree = workspace / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "empty").mkdir()
+    (tree / ".hidden").write_text("x")
+    (tree / "file.txt").write_text("12345")
+    (tree / "dir-link").symlink_to(tree / "sub")
+    (tree / "broken-link").symlink_to(tree / "missing")
+    if sys.platform.startswith("linux"):
+        # Skipped by both: a non-UTF-8 name can't travel in JSON.
+        with open(os.path.join(os.fsencode(tree), b"bad-\xff"), "wb") as handle:
+            handle.write(b"x")
+    url = _FS_URL + (f"/{directory}" if directory else "")
+
+    runner = await client.get(url, params={"limit": 1000, "order": "asc"})
+    host = WorkspaceReader(workspace).list_directory(directory, limit=1000, after=None)
+
+    assert runner.status_code == 200, runner.text
+    assert runner.json()["data"] == host.data
+    assert runner.json()["has_more"] is host.has_more

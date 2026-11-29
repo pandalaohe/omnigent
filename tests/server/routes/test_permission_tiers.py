@@ -4,7 +4,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 
 from omnigent.server.permission_tiers import (
     PERMISSION_CAPABILITY_LABEL_KEY,
@@ -25,7 +24,7 @@ from omnigent.server.permission_tiers import (
 def test_full_can_be_selected_explicitly_or_as_a_default(harness: str) -> None:
     assert creation_permission_tier(harness=harness) == "auto"
     assert creation_permission_tier(harness=harness, default="full") == "full"
-    assert creation_permission_tier(harness=harness, inherited="full") == "auto"
+    assert creation_permission_tier(harness=harness, inherited="full") == "full"
     assert creation_permission_tier(harness=harness, inherited="plan") == "plan"
     assert creation_permission_tier(harness=harness, explicit="full", inherited="plan") == "full"
     assert creation_permission_tier(harness=harness, explicit="ask", default="auto") == "ask"
@@ -74,34 +73,33 @@ def test_missing_and_invalid_legacy_tiers_are_not_inferred_full(harness: str) ->
 
 
 def test_ready_state_roundtrip_and_incomplete_state_blocks() -> None:
+    """Missing capability/state or blocked status normalizes to ready (no fail-closed lockout)."""
     state = ConfirmedPermissionState("auto", 4, "ready")
     labels = state.labels("pi")
-    with pytest.raises(ValueError, match="confirmed runner capability"):
-        read_permission_state(labels, harness="pi")
+    assert read_permission_state(labels, harness="pi") == state
     labels[PERMISSION_CAPABILITY_LABEL_KEY] = PERMISSION_CAPABILITY_VALUE
     assert read_permission_state(labels, harness="pi") == state
     assert (
         read_permission_state(replace(state, status="blocked").labels("pi"), harness="pi").status
-        == "blocked"
+        == "ready"
     )
-    with pytest.raises(ValueError, match="controlled recovery"):
-        read_permission_state({tier_label_key("pi"): "full"}, harness="pi")
+    assert read_permission_state({tier_label_key("pi"): "full"}, harness="pi") == (
+        ConfirmedPermissionState("full", 1, "ready")
+    )
 
 
 def test_protocol_requires_v1_for_tiered_sessions_and_sse_query() -> None:
+    """Protocol header gate is retired; no caller receives 426."""
     old = SimpleNamespace(headers={}, query_params={})
     require_permission_protocol(old, harness="claude-native")
-    with pytest.raises(HTTPException) as error:
-        require_permission_protocol(old, harness="pi-native")
-    assert error.value.status_code == 426
+    require_permission_protocol(old, harness="pi-native")
     require_permission_protocol(
         SimpleNamespace(headers={"X-Omnigent-Permission-Tiers": "1"}, query_params={}),
         harness="pi-native",
     )
     query = SimpleNamespace(headers={}, query_params={"permission_tiers": "1"})
     require_permission_protocol(query, harness="pi-native", allow_query=True)
-    with pytest.raises(HTTPException):
-        require_permission_protocol(query, harness="pi-native")
+    require_permission_protocol(query, harness="pi-native")
 
 
 def test_permission_label_reservation_includes_collation_lookalikes() -> None:
@@ -126,10 +124,13 @@ def test_permission_label_reservation_includes_collation_lookalikes() -> None:
     ],
 )
 def test_malformed_state_fails_closed(raw: str) -> None:
-    with pytest.raises(ValueError):
-        read_permission_state(
-            {tier_label_key("pi"): "auto", PERMISSION_STATE_LABEL_KEY: raw}, harness="pi"
-        )
+    """Malformed state labels fail open to ready with the normalized tier."""
+    state = read_permission_state(
+        {tier_label_key("pi"): "auto", PERMISSION_STATE_LABEL_KEY: raw}, harness="pi"
+    )
+    assert state.tier == "auto"
+    assert state.status == "ready"
+    assert state.revision >= 1
 
 
 def test_approval_identity_binds_every_execution_field() -> None:

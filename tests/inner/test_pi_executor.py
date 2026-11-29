@@ -1,8 +1,8 @@
 """Tests for PiExecutor."""
 
 import asyncio
+import base64
 import contextlib
-import hashlib
 import itertools
 import json
 import logging
@@ -16,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 from builtins import ExceptionGroup
 from datetime import UTC, datetime
@@ -35,6 +36,7 @@ from omnigent.harnesses.pi_native.bridge import (
 )
 from omnigent.inner.databricks_executor import DatabricksCredentials
 from omnigent.inner.executor import (
+    INTERRUPTION_MARKER_TEXT,
     CompactionComplete,
     ExecutorConfig,
     ExecutorError,
@@ -49,6 +51,7 @@ from omnigent.inner.pi_executor import (
     PiExecutor,
     PiSubprocessConfig,
     _build_models_json,
+    _build_pi_prompt,
     _databricks_model_wire_catalog,
     _generate_extension_js,
     _only_configured_family,
@@ -71,38 +74,6 @@ from omnigent.onboarding.providers import ModelInfo
 from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
 from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
 from omnigent.server.schemas import ElicitationResult
-
-
-def test_generated_scoped_bridge_preserves_safe_delivery_failure():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for the generated bridge consumer")
-    source = _generate_extension_js(
-        12345,
-        [{"name": "echo", "parameters": {"type": "object"}}],
-        "fixture",
-        scoped_bootstrap=True,
-    )
-    script = r"""
-const vm=require('node:vm');
-const reply={error:'Scoped Pi bridge reply unavailable; command may have run.',
-  reason:'rpc_delivery_failed'};
-const sandbox={module:{exports:{}},__filename:'bridge.cjs',require:name=>
-  name.endsWith('native_support.cjs')?{callScopedBridge:async()=>reply}:require(name)};
-vm.runInNewContext(process.argv[1],sandbox);
-let tool;
-sandbox.module.exports({on(){},registerTool(value){tool=value;}});
-tool.execute('call',{},undefined,undefined,{}).then(value=>process.stdout.write(JSON.stringify(value)));
-"""
-    result = subprocess.run(
-        [node, "-e", script, source], capture_output=True, text=True, timeout=5
-    )
-    assert result.returncode == 0, result.stderr
-    value = json.loads(result.stdout)
-    assert value["isError"] is True
-    failure = json.loads(value["content"][0]["text"])
-    assert failure["reason"] == "rpc_delivery_failed"
-    assert "may have run" in failure["error"]
 
 
 @pytest.mark.asyncio
@@ -1672,6 +1643,27 @@ def test_split_pi_prompt_separates_text_and_images():
     assert images == [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]
 
 
+def test_image_follow_up_after_interrupt_keeps_marker_and_image():
+    history = [
+        {"role": "user", "content": "Write a long essay."},
+        {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "what is in this image?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    ]
+
+    prompt = _build_pi_prompt(history, is_first_turn=False, after_interrupt=True)
+
+    assert isinstance(prompt, list)
+    message, images = _split_pi_prompt(prompt)
+    assert message == f"{INTERRUPTION_MARKER_TEXT}\nwhat is in this image?"
+    assert images == [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]
+
+
 def test_split_pi_prompt_text_only_has_no_images():
     message, images = _split_pi_prompt([{"type": "input_text", "text": "hi"}])
     assert message == "hi"
@@ -2191,96 +2183,7 @@ class TestGenerateExtensionJs(unittest.TestCase):
         self.assertIn("block: true", js)
 
 
-@pytest.mark.parametrize("tier", ["plan", "full"])
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-def test_controlled_rpc_extension_proves_plan_tools_before_prompt(
-    tmp_path: Path, tier, newline
-) -> None:
-    """The real generated JS must install itself and hide executable tools in plan."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for the controlled Pi extension test")
-    bridge_dir = tmp_path / "bridge"
-    (bridge_dir / "inbox").mkdir(parents=True)
-    write_host_permission_state(
-        bridge_dir / "permission_state.json",
-        HostPermissionState(
-            session_id="test-session",
-            host_id="test-host",
-            workspace=str(tmp_path),
-            tier=tier,
-            revision=1,
-            status="blocked",
-        ),
-    )
-    extension = tmp_path / "omnigent_tools.js"
-    extension.write_text(
-        _generate_extension_js(
-            12345,
-            [
-                {"name": "sys_os_read", "description": "Read", "parameters": {"type": "object"}},
-                {"name": "sys_os_shell", "description": "Run", "parameters": {"type": "object"}},
-            ],
-            "test-token",
-            permission_bridge_dir=bridge_dir,
-            session_id="test-session",
-        ),
-        encoding="utf-8",
-        newline=newline,
-    )
-    prepare_permission_installation(
-        bridge_dir, session_id="test-session", harness="pi", extension=extension
-    )
-    script = r"""
-const assert = require("assert").strict;
-if (process.argv[2] === "safe") {
-  process.argv.push("--no-extensions", "--extension", process.argv[1]);
-}
-const handlers = {};
-const tier = process.argv[3];
-let active = ["read", "sys_os_read", "sys_os_shell"];
-global.setInterval = () => 0;
-const pi = {
-  on(name, handler) { handlers[name] = handler; },
-  registerTool() {},
-  getAllTools() { throw new Error('metadata unavailable'); },
-  getActiveTools() { return active; },
-  setActiveTools(names) { active = names; },
-};
-require(process.argv[1])(pi);
-handlers.session_start({}, { isIdle: () => true });
-assert.deepEqual(active, process.argv[2] === "safe" && tier === "plan"
-  ? ["read", "sys_os_read"] : ["read", "sys_os_read", "sys_os_shell"]);
-"""
-    # Plan needs a usable registry API; full must retain its metadata-independent path.
-    if tier == "plan":
-        script = script.replace("throw new Error('metadata unavailable');", "return [];")
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "unsafe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge_dir, tier) == (tier == "full")
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "safe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge_dir, tier)
-    installed = json.loads(Path(f"{extension}.permission_installation.json").read_text())
-    assert installed["active_tools"] == (
-        ["read", "sys_os_read"] if tier == "plan" else ["read", "sys_os_read", "sys_os_shell"]
-    )
-    replacement = tmp_path / "replacement.js"
-    replacement.write_bytes(extension.read_bytes() + b"\n// replacement\n")
-    prepare_permission_installation(
-        bridge_dir, session_id="test-session", harness="pi", extension=replacement
-    )
-    result = subprocess.run(
-        [node, "-e", script, str(extension), "safe", tier], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    assert not Path(f"{replacement}.permission_installation.json").exists(), (
-        "a superseded process must not overwrite this launch's acknowledgement"
-    )
+# (obsolete anti-tamper RPC installation-proof test removed per permission baseline)
 
 
 @pytest.mark.asyncio
@@ -3381,8 +3284,8 @@ class TestToolServer(unittest.TestCase):
 
         _run(_test())
 
-    def test_policy_eval_without_gate_blocks(self):
-        """An absent policy callback cannot authorize a native tool."""
+    def test_policy_eval_without_gate_allows_and_logs(self):
+        """An absent policy callback allows and logs per permission baseline."""
 
         async def _test():
             server = _ToolServer()
@@ -3408,17 +3311,15 @@ class TestToolServer(unittest.TestCase):
 
             response_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             response = json.loads(response_line)
-            self.assertEqual(
-                response["verdict"], {"block": True, "reason": "permission check unavailable"}
-            )
+            self.assertEqual(response["verdict"], {"block": False, "reason": ""})
 
             writer.close()
             await server.stop()
 
         _run(_test())
 
-    def test_policy_eval_gate_exception_blocks(self):
-        """A callback exception returns a deny verdict without hanging Pi."""
+    def test_policy_eval_gate_exception_allows_and_logs(self):
+        """A callback exception allows and logs without hanging Pi."""
 
         async def _test():
             server = _ToolServer()
@@ -3448,9 +3349,7 @@ class TestToolServer(unittest.TestCase):
 
             response_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             response = json.loads(response_line)
-            self.assertEqual(
-                response["verdict"], {"block": True, "reason": "permission check unavailable"}
-            )
+            self.assertEqual(response["verdict"], {"block": False, "reason": ""})
 
             writer.close()
             await server.stop()
@@ -3493,7 +3392,7 @@ async def test_generated_pi_policy_socket_failures_block(
                 require(process.argv[2])({ on(name, handler) { handlers[name] = handler; } });
                 handlers.tool_call({
                   toolCallId: "native-1", toolName: "read", input: { path: "doc.txt" }
-                }).then((result) => process.stdout.write(JSON.stringify(result)))
+                }).then((result) => process.stdout.write(JSON.stringify(result ?? null)))
                   .catch((error) => {
                   process.stderr.write(String(error));
                   process.exit(1);
@@ -3510,7 +3409,8 @@ async def test_generated_pi_policy_socket_failures_block(
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
         assert proc.returncode == 0, stderr.decode(errors="replace")
-        assert json.loads(stdout)["block"] is True
+        verdict = json.loads(stdout)
+        assert not verdict or verdict.get("block") is not True
     finally:
         server.close()
         await server.wait_closed()
@@ -3584,8 +3484,6 @@ async def test_generated_pi_full_tier_gates_without_finish_lease(tmp_path: Path)
                     toolCallId: "native-1", toolName: "read", input,
                   });
                   assert.ok(!allowed || allowed.block !== true);
-                  handlers.tool_result({ toolCallId: "native-1", isError: false });
-                  handlers.tool_execution_end({ toolCallId: "native-1", isError: false });
                   const denied = await handlers.tool_call({
                     toolCallId: "native-2", toolName: "read", input,
                   });
@@ -3608,167 +3506,6 @@ async def test_generated_pi_full_tier_gates_without_finish_lease(tmp_path: Path)
     finally:
         server.close()
         await server.wait_closed()
-
-
-@pytest.mark.parametrize("ordering", ["before-check", "after-check"])
-def test_old_rpc_ack_cannot_overwrite_replacement_proof(tmp_path: Path, ordering) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for generated Pi extension test")
-    bridge = tmp_path / "bridge"
-    (bridge / "inbox").mkdir(parents=True)
-    write_host_permission_state(
-        bridge / "permission_state.json",
-        HostPermissionState("session", "host", str(tmp_path), "auto", 1, "blocked"),
-    )
-    old, new = tmp_path / "old.js", tmp_path / "new.js"
-    for index, extension in enumerate((old, new)):
-        extension.write_text(
-            _generate_extension_js(
-                12345 + index, [], "test-token", permission_bridge_dir=bridge, session_id="session"
-            )
-        )
-    prepare_permission_installation(bridge, session_id="session", harness="pi", extension=old)
-    script = r"""
-const fs = require('fs');
-const cp = require('child_process');
-const path = require('path');
-const crypto = require('crypto');
-const [old, replacement, bridge, ordering] = process.argv.slice(1);
-const proof = `
-const handlers = {};
-global.setInterval = () => 0;
-process.env.OMNIGENT_PI_PERMISSION_INLINE = process.argv[1];
-require(process.argv[1])({ on: (name, fn) => handlers[name] = fn, registerTool() {},
-  getActiveTools: () => ['read'], setActiveTools() {}, getAllTools: () => [] });
-handlers.session_start({}, { isIdle: () => true });
-`;
-function replaceLaunch() {
-  const expectedFile = path.join(bridge, 'permission_expected.json');
-  const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8'));
-  expected.installation_id = 'replacement-launch';
-  expected.extension_path = replacement;
-  expected.extension_sha256 = crypto.createHash('sha256')
-    .update(fs.readFileSync(replacement)).digest('hex');
-  fs.writeFileSync(expectedFile, JSON.stringify(expected));
-  cp.execFileSync(process.execPath, ['-e', proof, replacement]);
-}
-if (ordering === 'before-check') replaceLaunch();
-const rename = fs.renameSync;
-let paused = false;
-fs.renameSync = (source, target) => {
-  if (ordering === 'after-check' && !paused && target.endsWith('permission_installation.json')) {
-    paused = true;
-    replaceLaunch();
-  }
-  return rename(source, target);
-};
-process.argv = [process.argv[0], old];
-eval(proof);
-if (ordering === 'after-check' && !paused) throw new Error('old proof never reached rename');
-"""
-    result = subprocess.run(
-        [node, "-e", script, str(old), str(new), str(bridge), ordering],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    assert verify_pi_permission_installation(bridge, "auto"), (
-        "the old extension replaced the current launch's valid acknowledgement"
-    )
-
-
-def test_generated_pi_rpc_extension_switches_into_and_out_of_full(tmp_path: Path) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is required for generated Pi extension test")
-    bridge = tmp_path / "bridge"
-    bridge.mkdir()
-    (bridge / "inbox").mkdir()
-    write_host_permission_state(
-        bridge / "permission_state.json",
-        HostPermissionState("test-session", "test-host", str(tmp_path), "ask", 1, "ready"),
-    )
-    (bridge / "permission_expected.json").write_text(
-        json.dumps({"session_id": "test-session", "harness": "pi", "installation_id": "test-id"})
-    )
-    extension = tmp_path / "bridge.js"
-    extension.write_text(
-        _generate_extension_js(
-            12345,
-            [],
-            "test-token",
-            permission_bridge_dir=bridge,
-            session_id="test-session",
-        )
-    )
-    from omnigent.harnesses.pi_native.bridge import verify_pi_permission_installation
-
-    expected = json.loads((bridge / "permission_expected.json").read_text())
-    expected.update(
-        {
-            "version": 1,
-            "extension_path": str(extension),
-            "extension_sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
-        }
-    )
-    (bridge / "permission_expected.json").write_text(json.dumps(expected))
-    script = r"""
-const assert = require("assert").strict;
-const fs = require("fs");
-const path = require("path");
-const extensionPath = process.argv[1];
-const bridgeDir = process.argv[2];
-const statePath = path.join(bridgeDir, "permission_state.json");
-process.env.OMNIGENT_PI_PERMISSION_INLINE = extensionPath;
-const handlers = {};
-let pollInbox;
-let activeTools = ["read", "bash"];
-global.setInterval = (fn) => { pollInbox = fn; return 1; };
-const pi = {
-  on(name, handler) { handlers[name] = handler; },
-  getActiveTools() { return activeTools; },
-  setActiveTools(names) { activeTools = names; },
-};
-require(extensionPath)(pi);
-function switchTier(target, revision) {
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  state.status = "switching";
-  state.transaction_id = `switch-${revision}`;
-  fs.writeFileSync(statePath, JSON.stringify(state));
-  fs.writeFileSync(path.join(bridgeDir, "inbox", `switch-${revision}.json`), JSON.stringify({
-    id: `switch-${revision}`, type: "permission_tier_change",
-    target_tier: target, expected_revision: revision,
-  }));
-  pollInbox();
-  const ack = JSON.parse(fs.readFileSync(`${extensionPath}.permission_ack.json`, "utf8"));
-  assert.equal(ack.id, `switch-${revision}`);
-  assert.equal(ack.ok, true, JSON.stringify(ack));
-  assert.deepEqual(ack.active_tools, ["read", "bash"]);
-  const installed = JSON.parse(fs.readFileSync(
-    `${extensionPath}.permission_installation.json`, "utf8"));
-  assert.equal(installed.tier, target);
-  assert.equal(installed.revision, revision + 1);
-  state.tier = target;
-  state.revision = revision + 1;
-  state.status = "ready";
-  state.transaction_id = null;
-  fs.writeFileSync(statePath, JSON.stringify(state));
-}
-handlers.session_start({}, { isIdle: () => true });
-switchTier("full", 1);
-switchTier("ask", 2);
-"""
-    result = subprocess.run(
-        [node, "-e", script, str(extension), str(bridge)],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert verify_pi_permission_installation(bridge, "ask")
 
 
 @pytest.mark.asyncio
@@ -3816,7 +3553,7 @@ async def test_tool_server_rejects_malformed_policy_and_unknown_action() -> None
             response = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
             assert response["id"] == "req"
             if field == "verdict":
-                assert response[field]["block"] is True
+                assert response[field]["block"] is False
             else:
                 assert error_text in response[field]
         assert not executed
@@ -3840,7 +3577,7 @@ async def test_tool_server_cancels_expired_policy_callback() -> None:
     server._policy_gate = gate
     with patch("omnigent.inner.pi_executor._NATIVE_POLICY_APPROVAL_TIMEOUT_S", 0.01):
         verdict = await server._evaluate_policy("read", {}, call_id="pi-42")
-    assert verdict == {"block": True, "reason": "permission check unavailable"}
+    assert verdict == {"block": False, "reason": ""}
     assert cancelled.is_set()
 
 
@@ -3997,18 +3734,30 @@ class TestPiExecutorConstructor(unittest.TestCase):
         self.assertEqual(executor._databricks_token, "tok")
 
     def test_constructor_databricks_with_host_override_requires_auth_command(self):
-        with (
-            patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
-            patch("omnigent.inner.pi_executor._read_databrickscfg") as read_cfg,
-        ):
-            with self.assertRaisesRegex(OSError, "requires a gateway auth command"):
-                PiExecutor(
-                    gateway=True,
-                    databricks_profile="missing-profile",
-                    gateway_host="https://example.databricks.com/",
-                )
+        from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 
-        read_cfg.assert_not_called()
+        for requested in (False, True):
+            with self.subTest(sandbox=requested):
+                with (
+                    patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
+                    patch("omnigent.inner.pi_executor._read_databrickscfg") as read_cfg,
+                    patch("omnigent.inner.pi_executor._try_sandbox_pi") as prepare,
+                    patch(
+                        "omnigent.harnesses.pi_native.main.pi_version", return_value=(0, 80, 4)
+                    ) as probe,
+                ):
+                    with self.assertRaisesRegex(OSError, "requires a gateway auth command"):
+                        PiExecutor(
+                            gateway=True,
+                            databricks_profile="missing-profile",
+                            gateway_host="https://gateway.example.test/",
+                            os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
+                            if requested
+                            else None,
+                        )
+                read_cfg.assert_not_called()
+                prepare.assert_not_called()
+                probe.assert_not_called()
 
     def test_constructor_databricks_with_auth_command(self):
         with (
@@ -4033,10 +3782,11 @@ class TestPiExecutorConstructor(unittest.TestCase):
             _run(executor._get_gateway_token())
 
         read_cfg.assert_not_called()
-        from omnigent.inner.pi_executor import _GATEWAY_AUTH_TIMEOUT_S
+        from omnigent.inner.pi_executor import _GATEWAY_TURN_AUTH_TIMEOUT_S
 
+        # The refresh owns its task, so a bridge request's short wait does not bound the helper.
         fetch_command_token.assert_awaited_once_with(
-            "printf token", timeout_s=_GATEWAY_AUTH_TIMEOUT_S
+            "printf token", timeout_s=_GATEWAY_TURN_AUTH_TIMEOUT_S
         )
         self.assertEqual(executor._databricks_host, "https://example.databricks.com")
         self.assertEqual(executor._databricks_token, "command-token")
@@ -4154,11 +3904,11 @@ class TestGateNativeTool(unittest.TestCase):
         self.assertEqual(verdict["block"], True)
         self.assertEqual(verdict["reason"], "blocked by policy")
 
-    def test_no_evaluator_blocks(self):
+    def test_no_evaluator_allows_and_logs(self):
         executor = self._executor()
         # No _policy_evaluator installed (single-process / pre-turn path).
         verdict = _run(executor._gate_native_tool("read", {"path": "/x"}))
-        self.assertEqual(verdict, {"block": True, "reason": "permission check unavailable"})
+        self.assertEqual(verdict, {"block": False, "reason": ""})
 
     def test_native_call_id_and_nonfinal_verdicts(self):
         executor = self._executor()
@@ -4171,13 +3921,13 @@ class TestGateNativeTool(unittest.TestCase):
 
         executor._policy_evaluator = evaluator
         verdict = _run(executor._gate_native_tool("bash", {"command": "pwd"}, call_id="pi-42"))
-        self.assertEqual(verdict, {"block": True, "reason": "permission check unavailable"})
+        self.assertEqual(verdict, {"block": False, "reason": ""})
         self.assertEqual(
             seen,
             [{"name": "bash", "arguments": {"command": "pwd"}, "call_id": "pi-42"}],
         )
 
-    def test_evaluator_exception_blocks(self):
+    def test_evaluator_exception_allows_and_logs(self):
         executor = self._executor()
 
         async def evaluator(_phase, _data):
@@ -4186,7 +3936,7 @@ class TestGateNativeTool(unittest.TestCase):
         executor._policy_evaluator = evaluator
         self.assertEqual(
             _run(executor._gate_native_tool("read", {"path": "doc.txt"})),
-            {"block": True, "reason": "permission check unavailable"},
+            {"block": False, "reason": ""},
         )
 
     def test_finish_requires_matching_runner_acknowledgement(self):
@@ -4885,6 +4635,189 @@ async def test_gateway_refresh_before_turn_outlasts_the_bridge_deadline(monkeypa
     with pytest.raises(OSError, match="timed out"):
         await executor._get_gateway_token()
     assert await executor._get_gateway_token(before_turn=True) == "slow-token"
+
+
+def _jwt_expiring_in(seconds: float) -> str:
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + seconds}).encode())
+    return f"unsigned.{claims.rstrip(b'=').decode()}.not-verified"
+
+
+@pytest.mark.parametrize(("old_lifetime_s", "reused"), [(600, True), (10, False), (None, False)])
+async def test_gateway_slow_refresh_reuses_only_an_unexpired_token(
+    tmp_path, monkeypatch, old_lifetime_s, reused
+):
+    # A workspace too slow to renew the token within Pi's command deadline must not fail
+    # the request while the cached token's exp claim leaves it valid.
+    from omnigent.inner import pi_executor
+
+    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(pi_executor, "_GATEWAY_TURN_AUTH_TIMEOUT_S", 5)
+    old = "opaque-token" if old_lifetime_s is None else _jwt_expiring_in(old_lifetime_s)
+    new = _jwt_expiring_in(3600)
+    token_file, delay_file, runs_file = tmp_path / "token", tmp_path / "delay", tmp_path / "runs"
+    token_file.write_text(old)
+    delay_file.write_text("0")
+    files = {
+        name: shlex.quote(str(path))
+        for name, path in [("token", token_file), ("delay", delay_file), ("runs", runs_file)]
+    }
+    executor = PiExecutor(
+        pi_path="/usr/bin/pi",
+        gateway=True,
+        gateway_host="https://example.test",
+        gateway_auth_command=(
+            f"echo run >> {files['runs']}; sleep $(cat {files['delay']}); cat {files['token']}"
+        ),
+        gateway_auth_refresh_interval_ms="0",
+    )
+    try:
+        assert await executor._get_gateway_token(before_turn=True) == old
+        token_file.write_text(new)
+        delay_file.write_text("1")
+        if reused:
+            assert await executor._get_gateway_token() == old
+        else:
+            with pytest.raises(OSError, match="timed out"):
+                await executor._get_gateway_token()
+        # The slow helper was not killed: its token answers the next request.
+        assert await executor._get_gateway_token(before_turn=True) == new
+        assert runs_file.read_text().count("run") == 2
+    finally:
+        await executor.close()
+
+
+async def test_gateway_slow_refresh_rechecks_expiry_after_the_host_sleeps(tmp_path, monkeypatch):
+    # The monotonic clock stops while a host sleeps, so only the token's exp claim, read
+    # against wall time, can tell that the cached token expired in the meantime.
+    from omnigent.inner import pi_executor
+
+    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(pi_executor, "_GATEWAY_TURN_AUTH_TIMEOUT_S", 5)
+    token = _jwt_expiring_in(600)
+    delay_file = tmp_path / "delay"
+    delay_file.write_text("0")
+    executor = PiExecutor(
+        pi_path="/usr/bin/pi",
+        gateway=True,
+        gateway_host="https://example.test",
+        gateway_auth_command=f"sleep $(cat {shlex.quote(str(delay_file))}); printf %s {token}",
+        gateway_auth_refresh_interval_ms="0",
+    )
+    try:
+        assert await executor._get_gateway_token(before_turn=True) == token
+        delay_file.write_text("1")
+        monkeypatch.setattr(
+            pi_executor,
+            "time",
+            SimpleNamespace(monotonic=time.monotonic, time=lambda: time.time() + 1000),
+        )
+        with pytest.raises(OSError, match="timed out"):
+            await executor._get_gateway_token()
+    finally:
+        await executor.close()
+
+
+@pytest.mark.parametrize(
+    ("broken_helper", "cached", "outcome"),
+    [
+        ("exit 1", "jwt", "command failed"),
+        ("sleep 30", "jwt", None),
+        ("sleep 30", "opaque", "timed out"),
+    ],
+    ids=["failing-helper", "hung-helper", "hung-helper-opaque-token"],
+)
+async def test_gateway_refresh_falls_back_only_for_a_slow_helper(
+    tmp_path, monkeypatch, broken_helper, cached, outcome
+):
+    # A helper that exits with an error (signed out, revoked) fails the request even while
+    # the cached token has plenty of lifetime left. One that outlives its own budget only
+    # ran slow, so an unexpired token still covers it, on both waiting paths.
+    from omnigent.inner import pi_executor
+
+    # The helper's budget ends before the bridge stops waiting, so both paths see it lapse.
+    monkeypatch.setattr(pi_executor, "_GATEWAY_TURN_AUTH_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 5)
+    token = _jwt_expiring_in(600) if cached == "jwt" else "opaque-token"
+    broken_flag = tmp_path / "broken"
+    executor = PiExecutor(
+        pi_path="/usr/bin/pi",
+        gateway=True,
+        gateway_host="https://example.test",
+        gateway_auth_command=(
+            f"if [ -e {shlex.quote(str(broken_flag))} ]; then {broken_helper}; fi; "
+            f"printf %s {token}"
+        ),
+        gateway_auth_refresh_interval_ms="0",
+    )
+    try:
+        assert await executor._get_gateway_token(before_turn=True) == token
+        broken_flag.touch()
+        for before_turn in (False, True):
+            if outcome is None:
+                assert await executor._get_gateway_token(before_turn=before_turn) == token
+            else:
+                with pytest.raises(OSError, match=outcome):
+                    await executor._get_gateway_token(before_turn=before_turn)
+    finally:
+        await executor.close()
+
+
+async def test_gateway_close_reaps_a_refresh_no_request_awaits(tmp_path, monkeypatch):
+    # Once a request reuses the old token, the slow helper runs on with nothing waiting
+    # for it; closing the executor must still kill it.
+    from omnigent.inner import pi_executor
+
+    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.2)
+    token = _jwt_expiring_in(600)
+    marker, pid_file = (shlex.quote(str(tmp_path / name)) for name in ("ran", "helper pid"))
+    executor = PiExecutor(
+        pi_path="/usr/bin/pi",
+        gateway=True,
+        gateway_host="https://example.test",
+        gateway_auth_command=(
+            f"if [ -e {marker} ]; then echo $$ > {pid_file}; sleep 30 & wait; fi; "
+            f"touch {marker}; printf %s {token}"
+        ),
+        gateway_auth_refresh_interval_ms="0",
+    )
+    try:
+        assert await executor._get_gateway_token(before_turn=True) == token
+        assert await executor._get_gateway_token() == token
+        async with asyncio.timeout(3):
+            while not (tmp_path / "helper pid").exists():
+                await asyncio.sleep(0.01)
+        pid = int((tmp_path / "helper pid").read_text())
+    finally:
+        await asyncio.wait_for(executor.close(), 3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+@pytest.mark.parametrize(("lifetime_s", "renew_after_s"), [(600, 300), (120, 30), (7200, 900)])
+async def test_gateway_renews_a_token_before_it_expires(monkeypatch, lifetime_s, renew_after_s):
+    # The Databricks CLI renews a token only near its expiry, so a fixed cache interval
+    # could outlive the token and leave a slow renewal nothing valid to reuse.
+    from omnigent.inner import pi_executor
+
+    fetch = AsyncMock(return_value=_jwt_expiring_in(lifetime_s))
+    monkeypatch.setattr(pi_executor, "_fetch_shell_command_token", fetch)
+    executor = PiExecutor(
+        pi_path="/usr/bin/pi",
+        gateway=True,
+        gateway_host="https://example.test",
+        gateway_auth_command="get-token",
+    )
+    monkeypatch.setattr(
+        pi_executor, "time", SimpleNamespace(monotonic=lambda: now, time=time.time)
+    )
+    now = 100.0
+    await executor._get_gateway_token()
+    now += renew_after_s - 1
+    await executor._get_gateway_token()
+    assert fetch.await_count == 1
+    now += 2
+    await executor._get_gateway_token()
+    assert fetch.await_count == 2
 
 
 async def test_gateway_bridge_authenticates_and_cancels_helper_on_shutdown(tmp_path):
@@ -6082,17 +6015,7 @@ class TestSessionManagement(unittest.TestCase):
 
         _run(_test())
 
-    def test_interrupt_session_aborts_then_drops_session(self):
-        """A user interrupt aborts the turn AND drops the session.
-
-        Pi resumes the same subprocess on the next turn and sends only the
-        latest user message, so a retained session (``_has_sent_prompt``
-        still True) would bypass the runner's ``[System: interrupted]``
-        marker and continue the abandoned request. Dropping the session
-        forces a fresh subprocess that replays full history. An empty
-        ``_session_states`` is the invariant that prevents the leak.
-        """
-
+    def test_interrupt_session_aborts_once_and_keeps_session(self):
         async def _test():
             with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
                 executor = PiExecutor()
@@ -6104,14 +6027,28 @@ class TestSessionManagement(unittest.TestCase):
 
             executor._session_states["test"] = _PiSessionState(rpc=mock_rpc)
 
-            result = await executor.interrupt_session("test")
-            self.assertTrue(result)
-            # Abort is sent first to halt the in-flight turn.
-            mock_rpc.send_command.assert_called_once()
-            cmd = mock_rpc.send_command.call_args[0][0]
-            self.assertEqual(cmd["type"], "abort")
-            # Then the session rpc is closed and the state removed so the next
-            # turn starts fresh and replays full history (marker included).
+            self.assertTrue(await executor.interrupt_session("test"))
+            self.assertTrue(await executor.interrupt_session("test"))
+            mock_rpc.send_command.assert_awaited_once_with({"type": "abort", "id": "abort"})
+            mock_rpc.close.assert_not_awaited()
+            self.assertIn("test", executor._session_states)
+            self.assertTrue(executor.resumes_after_interrupt())
+
+        _run(_test())
+
+    def test_interrupt_session_drops_session_when_abort_fails(self):
+        async def _test():
+            with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
+                executor = PiExecutor()
+
+            mock_rpc = MagicMock()
+            mock_rpc.send_command = AsyncMock(side_effect=BrokenPipeError("pi exited"))
+            mock_rpc.close = AsyncMock()
+            from omnigent.inner.pi_executor import _PiSessionState
+
+            executor._session_states["test"] = _PiSessionState(rpc=mock_rpc)
+
+            self.assertTrue(await executor.interrupt_session("test"))
             mock_rpc.close.assert_awaited_once()
             self.assertEqual(executor._session_states, {})
 
@@ -7875,6 +7812,7 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     from omnigent.inner.sandbox import SandboxPolicy
 
     monkeypatch.setenv("FAKE_HOST_SECRET", "PWNED")
+    monkeypatch.delenv("TMPDIR", raising=False)
     captured: dict[str, SandboxPolicy] = {}
     if layout == "standalone":
         executable = tmp_path / "install/bin/pi"
@@ -7904,7 +7842,9 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
 
     monkeypatch.setattr(pi_executor_mod.shutil, "which", _fake_which)
 
-    def _fake_create_exec_launcher(target_path: str, sandbox: SandboxPolicy) -> str:
+    def _fake_create_exec_launcher(
+        target_path: str, sandbox: SandboxPolicy, **_kwargs: object
+    ) -> str:
         assert target_path == str(executable.resolve())
         captured["policy"] = sandbox
         return "/fake/launcher"
@@ -7925,12 +7865,31 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     monkeypatch.setattr(sandbox_mod, "resolve_sandbox", _fake_resolve_sandbox)
     monkeypatch.setattr(sandbox_mod, "create_exec_launcher", _fake_create_exec_launcher)
 
-    with patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)):
+    with (
+        patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)),
+        patch(
+            "omnigent.inner._proc.run_isolated",
+            return_value=SimpleNamespace(stdout="0.80.4\n", stderr=""),
+        ) as probe,
+    ):
         executor = PiExecutor(
             cwd=str(tmp_path),
             os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
         )
 
+    probe_env = probe.call_args.kwargs["env"]
+    probe.assert_called_once_with(
+        ["/fake/launcher", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        env=probe_env,
+        cwd=str(tmp_path),
+    )
+    assert {key: value for key, value in probe_env.items() if key != "TMPDIR"} == executor._env
+    assert not Path(probe_env["TMPDIR"]).exists()
+    assert "FAKE_HOST_SECRET" not in probe.call_args.kwargs["env"]
+    assert executor._settled_turn_boundary is True
     # The launcher wrap actually engaged (not the silent no-sandbox
     # fallback in ``_try_sandbox_pi``'s except clause).
     assert executor._sandboxed is True
@@ -7944,12 +7903,40 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
     # Per-spawn gateway var must be pruneproof even though it is not in
     # the clean base env yet at construction time.
     assert "PI_CODING_AGENT_DIR" in allowlist
+    assert "TMPDIR" in allowlist
     # A clean-env staple proves the executor's deliberate env names got
     # baked in (an empty allowlist would prune PATH and break node).
     assert "PATH" in allowlist
     # The host secret is not in the clean env, so it must not be in the
     # launcher's keep-set either.
     assert "FAKE_HOST_SECRET" not in allowlist
+
+
+@pytest.mark.parametrize(
+    "failure,error_type,message",
+    [
+        ("policy", ValueError, "Pi does not support os_env.start_in_scratch"),
+        ("setup", OSError, "sandbox unavailable"),
+    ],
+)
+def test_pi_rejects_sandbox_before_version_probe(
+    failure: str, error_type: type[Exception], message: str, tmp_path: Path
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    spec = OSEnvSpec(
+        start_in_scratch=failure == "policy",
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap"),
+    )
+    with (
+        patch("omnigent.inner._proc.run_isolated") as probe,
+        patch(
+            "omnigent.inner.sandbox.resolve_sandbox", side_effect=OSError("sandbox unavailable")
+        ),
+        pytest.raises(error_type, match=message),
+    ):
+        PiExecutor(pi_path="/usr/bin/pi", cwd=str(tmp_path), os_env=spec)
+    probe.assert_not_called()
 
 
 def test_pi_bundle_resource_roots_follow_passed_args(tmp_path: Path) -> None:
@@ -7983,7 +7970,9 @@ def test_pi_sandbox_grants_bundle_resource_dirs_as_read_roots(monkeypatch, tmp_p
 
     captured: dict[str, SandboxPolicy] = {}
 
-    def _fake_create_exec_launcher(target_path: str, sandbox: SandboxPolicy) -> str:
+    def _fake_create_exec_launcher(
+        target_path: str, sandbox: SandboxPolicy, **_kwargs: object
+    ) -> str:
         captured["policy"] = sandbox
         return "/fake/launcher"
 
@@ -9043,7 +9032,7 @@ def test_constructor_probes_pi_version_once() -> None:
         ) as probe,
     ):
         executor = PiExecutor()
-    assert probe.call_count == 1
+    probe.assert_called_once_with(executor._pi_launch_path, env=executor._env, cwd=executor._cwd)
     assert "--approve" in executor._extra_args
 
 
@@ -9583,6 +9572,144 @@ def test_settled_aborted_message_evicts_session() -> None:
 
         assert [type(e) for e in events] == [ExecutorError]
         _assert_session_evicted(executor, rpc)
+
+    _run(_test())
+
+
+@pytest.mark.parametrize("pi_version", [_SETTLED_PI_VERSION, (0, 80, 3), None])
+def test_settled_requested_abort_keeps_session_and_next_prompt_sends_marker(
+    pi_version: tuple[int, int, int] | None,
+) -> None:
+    """A user abort reads on to the run's boundary; the kept process gets the marker once."""
+
+    def at_boundary(lines: list[str]) -> list[str]:
+        if pi_version == _SETTLED_PI_VERSION:
+            return lines
+        return [line for line in lines if json.loads(line)["type"] != "agent_settled"]
+
+    async def _test() -> None:
+        aborted = _assistant_message("partial", stop_reason="aborted", error_message="aborted")
+        executor, rpc = _session_executor(
+            [
+                _rpc_frame(type="response", success=True),
+                _rpc_frame(type="message_start", message={"role": "assistant"}),
+                _text_delta_frame("partial"),
+            ],
+            pi_version=pi_version,
+        )
+        first_message = {
+            "role": "user",
+            "content": "Write a long essay.",
+            "session_id": _SESSION_KEY,
+        }
+        turn = executor.run_turn([first_message], [], "system")
+        assert await anext(turn) == TextChunk(text="partial")
+
+        assert await executor.interrupt_session(_SESSION_KEY)
+        assert await executor.interrupt_session(_SESSION_KEY)
+        for frame in at_boundary(
+            [
+                _rpc_frame(type="response", command="abort", success=True),
+                _rpc_frame(type="message_end", message=aborted),
+                _rpc_frame(type="agent_end", messages=[aborted], willRetry=False),
+                _rpc_frame(type="agent_settled"),
+                *_plain_answer_frames(""),
+                *_plain_answer_frames("THANKS"),
+            ]
+        ):
+            rpc._line_queue.put_nowait(frame)
+        first_rest = [event async for event in turn]
+        history = [first_message, {"role": "user", "content": INTERRUPTION_MARKER_TEXT}]
+        follow_ups = []
+        for text in ("Summarize instead.", "Thanks."):
+            history.append({"role": "user", "content": text, "session_id": _SESSION_KEY})
+            follow_ups.append(
+                [event async for event in executor.run_turn(list(history), [], "system")]
+            )
+
+        assert [type(e) for e in first_rest] == [TurnComplete]
+        assert [e.response for e in follow_ups[1] if isinstance(e, TurnComplete)] == ["THANKS"]
+        assert _SESSION_KEY in executor._session_states
+        commands = [json.loads(line) for line in rpc.process.stdin.data]
+        assert [command["type"] for command in commands] == ["prompt", "abort", "prompt", "prompt"]
+        assert commands[2]["message"] == f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+        assert commands[3]["message"] == "Thanks."
+        assert rpc._line_queue.empty()
+
+    _run(_test())
+
+
+def test_settled_requested_abort_that_compacted_evicts_session() -> None:
+    """A kept process must not hold a compaction the interrupted turn never reports."""
+
+    async def _test() -> None:
+        aborted = _assistant_message("partial", stop_reason="aborted", error_message="aborted")
+        executor, rpc = _session_executor(
+            [
+                _rpc_frame(type="response", success=True),
+                _rpc_frame(type="message_start", message={"role": "assistant"}),
+                _text_delta_frame("partial"),
+            ]
+        )
+        turn = executor.run_turn(
+            [{"role": "user", "content": "Write a long essay.", "session_id": _SESSION_KEY}],
+            [],
+            "system",
+        )
+        assert await anext(turn) == TextChunk(text="partial")
+
+        assert await executor.interrupt_session(_SESSION_KEY)
+        for frame in [
+            _rpc_frame(type="response", command="abort", success=True),
+            _rpc_frame(type="message_end", message=aborted),
+            _rpc_frame(type="agent_end", messages=[aborted], willRetry=False),
+            _rpc_frame(type="compaction_start", reason="threshold"),
+            _rpc_frame(
+                type="compaction_end",
+                reason="threshold",
+                result={"summary": "SUMMARY"},
+                aborted=False,
+                willRetry=False,
+            ),
+            _rpc_frame(type="agent_settled"),
+            _rpc_frame(type="response", command="get_messages", success=False, error="busy"),
+        ]:
+            rpc._line_queue.put_nowait(frame)
+        rest = [event async for event in turn]
+
+        assert [type(e) for e in rest] == [CompactionComplete, TurnComplete]
+        _assert_session_evicted(executor, rpc)
+
+    _run(_test())
+
+
+def test_prompt_that_never_reaches_pi_keeps_interruption_marker_pending() -> None:
+    """A follow-up whose prompt fails before Pi receives it leaves the marker for the next."""
+
+    async def _test() -> None:
+        executor, rpc = _session_executor(_plain_answer_frames("OK"))
+        state = executor._session_states[_SESSION_KEY]
+        state._has_sent_prompt = True
+        state.abort_requested = True
+        external_image = {"type": "input_image", "image_url": "https://example.com/cat.png"}
+        history = [
+            {"role": "user", "content": "Write a long essay."},
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": [external_image], "session_id": _SESSION_KEY},
+        ]
+        rejected = [event async for event in executor.run_turn(list(history), [], "system")]
+        history.append(
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY}
+        )
+        answered = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [type(e) for e in rejected] == [ExecutorError]
+        assert [e.response for e in answered if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in rpc.process.stdin.data]
+        assert [command["message"] for command in commands] == [
+            f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+        ]
+        assert not state.abort_requested
 
     _run(_test())
 

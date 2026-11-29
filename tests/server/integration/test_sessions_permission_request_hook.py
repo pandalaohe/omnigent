@@ -3997,10 +3997,12 @@ async def test_codex_async_question_decline_skips_the_interrupt(
     assert forwarded == []
 
 
+@pytest.mark.parametrize("blocking_flag_only", [False, True])
 async def test_codex_async_question_is_not_mirrored_to_ancestors(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    blocking_flag_only: bool,
 ) -> None:
     """
     A Codex async question is scoped to its own session.
@@ -4031,17 +4033,24 @@ async def test_codex_async_question_is_not_mirrored_to_ancestors(
 
     parent_collector = await start_session_stream_collector(parent_id)
     try:
+        payload = _codex_async_question_payload()
+        if blocking_flag_only:
+            payload["params"].pop("omnigentAsyncQuestion")
+            payload["params"]["isBlocking"] = False
         drain_task = asyncio.create_task(_drain_until_elicitation(child.id))
         await asyncio.sleep(0.05)
         hook_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{child.id}/hooks/codex-elicitation-request",
-                json=_codex_async_question_payload(),
+                json=payload,
             )
         )
 
         event = await drain_task
-        assert event["params"]["async_kind"] == "question"
+        if blocking_flag_only:
+            assert event["params"]["is_blocking"] is False
+        else:
+            assert event["params"]["async_kind"] == "question"
 
         await parent_collector.assert_no_event(0.2)
         snapshot = await client.get(f"/v1/sessions/{parent_id}")
@@ -4370,9 +4379,11 @@ async def test_codex_failed_stop_falls_back_to_native(
     assert late.status_code == 202, late.text
 
 
+@pytest.mark.parametrize("legacy_marker", [True, False], ids=["legacy", "upstream"])
 async def test_codex_async_question_ignores_the_timeout_setting(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    legacy_marker: bool,
 ) -> None:
     """
     S13: async questions keep the 86400 s budget and never stop.
@@ -4384,12 +4395,16 @@ async def test_codex_async_question_ignores_the_timeout_setting(
     agent = await create_test_agent(client, "test-codex-async-unchanged")
     session_id = await _create_session(client, agent["id"])
 
+    payload = _codex_async_question_payload()
+    if not legacy_marker:
+        del payload["params"]["omnigentAsyncQuestion"]
+        payload["params"]["isBlocking"] = False
     drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
     await asyncio.sleep(0.05)
     hook_task = asyncio.create_task(
         client.post(
             f"/v1/sessions/{session_id}/hooks/codex-elicitation-request",
-            json=_codex_async_question_payload(),
+            json=payload,
         )
     )
     event = await drain_task
@@ -4402,6 +4417,74 @@ async def test_codex_async_question_ignores_the_timeout_setting(
     resp = await hook_task
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"answers": {}}
+
+
+@pytest.mark.parametrize(
+    ("is_blocking", "expected_forwards"),
+    [(None, [{"type": "interrupt"}]), (True, [{"type": "interrupt"}]), (False, [])],
+    ids=["unspecified", "blocking", "non_blocking"],
+)
+async def test_codex_request_user_input_decline_interrupts_only_blocking_questions(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    is_blocking: bool | None,
+    expected_forwards: list[dict[str, Any]],
+) -> None:
+    """
+    Declining a blocking Codex question interrupts its turn; a non-blocking one does not.
+
+    An async question card has no Codex turn waiting on it, so dismissing it
+    must not stop the work Codex continued with, and its card must not lock
+    the web composer.
+    """
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> None:
+        forwarded.append(event)
+
+    monkeypatch.setattr(sessions_route, "_forward_session_change_to_runner", record_forward)
+    agent = await create_test_agent(client, "test-codex-question-decline")
+    session_id = await _create_session(client, agent["id"])
+    params: dict[str, Any] = {
+        "threadId": "thread_123",
+        "turnId": "turn_123",
+        "itemId": "call_123",
+        "questions": [
+            {
+                "id": "0",
+                "question": "Which option do you want?",
+                "options": [{"label": "Alpha"}, {"label": "Beta"}],
+                "isOther": True,
+                "isSecret": False,
+            }
+        ],
+    }
+    if is_blocking is not None:
+        params["isBlocking"] = is_blocking
+    payload = {"id": "req_question", "method": "item/tool/requestUserInput", "params": params}
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/codex-elicitation-request",
+            json=payload,
+        )
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "decline")
+    assert verdict.status_code == 202, verdict.text
+
+    resp = await hook_task
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"answers": {}}
+    assert forwarded == expected_forwards
+    assert event["params"].get("is_blocking", "unset") == (
+        False if is_blocking is False else "unset"
+    )
 
 
 async def test_codex_plan_mode_final_prompt_round_trip(
@@ -4542,13 +4625,12 @@ async def test_codex_command_approval_hook_accept_round_trip(
     assert resp.json() == {"decision": "accept"}
 
 
-async def test_codex_command_approval_hook_accepts_execpolicy_amendment(
+async def test_codex_command_approval_hook_remembers_offered_rule(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    Codex command approval requests that offer an execpolicy
-    amendment can be accepted with that exact amendment, returning
-    Codex's structured ``acceptWithExecpolicyAmendment`` decision.
+    A remember choice bound to the displayed request fingerprint
+    returns Codex's offered ``acceptWithExecpolicyAmendment`` decision.
     """
     agent = await create_test_agent(client, "test-codex-execpolicy-approval")
     session_id = await _create_session(client, agent["id"])
@@ -4596,7 +4678,10 @@ async def test_codex_command_approval_hook_accepts_execpolicy_amendment(
         session_id,
         event["elicitation_id"],
         "accept",
-        content={"execpolicy_amendment": amendment},
+        content={
+            "remember": True,
+            "request_fingerprint": params["approval_request_fingerprint"],
+        },
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -4611,12 +4696,12 @@ async def test_codex_command_approval_hook_accepts_execpolicy_amendment(
     }
 
 
-async def test_codex_command_approval_hook_rejects_malformed_execpolicy_amendment(
+async def test_codex_command_approval_hook_rejects_client_supplied_execpolicy_amendment(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    Malformed remember approvals fail instead of degrading to a plain
-    command accept.
+    A verdict that supplies its own execpolicy amendment fails instead
+    of degrading to a plain command accept.
     """
     agent = await create_test_agent(client, "test-codex-execpolicy-invalid")
     session_id = await _create_session(client, agent["id"])
@@ -4668,7 +4753,7 @@ async def test_codex_command_approval_hook_rejects_malformed_execpolicy_amendmen
     resp = await hook_task
     assert resp.status_code == 400, resp.text
     assert resp.json()["error"]["code"] == "invalid_input"
-    assert "execpolicy amendment" in resp.json()["error"]["message"]
+    assert "cannot supply its own execpolicy amendment" in resp.json()["error"]["message"]
 
 
 async def test_codex_permissions_approval_hook_grants_requested_profile(

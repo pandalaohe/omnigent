@@ -5,6 +5,8 @@ import { Input } from "@/components/ui/input";
 import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences";
 import {
   readSessionCollabPreferences,
+  STANDING_APPROVAL_ITEM_MAX_CHARS,
+  STANDING_APPROVAL_MAX_KINDS,
   writeSessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
 
@@ -27,12 +29,12 @@ export function StandingApprovalDefaults() {
   };
   const add = () => {
     const kind = extra.trim().replace(/\s+/g, " ");
-    if (!kind || [...extra].length > 120) {
-      setError("Enter a kind with 1–120 characters.");
+    if (!kind || [...extra].length > STANDING_APPROVAL_ITEM_MAX_CHARS) {
+      setError(`Enter a kind with 1–${STANDING_APPROVAL_ITEM_MAX_CHARS} characters.`);
       return;
     }
-    if (!kinds.includes(kind) && kinds.length >= 32) {
-      setError("Use at most 32 kinds.");
+    if (!kinds.includes(kind) && kinds.length >= STANDING_APPROVAL_MAX_KINDS) {
+      setError(`Use at most ${STANDING_APPROVAL_MAX_KINDS} kinds.`);
       return;
     }
     update([...new Set([...kinds, kind])]);
@@ -118,8 +120,8 @@ export function StandingApprovalDefaults() {
                 </tbody>
               </table>
               <p className="mt-2">
-                Use an action your agent understands, up to 120 characters. Select at most 32
-                actions.
+                Use an action your agent understands, up to {STANDING_APPROVAL_ITEM_MAX_CHARS}{" "}
+                characters. Select at most {STANDING_APPROVAL_MAX_KINDS} actions.
               </p>
             </HelpTip>
           </div>
@@ -127,7 +129,6 @@ export function StandingApprovalDefaults() {
             id={actionId}
             className="mt-1"
             value={extra}
-            maxLength={120}
             onChange={(event) => setExtra(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter") {

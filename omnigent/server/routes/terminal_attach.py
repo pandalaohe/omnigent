@@ -92,7 +92,11 @@ from omnigent.runtime import (
     get_runner_ws_factory,
     get_terminal_registry,
 )
-from omnigent.server._runner_ws_tunnel import RunnerUnavailableWSError, WrongReplicaWSError
+from omnigent.server._runner_ws_tunnel import (
+    RunnerRuntimeSupportWSError,
+    RunnerUnavailableWSError,
+    WrongReplicaWSError,
+)
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.server.routes._terminal_access import (
@@ -108,6 +112,8 @@ from omnigent.terminals.ws_common import (
     WS_CLOSE_INTERNAL_ERROR,
     WS_CLOSE_TERMINAL_NOT_FOUND,
     WS_CLOSE_WRONG_REPLICA,
+    parse_terminal_ping_reply,
+    terminal_replay_params,
 )
 from omnigent.util.websocket_logging import websocket_protocol_logger
 
@@ -245,7 +251,10 @@ def create_terminal_attach_router(
                 _get_runner_client_for_resource_access,
             )
 
-            params = {"read_only": "true" if read_only else "false"}
+            params = {
+                "read_only": "true" if read_only else "false",
+                **terminal_replay_params(websocket.query_params),
+            }
             try:
                 client = await _get_runner_client_for_resource_access(session_id)
                 if client is not None:
@@ -287,7 +296,7 @@ def create_terminal_attach_router(
                 runner_cm = (
                     await _wait_for_runner_ws(ws_factory, runner_path)
                     if await_launch
-                    else ws_factory(runner_path)
+                    else await asyncio.to_thread(ws_factory, runner_path)
                 )
             except WrongReplicaWSError:
                 # Wrong-replica routing miss: the runner tunnel is bound but not
@@ -306,6 +315,12 @@ def create_terminal_attach_router(
                 await websocket.close(
                     code=_WS_CLOSE_TRY_AGAIN_LATER,
                     reason="session runner is not connected",
+                )
+                return
+            except RunnerRuntimeSupportWSError as exc:
+                await websocket.close(
+                    code=_WS_CLOSE_INTERNAL_ERROR,
+                    reason=f"{exc.code}: upgrade host/runner or restore the session agent bundle",
                 )
                 return
             except Exception:  # noqa: BLE001
@@ -508,7 +523,7 @@ async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str
     deadline = loop.time() + session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S
     while True:
         try:
-            return ws_factory(runner_path)
+            return await asyncio.to_thread(ws_factory, runner_path)
         except RunnerUnavailableWSError:
             if loop.time() >= deadline:
                 raise
@@ -552,6 +567,8 @@ async def _shuttle_ws_frames(
     """
     from websockets.exceptions import ConnectionClosed
 
+    browser_send_lock = asyncio.Lock()
+
     async def _browser_to_runner() -> None:
         try:
             while True:
@@ -562,10 +579,15 @@ async def _shuttle_ws_frames(
                 text = msg.get("text")
                 data = msg.get("bytes")
                 if text is not None:
+                    pong = parse_terminal_ping_reply(text)
+                    if pong is not None:
+                        async with browser_send_lock:
+                            await browser_ws.send_text(pong)
+                        continue
                     await runner_ws.send(text)  # type: ignore[attr-defined]
                 elif data is not None:
                     await runner_ws.send(data)  # type: ignore[attr-defined]
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError):
             return
         except ConnectionClosed:
             return
@@ -577,14 +599,16 @@ async def _shuttle_ws_frames(
                 msg = await runner_ws.recv()  # type: ignore[attr-defined]
                 if isinstance(msg, bytes | bytearray | memoryview):
                     data = bytes(msg)
-                    await browser_ws.send_bytes(data)
+                    async with browser_send_lock:
+                        await browser_ws.send_bytes(data)
                     # Binary frames carry pane output; text frames are control
                     # JSON (e.g. tmux replies sent before any output).
                     if data and first_output_callback is not None:
                         first_output_callback()
                         first_output_callback = None
                 else:
-                    await browser_ws.send_text(msg)
+                    async with browser_send_lock:
+                        await browser_ws.send_text(msg)
         except ConnectionClosed as cc:
             # Surface the runner-side close code so the browser
             # mirrors it (4404 for missing terminal, etc.). Use

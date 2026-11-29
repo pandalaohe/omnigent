@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 
 import {
   KeyboardShortcutsDialog,
@@ -120,11 +121,11 @@ describe("KeyboardShortcutsList composer rows", () => {
     expect(screen.queryByText("New line in message")).toBeNull();
   });
 
-  it("does not advertise inactive composer chords on touch-primary devices", () => {
+  it("does not advertise inactive composer chords in the mobile layout", () => {
     const matchMedia = window.matchMedia;
     vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: query.includes("pointer: coarse"),
+      matches: query.includes("max-width"),
     }));
     render(<KeyboardShortcutsList />);
 
@@ -135,7 +136,11 @@ describe("KeyboardShortcutsList composer rows", () => {
 
 describe("KeyboardShortcutsList settings layout", () => {
   it("groups shortcut rows into settings cards", () => {
-    render(<KeyboardShortcutsList variant="settings" />);
+    render(
+      <MemoryRouter>
+        <KeyboardShortcutsList variant="settings" />
+      </MemoryRouter>,
+    );
 
     const heading = screen.getByRole("heading", { name: "General" });
     const list = heading.closest("section")?.querySelector("ul");
@@ -335,10 +340,15 @@ describe("KeyboardShortcutsDialog", () => {
   });
 
   it("keeps native new-session keys and updates the Settings reference", () => {
-    const { rerender } = render(<KeyboardShortcutsList variant="settings" />);
+    const settingsList = () => (
+      <MemoryRouter>
+        <KeyboardShortcutsList variant="settings" />
+      </MemoryRouter>
+    );
+    const { rerender } = render(settingsList());
     expect(keysFor("Start a new session")).toEqual(["Ctrl", "Shift", "O"]);
     isNativeShell.mockReturnValue(true);
-    rerender(<KeyboardShortcutsList variant="settings" />);
+    rerender(settingsList());
     expect(keysFor("Start a new session")).toEqual(["Ctrl", "Alt", "N"]);
     expect(keysFor("Toggle conversations sidebar")).toEqual(["Ctrl", "B"]);
     expect(keysFor("Focus or close workspace sidebar")).toEqual(["Ctrl", "⇧", "B"]);
@@ -361,6 +371,7 @@ describe("KeyboardShortcutsDialog", () => {
     expect(screen.getByText("Open command palette")).toBeTruthy();
     expect(keysFor("Open Settings")).toEqual(["Ctrl", "Alt", ","]);
     expect(keysFor("Rename current session")).toEqual(["Ctrl", "Alt", "R"]);
+    expect(keysFor("Mark current session unread or read")).toEqual(["Ctrl", "Alt", "U"]);
     expect(screen.getByText("Show keyboard shortcuts")).toBeTruthy();
     expect(screen.getByText("Send message")).toBeTruthy();
     expect(keysFor("Open model picker")).toEqual(["Ctrl", "⇧", "M"]);
@@ -509,7 +520,7 @@ describe("KeyboardShortcutsList question rows", () => {
     const matchMedia = window.matchMedia;
     vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
       ...matchMedia(query),
-      matches: query.includes("pointer: coarse"),
+      matches: query.includes("max-width"),
     }));
     render(<KeyboardShortcutsList />);
 

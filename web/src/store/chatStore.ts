@@ -91,6 +91,7 @@ import {
   approve as approveElicitation,
   bindOnlyOnlineRunner,
   createSession,
+  dismissPendingInput,
   getSessionSlim,
   getSessionUsage,
   fetchSessionItemsPage,
@@ -100,6 +101,8 @@ import {
   OLDER_HISTORY_PAGE_ITEMS,
   openSessionStream,
   postEvent,
+  rewindSession,
+  type RewindAttachment,
   SIGN_IN_EXPIRED_CODE,
   type SessionItemsPage,
   updateSession,
@@ -114,11 +117,13 @@ import type {
 } from "@/lib/events";
 import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
+import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { describeSendFailure } from "@/lib/sendFailure";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import { createInitialConversationState, isConversationStateKey } from "./conversationState";
+import { fetchConversationSnapshot } from "./conversationSnapshot";
 import { getStreamSlotManager, type StreamSlot } from "./streamSlots";
 import {
   SSE_STALL_TIMEOUT_MS,
@@ -129,6 +134,12 @@ import {
 } from "@/lib/sse";
 import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { applyJournalEntry } from "@/hooks/useSessionJournal";
+import { isFirstPlan } from "@/lib/sessionJournal";
+import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
+import { notePlanStopReceipt, supersedePlanStop } from "@/store/planStops";
+import { noteSessionStreamClosed, noteSessionStreamOpen } from "@/lib/sessionStreamSignals";
+import { invalidateAgentCosts } from "@/hooks/useAgentCosts";
 import { sessionItemsQueryKey } from "@/hooks/useSessionItems";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
 import {
@@ -141,7 +152,13 @@ import {
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
 import { recordOptimisticTitle } from "@/lib/optimisticTitles";
-import { getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  getSessionDraft,
+  sessionDraftRevision,
+  sessionDraftWasWritten,
+  setSessionDraft,
+  type SessionDraft,
+} from "@/lib/sessionDrafts";
 import {
   forgetRestoredSend,
   forgetUnsentSend,
@@ -183,7 +200,12 @@ import type {
   SessionStatus,
 } from "@/lib/types";
 import type { ProviderUsageLimitsSnapshot } from "@/lib/providerUsageLimits";
-import { uploadFile, type FileUploadProgress } from "@/lib/filesApi";
+import {
+  deleteSessionFile,
+  downloadSessionFile,
+  uploadFile,
+  type FileUploadProgress,
+} from "@/lib/filesApi";
 import { attachmentFilename, attachmentKey, classifyAttachment } from "@/lib/attachments";
 import { mentionItemPath, mentionMarkerFor } from "@/lib/composerMentions";
 import { insertIntoQuestionCard } from "@/lib/questionCardInput";
@@ -194,6 +216,11 @@ import {
   legacyComposerParts,
   type ComposerDraftPart,
 } from "@/lib/composerContent";
+import {
+  postDeliveredInput,
+  sendVerdictFromServer,
+  snapshotRefusesSend,
+} from "@/lib/userInputDelivery";
 import type { ActiveResponse } from "./types";
 import { supportsEffortControl, supportsSdkEffortReset } from "@/lib/sessionCapabilities";
 import { fetchHarnessCatalog, type HarnessCatalog } from "@/lib/agentLabels";
@@ -282,7 +309,47 @@ export interface SendOptions {
    * parent transcript/composer. The optimistic bubble is still rolled back and
    * status still settles.
    */
-  onError?: (message: string) => void;
+  onError?: (message: string, refused?: boolean) => void;
+  /** Fires when policy denies the input, so a caller can tell denial from acceptance. */
+  onDenied?: () => void;
+  /**
+   * Once aborted, a send still waiting to post, uploading, or awaiting its POST's answer
+   * stops waiting and fails (through `onError`); a POST already out still runs.
+   */
+  signal?: AbortSignal;
+  /** Fires when a POST still out as `signal` aborted is then accepted after all. */
+  onAcceptedLate?: () => void;
+  /**
+   * Not the composer's message (the Browser design tools' outbox): the composer's retry state
+   * and reload recovery are left alone, and `onError` fires only once the failure is known,
+   * with `refused` when the server's answer shows the runner never got it.
+   */
+  external?: boolean;
+  /** An external send resending one the server refused, so an item under its id proves nothing. */
+  retriesRefused?: boolean;
+  /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
+  beforePost?: () => Promise<string | null>;
+}
+
+// Who hears of each send the runner takes, by its committed item's id and by the pending
+// input it drained: the design outbox, whose sends' failures may turn out to have arrived.
+const deliveredSendListeners = new Set<(id: string) => void>();
+
+/** Hear of every send the runner takes (see `deliveredSendListeners`). */
+export function onSendDelivered(listener: (id: string) => void): () => void {
+  deliveredSendListeners.add(listener);
+  return () => deliveredSendListeners.delete(listener);
+}
+
+/** `work`, or a rejection once `signal` aborts; the work itself runs on. */
+function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 function followSupersededSession(sessionId: string, target?: string): void {
@@ -699,6 +766,9 @@ export interface PendingUserMessage {
   sendingSinceMs?: number;
   /** The native agent accepted this input; a running turn may still hold it queued. */
   received?: boolean;
+  canDismiss?: boolean;
+  /** Replayed from the snapshot's `pending_inputs`: the session accepted it, though this page didn't post it. */
+  replayed?: boolean;
   /**
    * The server's pending-input id from the accepted POST. The bubble keeps
    * `tempId` as its React key, so this is its only link to the entry a
@@ -832,6 +902,11 @@ export interface ConversationState {
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
   /**
+   * Sends whose upload failed before posting. Kept out of `pendingUserMessages`, so a
+   * later message's consumed event can never pair with one. Each shows its failed
+   * attachment with Retry and Remove until the user picks one.
+   */
+  /**
    * Recent shell mirrors and the bubbles they settled. Retaining both client
    * and server ids protects later inputs from duplicate or legacy receipts.
    */
@@ -928,6 +1003,8 @@ export interface ConversationState {
   loadingConversation: boolean;
   /** Error from the snapshot fetch in `switchTo`, if any. */
   conversationLoadError: Error | null;
+  /** The retained session metadata could not be refreshed. */
+  sessionMetadataStale: boolean;
   /**
    * The active session's REAL model override (server ``model_override``):
    * what the next turn actually uses, ``null`` when none and the agent
@@ -1171,6 +1248,8 @@ export interface ConversationState {
    * tokens, total cost) is derived from this map on the frontend.
    */
   sessionUsageByModel: Record<string, ModelUsage> | null;
+  /** True while this conversation's first separate usage read is in flight. */
+  sessionUsageLoading: boolean;
   /**
    * Worktree branch checked out for the active session, surfaced in the
    * composer status line. Seeded from the session snapshot on bind
@@ -1307,6 +1386,11 @@ export interface SideChatComposerDraft {
  *  fresh object per render would re-render every subscriber). */
 export const EMPTY_SIDE_CHAT_COMPOSER: SideChatComposerDraft = { text: "", files: [] };
 
+/** The composer entry a grid cell edits; a sub-agent tab of the same session has its own. */
+export function gridCellComposerKey(sessionId: string): string {
+  return `grid:${sessionId}`;
+}
+
 export interface AppChatState {
   /** Native-only readback cache, keyed by session so background streams cannot cross contexts. */
   codexPermissionReadbacks: Readonly<Record<string, CodexPermissionCachedReport>>;
@@ -1322,6 +1406,12 @@ export interface AppChatState {
    * the old conversation renders the persisted notice instead.
    */
   redirectToConversationId: string | null;
+  /**
+   * The prompt `/rewind` returned for its new session's composer. The
+   * composer can open before the rewind responds (the stream redirect may win),
+   * so an open, untouched composer for that session takes it, then clears it.
+   */
+  rewindPrefill: (SessionDraft & { conversationId: string }) | null;
   /**
    * Side-chat child to open as a soft tab in the Workspace rail, or null.
    * `AppShell` observes it, opens/selects that child's side-chat tab on the
@@ -1512,9 +1602,10 @@ export interface ChatActions {
     conversationId?: string,
   ) => Promise<boolean>;
   /**
-   * Set the active session's effort. ``null`` clears the override.
+   * Set the effort of *sessionId*, or of the active session when omitted.
+   * ``null`` clears the override.
    */
-  setEffort: (effort: string | null) => Promise<void>;
+  setEffort: (effort: string | null, sessionId?: string) => Promise<void>;
   /**
    * Set the active session's model. For claude-native, the server also injects
    * ``/model`` into the tmux pane so the in-binary picker tracks the change.
@@ -1522,15 +1613,20 @@ export interface ChatActions {
    * ``expectConfirmation`` marks the pick pending until the harness's own
    * report (or a not-applied error) settles it — pass it for sessions
    * whose chip renders the reported model (claude-/codex-native).
+   * ``sessionId`` targets that session instead of the active one.
    */
-  setModel: (model: string | null, opts?: { expectConfirmation?: boolean }) => Promise<void>;
+  setModel: (
+    model: string | null,
+    opts?: { expectConfirmation?: boolean; sessionId?: string },
+  ) => Promise<void>;
   /**
    * Set the active session's cost-control switch — optimistic local
    * flip, then PATCH; the server's canonical value (or a rollback on
    * failure) settles the state. ``null`` clears back to the spec
-   * default. No-ops when there is no active conversation.
+   * default. Targets *sessionId* when given; otherwise no-ops when there is
+   * no active conversation.
    */
-  setCostControlMode: (mode: "on" | "off" | null) => Promise<void>;
+  setCostControlMode: (mode: "on" | "off" | null, sessionId?: string) => Promise<void>;
   /**
    * Set the active session's sub-agent routing switch — optimistic local
    * write, then PATCH; the server's canonical value (or a rollback on
@@ -1560,16 +1656,16 @@ export interface ChatActions {
    * Switch a running claude-native session's permission mode (e.g. to
    * ``"auto"``). Rejects when the live TUI could not reach the mode, so
    * callers surface the error rather than assuming the switch landed.
-   * No-ops when there is no active conversation.
+   * Targets *sessionId* when given, else the active conversation (no-op without one).
    */
-  setClaudePermissionMode: (mode: string) => Promise<void>;
+  setClaudePermissionMode: (mode: string, sessionId?: string) => Promise<void>;
   /**
    * Switch a running codex-native session's approval/sandbox mode (e.g. to
    * ``"full-access"``). Rejects when the live Codex thread could not accept the
    * update, so callers surface the error rather than assuming it landed.
-   * No-ops when there is no active conversation.
+   * Targets *sessionId* when given, else the active conversation (no-op without one).
    */
-  setCodexApprovalMode: (mode: string) => Promise<void>;
+  setCodexApprovalMode: (mode: string, sessionId?: string) => Promise<void>;
   /**
    * Fetch the next page of older messages and prepend them to `blocks`.
    *
@@ -1584,8 +1680,8 @@ export interface ChatActions {
   /** Drain the queued composer attachments (called by the composer). */
   clearPendingComposerAttachments: () => void;
   /** Stamp {@link ChatState.runnerLaunchedAt} now — call right after a
-   *  successful `launchRunner` for the open session. */
-  markRunnerLaunched: () => void;
+   *  successful `launchRunner`, for `sessionId` or the open session when omitted. */
+  markRunnerLaunched: (sessionId?: string) => void;
   /**
    * Compact the active session's context. Posts a ``compact`` event to the
    * server, which summarises the conversation history in-place. No-ops when
@@ -1594,6 +1690,12 @@ export interface ChatActions {
   compact: () => Promise<void>;
   /** Run the harness's /clear; the view follows the session that continues the work. */
   clearContext: () => Promise<void>;
+  /**
+   * Rewind the active session to just before the prompt `itemId`: the server
+   * forks the earlier history onto the same machine, and this opens the fork
+   * with the prompt back in its composer.
+   */
+  rewindToPrompt: (itemId: string) => Promise<void>;
   /**
    * Refetch runner-backed session state for the active conversation.
    *
@@ -1652,6 +1754,10 @@ conversationRegistry.subscribeDisposed(clearArtifactOpenRequest);
 
 // Reconnects share a binding; only one usage request may hydrate it at a time.
 const sessionUsageHydrations = new WeakSet<AbortController>();
+// An entry's latest first usage read: only it clears `sessionUsageLoading`. Once a read
+// settles, later background reads keep the known answer on screen.
+const firstSessionUsageHydration = new WeakMap<ConversationEntry, AbortController>();
+const settledSessionUsage = new WeakSet<ConversationEntry>();
 const sessionUsageRevisions = new WeakMap<ConversationEntry, { cost: number; models: number }>();
 
 // Snapshot reconciliation must teach the already-running stream pump which
@@ -1718,7 +1824,7 @@ function nativeSandboxLaunching(state: ConversationState): boolean {
 const SANDBOX_LAUNCH_MAX_WAIT_MS = 20 * 60_000;
 
 /** Whether a message sent now is held locally for startup rather than posted. */
-function wouldHoldSend(state: ConversationState): boolean {
+export function wouldHoldSend(state: ConversationState): boolean {
   // The server saves startup messages itself, so it needs no local hold.
   return (
     !state.startupPending &&
@@ -2061,7 +2167,22 @@ const backgroundFlushCooldownUntil = new Map<string, number>();
 // by File identity dedupes across attempts. Keyed by session too, since a File
 // could be sent to more than one. WeakMap so entries vanish when the File is
 // dropped from the queue/pending state.
-const uploadedFileBlockCache = new WeakMap<File, Map<string, ContentBlock>>();
+type UploadedFileBlock = Extract<ContentBlock, { file_id: string }>;
+/** A resource one send attempt created, held privately until its POST starts. */
+interface OwnedUpload {
+  file: File;
+  block: UploadedFileBlock;
+}
+
+/** Publishes uploads to the shared cache, so a later send with the same File reuses them. */
+function publishUploads(sessionId: string, uploads: readonly OwnedUpload[]): void {
+  for (const { file, block } of uploads) {
+    const bySession = uploadedFileBlockCache.get(file) ?? new Map<string, UploadedFileBlock>();
+    bySession.set(sessionId, block);
+    uploadedFileBlockCache.set(file, bySession);
+  }
+}
+const uploadedFileBlockCache = new WeakMap<File, Map<string, UploadedFileBlock>>();
 const cancelPendingUploads = new Map<string, () => void>();
 const queuedHeadUploads = new Set<string>();
 
@@ -2155,33 +2276,129 @@ function failedAttachmentCard(
   };
 }
 
-/**
- * Upload a file to a session and return its content block, reusing a prior
- * successful upload of the same File to the same session. Deduping here means
- * a failed post (or a later file's upload failing) doesn't re-upload files
- * that already landed when the message is retried.
- */
+/** Keep new uploads private to their batch until every file succeeds. */
 async function uploadFileBlock(
   sessionId: string,
   file: File,
+  newUploads: Map<File, UploadedFileBlock>,
   signal?: AbortSignal,
   onProgress?: (progress: FileUploadProgress) => void,
-): Promise<ContentBlock> {
-  const cached = uploadedFileBlockCache.get(file)?.get(sessionId);
+): Promise<UploadedFileBlock> {
+  const cached = newUploads.get(file) ?? uploadedFileBlockCache.get(file)?.get(sessionId);
   if (cached !== undefined) return cached;
   signal?.throwIfAborted();
   const uploaded = await uploadFile(sessionId, file, onProgress, signal);
-  const block: ContentBlock =
+  const block: UploadedFileBlock =
     classifyAttachment(file) === "image"
       ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
       : { type: "input_file", file_id: uploaded.id, filename: uploaded.filename };
-  let bySession = uploadedFileBlockCache.get(file);
-  if (bySession === undefined) {
-    bySession = new Map<string, ContentBlock>();
-    uploadedFileBlockCache.set(file, bySession);
-  }
-  bySession.set(sessionId, block);
+  newUploads.set(file, block);
   return block;
+}
+
+/** Build a file from a base64 `data:` URI, e.g. an image or document a prompt carried inline. */
+function fileFromDataUri(dataUri: string, filename: string): File {
+  const match = dataUri.match(/^data:([^;,]+)(?:;[^;,]+=[^;,]*)*;base64,(.*)$/s);
+  if (!match) throw new Error("Not a base64 data URI");
+  const binary = atob(match[2]!);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new File([bytes], filename, { type: match[1] });
+}
+
+/** Downloads rewind attachments, reuses copied file IDs, and warns about failed downloads. */
+async function rewindAttachmentFiles(
+  sessionId: string,
+  attachments: readonly RewindAttachment[],
+): Promise<File[]> {
+  const downloads = await Promise.all(
+    attachments.map(async (attachment) => {
+      try {
+        // An inline attachment has no stored copy; it uploads on send like a new one.
+        const inline = attachment.imageUrl ?? attachment.fileData;
+        if (inline) return fileFromDataUri(inline, attachment.filename);
+        if (!attachment.fileId) return null;
+        const file = await downloadSessionFile(sessionId, attachment.fileId, attachment.filename);
+        const block: UploadedFileBlock = {
+          type: attachment.type,
+          file_id: attachment.fileId,
+          filename: attachment.filename,
+        };
+        uploadedFileBlockCache.set(file, new Map([[sessionId, block]]));
+        return file;
+      } catch (err) {
+        console.warn("Couldn't restore a rewound prompt's attachment", err);
+        return null;
+      }
+    }),
+  );
+  const missing = attachments.filter((_attachment, index) => downloads[index] === null);
+  if (missing.length > 0) {
+    const names = missing.map((attachment) => attachment.filename).join(", ");
+    toast.warning(`Couldn't restore ${names} to the composer. Attach again to send.`);
+  }
+  return downloads.filter((file): file is File => file !== null);
+}
+
+async function uploadAttachmentBatch(
+  sessionId: string,
+  build: (upload: (file: File) => Promise<UploadedFileBlock>) => Promise<ContentBlock[]>,
+  signal?: AbortSignal,
+  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+): Promise<ContentBlock[]> {
+  const newUploads = new Map<File, UploadedFileBlock>();
+  let blocks: ContentBlock[];
+  try {
+    signal?.throwIfAborted();
+    blocks = await build((file) =>
+      uploadFileBlock(sessionId, file, newUploads, signal, onProgressForFile?.(file)),
+    );
+    signal?.throwIfAborted();
+  } catch (error) {
+    await Promise.all(
+      [...newUploads.values()].map(async (block) => {
+        try {
+          await deleteSessionFile(sessionId, block.file_id);
+        } catch (cleanupError) {
+          console.warn("Couldn't remove an upload from a failed attachment batch", cleanupError);
+        }
+      }),
+    );
+    throw error;
+  }
+  publishUploads(
+    sessionId,
+    [...newUploads].map(([file, block]) => ({ file, block })),
+  );
+  return blocks;
+}
+
+/** Upload files in the order supplied by a caller building its own message. */
+export function uploadFileBlocks(
+  sessionId: string,
+  files: readonly File[],
+): Promise<ContentBlock[]> {
+  return uploadAttachmentBatch(sessionId, async (upload) => {
+    const blocks: ContentBlock[] = [];
+    for (const file of files) {
+      // oxlint-disable-next-line no-await-in-loop
+      blocks.push(await upload(file));
+    }
+    return blocks;
+  });
+}
+
+export function uploadComposerParts(
+  sessionId: string,
+  parts: readonly ComposerDraftPart[],
+  signal?: AbortSignal,
+  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+): Promise<ContentBlock[]> {
+  return uploadAttachmentBatch(
+    sessionId,
+    (upload) => composerPartsToContentBlocks(parts, upload),
+    signal,
+    onProgressForFile,
+  );
 }
 
 // Must match the message-highlight animation duration in index.css.
@@ -2347,7 +2564,10 @@ export interface PendingInitialPrompt {
 // host-provided routing (the host router may not carry react-router
 // state through navigate() → useLocation()). Both surfaces share this
 // module-level singleton, so it works identically standalone and embedded.
-const pendingInitialPrompts = new Map<string, PendingInitialPrompt>();
+// Stashed prompts per conversation, oldest first; each is consumed once, in order.
+const pendingInitialPrompts = new Map<string, PendingInitialPrompt[]>();
+// Pages showing a conversation, each listening for prompts stashed for it.
+const initialPromptListeners = new Map<string, Set<() => void>>();
 
 /**
  * Stash the first message for a freshly created conversation so ChatPage
@@ -2368,7 +2588,34 @@ export function setPendingInitialPrompt(
   prompt: PendingInitialPrompt,
 ): void {
   if (!prompt.text && !prompt.files?.length) return;
-  pendingInitialPrompts.set(conversationId, prompt);
+  pendingInitialPrompts.set(conversationId, [
+    ...(pendingInitialPrompts.get(conversationId) ?? []),
+    prompt,
+  ]);
+  for (const listener of initialPromptListeners.get(conversationId) ?? []) listener();
+}
+
+/**
+ * Hear each prompt stashed for `conversationId` while the listener is subscribed, so a page
+ * already showing the session takes a floating-panel launch that arrives after its route.
+ *
+ * @returns An unsubscribe function.
+ */
+export function onPendingInitialPrompt(conversationId: string, listener: () => void): () => void {
+  const listeners = initialPromptListeners.get(conversationId) ?? new Set<() => void>();
+  listeners.add(listener);
+  initialPromptListeners.set(conversationId, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && initialPromptListeners.get(conversationId) === listeners) {
+      initialPromptListeners.delete(conversationId);
+    }
+  };
+}
+
+/** Whether a page is showing `conversationId` and would take a prompt stashed for it now. */
+export function isListeningForInitialPrompt(conversationId: string): boolean {
+  return (initialPromptListeners.get(conversationId)?.size ?? 0) > 0;
 }
 
 /**
@@ -2383,10 +2630,25 @@ export function setPendingInitialPrompt(
  *   already consumed).
  */
 export function consumePendingInitialPrompt(conversationId: string): PendingInitialPrompt | null {
-  const prompt = pendingInitialPrompts.get(conversationId);
+  const [prompt, ...rest] = pendingInitialPrompts.get(conversationId) ?? [];
   if (prompt === undefined) return null;
-  pendingInitialPrompts.delete(conversationId);
+  if (rest.length === 0) pendingInitialPrompts.delete(conversationId);
+  else pendingInitialPrompts.set(conversationId, rest);
   return prompt;
+}
+
+/**
+ * Put back a prompt a page consumed but didn't send, ahead of any stashed since. It doesn't notify
+ * listeners, so the page putting it back doesn't take it again.
+ */
+export function returnPendingInitialPrompt(
+  conversationId: string,
+  prompt: PendingInitialPrompt,
+): void {
+  pendingInitialPrompts.set(conversationId, [
+    prompt,
+    ...(pendingInitialPrompts.get(conversationId) ?? []),
+  ]);
 }
 
 /**
@@ -2458,6 +2720,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   codexPermissionReadbacks: {},
   conversationId: null,
   redirectToConversationId: null,
+  rewindPrefill: null,
   blocks: [],
   pendingUserMessages: [],
   settledShellInputs: [],
@@ -2477,6 +2740,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   boundAgentName: null,
   loadingConversation: false,
   conversationLoadError: null,
+  sessionMetadataStale: false,
   sessionModelOverride: null,
   sessionReasoningEffort: null,
   sessionModelSeeded: false,
@@ -2514,6 +2778,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   tokensUsed: null,
   sessionCostUsd: null,
   sessionUsageByModel: null,
+  sessionUsageLoading: false,
   gitBranch: null,
   worktree: null,
   todos: [],
@@ -2921,9 +3186,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       void (async () => {
         let content: ContentBlock[];
         try {
-          content = await composerPartsToContentBlocks(orderedParts, (file) =>
-            uploadFileBlock(conversationId, file),
-          );
+          content = await uploadComposerParts(conversationId, orderedParts);
         } catch (error) {
           conversationRegistry.acquire(conversationId);
           const card = failedAttachmentCard(
@@ -3006,8 +3269,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const pinnedId = opts?.pinnedConversationId ?? null;
     const pinnedSetter: typeof setActive = pinnedId === null ? setActive : setterFor(pinnedId);
     const pinnedState = pinnedId === null ? get() : setterForState(pinnedId);
-    const retryId = opts?.retryingUpload ? null : (pinnedState?.pendingRetryStableId ?? null);
-    const restoredDraft = opts?.retryingUpload ? null : (pinnedState?.restoredSendDraft ?? null);
+    const retryId =
+      opts?.retryingUpload || opts?.external ? null : (pinnedState?.pendingRetryStableId ?? null);
+    const restoredDraft =
+      opts?.retryingUpload || opts?.external ? null : (pinnedState?.restoredSendDraft ?? null);
     // Submitting consumes what the composer held, a restored failed send
     // included: drop its tracker too, or delivery evidence for that send could
     // later retract a NEW draft that merely repeats the same text.
@@ -3029,11 +3294,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // An untouched retry of a send the server refused goes out under the id of
     // an item the transcript already holds, so that item cannot prove THIS
     // attempt was delivered: the refusal stands until a live acknowledgement.
-    const retriesRefusedSend =
-      reusableRetryId !== null &&
-      restoredDraft !== null &&
-      restoredDraft.stableId === reusableRetryId &&
-      restoredDraft.serverRefused === true;
+    const retriesRefusedSend = opts?.external
+      ? opts.retriesRefused === true
+      : reusableRetryId !== null &&
+        restoredDraft !== null &&
+        restoredDraft.stableId === reusableRetryId &&
+        restoredDraft.serverRefused === true;
     const stableId = opts?.stableId ?? reusableRetryId ?? randomUUID().replace(/-/g, "");
     // Sending while a response is already streaming is allowed — the
     // session API queues item-typed events and the server delivers them
@@ -3194,6 +3460,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // target afterward would leak the message into the now-active session.
     // An explicit pin (navigate-first background POST) wins over the visible id.
     const submitConversationId = pinnedId ?? get().conversationId;
+    // The run's Stop in progress, which this message ends once the session takes it.
+    const endPlanStop = supersedePlanStop(submitConversationId);
     // Only the composer on screen takes back a send cut off by a reload (see
     // `unsentSendToRestore`); a side chat posts to its child beside the parent.
     const sentOnScreen = pinnedId === null || pinnedId === get().conversationId;
@@ -3207,6 +3475,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // The session this send actually posts to, once resolved. Read in the
     // catch to decide whether a failure may touch the active session's UI.
     let postedSessionId: string | null = null;
+    // Whether this attempt reached its POST: a failure before it can't have been delivered.
+    let posting = false;
     let initialDispatched = false;
     const initialSendPending = () => {
       const id = postedSessionId ?? submitConversationId;
@@ -3217,6 +3487,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     inFlightSends.set(stableId, false);
     try {
       await waitForPrior();
+      opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return false;
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
@@ -3229,7 +3500,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
       // tells the single-user `local` viewer apart from one not yet resolved.
       const senderId = getCurrentUserId();
-      if (!compacts && sentOnScreen && senderId !== null && text.trim()) {
+      if (!compacts && sentOnScreen && senderId !== null && text.trim() && !opts?.external) {
         rememberUnsentSend(sessionId, {
           stableId,
           text,
@@ -3242,6 +3513,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (compacts) {
         // Compact controls emit turn status edges, but no user
         // message acknowledgement. Keep the send latch without a pending bubble.
+        posting = true;
         await postConversationEvent(sessionId, { type: "compact", data: {} });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
         return true;
@@ -3262,25 +3534,27 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           }));
         const controller = new AbortController();
         uploadController = controller;
-        cancelPendingUploads.set(tempId, () => {
-          cancelPendingUploads.delete(tempId);
-          controller.abort();
-          forgetUnsentSend(sessionId, stableId);
-          forgetRestoredSend(sessionId);
-          write((state) => ({
-            restoredSendDraft: null,
-            pendingRetryStableId: null,
-            pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
-            failedSendDraft: {
-              conversationId: sessionId,
-              text,
-              files: composerAttachments(orderedParts),
-              composerParts: opts?.composerParts,
-              replyDraft: opts?.replyDraft,
-              replaceComposer: true,
-            },
-          }));
-        });
+        const uploadSignal = opts?.signal ?? controller.signal;
+        if (!opts?.external && !opts?.signal)
+          cancelPendingUploads.set(tempId, () => {
+            cancelPendingUploads.delete(tempId);
+            controller.abort();
+            forgetUnsentSend(sessionId, stableId);
+            forgetRestoredSend(sessionId);
+            write((state) => ({
+              restoredSendDraft: null,
+              pendingRetryStableId: null,
+              pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
+              failedSendDraft: {
+                conversationId: sessionId,
+                text,
+                files: composerAttachments(orderedParts),
+                composerParts: opts?.composerParts,
+                replyDraft: opts?.replyDraft,
+                replaceComposer: true,
+              },
+            }));
+          });
         if (initialDraft && ownsTurnLatch) {
           // The startup hold still belongs to Stop until POST; it no longer
           // makes an idle conversation look busy once its upload begins.
@@ -3299,25 +3573,41 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         releaseCurrentSend = undefined;
         let fileIndex = 0;
         try {
-          serverContent = await composerPartsToContentBlocks(orderedParts, (file) => {
-            fileIndex += 1;
-            const report = (progress: FileUploadProgress) => {
-              if (controller.signal.aborted) return;
-              updateProgress({
-                filename: attachmentFilename(file),
-                fileIndex,
-                fileCount: attachmentCount,
-                ...progress,
-              });
-            };
-            if (!uploadedFileBlockCache.get(file)?.has(sessionId)) {
-              report({ loaded: 0, total: null, fraction: null });
-            }
-            return uploadFileBlock(sessionId, file, controller.signal, report);
-          });
+          if (opts?.external) {
+            serverContent = await unlessAborted(
+              uploadComposerParts(sessionId, orderedParts, uploadSignal),
+              uploadSignal,
+            );
+          } else {
+            serverContent = await uploadComposerParts(
+              sessionId,
+              orderedParts,
+              uploadSignal,
+              (file) => {
+                fileIndex += 1;
+                const report = (progress: FileUploadProgress) => {
+                  if (uploadSignal.aborted) return;
+                  updateProgress({
+                    filename: attachmentFilename(file),
+                    fileIndex,
+                    fileCount: attachmentCount,
+                    ...progress,
+                  });
+                };
+                if (!uploadedFileBlockCache.get(file)?.has(sessionId)) {
+                  report({ loaded: 0, total: null, fraction: null });
+                }
+                return report;
+              },
+            );
+          }
           if (controller.signal.aborted) return false;
         } catch (error) {
+          if (opts?.external || opts?.signal?.aborted) throw error;
           if (controller.signal.aborted) return false;
+          // A failed first message returns to its composer and keeps the queued
+          // messages behind it until the user retries.
+          if (initialDraft) throw error;
           opts?.onUploadNotPosted?.();
           const card = failedAttachmentCard(error, stableId, {
             agentId,
@@ -3332,7 +3622,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           return false;
         } finally {
           cancelPendingUploads.delete(tempId);
-          if (!controller.signal.aborted) updateProgress(undefined);
+          if (!uploadSignal.aborted) updateProgress(undefined);
         }
         if (initialDraft && !initialSendPending()) return false;
         const postChain = enterSendChain(sessionId);
@@ -3340,10 +3630,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         await postChain.waitForPrior();
         if (initialDraft && !initialSendPending()) return false;
       } else {
-        serverContent = await composerPartsToContentBlocks(orderedParts, (file) =>
-          uploadFileBlock(sessionId, file),
-        );
+        serverContent = await uploadComposerParts(sessionId, orderedParts, opts?.signal);
       }
+
+      opts?.signal?.throwIfAborted();
+      const heldBack = opts?.beforePost
+        ? await unlessAborted(opts.beforePost(), opts.signal)
+        : null;
+      opts?.signal?.throwIfAborted();
+      if (initialDraft && !initialSendPending()) return false;
+      if (heldBack !== null) throw new Error(heldBack);
 
       const postingState = setterForState(sessionId);
       const sentWhileRunning =
@@ -3374,8 +3670,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
         };
       });
-      const postResult = await withStillSendingMark(sessionId, tempId, () =>
-        postConversationEvent(
+      posting = true;
+      const postResult = await withStillSendingMark(sessionId, tempId, () => {
+        const post = postConversationEvent(
           sessionId,
           {
             type: "message",
@@ -3385,15 +3682,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               stable_id: stableId,
             },
           },
-          { holdWhenHostOffline: !opts?.backgroundQueue },
-        ),
-      );
+          { holdWhenHostOffline: !opts?.backgroundQueue && !opts?.external },
+        );
+        // Given up on while out, it may still be accepted: the caller hears of that.
+        post.then(
+          (result) => {
+            if (opts?.signal?.aborted && postDeliveredInput(result)) opts.onAcceptedLate?.();
+          },
+          () => {},
+        );
+        return unlessAborted(post, opts?.signal);
+      });
       // Policy denied the input — the server returned immediately
       // without starting a turn or persisting the user message, so
       // no session.input.consumed will reconcile this exact optimistic
       // bubble. Settle local state from the POST response instead of
       // depending on the live stream being connected.
       if (postResult.denied) {
+        opts?.onDenied?.();
         // Target the session this send posted to: the user may have navigated
         // away while the POST was open, and settling the VISIBLE conversation
         // would clobber an unrelated chat's composer state.
@@ -3411,6 +3717,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           return patch;
         });
       } else {
+        endPlanStop();
         // POST accepted: the server can now account for this message
         // (native: pending_inputs replay until the round-trip commits it;
         // non-native: already persisted). Mark the bubble settled — that is
@@ -3447,12 +3754,29 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // runner. A policy denial, or a native-terminal failure persisted with
       // no runner attached ({queued: true, forwarded: false}), means the
       // agent never read it.
-      return !postResult.denied && !(postResult.queued && postResult.forwarded === false);
+      const accepted = postDeliveredInput(postResult);
+      if (opts?.external && !accepted && !postResult.denied) {
+        opts.onError?.("The session's runner didn't receive the message.", true);
+      }
+      return accepted;
     } catch (err) {
       if (uploadController?.signal.aborted) return false;
       if (initialDraft && !initialDispatched && !uploadController && !initialSendPending())
         return false;
       const { message, code } = describeSendFailure(err);
+      if (opts?.external && !posting) {
+        // Never posted (held back, or its upload failed or was stopped): drop only this
+        // attempt's bubble and latch. A turn seen starting since isn't this send's to end.
+        const target = postedSessionId ?? submitConversationId;
+        (target === null ? setActive : setterFor(target))((s) => ({
+          pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          ...(!alreadyStreaming && s.sessionStatus !== "running" && s.activeResponse === null
+            ? { status: "idle" as const, sendLatchedAt: null, sendLatchSeenRunning: null }
+            : {}),
+        }));
+        opts.onError?.(message, true);
+        return false;
+      }
       // A codex `/side` that armed the side-chat latch (line ~2103) but then
       // failed — e.g. the host is too old and the server refused — must disarm
       // it, or the next sub-agent created under this parent would wrongly open
@@ -3469,8 +3793,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // The host is offline and the server recorded nothing: queue the message
       // ahead of this conversation's others and send it once the host is back.
       const holdTarget = postedSessionId ?? submitConversationId;
+      // Not an external send: its outbox keeps it, and this queue is the composer's.
       const heldForHost =
-        err instanceof ApiError && err.code === HOST_OFFLINE_CODE && holdTarget !== null;
+        !opts?.external &&
+        err instanceof ApiError &&
+        err.code === HOST_OFFLINE_CODE &&
+        holdTarget !== null;
       if (heldForHost) {
         holdSendForHost(holdTarget, message, {
           text,
@@ -3483,6 +3811,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
+      // An external send hears of the failure below, once it's known.
+      if (!heldForHost && !opts?.external) opts?.onError?.(message);
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -3499,6 +3829,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // unknown unless this retries a previously refused send.
       const answeredWithRefusal = err instanceof ApiError && err.code !== null;
       let serverRefused = answeredWithRefusal || retriesRefusedSend;
+      // What this attempt itself shows, for an external send's caller: a coded answer after
+      // forwarding (a lost runner) doesn't prove the runner never got it.
+      let refusedByServer = provesNotDelivered(err);
+      // Failing before its POST, this attempt can't have reached the runner.
+      let refusedThisAttempt = refusedByServer || !posting;
       const draftState =
         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
       // A live `session_input_consumed` for this very attempt proves the runner
@@ -3519,13 +3854,37 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // The server records a rejection before answering the POST, so a fresh
         // snapshot settles it; if that fetch fails too, the draft comes back
         // unsettled and the next live acknowledgement or snapshot decides.
-        const verdict = await sendVerdictFromServer(draftSessionId, stableId);
+        const verdict = await boundedSendVerdict(draftSessionId, stableId, opts?.signal);
         // The acknowledgement may have landed while that fetch was out; it
         // outranks whatever the fetch said or failed to say.
         if (inFlightSends.get(stableId) === true) deliveredDespiteFailure = true;
-        else if (verdict === "refused") serverRefused = true;
-        else if (verdict === "delivered") deliveredDespiteFailure = true;
-        else unsettled = true;
+        else if (verdict === "refused") {
+          serverRefused = true;
+          refusedByServer = true;
+          refusedThisAttempt = true;
+        } else if (verdict === "delivered") deliveredDespiteFailure = true;
+        else {
+          unsettled = true;
+          refusedThisAttempt = refusedByServer;
+        }
+      }
+      // A coded 5xx can be the runner's own rejection, which the server records first.
+      if (
+        opts?.external &&
+        answeredWithRefusal &&
+        !refusedThisAttempt &&
+        !retriesRefusedSend &&
+        !deliveredDespiteFailure &&
+        draftSessionId !== null &&
+        (await boundedSendVerdict(draftSessionId, stableId, opts?.signal)) === "refused" &&
+        inFlightSends.get(stableId) !== true
+      ) {
+        refusedByServer = true;
+        refusedThisAttempt = true;
+      }
+      if (inFlightSends.get(stableId) === true) deliveredDespiteFailure = true;
+      if (!heldForHost && opts?.external && !deliveredDespiteFailure) {
+        opts.onError?.(message, refusedThisAttempt);
       }
       if (
         !callerHandlesError &&
@@ -3558,13 +3917,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const failSet = failTarget === null ? setActive : setterFor(failTarget);
       const failGet = (): ChatState =>
         failTarget === null ? get() : (setterForState(failTarget) ?? get());
-      // Roll back the optimistic bubble — no server idle will fire.
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
       const native = failGet().isNativeTerminalSession;
       if (native && deliveredDespiteFailure) return true;
-      if (!heldForHost) opts?.onError?.(message);
       // A delivered send needs no card. One the server never answered may still
       // arrive, so its card names the send for the commit that retracts it.
       const sentText = native ? messageContentText(content) : "";
@@ -3673,6 +4030,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // Pin the destination at submit time — see `send` above for why a late
     // resolve mis-routes to the session the user has since switched to.
     const submitConversationId = pinnedId ?? get().conversationId;
+    const endPlanStop = supersedePlanStop(submitConversationId);
 
     const { waitForPrior, rekey, releaseSend } = enterSendChain(submitConversationId);
 
@@ -3727,6 +4085,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           return patch;
         });
       } else {
+        endPlanStop();
         // POST accepted: the server persisted the visible receipt, so
         // navigation can rely on the snapshot — mark the echo settled
         // and drop any stash copy. Without this, an echo stashed by a
@@ -3919,19 +4278,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // current transcript; for a fresh one it is the initial state.
     mirrorActiveEntry();
     if (wasLive) {
-      // An open stream is not proof the entry is current: a session stream
-      // routed to the wrong replica stays open and heartbeats while delivering
-      // no events, and a reconnect loop that never re-opens holds the
-      // controller too. Verify the instantly-painted transcript against the
-      // committed snapshot in the background; item-id dedupe makes this a
-      // no-op when the entry really is current.
-      const controller = entry.getState().abortController;
-      void reconcileOnReconnect(
-        conversationId,
-        entrySetter(entry),
-        entryGetter(entry),
-        controller === null ? undefined : nativePreviewTombstonesByController.get(controller),
-      );
+      // Skip reconnect backfill while the initial cold bind is still hydrating:
+      // an unhydrated entry has empty pre-gap history and its in-flight bind
+      // already owns the snapshot fetch.
+      if (!entry.getState().loadingConversation) {
+        // An open stream is not proof the entry is current: a session stream
+        // routed to the wrong replica stays open and heartbeats while delivering
+        // no events, and a reconnect loop that never re-opens holds the
+        // controller too. Verify the instantly-painted transcript against the
+        // committed snapshot in the background; item-id dedupe makes this a
+        // no-op when the entry really is current.
+        const controller = entry.getState().abortController;
+        void reconcileOnReconnect(
+          conversationId,
+          entrySetter(entry),
+          entryGetter(entry),
+          controller === null ? undefined : nativePreviewTombstonesByController.get(controller),
+        );
+      }
       return;
     }
 
@@ -3966,6 +4330,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const originalBlock = scopedState.blocks.find(
       (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
     );
+    const displayedFingerprint = originalBlock?.codexCommand?.requestFingerprint ?? undefined;
+    const submittedFingerprint = content?.request_fingerprint;
+    if (displayedFingerprint !== undefined && submittedFingerprint !== displayedFingerprint)
+      return false;
+    const fingerprint =
+      typeof submittedFingerprint === "string" ? submittedFingerprint : displayedFingerprint;
+    const matchesRequest = (b: AnyBlock): b is ElicitationBlock =>
+      b.type === "elicitation" &&
+      b.elicitationId === elicitationId &&
+      (b.codexCommand?.requestFingerprint ?? undefined) === fingerprint;
     if (
       originalBlock?.nativeDelivery &&
       (originalBlock.status !== "pending" || originalBlock.nativeDelivery.state === "sending")
@@ -3993,9 +4367,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const markResponded = () =>
       write((s) => ({
         blocks: s.blocks.map((b) =>
-          b.type === "elicitation" && b.elicitationId === elicitationId
-            ? { ...b, status: "responded", response: responseValue }
-            : b,
+          matchesRequest(b) ? { ...b, status: "responded", response: responseValue } : b,
         ),
       }));
     if (originalBlock?.nativeDelivery) {
@@ -4029,7 +4401,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       phase: "complete",
       status: action === "accept" ? "success" : action === "decline" ? "failure" : "cancelled",
     });
-    elicitationVerdictsInFlight.add(elicitationId);
+    elicitationVerdictsInFlight.set(elicitationId, responseValue);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
       await approveElicitation(targetSessionId, elicitationId, {
@@ -4037,6 +4409,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
+      const replacement = setterForState(sessionId)?.blocks.some(
+        (b) => b.type === "elicitation" && b.elicitationId === elicitationId && !matchesRequest(b),
+      );
+      if (replacement || elicitationVerdictsInFlight.get(elicitationId) !== responseValue) {
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        return true;
+      }
       if (asyncQuestion) markResponded();
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       clearAskUserQuestionDraft(elicitationId);
@@ -4046,13 +4425,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return true;
     } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
+      if (elicitationVerdictsInFlight.get(elicitationId) !== responseValue) return false;
       // The prompt timed out before this verdict arrived and the server
       // refused it. Keep the block responded as timed out so the card
       // hides instead of re-offering a retry that can never succeed.
       if (error instanceof ApiError && error.code === "elicitation_timed_out") {
         write((s) => ({
           blocks: s.blocks.map((b) =>
-            b.type === "elicitation" && b.elicitationId === elicitationId
+            matchesRequest(b)
               ? {
                   ...b,
                   status: "responded",
@@ -4073,9 +4453,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // answered.
       write((s) => ({
         blocks: s.blocks.map((b) =>
-          b.type === "elicitation" &&
-          b.elicitationId === elicitationId &&
-          (!b.nativeDelivery || (b.status === "pending" && b.response === responseValue))
+          matchesRequest(b) && b.response === responseValue
             ? {
                 ...b,
                 status: "pending",
@@ -4087,8 +4465,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }));
       return false;
     } finally {
-      elicitationVerdictsInFlight.delete(elicitationId);
-      elicitationRechecksAfterVerdict.delete(elicitationId);
+      if (elicitationVerdictsInFlight.get(elicitationId) === responseValue) {
+        elicitationVerdictsInFlight.delete(elicitationId);
+        elicitationRechecksAfterVerdict.delete(elicitationId);
+      }
     }
   },
 
@@ -4136,7 +4516,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  markRunnerLaunched: () => setActive({ runnerLaunchedAt: Date.now() }),
+  markRunnerLaunched: (sessionId) =>
+    (sessionId === undefined ? setActive : setterFor(sessionId))({ runnerLaunchedAt: Date.now() }),
 
   compact: async () => {
     const { conversationId } = get();
@@ -4158,6 +4539,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     );
   },
 
+  rewindToPrompt: async (itemId) => {
+    const { conversationId } = get();
+    if (!conversationId) return;
+    const rewound = await rewindSession(conversationId, itemId);
+    if (rewound.attachmentsIncomplete) {
+      toast.warning("Some attachments couldn't be restored. Attach them again before sending.");
+    }
+    const target = rewound.sessionId;
+    // A draft the user has edited, cleared or sent in the new session since
+    // it opened, here or offscreen, wins over the prompt.
+    const untouched = !sessionDraftWasWritten(target);
+    const text: SessionDraft = { text: rewound.prompt, files: [] };
+    if (untouched) setSessionDraft(target, text);
+    useChatStore.setState((s) => ({
+      ...(untouched ? { rewindPrefill: { ...text, conversationId: target } } : {}),
+      ...(s.conversationId === conversationId ? { redirectToConversationId: target } : {}),
+    }));
+    if (!untouched || rewound.attachments.length === 0) return;
+    // The text is in; the attachments follow once they download, unless the
+    // draft has changed since.
+    const revision = sessionDraftRevision(target);
+    const files = await rewindAttachmentFiles(target, rewound.attachments);
+    if (files.length === 0 || sessionDraftRevision(target) !== revision) return;
+    const draft: SessionDraft = { ...text, files };
+    setSessionDraft(target, draft);
+    useChatStore.setState({ rewindPrefill: { ...draft, conversationId: target } });
+  },
+
   refreshSessionState: async (conversationId) => {
     const id = conversationId ?? get().conversationId;
     if (!id) return;
@@ -4167,9 +4576,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     });
   },
 
-  setEffort: async (effort) => {
-    const { conversationId, sessionReasoningEffort: previous } = get();
-    setActive({ sessionReasoningEffort: effort });
+  setEffort: async (effort, sessionId) => {
+    const target = sessionId === undefined ? get() : setterForState(sessionId);
+    if (target === null) return;
+    const conversationId = sessionId ?? target.conversationId;
+    const previous = target.sessionReasoningEffort;
+    (sessionId === undefined ? setActive : setterFor(sessionId))({
+      sessionReasoningEffort: effort,
+    });
     if (conversationId) {
       if (queryClient === null) {
         throw new Error("chatStore.setEffort: queryClient not initialized");
@@ -4220,8 +4634,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   },
 
   setModel: async (model, opts) => {
-    const { conversationId, sessionModelOverride: previous } = get();
-    setActive({ sessionModelOverride: model });
+    const sessionId = opts?.sessionId;
+    const target = sessionId === undefined ? get() : setterForState(sessionId);
+    if (target === null) return;
+    const conversationId = sessionId ?? target.conversationId;
+    const previous = target.sessionModelOverride;
+    (sessionId === undefined ? setActive : setterFor(sessionId))({ sessionModelOverride: model });
     if (conversationId) {
       const expectConfirmation = opts?.expectConfirmation === true && model !== null;
       if (expectConfirmation) {
@@ -4283,10 +4701,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  setCostControlMode: async (mode) => {
-    const { conversationId } = get();
-    if (!conversationId) return;
-    const previous = get().costControlModeOverride;
+  setCostControlMode: async (mode, sessionId) => {
+    const target = sessionId === undefined ? get() : setterForState(sessionId);
+    const conversationId = sessionId ?? target?.conversationId;
+    if (!target || !conversationId) return;
+    const previous = target.costControlModeOverride;
     // Routing and a pinned model are mutually exclusive: the server's routing
     // guard skips whenever model_override is set, so turning routing ON must
     // also clear this session's pinned model (in the SAME PATCH) — otherwise
@@ -4294,7 +4713,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // would never run. Mirrors the new-chat dialog's mutual exclusion. Only
     // clear when a model is actually pinned, so toggling routing on a
     // model-less (e.g. SDK) session doesn't emit a spurious model-cleared change.
-    const previousModel = get().sessionModelOverride;
+    const previousModel = target.sessionModelOverride;
     const clearModel = mode === "on" && previousModel != null;
     // Pin the target: these are this conversation's switches, and the PATCH can
     // outlive a switch away. Resolving the target afterwards would leave a
@@ -4393,10 +4812,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  setClaudePermissionMode: async (mode) => {
-    const { conversationId } = get();
+  setClaudePermissionMode: async (mode, sessionId) => {
+    const conversationId = sessionId ?? get().conversationId;
     if (!conversationId) return;
-    const previous = get().claudePermissionMode;
+    const previous = (sessionId ? setterForState(sessionId) : get())?.claudePermissionMode ?? "";
     // Pinned for the same reason as `setCostControlMode` — see there.
     const patchSet = setterFor(conversationId);
     // Optimistic, then reconciled against the mode the server confirms the
@@ -4417,15 +4836,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  setCodexApprovalMode: async (mode) => {
-    const { conversationId, sessionHarness } = get();
+  setCodexApprovalMode: async (mode, sessionId) => {
+    const conversationId = sessionId ?? get().conversationId;
     if (!conversationId) return;
-    const previous = get().codexApprovalMode;
+    const origin = sessionId ? setterForState(sessionId) : get();
+    const previous = origin?.codexApprovalMode ?? "";
     // Pinned for the same reason as `setCostControlMode` — see there.
     const patchSet = setterFor(conversationId);
     // Native reports are readback, never the optimistic control selection.
     const native =
-      sessionHarness === "codex-native" ||
+      origin?.sessionHarness === "codex-native" ||
       isCodexNativeSession(queryClient?.getQueryData<Session>(["session", conversationId]));
     const entryBefore = conversationRegistry.peek(conversationId);
     const reportBefore = get().codexPermissionReadbacks[conversationId];
@@ -4436,8 +4856,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       sessionBefore?.agentId,
       sessionBefore?.labels?.["omnigent.wrapper"],
       sessionBefore?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
-      get().sessionHarness,
-      get().boundAgentId,
+      origin?.sessionHarness,
+      origin?.boundAgentId,
     ]);
     if (!native) patchSet({ codexApprovalMode: mode });
     try {
@@ -4965,6 +5385,22 @@ function setterFor(conversationId: string | null): Setter {
   return entrySetter(entry);
 }
 
+function removeDismissedInput(conversationId: string, pendingId: string): void {
+  setterFor(conversationId)((state) => ({
+    pendingUserMessages: state.pendingUserMessages.filter(
+      (message) => (message.pendingId ?? message.tempId) !== pendingId,
+    ),
+  }));
+}
+
+export async function dismissNativePendingInput(
+  conversationId: string,
+  pendingId: string,
+): Promise<void> {
+  await dismissPendingInput(conversationId, pendingId);
+  removeDismissedInput(conversationId, pendingId);
+}
+
 /** An observed disconnect/context change cannot be undone by showing the old report again. */
 export function invalidateCodexPermissionReadback(
   conversationId: string,
@@ -5019,6 +5455,9 @@ function cacheSessionSnapshot(
   }
   snapshot = preserveStreamModelDisplay(snapshot, modelDisplayBeforeFetch);
   queryClient?.setQueryData(["session", session.id], snapshot);
+  setterFor(session.id)((state) =>
+    state.sessionMetadataStale ? { sessionMetadataStale: false } : {},
+  );
   followSupersededSession(session.id, snapshot.labels?.["omnigent.succeeded_by"]);
 }
 
@@ -5219,6 +5658,17 @@ function scheduleEntryFlush(id: string): void {
   });
 }
 conversationRegistry.subscribe(scheduleEntryFlush);
+// A moved total (live event, usage read or reconnect) means some agent's cost moved.
+useChatStore.subscribe((state, previous) => {
+  if (
+    queryClient === null ||
+    state.conversationId !== previous.conversationId ||
+    state.sessionCostUsd === previous.sessionCostUsd
+  ) {
+    return;
+  }
+  invalidateAgentCosts(queryClient);
+});
 // Queue edits (release, delete, reorder, a failed send's return) land on the root, not the entry.
 useChatStore.subscribe((state, previous) => {
   if (state.queuedMessages === previous.queuedMessages) return;
@@ -5936,15 +6386,15 @@ async function bindStream(
 
   // Opening a conversation URL with no session list loaded yet leaves the
   // session→host map empty, so the SSE stream
-  // (and every host-scoped request) would open UNKEYED and route to the default
-  // replica — NOT the one holding this session's runner tunnel. The live tail
+  // (and every host-scoped request) would open on the client's own key and route
+  // to an arbitrary replica — NOT the one holding this session's runner tunnel. The live tail
   // then subscribes to the wrong replica's event bus and silently delivers
   // nothing (the server swallows the miss; there's no 503 to trigger the keyless
   // retry). The snapshot's launch stage also lives only on that replica. When
   // requests route by host, resolve the session's host_id FIRST (one fast
   // metadata GET that populates the map via sessionFromWire) so the stream and
   // snapshot key correctly. Best-effort: a failed resolve falls through to the
-  // unkeyed open (no worse than pre-fix). Re-apply after every resync, see
+  // client-keyed open (no worse than pre-fix). Re-apply after every resync, see
   // agentbricks/mas/.claude/skills/sync-omnigents/SKILL.md.
   if (isHostRoutingEnabled() && getSessionHost(id) === null) {
     try {
@@ -5954,7 +6404,7 @@ async function bindStream(
       await (resolveSessionHost(id) ?? getSessionSlim(id));
     } catch {
       // Best-effort: a failed resolve (bad id, transient) falls through to the
-      // unkeyed open; the snapshot fetch surfaces the real error.
+      // client-keyed open; the snapshot fetch surfaces the real error.
     }
     // Liveness, not the visible id: a background bind must survive a switch away
     // (that is the whole feature). Only a dispose (evicted) bails — and then the
@@ -6010,23 +6460,10 @@ async function bindStream(
     // One larger page, so opening a session is a single round trip that then
     // stays still — rather than a small page followed by background growth
     // the reader sees as the transcript shifting seconds after it settled.
-    // Each request retries on its own, so a failed one doesn't repeat the other.
-    // Set once a session read times out, and kept set through later failures: the shared
-    // read it may have joined is still the one that never answers.
-    const [session, page] = await Promise.all([
-      withSnapshotRetries(id, (attempt) =>
-        withReadTimeout(
-          (signal) => getIndependentSessionMetadata(id, { refreshState: true, signal }),
-          snapshotLoadDeadlineMs(attempt),
-        ),
-      ),
-      withSnapshotRetries(id, (attempt) =>
-        withReadTimeout(
-          (signal) => fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS, signal }),
-          snapshotLoadDeadlineMs(attempt),
-        ),
-      ),
-    ]);
+    const { session, page } = await fetchConversationSnapshot(queryClient, id, {
+      withRetries: (read) => withSnapshotRetries(id, read),
+      withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
+    });
     if (isConversationDisposed(id)) return;
     cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
     const items = page.items;
@@ -6129,6 +6566,8 @@ async function bindStream(
         ...(p.stableId === undefined ? {} : { stableId: p.stableId }),
         ...(p.sendingSinceMs === undefined ? {} : { sendingSinceMs: p.sendingSinceMs }),
         ...(p.received ? { received: true } : {}),
+        ...(p.canDismiss ? { canDismiss: true } : {}),
+        replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
       });
       const serverPending = pendingInputsById(session.pendingInputs);
@@ -6230,11 +6669,15 @@ async function bindStream(
         sessionCostUsd:
           state.sessionCostUsd !== stateBeforeFetch.sessionCostUsd
             ? state.sessionCostUsd
-            : (session.totalCostUsd ?? state.sessionCostUsd),
+            : session.costHidden
+              ? null
+              : (session.totalCostUsd ?? state.sessionCostUsd),
         sessionUsageByModel:
           state.sessionUsageByModel !== stateBeforeFetch.sessionUsageByModel
             ? state.sessionUsageByModel
-            : (session.usageByModel ?? state.sessionUsageByModel),
+            : session.costHidden
+              ? withoutModelCosts(session.usageByModel ?? state.sessionUsageByModel)
+              : (session.usageByModel ?? state.sessionUsageByModel),
         todos: (session.todos ?? []) as {
           content: string;
           status: "pending" | "in_progress" | "completed";
@@ -6242,6 +6685,7 @@ async function bindStream(
         }[],
       };
     });
+    if (session.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
     if (session.usageIncluded === false) void hydrateSessionUsage(id);
     racedNativeModelOptions.delete(id);
   } catch (err) {
@@ -6251,6 +6695,16 @@ async function bindStream(
       conversationLoadError: err instanceof Error ? err : new Error(String(err)),
     });
   }
+}
+
+/** Drop per-model USD while keeping token counts, once the server hides cost. */
+function withoutModelCosts(
+  usageByModel: Record<string, ModelUsage> | null,
+): Record<string, ModelUsage> | null {
+  if (usageByModel === null) return null;
+  return Object.fromEntries(
+    Object.entries(usageByModel).map(([model, usage]) => [model, { ...usage, totalCostUsd: null }]),
+  );
 }
 
 /** Hydrate display-only subtree totals without delaying session reconciliation. */
@@ -6269,6 +6723,10 @@ async function hydrateSessionUsage(id: string): Promise<void> {
     return;
   }
   sessionUsageHydrations.add(controller);
+  if (!settledSessionUsage.has(entry)) {
+    firstSessionUsageHydration.set(entry, controller);
+    entrySetter(entry)({ sessionUsageLoading: true });
+  }
   const revisionsBeforeFetch = sessionUsageRevisions.get(entry) ?? { cost: 0, models: 0 };
   try {
     const usage = await getSessionUsage(id, { signal: controller.signal });
@@ -6280,22 +6738,34 @@ async function hydrateSessionUsage(id: string): Promise<void> {
     ) {
       return;
     }
+    if (usage.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
     const revisions = sessionUsageRevisions.get(entry) ?? { cost: 0, models: 0 };
     // A live cost/model update during the read wins independently for each field.
     entrySetter(entry)((state) => ({
       ...(revisions.cost === revisionsBeforeFetch.cost &&
       state.sessionCostUsd === before.sessionCostUsd
-        ? { sessionCostUsd: usage.totalCostUsd ?? state.sessionCostUsd }
+        ? {
+            sessionCostUsd: usage.costHidden ? null : (usage.totalCostUsd ?? state.sessionCostUsd),
+          }
         : {}),
       ...(revisions.models === revisionsBeforeFetch.models &&
       state.sessionUsageByModel === before.sessionUsageByModel
-        ? { sessionUsageByModel: usage.usageByModel ?? state.sessionUsageByModel }
+        ? {
+            sessionUsageByModel: usage.costHidden
+              ? withoutModelCosts(usage.usageByModel ?? state.sessionUsageByModel)
+              : (usage.usageByModel ?? state.sessionUsageByModel),
+          }
         : {}),
     }));
   } catch {
     // Usage is optional display data; retain known totals or leave them unknown.
   } finally {
     sessionUsageHydrations.delete(controller);
+    if (firstSessionUsageHydration.get(entry) === controller) {
+      firstSessionUsageHydration.delete(entry);
+      if (!controller.signal.aborted) settledSessionUsage.add(entry);
+      entrySetter(entry)({ sessionUsageLoading: false });
+    }
   }
 }
 
@@ -6499,8 +6969,14 @@ function reconnectStatusPatch(
     );
   }
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
-  if (session.totalCostUsd != null) patch.sessionCostUsd = session.totalCostUsd;
-  if (session.usageByModel != null) patch.sessionUsageByModel = session.usageByModel;
+  if (session.costHidden) {
+    if (queryClient !== null) invalidateAgentCosts(queryClient, true);
+    patch.sessionCostUsd = null;
+    patch.sessionUsageByModel = withoutModelCosts(session.usageByModel ?? s.sessionUsageByModel);
+  } else {
+    if (session.totalCostUsd != null) patch.sessionCostUsd = session.totalCostUsd;
+    if (session.usageByModel != null) patch.sessionUsageByModel = session.usageByModel;
+  }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
@@ -6584,6 +7060,47 @@ async function reconcileLaunchStatus(id: string, set: Setter, get: Getter): Prom
   }
   if (isConversationDisposed(id)) return;
   set((s) => (s.sandboxStatus === before ? launchSnapshotPatch(session, s) : {}));
+}
+
+/** Launch-stage events applied per live conversation; see {@link captureLaunchStatus}. */
+const launchStatusRevisions = new WeakMap<ConversationEntry, number>();
+
+function launchStatusRevision(entry: ConversationEntry): number {
+  return launchStatusRevisions.get(entry) ?? 0;
+}
+
+/**
+ * Capture a conversation's launch stage before a request that starts a sandbox launch.
+ *
+ * Returns a function that shows the stage the request's response reports. A move
+ * runs on the replica its sandbox connects to, so the launch's early events may
+ * never reach this page's stream, which doesn't replay them. A launch event that
+ * lands after the capture is newer, and wins.
+ */
+export function captureLaunchStatus(conversationId: string): (session: Session) => void {
+  const entry = conversationRegistry.peek(conversationId);
+  const revision = entry === undefined ? undefined : launchStatusRevision(entry);
+  const before = setterForState(conversationId)?.sandboxStatus;
+  return (session) => {
+    const status = session.sandboxStatus;
+    const state = setterForState(conversationId);
+    if (status == null || state === null || entry === undefined) return;
+    // A launch that moved on and back (provisioning, then ready) leaves the same
+    // stage behind, so the count of launch events is compared too.
+    if (conversationRegistry.peek(conversationId) !== entry) return;
+    if (launchStatusRevision(entry) !== revision || state.sandboxStatus !== before) return;
+    handleSessionEvent(
+      {
+        type: "session_sandbox_status",
+        conversationId,
+        stage: status.stage,
+        error: status.error ?? null,
+        provider: status.provider ?? undefined,
+        details: status.details ?? null,
+      },
+      conversationId,
+    );
+  };
 }
 
 /** How a status reconcile hands a stream that missed events to the reconnect backfill. */
@@ -6793,6 +7310,17 @@ function reconcileElicitationBlocks(
       !b.nativeDeliveryResolved &&
       (b.status === "pending" || b.response?.action === "auto_resolved")
     ) {
+      changed = true;
+      return { ...currentDelivery, ctx: b.ctx };
+    }
+    if (
+      currentDelivery !== undefined &&
+      !b.nativeDelivery &&
+      preGapCards.get(b.elicitationId) === b &&
+      currentDelivery.codexCommand?.requestFingerprint &&
+      currentDelivery.codexCommand.requestFingerprint !== b.codexCommand?.requestFingerprint
+    ) {
+      // A reused id now carries a different Codex command request.
       changed = true;
       return { ...currentDelivery, ctx: b.ctx };
     }
@@ -7235,8 +7763,52 @@ async function rehydrateWindowOnReconnect(
       historyGeneration: s.historyGeneration + 1,
     };
   });
+  if (session.usageIncluded === false) void hydrateSessionUsage(id);
   queueAnsweredElicitationRechecks(id, snapshotPending, get().blocks);
   return "applied";
+}
+
+/** A tool call or result's identity within its turn, e.g. ``resp_1/result/call_9``. */
+function toolBlockKey(responseId: string, kind: "call" | "result", callId: string): string {
+  return `${responseId}/${kind}/${callId}`;
+}
+
+/**
+ * Keys of the tool calls and results already on screen. The stream names tool
+ * items by provisional ids, so their saved copies can't be matched by item id.
+ */
+function shownToolBlockKeys(blocks: AnyBlock[]): Set<string> {
+  const keys = new Set<string>();
+  for (const block of blocks) {
+    if (block.type === "tool_group") {
+      for (const execution of block.executions) {
+        if (execution.callId)
+          keys.add(toolBlockKey(block.ctx.responseId, "call", execution.callId));
+      }
+    } else if (block.type === "tool_result" && block.callId) {
+      keys.add(toolBlockKey(block.ctx.responseId, "result", block.callId));
+    }
+  }
+  return keys;
+}
+
+/** Whether saved tool *block* repeats a call or result in *shown*, from {@link shownToolBlockKeys}. */
+function repeatsShownToolBlock(block: AnyBlock, shown: Set<string>): boolean {
+  const { responseId } = block.ctx;
+  if (block.type === "tool_group") {
+    return (
+      block.executions.length > 0 &&
+      block.executions.every(
+        (execution) =>
+          Boolean(execution.callId) &&
+          shown.has(toolBlockKey(responseId, "call", execution.callId)),
+      )
+    );
+  }
+  if (block.type === "tool_result" && block.callId) {
+    return shown.has(toolBlockKey(responseId, "result", block.callId));
+  }
+  return false;
 }
 
 /** A reconnect backfill's outcome; only a failed read leaves history owed. */
@@ -7253,7 +7825,8 @@ type ReconnectBackfill = "applied" | "failed" | "skipped";
  * than one page can't leave an unreachable hole between the window and the
  * live tail; if `RECONNECT_BACKFILL_MAX_PAGES` is hit without overlap, the
  * window is re-hydrated wholesale instead (see
- * `rehydrateWindowOnReconnect`). Dedupes by `itemId` and runs concurrently
+ * `rehydrateWindowOnReconnect`). Dedupes by `itemId` (tool calls and results
+ * also by turn and call id) and runs concurrently
  * with the live pump — the same race-safe "stream-then-snapshot" shape
  * `bindStream` uses, so a turn that completes between the fetch and the
  * reopen is still caught by one or the other.
@@ -7301,11 +7874,21 @@ async function reconcileOnReconnect(
   // A window reset mid-fetch (A→B→A revisit, rebind) defeats the id check alone.
   const generation = get().historyGeneration;
   const stale = (): boolean => isConversationDisposed(id) || get().historyGeneration !== generation;
+  const snapshotKey = ["session", id] as const;
+  const metadataVersion = queryClient.getQueryState(snapshotKey)?.dataUpdateCount;
   let session: Session;
   let page: SessionItemsPage;
   try {
     [session, page] = await Promise.all([
-      withReadTimeout((signal) => getIndependentSessionMetadata(id, { signal })),
+      withReadTimeout((signal) => getIndependentSessionMetadata(id, { signal })).catch((error) => {
+        if (
+          !stale() &&
+          queryClient?.getQueryState(snapshotKey)?.dataUpdateCount === metadataVersion
+        ) {
+          set({ sessionMetadataStale: true });
+        }
+        throw error;
+      }),
       withReadTimeout((signal) => fetchSessionItemsPage(id, { signal })),
     ]);
   } catch {
@@ -7313,7 +7896,6 @@ async function reconcileOnReconnect(
   }
   if (stale()) return "skipped";
   cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
-  if (session.usageIncluded === false) void hydrateSessionUsage(id);
   // A live turn edge or send latch change during these reads owns the turn lifecycle.
   const statusPatchFor = (s: ChatState): Partial<ChatState> =>
     settleStatus
@@ -7391,7 +7973,10 @@ async function reconcileOnReconnect(
     const seen = new Set(
       currentBlocks.map((b) => b.ctx.itemId).filter((iid): iid is string => Boolean(iid)),
     );
-    const unseen = snapshotBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId));
+    const shownTools = shownToolBlockKeys(currentBlocks);
+    const unseen = snapshotBlocks.filter(
+      (b) => b.ctx.itemId && !seen.has(b.ctx.itemId) && !repeatsShownToolBlock(b, shownTools),
+    );
     const reconciledBlocks =
       s.isNativeTerminalSession && unseen.some((b) => b.type === "text_done" && b.ctx.itemId)
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
@@ -7444,6 +8029,7 @@ async function reconcileOnReconnect(
     if (nextBlocks !== s.blocks) patch.blocks = nextBlocks;
     return patch;
   });
+  if (session.usageIncluded === false) void hydrateSessionUsage(id);
   queueAnsweredElicitationRechecks(id, snapshotPending, get().blocks);
   return "applied";
 }
@@ -7668,6 +8254,8 @@ export async function startStreamPump(
       openedHost = getSessionHost(id);
       liveAttempt = attempt;
       let maxAgeTimer: ReturnType<typeof setTimeout> | null = null;
+      // Whether this attempt opened, so its close is signaled exactly once.
+      let streamOpened = false;
       try {
         const idle = presenceIdle.idleNow();
         let streamRes: Response;
@@ -7763,6 +8351,8 @@ export async function startStreamPump(
         const streamEpoch = streamRes.headers.get("x-omnigent-stream-epoch");
         if (!hasConnected) clearSseLog(id);
         hasConnected = true;
+        streamOpened = true;
+        noteSessionStreamOpen(id, reconnecting);
         hostReaddressed = false;
         failedOpens = 0;
         consecutive404s = 0;
@@ -7851,6 +8441,7 @@ export async function startStreamPump(
           markLivePreviewsInterrupted(id, set);
         }
       } finally {
+        if (streamOpened) noteSessionStreamClosed(id);
         if (maxAgeTimer !== null) clearTimeout(maxAgeTimer);
         liveAttempt = null;
         controller.signal.removeEventListener("abort", onOuterAbort);
@@ -8329,8 +8920,8 @@ export function isStaleCompletedResponse(s: { activeResponse: ActiveResponse | n
   );
 }
 
-/** Elicitation ids whose verdict POST (`submitApproval`) has not returned. */
-const elicitationVerdictsInFlight = new Set<string>();
+/** Latest verdict POST for an elicitation ID, until that request returns. */
+const elicitationVerdictsInFlight = new Map<string, ElicitationBlock["response"]>();
 
 /**
  * Whether a responded card may flip back to pending when the server shows
@@ -8451,6 +9042,20 @@ function revivePendingElicitationBlock(
     if (incoming.nativeDelivery) {
       if (target.status === "responded" && target.response?.action !== "auto_resolved") return {};
       const updated = { ...incoming, ctx: target.ctx };
+      return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
+    }
+    // A reused id carrying a different Codex command request replaces the card,
+    // including a pending card or one with an in-flight verdict for the old request.
+    const changedCodexRequest =
+      incoming.codexCommand?.requestFingerprint &&
+      incoming.codexCommand.requestFingerprint !== target.codexCommand?.requestFingerprint;
+    if (changedCodexRequest) {
+      const updated: ElicitationBlock = {
+        ...incoming,
+        ctx: target.ctx,
+        status: "pending",
+        response: null,
+      };
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
     }
     if (!isRevivableElicitation(target)) return {};
@@ -8682,9 +9287,8 @@ export async function pumpStreamEvents(
       // not persisted items), so the dedupe above can't see them. The
       // server re-publishes the same id whenever a severed harness wait
       // re-parks (hook retries reuse their id), so an already-rendered
-      // id must not append a second card: a pending card (or one
-      // carrying an in-flight user verdict) stays untouched, and a
-      // responded card is revived to answerable in place.
+      // id must not append a second card. A re-publish replaces a
+      // buffered card; a rendered card is revived or refreshed in place.
       if (block.type === "elicitation") {
         const eid = block.elicitationId;
         const buffered = buffer.findIndex(
@@ -8695,7 +9299,11 @@ export async function pumpStreamEvents(
           if (
             target.type === "elicitation" &&
             target.status === "pending" &&
-            (block.nativeDelivery || block.triage || target.triage)
+            (block.nativeDelivery ||
+              block.triage ||
+              target.triage ||
+              block.codexCommand?.requestFingerprint ||
+              target.codexCommand?.requestFingerprint)
           ) {
             buffer[buffered] = { ...block, ctx: target.ctx };
           }
@@ -9152,41 +9760,20 @@ function retractDeliveredSendDraft(
 }
 
 /**
- * Whether a session snapshot records the runner refusing the send `stableId`.
+ * {@link sendVerdictFromServer}, bounded by a read timeout and the send's own signal.
  *
- * An attributed rejection names its item and holds whatever the session is
- * doing now; the unattributed record of a server predating the item id stands
- * for any send, but only while the session is still `failed` by it.
- *
- * @param session - A session snapshot.
- * @param stableId - The send's stable id (its persisted item id).
- * @returns `true` when the snapshot's `runner_rejected_event` applies to it.
+ * @returns `"refused"` or `"delivered"`, or `null` when the read fails, times out or aborts.
  */
-function snapshotRefusesSend(session: Session, stableId: string): boolean {
-  const rejection = session.lastTaskError;
-  if (rejection?.code !== "runner_rejected_event") return false;
-  if (rejection.item_id !== undefined) return rejection.item_id === stableId;
-  return session.status === "failed";
-}
-
-/**
- * Ask the server what became of a send whose POST got no answer.
- *
- * The server records a runner rejection before it answers the POST, so a
- * snapshot fetched after the failure is conclusive where one merged during the
- * send may not be.
- *
- * @param sessionId - The session the send was posted to.
- * @param stableId - The send's stable id.
- * @returns `"refused"` or `"delivered"`, or `null` when the fetch itself fails.
- */
-async function sendVerdictFromServer(
+async function boundedSendVerdict(
   sessionId: string,
   stableId: string,
+  signal?: AbortSignal,
 ): Promise<"refused" | "delivered" | null> {
   try {
-    const session = await getSessionSlim(sessionId);
-    return snapshotRefusesSend(session, stableId) ? "refused" : "delivered";
+    return await unlessAborted(
+      withReadTimeout((timeout) => sendVerdictFromServer(sessionId, stableId, timeout)),
+      signal,
+    );
   } catch {
     return null;
   }
@@ -9507,6 +10094,7 @@ function committedUserBlock(
   createdAtS?: number,
   webStableId?: string,
   deliveryUnconfirmed = false,
+  runtimeNotice = false,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -9529,6 +10117,7 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    ...(runtimeNotice ? { runtimeNotice: true as const } : {}),
   };
 }
 
@@ -9743,8 +10332,16 @@ function syncPendingSendTimes(
     const input = inputs.get(message.pendingId ?? message.tempId);
     if (!input) return message;
     const received = message.received || input.received;
-    return input.sendingSinceMs !== message.sendingSinceMs || received !== message.received
-      ? { ...message, sendingSinceMs: input.sendingSinceMs, ...(received ? { received } : {}) }
+    const canDismiss = message.canDismiss || input.canDismiss;
+    return input.sendingSinceMs !== message.sendingSinceMs ||
+      received !== message.received ||
+      canDismiss !== message.canDismiss
+      ? {
+          ...message,
+          sendingSinceMs: input.sendingSinceMs,
+          ...(received ? { received } : {}),
+          ...(canDismiss ? { canDismiss } : {}),
+        }
       : message;
   });
 }
@@ -9825,7 +10422,10 @@ function recoveredPendingInputPatch(
       at = state.pendingUserMessages.findIndex(
         (p) => eligible(p) && messageContentText(p.content) === text,
       );
-    } else if (block.type === "user_message" && !isSystemUserContent(block.content)) {
+    } else if (
+      block.type === "user_message" &&
+      !isSystemUserContent(block.content, block.runtimeNotice)
+    ) {
       at = state.pendingUserMessages.findIndex(
         (p) => eligible(p) && block.ctx.itemId && (p.stableId ?? p.tempId) === block.ctx.itemId,
       );
@@ -10018,7 +10618,12 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         mcpStartupLaunch: updateMcpStartupLaunch(s.mcpStartupLaunch, event.pending),
       }));
       return;
-    case "session_sandbox_status":
+    case "session_sandbox_status": {
+      const launchEntry =
+        sourceConversationId === null ? undefined : conversationRegistry.peek(sourceConversationId);
+      if (launchEntry !== undefined) {
+        launchStatusRevisions.set(launchEntry, launchStatusRevision(launchEntry) + 1);
+      }
       // `ready` clears the launch indicator and starts the launch grace (the runner is
       // up, its terminal not yet); `failed` keeps the reason so the page can explain
       // why the sandbox never came up.
@@ -10068,6 +10673,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           .catch(() => {});
       }
       return;
+    }
     case "session_startup":
       applyToNamedConversation(event.conversationId, { startup: event.startup });
       return;
@@ -10093,7 +10699,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         autoCompactTokenLimit?: number | null;
         reportedContextReading?: ConversationState["reportedContextReading"];
         providerUsageLimits?: ProviderUsageLimitsSnapshot | null;
-        sessionCostUsd?: number;
+        sessionCostUsd?: number | null;
         sessionUsageByModel?: Record<string, ModelUsage>;
       } = {};
       if (event.contextTokens !== undefined) {
@@ -10108,13 +10714,17 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       if (event.providerUsageLimits !== undefined) {
         patch.providerUsageLimits = event.providerUsageLimits;
       }
-      if (event.totalCostUsd !== undefined) {
+      if (event.costHidden) {
+        patch.sessionCostUsd = null;
+      } else if (event.totalCostUsd !== undefined) {
         patch.sessionCostUsd = event.totalCostUsd;
       }
       if (event.usageByModel !== undefined) {
         patch.sessionUsageByModel = event.usageByModel;
       }
-      if (event.totalCostUsd !== undefined || event.usageByModel !== undefined) {
+      const costChanged = event.totalCostUsd !== undefined || event.costHidden === true;
+      const modelsChanged = event.usageByModel !== undefined || event.costHidden === true;
+      if (costChanged || modelsChanged) {
         const entry =
           sourceConversationId === null
             ? undefined
@@ -10123,25 +10733,33 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // A same-value receipt is still newer than an in-flight usage read.
           const revisions = sessionUsageRevisions.get(entry);
           sessionUsageRevisions.set(entry, {
-            cost: (revisions?.cost ?? 0) + (event.totalCostUsd !== undefined ? 1 : 0),
-            models: (revisions?.models ?? 0) + (event.usageByModel !== undefined ? 1 : 0),
+            cost: (revisions?.cost ?? 0) + (costChanged ? 1 : 0),
+            models: (revisions?.models ?? 0) + (modelsChanged ? 1 : 0),
           });
         }
       }
+      if (event.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
       if (Object.keys(patch).length > 0) {
-        applyToConversation(() => {
-          if (event.contextWindow !== undefined || event.autoCompactTokenLimit !== undefined) {
-            // The server publishes the committed limits tuple, including clears.
-            patch.reportedContextReading = event.contextModel
-              ? {
-                  model: event.contextModel,
-                  contextWindow: event.contextWindow ?? null,
-                  autoCompactTokenLimit: event.autoCompactTokenLimit ?? null,
-                }
-              : null;
-          }
-          return patch;
-        });
+        if (event.contextWindow !== undefined || event.autoCompactTokenLimit !== undefined) {
+          // The server publishes the committed limits tuple, including clears.
+          patch.reportedContextReading = event.contextModel
+            ? {
+                model: event.contextModel,
+                contextWindow: event.contextWindow ?? null,
+                autoCompactTokenLimit: event.autoCompactTokenLimit ?? null,
+              }
+            : null;
+        }
+        applyToConversation((state) =>
+          event.costHidden
+            ? {
+                ...patch,
+                sessionUsageByModel: withoutModelCosts(
+                  event.usageByModel ?? state.sessionUsageByModel,
+                ),
+              }
+            : patch,
+        );
       }
       return;
     }
@@ -10643,10 +11261,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           );
           if (settled !== null) patch.blocks = settled;
         }
-        // A `runner_disconnected` card is an observation ("can't reach the
-        // runner"), not a turn result: any live status edge from the runner
-        // proves it is reachable again, so the stale card goes.
-        if (event.status !== "failed") {
+        // A live runner makes its disconnect card stale. Automatic resume
+        // failure supersedes it too, including its manual resume action.
+        if (event.status !== "failed" || statusError?.code === "session_recovery_failed") {
           const current = patch.blocks ?? s.blocks;
           const reachable = current.filter(
             (b) => !(b.type === "error" && b.code === "runner_disconnected"),
@@ -10711,23 +11328,34 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     }
     case "session_input_sending": {
       if (sourceConversationId === null) break;
-      // A frame that beats its send's POST names no bubble yet and is ignored.
       setterFor(sourceConversationId)((s) => ({
         pendingUserMessages: s.pendingUserMessages.map((p) =>
-          (p.pendingId ?? p.tempId) === event.pendingId &&
+          ((p.pendingId ?? p.tempId) === event.pendingId ||
+            (event.canDismiss &&
+              !p.pendingId &&
+              event.stableId &&
+              p.stableId === event.stableId)) &&
           (p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
-            (event.received === true && !p.received))
+            (event.received === true && !p.received) ||
+            (event.canDismiss === true && !p.canDismiss))
             ? {
                 ...p,
                 sendingSinceMs: event.sinceMs ?? undefined,
                 ...(event.received === true ? { received: true } : {}),
+                ...(event.canDismiss ? { canDismiss: true, pendingId: event.pendingId } : {}),
               }
             : p,
         ),
       }));
       break;
     }
+    case "session_input_dismissed": {
+      if (sourceConversationId !== null)
+        removeDismissedInput(sourceConversationId, event.pendingId);
+      break;
+    }
     case "session_input_consumed": {
+      const deliveryUnconfirmed = event.data.delivery_confirmed === false;
       if (event.itemType === "error" && event.clearedPendingId !== null) {
         applyToConversation((s) => ({
           pendingUserMessages: s.pendingUserMessages.filter(
@@ -10737,6 +11365,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         break;
       }
       applyToConversation({ startupPending: false });
+      // A native Stop's receipt places its message in the transcript.
+      if (sourceConversationId && event.clearedPendingId && !deliveryUnconfirmed) {
+        notePlanStopReceipt(sourceConversationId, event.clearedPendingId, event.itemId);
+      }
       // A retry from another client may have delivered an undelivered message: clear
       // it now when the receipt names it (native ones do), and re-read either way,
       // superseding any failure read still in flight from before the delivery.
@@ -10745,7 +11377,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         ((setterForState(sourceConversationId)?.failedInputs.length ?? 0) > 0 ||
           startupReads.has(sourceConversationId))
       ) {
-        const deliveredId = event.clearedPendingId;
+        const deliveredId = deliveryUnconfirmed ? null : event.clearedPendingId;
         if (deliveredId) {
           applyToConversation((s) => ({
             failedInputs: s.failedInputs.filter((input) => input.pendingId !== deliveredId),
@@ -10757,11 +11389,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // its arrival proves that send was delivered, so retract the draft
       // before it (re)populates the composer with an already-sent prompt,
       // and drop the send's failure card.
-      const deliveryUnconfirmed = event.data.delivery_confirmed === false;
       if (!deliveryUnconfirmed && inFlightSends.has(event.itemId))
         inFlightSends.set(event.itemId, true);
-      const alias = event.webStableId;
+      const alias = deliveryUnconfirmed ? undefined : event.webStableId;
       if (alias) recordInFlightNativeDelivery(sourceConversationId, alias);
+      if (!deliveryUnconfirmed) {
+        const deliveredIds = new Set([event.itemId, event.clearedPendingId, alias]);
+        for (const listener of deliveredSendListeners) {
+          for (const id of deliveredIds) if (id) listener(id);
+        }
+      }
       applyToConversation((s) => {
         const committedIds = new Set(
           deliveryUnconfirmed ? [] : [event.itemId, ...(alias ? [alias] : [])],
@@ -10810,6 +11447,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       //      client).
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
+        const runtimeNotice = event.data.runtime_notice === true;
         const pendingHead = s.pendingUserMessages.find((p) => !p.standaloneSkill);
         // Bare envelopes typed in the terminal must not consume unrelated web input.
         const unmatchedEnvelope =
@@ -10856,7 +11494,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // by user]` record) is synthesized by the CLI, owns no pending entry,
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
-          if (unmatchedEnvelope || (eventContent !== null && isSystemUserContent(eventContent))) {
+          if (
+            unmatchedEnvelope ||
+            (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice))
+          ) {
             return {};
           }
           if (!pendingHead || pendingHead.initialDraft || pendingHead.beforePost) return {};
@@ -10893,6 +11534,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   matched.createdAtS,
                   alias,
                   deliveryUnconfirmed,
+                  runtimeNotice,
                 ),
               ),
             };
@@ -10911,7 +11553,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           settledShell ||
           alias ||
           unmatchedEnvelope ||
-          (eventContent !== null && isSystemUserContent(eventContent)) ||
+          (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice)) ||
           pendingHead?.initialDraft ||
           pendingHead?.beforePost
             ? undefined
@@ -10934,6 +11576,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                 matchedHead.createdAtS,
                 alias,
                 deliveryUnconfirmed,
+                runtimeNotice,
               ),
             ),
           };
@@ -10953,6 +11596,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               undefined,
               alias,
               deliveryUnconfirmed,
+              runtimeNotice,
             ),
           ),
         };
@@ -11136,6 +11780,17 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         queryClient?.invalidateQueries({
           queryKey: childSessionsQueryKey(event.conversationId),
         });
+      }
+      return;
+    case "session_journal_appended":
+      // A new journal entry for the Tasks tab; the cache drops duplicates by ID.
+      if (queryClient) applyJournalEntry(queryClient, event.conversationId, event.entry);
+      // The agent's first plan, arriving while its session is on screen, opens the tab.
+      if (
+        isFirstPlan(event.entry) &&
+        event.conversationId === useChatStore.getState().conversationId
+      ) {
+        showTasksTabBesideChat(event.conversationId, "first-plan");
       }
       return;
     case "session_changed_files_invalidated":

@@ -54,10 +54,12 @@ export type SystemMessageKind =
   | "task_cancelled"
   | "timer_fired"
   | "terminal_idle"
+  | "session_resumed"
   | "subagent_wake"
   | "interrupted"
   | "peer_outcome"
   | "question_answer"
+  | "approval_offered"
   | "generic";
 
 export interface QuestionAnswer {
@@ -139,12 +141,16 @@ export function parseSystemMessage(text: string): ParsedSystemMessage | null {
   const firstLine = newlineIdx === -1 ? text : text.slice(0, newlineIdx);
   const body = newlineIdx === -1 ? "" : text.slice(newlineIdx + 1);
 
+  if (firstLine === "[System: session resumed]") {
+    return { kind: "session_resumed", label: "Session resumed", body };
+  }
+
   if (INTERRUPT_RE.test(firstLine)) {
     return { kind: "interrupted", label: "Interrupted", body: "" };
   }
 
   const headerMatch = HEADER_RE.exec(firstLine);
-  if (!headerMatch) return null;
+  if (!headerMatch) return parseNoticeEnvelope(text);
   const inner = headerMatch[1];
 
   if (inner === "Question answered" || /^answers to your question card #q[\da-f]+$/.test(inner)) {
@@ -246,6 +252,63 @@ export function parseSystemMessage(text: string): ParsedSystemMessage | null {
   // Known prefix, unknown pattern — still treat as a system marker so new
   // producers get the muted styling without an web change.
   return { kind: "generic", label: inner, body };
+}
+
+const NOTICE_OPEN = "[System: ";
+const APPROVAL_OFFERED_PREFIX = "approval offered.";
+const NOTICE_LABEL_MAX = 80;
+
+function noticeLabel(line: string): string {
+  return line.length > NOTICE_LABEL_MAX ? `${line.slice(0, NOTICE_LABEL_MAX)}…` : line;
+}
+
+/**
+ * A notice whose header spans several lines, e.g. an approval offer:
+ * `[System: approval offered. <sentence>\n<json>]`. Only the runtime's whole
+ * envelope counts — open with `[System: ` and close with `]` — so an unclosed
+ * hand-typed `[System: …` stays an ordinary message. The body is the full text.
+ */
+function parseNoticeEnvelope(text: string): ParsedSystemMessage | null {
+  const trimmed = text.trimEnd();
+  if (!trimmed.startsWith(NOTICE_OPEN) || !trimmed.endsWith("]")) return null;
+  const inner = trimmed.slice(NOTICE_OPEN.length, -1);
+  const firstLine = inner.split("\n", 1)[0]!.trim();
+  if (!firstLine) return null;
+  if (firstLine.startsWith(APPROVAL_OFFERED_PREFIX)) {
+    return { kind: "approval_offered", label: approvalOfferLabel(inner), body: text };
+  }
+  return { kind: "generic", label: noticeLabel(firstLine), body: text };
+}
+
+/** "Approval request · <session title> · <tool>" from an offer's JSON line. */
+function approvalOfferLabel(inner: string): string {
+  const parts = ["Approval request"];
+  try {
+    const data: unknown = JSON.parse(inner.slice(inner.lastIndexOf("\n") + 1));
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const { session_title: title, tool } = data as Record<string, unknown>;
+      if (typeof title === "string" && title) parts.push(noticeLabel(title));
+      if (typeof tool === "string" && tool) parts.push(tool);
+    }
+  } catch {
+    // An offer without readable data keeps the kind label alone.
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * Row content for an item the server marked as a runtime notice
+ * (`runtime_notice`). Falls back to the first line when the text matches no
+ * known notice shape, so a new producer still renders compactly.
+ *
+ * :param text: The notice's text.
+ * :returns: The parsed notice.
+ */
+export function runtimeNoticeMessage(text: string): ParsedSystemMessage {
+  const parsed = parseSystemMessage(text);
+  if (parsed) return parsed;
+  const firstLine = text.trim().split("\n", 1)[0] ?? "";
+  return { kind: "generic", label: noticeLabel(firstLine) || "Notice", body: text };
 }
 
 function parseQuestionAnswers(
@@ -381,9 +444,14 @@ export function withoutAttachedMarkers(text: string): string {
  * (loader counting markers the rail drops) can wedge the rail hidden.
  *
  * :param content: A user message block's content array.
+ * :param runtimeNotice: The server marked the message as a runtime notice.
  * :returns: ``true`` for a system marker, ``false`` for a real user message.
  */
-export function isSystemUserContent(content: MessageContentBlock[]): boolean {
+export function isSystemUserContent(
+  content: MessageContentBlock[],
+  runtimeNotice = false,
+): boolean {
+  if (runtimeNotice) return true;
   const hasAttachments = content.some((c) => c.type === "input_image" || c.type === "input_file");
   if (hasAttachments) return false;
   const text = withoutAttachedMarkers(
@@ -541,11 +609,28 @@ export function codexQuestionReplyMarkerContent(
 // Must match UNATTENDED_RUN_NOTE in server/scheduled/fire.py. The browser contract
 // uses the server's note to catch drift; unknown or modified notes stay visible.
 export const AUTOMATION_CONTEXT_NOTE =
-  "<omnigent-automation-context>\nNote: an Omnigent automation sent this message, and no one is watching this run. No one can answer questions, approve requests or give input, so work toward the goal above on your own. Don't ask questions, wait for confirmation or stop to request permission. When something is unclear, make a reasonable assumption only if it is easy to reverse and within the user's authorization. Record each assumption, its basis and how easily it can be changed. For decisions that are hard to reverse, involve significant trade-offs or would likely surprise the user, record the options and your recommendation, and defer the affected work. Continue independent work that does not depend on those decisions. If an action is denied or requires unavailable approval, skip that action and explain the blocker. Continue independent work and permitted alternatives. Do not change permission settings to get past the restriction. Lead your final reply with unresolved decisions and assumptions, prioritizing those the user is most likely to want to change, then summarize what you did and anything you couldn't do.\n</omnigent-automation-context>";
+  "<omnigent-automation-context>\nNote: an Omnigent automation sent this message, and no one is watching this run. No one can answer questions, approve requests or give input, so work toward the goal above on your own. Don't ask questions, wait for confirmation or stop to request permission. When something is unclear, make a reasonable assumption only if it is easy to reverse and within the user's authorization. Record each assumption, its basis and how easily it can be changed. For decisions that are hard to reverse, involve significant trade-offs or would likely surprise the user, record the options and your recommendation, and defer the affected work. Continue independent work that does not depend on those decisions. If an action is denied or requires unavailable approval, skip that action and explain the blocker. Continue independent work and permitted alternatives. Do not change permission settings to get past the restriction. If you have the sys_journal tools, start by reading your journal with sys_journal_read; if the session has no plan, write one with sys_journal_write_plan (one step is fine); and before your final reply, write a status for each step you worked on with sys_journal_write_status. Lead your final reply with unresolved decisions and assumptions, prioritizing those the user is most likely to want to change, then summarize what you did and anything you couldn't do.\n</omnigent-automation-context>";
 
-/** Hide only the canonical suffix; arbitrary text inside matching tags stays visible. */
+// Notes earlier servers sent, still at the end of the messages that carried them.
+export const EARLIER_AUTOMATION_CONTEXT_NOTES: readonly string[] = [
+  "<omnigent-automation-context>\nNote: an Omnigent automation sent this message, and no one is watching this run. No one can answer questions, approve requests or give input, so work toward the goal above on your own. Don't ask questions, wait for confirmation or stop to request permission. When something is unclear, make a reasonable assumption only if it is easy to reverse and within the user's authorization. Record each assumption, its basis and how easily it can be changed. For decisions that are hard to reverse, involve significant trade-offs or would likely surprise the user, record the options and your recommendation, and defer the affected work. Continue independent work that does not depend on those decisions. If an action is denied or requires unavailable approval, skip that action and explain the blocker. Continue independent work and permitted alternatives. Do not change permission settings to get past the restriction. Lead your final reply with unresolved decisions and assumptions, prioritizing those the user is most likely to want to change, then summarize what you did and anything you couldn't do.\n</omnigent-automation-context>",
+];
+
+const AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n";
+
+// The opening of a note that starts with its run time, as unattended_run_note sends it.
+const AUTOMATION_CONTEXT_OPENING =
+  /\n\n<omnigent-automation-context>\n(?:Run time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
+
+/** Hide only a canonical suffix; arbitrary text inside matching tags stays visible. */
 export function stripAutomationContext(text: string): string {
-  const suffix = `\n\n${AUTOMATION_CONTEXT_NOTE}`;
   const trimmed = text.trimEnd();
-  return trimmed.endsWith(suffix) ? trimmed.slice(0, -suffix.length) : text;
+  for (const note of [AUTOMATION_CONTEXT_NOTE, ...EARLIER_AUTOMATION_CONTEXT_NOTES]) {
+    const body = note.slice(AUTOMATION_CONTEXT_OPEN.length);
+    if (!trimmed.endsWith(body)) continue;
+    const head = trimmed.slice(0, -body.length);
+    const opening = AUTOMATION_CONTEXT_OPENING.exec(head);
+    if (opening) return head.slice(0, -opening[0].length);
+  }
+  return text;
 }

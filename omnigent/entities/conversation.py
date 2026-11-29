@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.inner.native_attachments import (
@@ -355,6 +356,8 @@ class Conversation:
     live_status: str | None = None
     pending_elicitation_count: int | None = None
     runner_last_seen: int | None = None
+    # Store snapshot used to fence recovery against concurrently accepted input.
+    next_position: int | None = None
     background_work_running: bool | None = None
     blocked_on: str | None = None
     project_id: str | None = None
@@ -379,7 +382,10 @@ class StartupInputOptions(BaseModel):
     tools: list[dict[str, Any]] | None = None
     background_titles_enabled: bool = False
     recovery_id: str | None = None
+    managed_move_attempt: str | None = None
     scheduled_run: ScheduledRunLogContext | None = None
+    # Set by the store when it claims a native send; never exposed as request options.
+    receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
 
 
 # Longest harness message phase kept, e.g. Codex ``"partial_answer"``.
@@ -430,6 +436,9 @@ class MessageData(BaseModel):
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param runtime_notice: ``True`` for a user-role notice the runtime posted on
+        its own (approval offer, wake or status notice), not text a person typed.
+        Display-only: clients render it as a compact row; the model sees the text.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``
@@ -443,9 +452,11 @@ class MessageData(BaseModel):
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     is_handover_note: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
+    runtime_notice: bool = Field(default=False, exclude_if=lambda value: value is False)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # Peer inputs remain context after restart, never an executable recovery trigger.
     peer_message_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    workflow_run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     auto_retry: AutoRetryMetadata | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1035,6 +1046,8 @@ class NewConversationItem(BaseModel):
     # Ordered cold-transcript recovery; None is the beginning of history.
     native_recovery: bool = Field(default=False, exclude=True)
     recovery_after: str | None = Field(default=None, exclude=True)
+    # A routed mirror uses the same durable attempt snapshot for queue matching and storage.
+    recovery_prompt_echo: SkipJsonSchema[bool | None] = Field(default=None, exclude=True)
     status: Literal["completed", "in_progress", "incomplete", "failed"] = "completed"
     replaces_pending_id: str | None = Field(default=None, exclude=True)
     # The caller saw a runner acceptance or a native transcript echo.
@@ -1049,6 +1062,7 @@ class NewConversationItem(BaseModel):
         :raises ValueError: If ``type`` does not match ``data``.
         """
         _validate_type_matches_data(self.type, self.data)
+        self.recovery_prompt_echo = None
         # Only the server can establish this link, after matching pending input.
         if isinstance(self.data, MessageData) and self.data.web_stable_id is not None:
             self.data = self.data.model_copy(update={"web_stable_id": None})

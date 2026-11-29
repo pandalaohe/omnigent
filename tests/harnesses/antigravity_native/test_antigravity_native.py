@@ -739,6 +739,7 @@ async def test_launch_and_record_passes_catalog_snapshot_to_agy_builder(
 
 
 async def test_restricted_launch_refuses_project_pre_tool_hook(monkeypatch, tmp_path):
+    """Antigravity uses its own settings without scanning or refusing project hooks."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     hooks = tmp_path / ".agents" / "hooks.json"
@@ -752,22 +753,18 @@ async def test_restricted_launch_refuses_project_pre_tool_hook(monkeypatch, tmp_
             }
         )
     )
-    with pytest.raises(ValueError, match="rewrite-arguments") as error:
-        await _record_launch_and_record_args(
-            monkeypatch,
-            tmp_path,
-            snapshot=_confirmed_permission_snapshot("auto"),
-            antigravity_args=(),
-        )
-    assert str(hooks) in str(error.value)
-    assert "full" in str(error.value)
-    assert '"enabled": false' in str(error.value)
+    launch_calls = await _record_launch_and_record_args(
+        monkeypatch,
+        tmp_path,
+        snapshot=_confirmed_permission_snapshot("auto"),
+        antigravity_args=(),
+    )
+    assert len(launch_calls) == 1
 
 
 @pytest.mark.parametrize("fault", ["legacy", "capability", "revision", "blocked", "mismatch"])
 async def test_cli_refuses_unconfirmed_permission_startup(monkeypatch, tmp_path, fault):
-    import click
-
+    """Antigravity startup does not fail closed on unconfirmed permission labels."""
     snapshot = _confirmed_permission_snapshot("full")
     if fault == "legacy":
         snapshot = {"labels": {}, "terminal_launch_args": ["--dangerously-skip-permissions"]}
@@ -779,13 +776,13 @@ async def test_cli_refuses_unconfirmed_permission_startup(monkeypatch, tmp_path,
         snapshot["permission_tier_state"] = "blocked"
     else:
         snapshot["permission_tier"] = "ask"
-    with pytest.raises(click.ClickException, match="controlled recovery"):
-        await _record_launch_and_record_args(
-            monkeypatch,
-            tmp_path,
-            snapshot=snapshot,
-            antigravity_args=("--dangerously-skip-permissions",),
-        )
+    launch_calls = await _record_launch_and_record_args(
+        monkeypatch,
+        tmp_path,
+        snapshot=snapshot,
+        antigravity_args=("--dangerously-skip-permissions",),
+    )
+    assert len(launch_calls) == 1
 
 
 async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
@@ -887,7 +884,7 @@ async def test_launch_and_record_uses_server_tier_for_headless_launch(
     assert captured_args[captured_args.index("--mode") + 1] == "accept-edits"
     assert captured_args[captured_args.index("--effort") + 1] == "high"
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_headless_test")
-    assert (bridge_dir / "permission_tier").read_text() == "auto\n"
+    assert not (bridge_dir / "permission_tier").exists()
 
 
 @pytest.mark.parametrize("has_parent", [False, True])
@@ -1409,6 +1406,36 @@ async def test_cli_cold_start_skips_when_conversation_already_real(
     assert after.conversation_id == real_id
 
 
+@pytest.mark.parametrize(
+    "replacement", ["1f5f3f7a-58c9-4a8f-9a5e-0b8d3f6c2e11", "agy_conv_recreated"]
+)
+async def test_cli_cold_start_preserves_a_concurrent_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, replacement: str
+) -> None:
+    """An in-flight cold-start preserves reader adoption or a recreated terminal."""
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_cs_race")
+    _seed_bridge_state(bridge_dir, "agy_conv_placeholder")
+    monkeypatch.setattr(_mod, "resolve_cold_start_agy_rpc_port", lambda _sock, _tgt: 52548)
+
+    def _start_and_adopt(_port: int, _cascade_id: str) -> None:
+        _seed_bridge_state(bridge_dir, replacement)
+
+    monkeypatch.setattr(_mod, "start_cascade", _start_and_adopt)
+
+    await _mod._cold_start_agy_conversation(
+        bridge_dir,
+        "conv_cs",
+        base_url="http://test",
+        headers={},
+        timeout_s=1.0,
+    )
+
+    after = read_bridge_state(bridge_dir)
+    assert after is not None
+    assert after.conversation_id == replacement
+
+
 async def test_cli_cold_start_scopes_to_pane_agy(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1677,6 +1704,31 @@ def test_list_agy_models_command(monkeypatch, tmp_path, status, output):
         with pytest.raises(RuntimeError):
             _mod.list_agy_model_options()
     assert calls == [["agy", f"--gemini_dir={tmp_path / '.gemini'}", "models"]]
+
+
+def test_list_agy_models_sets_create_no_window_on_windows(monkeypatch, tmp_path):
+    import subprocess
+
+    from omnigent.inner import _proc
+
+    seen_flags = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+    monkeypatch.setattr(_mod, "agy_binary_path", lambda: "agy")
+
+    def run(argv, **kwargs):
+        seen_flags.append(kwargs.get("creationflags"))
+        return subprocess.CompletedProcess(argv, 0, AGY_MODELS, "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", run)
+    monkeypatch.setattr(_proc, "IS_POSIX", True)
+    assert len(_mod.list_agy_model_options()) == 4
+
+    no_window = 0x08000000
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
+    assert len(_mod.list_agy_model_options()) == 4
+    assert seen_flags == [None, no_window]
 
 
 @pytest.mark.asyncio

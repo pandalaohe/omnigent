@@ -40,7 +40,7 @@ from tests.runner.conftest import (
 )
 
 # Reuse the proven runner-turn stubs from the sessions-native suite.
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, accept_subagent_turn
 
 PARENT_SESSION_ID = "conv_parent_orchestrator"
 CHILD_SESSION_ID = "conv_child_reviewer"
@@ -1069,11 +1069,21 @@ async def test_continued_child_prompt_outage_reports_failed_with_reason(
                 },
             )
         assert eval_resp.status_code == 200
-        eval_out = eval_resp.json()
-        assert eval_out["decision"] == "block"
-        assert "server returned HTTP 502" in eval_out["reason"]
+        # Under the permission baseline, an unreachable/502 policy server fails open.
+        assert eval_resp.text == ""
     finally:
         relay.close()
+
+    # Record a StopFailure hook event (e.g. turn/gate refusal with a diagnostic detail)
+    # to verify Stage 2/3 forwarder and restart recovery still deliver status="failed".
+    claude_native_bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "error": "policy_evaluation_failed",
+            "error_details": "server returned HTTP 502",
+        },
+    )
 
     def _status_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -2210,6 +2220,78 @@ async def _post_terminal(
         f"/v1/sessions/{CHILD_SESSION_ID}/events",
         json={"type": "external_session_status", "data": {"status": status, "output": output}},
     )
+
+
+@pytest.mark.asyncio
+async def test_explicit_empty_completion_survives_undrained_restart(
+    _clean_subagent_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    progress = _assistant_item("item_progress", "Still working")
+    app, server = _delivery_app([progress])
+    server._child_body["status"] = "idle"
+    inbox = asyncio.Queue()
+    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = inbox
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=PARENT_SESSION_ID,
+        child_session_id=CHILD_SESSION_ID,
+        agent="reviewer",
+        title="review",
+        registered_by="sys_session_send",
+    )
+    labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: entry.work_id}
+    stamping = asyncio.Event()
+    release_stamp = asyncio.Event()
+    post = server.post
+
+    async def persist(url: str, **kwargs: Any) -> Any:
+        assert kwargs.get("json", {}).get("type") != "external_conversation_item"
+        return await post(url, **kwargs)
+
+    async def patch(url: str, **kwargs: Any) -> Any:
+        updates = kwargs["json"]["labels"]
+        if subagent_work.SUBAGENT_RESULT_ITEM_LABEL_KEY in updates:
+            stamping.set()
+            await release_stamp.wait()
+        labels.update(updates)
+        return server._Resp({})
+
+    monkeypatch.setattr(server, "post", persist)
+    monkeypatch.setattr(server, "patch", patch)
+    async with _runner_client(app) as client:
+        pending_ack = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "turn_completed": True, "output": ""},
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(stamping.wait(), timeout=5)
+            assert not pending_ack.done()
+            assert subagent_work.SUBAGENT_RESULT_ITEM_LABEL_KEY not in labels
+        finally:
+            release_stamp.set()
+        result = await asyncio.wait_for(pending_ack, timeout=5)
+        assert result.status_code == 204, result.text
+
+    assert (
+        labels[subagent_work.SUBAGENT_RESULT_ITEM_LABEL_KEY] == f"{entry.work_id}:completed:@empty"
+    )
+    assert inbox.qsize() == 1
+    subagent_work.unregister_subagent_work(CHILD_SESSION_ID)
+    runner_app._session_inboxes_ref[PARENT_SESSION_ID] = asyncio.Queue()
+    recovery_server = _RecoveryServerClient(
+        [_child_summary(labels=labels)], child_items=server.items
+    )
+    restarted = create_runner_app(server_client=recovery_server)
+    await restarted.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
+    recovered = runner_app._session_inboxes_ref[PARENT_SESSION_ID].get_nowait()
+    assert recovered["output"] == ""
+    assert recovered["work_id"] == entry.work_id
+    assert all("/items" not in url for url, _ in recovery_server.requests)
 
 
 @pytest.mark.asyncio
@@ -3520,6 +3602,42 @@ async def test_drain_inbox_malformed_peer_copy_uses_empty_strings(payload: dict[
         'messaged your sub-agent : (): "". Its turn ended : "". '
         "Full text: sys_session_get_history .]"
     )
+
+
+@pytest.mark.parametrize("settle_reported_start", [False, True])
+async def test_recovered_child_steered_after_restart_is_not_start_bounded(
+    _clean_subagent_registry: None,
+    settle_reported_start: bool,
+) -> None:
+    """A steer into a turn that survived the restart reports no new start, so it is not bounded."""
+    server = _RecoveryServerClient([_child_summary(current_task_status="in_progress")])
+    app = create_runner_app(server_client=server)  # type: ignore[arg-type]
+    await app.state.recover_undrained_subagent_results(PARENT_SESSION_ID)
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert entry is not None and entry.status == "waiting"
+    if settle_reported_start:
+        subagent_work.note_subagent_child_start_reported(
+            CHILD_SESSION_ID, response_id="codex_previous"
+        )
+        subagent_work.note_subagent_child_turn_settled(
+            CHILD_SESSION_ID, response_id="codex_previous"
+        )
+
+    # What a codex-native steer's clean delivery end does to the reused entry.
+    subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
+    accept_subagent_turn(
+        CHILD_SESSION_ID,
+        thread_id="thread_recovered",
+        response_id="codex_recovered",
+        now=entry.created_at,
+    )
+
+    assert (
+        subagent_work.reap_stalled_subagent_launches(now=entry.created_at + 900, timeout_s=180)
+        == []
+    )
+    assert entry.status == "running"
+    assert subagent_work._session_inboxes_ref[PARENT_SESSION_ID].empty()
 
 
 def _wake_candidate(

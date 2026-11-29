@@ -35,7 +35,7 @@
 //      `reason: "timed_out"` so this card hides.
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { useContext, useMemo } from "react";
+import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
@@ -77,10 +77,12 @@ import {
   exitPlanModePlan,
 } from "@/lib/askUserQuestion";
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
+import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
+import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type {
   AgyPermission,
@@ -110,6 +112,7 @@ import {
 import { ExitPlanModeReview } from "./ExitPlanModeReview";
 import { FileEditDiffView } from "./FileEditBody";
 import { ToolValueView } from "./ToolValueView";
+import { SessionMentionPill } from "./ChatMarkdown";
 
 const AUTO_RESOLVED_DETAIL =
   "This request was answered outside this view, for example in the " +
@@ -123,7 +126,39 @@ const QUESTION_TITLES = [
   ["devin_", "Devin needs your input"],
 ] as const;
 
-function questionPromptTitle(policyName: string, phase: string, fallback: string): string {
+// A workflow question comes from whichever harness runs the workflow; its
+// message names the task waiting on it.
+/**
+ * A submitted answer's text. Session tags show as the composer's session pills; every other
+ * character stays as typed. Multi-select answers are each split, then joined.
+ */
+function SubmittedAnswer({ answer }: { answer: unknown }): ReactNode {
+  const answers = Array.isArray(answer) ? answer : [answer];
+  const nodes: ReactNode[] = [];
+  for (const part of answers) {
+    if (nodes.length > 0) nodes.push(", ");
+    for (const piece of splitSentSessionMentions(String(part))) {
+      nodes.push(
+        typeof piece === "string" ? (
+          piece
+        ) : (
+          <SessionMentionPill key={nodes.length} id={piece.id} isSubagent={piece.isSubagent}>
+            {`@${piece.title}`}
+          </SessionMentionPill>
+        ),
+      );
+    }
+  }
+  return nodes;
+}
+
+function questionPromptTitle(
+  policyName: string,
+  phase: string,
+  fallback: string,
+  message: string,
+): string {
+  if (phase === WORKFLOW_QUESTION_PHASE && message) return message;
   const match = QUESTION_TITLES.find(
     ([prefix]) => policyName.startsWith(prefix) || phase.startsWith(prefix),
   );
@@ -238,6 +273,51 @@ function FileEditApproval({
   );
 }
 
+// The narrow (touch) layout has no hover tooltip, so the label wraps there to show
+// the whole rule; the wide layout keeps one line and relies on the tooltip.
+const WRAP_IN_NARROW_LAYOUT_CLASS = "mobile-app:overflow-visible mobile-app:whitespace-normal";
+
+// One-line "commands starting with <prefix>" button: a long prefix shrinks first
+// and ends in an ellipsis; the full prefix stays in the title and accessible name.
+function CommandPrefixButton({
+  lead,
+  prefix,
+  trail,
+  ...buttonProps
+}: {
+  lead: string;
+  prefix: string;
+  trail?: string;
+} & Omit<ComponentProps<typeof Button>, "children" | "size" | "variant">) {
+  // Flex items drop the spaces between them from the computed name.
+  const name = [lead, prefix, trail].filter(Boolean).join(" ");
+  const wordsClass = cn("truncate", WRAP_IN_NARROW_LAYOUT_CLASS);
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      aria-label={name}
+      {...buttonProps}
+      className={cn("max-w-full", MOBILE_CHOICE_CLASS, buttonProps.className)}
+    >
+      <CheckIcon className="mr-1 size-3.5 shrink-0" />
+      <span className="flex min-w-0 items-baseline gap-1 mobile-app:flex-wrap">
+        <span className={wordsClass}>{lead}</span>
+        <code
+          className={cn(
+            "min-w-0 shrink-[1000] truncate rounded bg-muted px-1 font-mono",
+            WRAP_IN_NARROW_LAYOUT_CLASS,
+            "mobile-app:break-all",
+          )}
+        >
+          {prefix}
+        </code>
+        {trail && <span className={wordsClass}>{trail}</span>}
+      </span>
+    </Button>
+  );
+}
+
 function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequester) {
   const child = useDescendantSession(ancestorSessionId, sessionId);
   const search = sessionNavigationSearch(useLocation().search);
@@ -307,10 +387,11 @@ interface ApprovalCardProps {
    * card renders command metadata instead of the raw JSON preview.
    */
   codexCommand?: {
-    command: string;
+    command: string | null;
     cwd: string | null;
     reason: string | null;
     execPolicyAmendment: string[] | null;
+    requestFingerprint?: string | null;
   } | null;
   /**
    * Claude-native edit-tool prompts only: when true, the binary
@@ -494,8 +575,13 @@ export function ApprovalCard({
   const hotkeyTarget = useApprovesOnHotkey(
     elicitationId,
     status === "pending" && !browserApprovalBlocked,
+    codexCommand?.requestFingerprint ?? undefined,
   );
-  useApprovalPromptOnScreen(elicitationId, inChat && status === "pending");
+  useApprovalPromptOnScreen(
+    elicitationId,
+    inChat && status === "pending",
+    codexCommand?.requestFingerprint ?? undefined,
+  );
   const approveKeys = hotkeyTarget ? APPROVE_KEYS : undefined;
   const declineKeys = hotkeyTarget && inChat ? DECLINE_KEYS : undefined;
   // In a side-chat pane this resolves to the child id, so the verdict targets
@@ -533,12 +619,20 @@ export function ApprovalCard({
         }
       : undefined;
   const submit: SubmitApprovalFn = (...args) => {
-    if (!nativeDelivery) return submitVerdict(...args);
+    const fingerprint = codexCommand?.requestFingerprint;
+    if (!nativeDelivery && !fingerprint) return submitVerdict(...args);
     const [id, action, content, meta] = args;
-    submitVerdict(id, action, content, {
-      ...meta,
-      native_delivery_attempt: nativeDelivery.attempt,
-    });
+    const requestContent = fingerprint ? { ...content, request_fingerprint: fingerprint } : content;
+    if (nativeDelivery) {
+      submitVerdict(id, action, requestContent, {
+        ...meta,
+        native_delivery_attempt: nativeDelivery.attempt,
+      });
+    } else if (meta !== undefined) {
+      submitVerdict(id, action, requestContent, meta);
+    } else {
+      submitVerdict(id, action, requestContent);
+    }
   };
   const submitBinary = (action: "accept" | "decline") => {
     return submit(elicitationId, action);
@@ -557,8 +651,8 @@ export function ApprovalCard({
     // must be str / int / float / bool / list[str] / null).
     return submit(elicitationId, "accept", answers, meta);
   };
-  const submitExecPolicyAmendment = (amendment: string[]) => {
-    submit(elicitationId, "accept", { execpolicy_amendment: amendment });
+  const submitExecPolicyAmendment = () => {
+    submit(elicitationId, "accept", { remember: true });
   };
   const submitAutoMode = () => {
     submit(elicitationId, "accept", { allow_auto_mode: true });
@@ -631,7 +725,7 @@ export function ApprovalCard({
   const schemaFormFields =
     askPayload === null && !isMultiChoice ? schemaFields(requestedSchema) : [];
   const isSchemaForm = schemaFormFields.length > 0;
-  const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+  const isCodexCommandApproval = codexCommand?.command != null;
   // External URL: the elicitation points to a third-party page (OAuth,
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
@@ -657,7 +751,12 @@ export function ApprovalCard({
   const askUserQuestionTitle =
     phase === "async_question"
       ? message.trim() || "Agent has questions"
-      : questionPromptTitle(policyName, phase, `${structuredQuestionAgentName} has questions`);
+      : questionPromptTitle(
+          policyName,
+          phase,
+          `${structuredQuestionAgentName} has questions`,
+          message,
+        );
 
   const fileEditDiff = useMemo(
     () => (fileEdit ? getFileEditDiff(fileEdit.toolName, fileEdit.toolInput) : null),
@@ -681,9 +780,9 @@ export function ApprovalCard({
     codexCommand?.execPolicyAmendment && codexCommand.execPolicyAmendment.length > 0
       ? codexCommand.execPolicyAmendment
       : null;
+  const execPolicyPrefix = execPolicyAmendment ? JSON.stringify(execPolicyAmendment) : null;
   const acceptedWithExecPolicy =
-    Array.isArray(response?.content?.execpolicy_amendment) &&
-    response.content.execpolicy_amendment.every((entry) => typeof entry === "string");
+    isCodexCommandApproval && response?.action === "accept" && response.content?.remember === true;
   const acceptedAllEdits = response?.content?.allow_all_edits === true;
   const acceptedAutoMode =
     response?.action === "accept" && response.content?.allow_auto_mode === true;
@@ -733,41 +832,23 @@ export function ApprovalCard({
       </KeyboardShortcutTooltip>
       {agyPermission?.alwaysAllowPattern && (
         <>
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn("h-auto max-w-full whitespace-normal text-left", MOBILE_CHOICE_CLASS)}
+          <CommandPrefixButton
+            lead="Allow commands starting with"
+            prefix={agyPermission.alwaysAllowPattern}
+            trail="for this session"
             onClick={() => submitPersist("session")}
             title={`Ask Antigravity to allow commands starting with “${agyPermission.alwaysAllowPattern}” for this conversation`}
             data-testid="approval-card-agy-session-allow"
             componentId="approval.approve_session_agy"
-          >
-            <CheckIcon className="mr-1 size-3.5 shrink-0" />
-            <span className="min-w-0">
-              Allow commands starting with{" "}
-              <code className="break-all rounded bg-muted px-1 font-mono">
-                {agyPermission.alwaysAllowPattern}
-              </code>{" "}
-              for this session
-            </span>
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn("h-auto max-w-full whitespace-normal text-left", MOBILE_CHOICE_CLASS)}
+          />
+          <CommandPrefixButton
+            lead="Always allow commands starting with"
+            prefix={agyPermission.alwaysAllowPattern}
             onClick={() => submitPersist("always")}
             title={`Ask Antigravity to save a rule allowing commands starting with “${agyPermission.alwaysAllowPattern}” for this Omnigent session`}
             data-testid="approval-card-agy-always-allow"
             componentId="approval.approve_always_agy"
-          >
-            <CheckIcon className="mr-1 size-3.5 shrink-0" />
-            <span className="min-w-0">
-              Always allow commands starting with{" "}
-              <code className="break-all rounded bg-muted px-1 font-mono">
-                {agyPermission.alwaysAllowPattern}
-              </code>
-            </span>
-          </Button>
+          />
         </>
       )}
       {codexPersistModes.includes("session") && (
@@ -889,17 +970,14 @@ export function ApprovalCard({
           Approve
         </Button>
       </KeyboardShortcutTooltip>
-      {execPolicyAmendment && (
-        <Button
-          size="sm"
-          variant="outline"
-          className={MOBILE_CHOICE_CLASS}
-          onClick={() => submitExecPolicyAmendment(execPolicyAmendment)}
+      {execPolicyPrefix && codexCommand?.requestFingerprint && (
+        <CommandPrefixButton
+          lead="Approve and remember commands starting with"
+          prefix={execPolicyPrefix}
+          onClick={submitExecPolicyAmendment}
+          title={`Approve and remember commands starting with ${execPolicyPrefix}`}
           componentId="approval.approve_command_remember"
-        >
-          <CheckIcon className="mr-1 size-3.5" />
-          Approve and remember
-        </Button>
+        />
       )}
       <KeyboardShortcutTooltip label="Reject" keys={declineKeys}>
         <Button
@@ -1115,7 +1193,7 @@ export function ApprovalCard({
             {isCodexCommandApproval ? (
               <>
                 {codexCommand.reason && <span>{codexCommand.reason}</span>}
-                <pre className="overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap">
+                <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap">
                   {codexCommand.command}
                 </pre>
                 {codexCommand.cwd && (
@@ -1123,6 +1201,14 @@ export function ApprovalCard({
                     <span className="text-muted-foreground">cwd: </span>
                     <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm">
                       {codexCommand.cwd}
+                    </code>
+                  </span>
+                )}
+                {acceptedWithExecPolicy && execPolicyPrefix && (
+                  <span>
+                    Remembered command prefix:{" "}
+                    <code className="inline-block max-h-64 overflow-y-auto break-all rounded bg-muted px-1 align-top font-mono text-sm">
+                      {execPolicyPrefix}
                     </code>
                   </span>
                 )}
@@ -1149,11 +1235,11 @@ export function ApprovalCard({
                       {question}
                     </p>
                     <p className="break-words whitespace-pre-wrap text-foreground">
-                      {secretQuestions.has(question)
-                        ? "[redacted]"
-                        : Array.isArray(raw)
-                          ? raw.join(", ")
-                          : String(raw)}
+                      {secretQuestions.has(question) ? (
+                        "[redacted]"
+                      ) : (
+                        <SubmittedAnswer answer={raw} />
+                      )}
                     </p>
                   </div>
                 ))}
@@ -1269,7 +1355,7 @@ export function ApprovalCard({
           <>
             <span>Codex wants to run this command.</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
+            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
               {codexCommand.command}
             </pre>
             {codexCommand.cwd && (

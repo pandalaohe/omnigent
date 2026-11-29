@@ -33,6 +33,7 @@ import {
   parseTerminalClipboardMessage,
   resolveTerminalWorkspaceFileLink,
   sgrWheelReports,
+  terminalFitReserveWidth,
   terminalTheme,
   touchScrollPayload,
   type ConnectionState,
@@ -704,9 +705,10 @@ class FakeWebSocket {
   emit(type: string, ev: unknown) {
     for (const fn of this.listeners[type] ?? []) fn(ev);
   }
-  open() {
+  open(sendLegacyOutput = true) {
     this.readyState = FakeWebSocket.OPEN;
     this.emit("open", {});
+    if (sendLegacyOutput) this.emit("message", { data: new ArrayBuffer(0) });
   }
 }
 
@@ -726,6 +728,18 @@ class FakeResizeObserver {
     this.disconnected = true;
   }
 }
+
+describe("terminalFitReserveWidth", () => {
+  it("holds back the scrollbar's width as the fit does, or nothing without scrollback", () => {
+    expect(terminalFitReserveWidth({ options: { scrollback: 1000 } })).toBe(14);
+    expect(
+      terminalFitReserveWidth({ options: { scrollback: 1000, overviewRuler: { width: 20 } } }),
+    ).toBe(20);
+    expect(
+      terminalFitReserveWidth({ options: { scrollback: 0, overviewRuler: { width: 20 } } }),
+    ).toBe(0);
+  });
+});
 
 describe("TerminalSession", () => {
   beforeEach(() => {
@@ -770,6 +784,91 @@ describe("TerminalSession", () => {
     );
     return { session, states, container, socket: FakeWebSocket.instances.at(-1)! };
   }
+
+  it("resumes at the last parsed byte and keeps the ConPTY screen and split escape", async () => {
+    const { session, states, socket } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const epoch = "0123456789abcdef".repeat(2);
+    const resolve = async () => ({ url: "ws://example.test/attach?route=relay", isRelay: true });
+    const meta = (target: FakeWebSocket, offset: number, through: number, prelude: string | null) =>
+      target.emit("message", {
+        data: JSON.stringify({ type: "replay_meta", epoch, offset, through, prelude }),
+      });
+    const output = (target: FakeWebSocket, text: string | number[]) => {
+      const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      target.emit("message", { data });
+    };
+    const ack = (offset: number) => JSON.stringify({ type: "output_ack", offset });
+    const resizes = (target: FakeWebSocket) =>
+      target.sent.filter((data) => typeof data === "string" && data.includes('"resize"'));
+    expect(new URL(socket.url).searchParams.get("conpty_replay")).toBe("2");
+
+    socket.open(false);
+    term.resize(40, 8);
+    expect(session.canPaste()).toBe(false);
+    expect(resizes(socket)).toHaveLength(0);
+    expect(states).toHaveLength(0);
+    const before = "\x1b[?2004hbefore\r\n";
+    meta(socket, 0, before.length, "");
+    output(socket, before);
+    await vi.waitFor(() => expect(socket.sent).toContain(ack(before.length)));
+    expect(session.pastesBracketed()).toBe(true);
+
+    const partialEscape = "\x1b[3";
+    const cursor = before.length + partialEscape.length;
+    output(socket, partialEscape);
+    expect(socket.sent).not.toContain(ack(cursor));
+    expect(session.reconnect(resolve)).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    socket.emit("close", { code: 1006, reason: "late" });
+    expect(states.at(-1)).toEqual({ kind: "connected" });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const resumed = FakeWebSocket.instances[1]!;
+    expect(Object.fromEntries(new URL(resumed.url).searchParams)).toEqual({
+      route: "relay",
+      conpty_replay: "2",
+      replay_epoch: epoch,
+      since_offset: String(cursor),
+    });
+    resumed.open(false);
+    const missed = "1mafter\x1b[?2004l";
+    const through = cursor + missed.length;
+    meta(resumed, cursor, through, null);
+    expect(resizes(resumed)).toHaveLength(0);
+    expect(session.pastesBracketed()).toBe(true);
+    expect(session.paste("one\ntwo", false)).toBe(false);
+    expect(states).toHaveLength(1);
+    output(resumed, missed);
+    await vi.waitFor(() => expect(resumed.sent).toContain(ack(through)));
+    expect(session.bufferText()).toBe("before\nafter");
+    expect(term.buffer.active.getLine(1)?.getCell(0)?.getFgColor()).toBe(1);
+    expect(session.canPaste()).toBe(true);
+    expect(session.pastesBracketed()).toBe(false);
+    expect(resizes(resumed)).toHaveLength(1);
+    expect(states).toHaveLength(2);
+
+    output(resumed, [0xe4]);
+    await vi.waitFor(() => expect(resumed.sent).toContain(ack(through + 1)));
+    meta(resumed, 100, 105, "");
+    output(resumed, [0xbd, 0xa0, 0x6e, 0x65, 0x77]);
+    await vi.waitFor(() => expect(resumed.sent).toContain(ack(105)));
+    expect(session.bufferText()).toBe("new");
+
+    expect(session.reconnect(resolve)).toBe(true);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3));
+    const legacy = FakeWebSocket.instances[2]!;
+    legacy.open(false);
+    expect(session.canPaste()).toBe(false);
+    output(legacy, "full legacy history");
+    await vi.waitFor(() => expect(session.canPaste()).toBe(true));
+    expect(session.bufferText()).toBe("full legacy history");
+    expect(
+      legacy.sent.some((data) => typeof data === "string" && data.includes("output_ack")),
+    ).toBe(false);
+    session.dispose();
+  });
 
   it("requests paste without Enter for armed and recorded Cmd+V", () => {
     const clipboard = vi.fn();
@@ -1154,15 +1253,52 @@ describe("TerminalSession", () => {
     // WHY: the open handler must push a resize frame before the user sees the
     // default 80x24, then surface kind:"connected" to React. readyState is
     // OPEN by the time sendResize runs, so a JSON resize control frame is sent.
-    const { states, socket, session } = makeSession();
+    // The container says the same size in cells, for layouts that measure in cells.
+    const { states, container, socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const resizes = () =>
+      socket.sent
+        .filter((m): m is string => typeof m === "string" && m.includes('"type":"resize"'))
+        .map((m) => JSON.parse(m) as { cols: number; rows: number });
+    const saidSize = () => ({
+      cols: Number(container.dataset.terminalCols),
+      rows: Number(container.dataset.terminalRows),
+    });
+    expect(container.dataset.terminalCols).toBeUndefined();
 
     socket.open();
 
     expect(states.at(-1)).toEqual({ kind: "connected" });
-    const resizeFrame = socket.sent.find(
-      (m) => typeof m === "string" && m.includes('"type":"resize"'),
-    );
-    expect(resizeFrame).toBeDefined();
+    expect(resizes()).toHaveLength(1);
+    // Both carry xterm's own fitted size, not just the same size as each other.
+    expect(resizes()[0]).toMatchObject({ cols: term.cols, rows: term.rows });
+    expect(saidSize()).toEqual({ cols: term.cols, rows: term.rows });
+    expect(container.dataset.terminalFitReserveWidth).toBe(String(terminalFitReserveWidth(term)));
+
+    // A later refit to another size sends it and says it on the container too.
+    (session as unknown as { fit: { fit: () => void } }).fit.fit = () => term.resize(97, 31);
+    FakeResizeObserver.instances[0]!.cb();
+    expect(resizes().at(-1)).toMatchObject({ cols: 97, rows: 31 });
+    expect(saidSize()).toEqual({ cols: 97, rows: 31 });
+    session.dispose();
+  });
+
+  it.each([
+    [
+      "its socket closes",
+      (socket: FakeWebSocket) => socket.emit("close", { code: 1006, reason: "" }),
+    ],
+    ["it's disposed", (_socket: FakeWebSocket, session: TerminalSession) => session.dispose()],
+  ])("stops saying a fitted size once %s", (_case, end) => {
+    const { container, socket, session } = makeSession();
+    socket.open();
+    expect(container.dataset.terminalCols).toBeDefined();
+
+    end(socket, session);
+
+    expect(container.dataset.terminalCols).toBeUndefined();
+    expect(container.dataset.terminalRows).toBeUndefined();
+    expect(container.dataset.terminalFitReserveWidth).toBeUndefined();
     session.dispose();
   });
 
@@ -1402,6 +1538,107 @@ describe("TerminalSession", () => {
     expect(term.options.linkHandler?.allowNonHttpProtocols).toBe(true);
     expect(term.options.linkHandler?.activate).toBeTypeOf("function");
     session.dispose();
+  });
+
+  describe("pasteCommand", () => {
+    function inputFrames(socket: FakeWebSocket) {
+      return socket.sent.flatMap((frame) =>
+        typeof frame === "string" ? [] : [new TextDecoder().decode(frame)],
+      );
+    }
+
+    it("pastes one line without Enter and refuses a disconnected socket", () => {
+      const { socket, session } = makeSession();
+      const onResult = vi.fn();
+      session.pasteCommand("pwd", onResult);
+      expect(onResult).toHaveBeenCalledExactlyOnceWith(
+        "The shell is not connected. Nothing was sent.",
+      );
+      expect(inputFrames(socket)).toEqual([]);
+      onResult.mockClear();
+      socket.open();
+      const cancel = session.pasteCommand("printf 'hello λ'\n", onResult);
+      expect(inputFrames(socket)).toEqual(["printf 'hello λ'"]);
+      expect(onResult).toHaveBeenCalledExactlyOnceWith(null);
+      cancel();
+      socket.close();
+      session.pasteCommand("pwd", onResult);
+      expect(inputFrames(socket)).toHaveLength(1);
+      session.dispose();
+    });
+
+    it.each(["printf hello\npwd\n", "printf hello\r\npwd\r\n", "printf\t'hello'\n"])(
+      "waits for bracketed paste and sends %j once without Enter",
+      async (command) => {
+        const { socket, session } = makeSession();
+        const term = (session as unknown as { term: Terminal }).term;
+        const onResult = vi.fn();
+        socket.open();
+        session.pasteCommand(command, onResult);
+        expect(inputFrames(socket)).toEqual([]);
+        expect(onResult).not.toHaveBeenCalled();
+        await new Promise<void>((resolve) => {
+          term.write("\x1b[?2004h", resolve);
+        });
+        const pasted = command.replace(/\r\n/g, "\n").replace(/\n$/, "").replaceAll("\n", "\r");
+        expect(inputFrames(socket)).toEqual([`\x1b[200~${pasted}\x1b[201~`]);
+        expect(onResult).toHaveBeenCalledExactlyOnceWith(null);
+        await new Promise<void>((resolve) => {
+          term.write("\x1b[?2004l\x1b[?2004h", resolve);
+        });
+        expect(inputFrames(socket)).toHaveLength(1);
+        expect(onResult).toHaveBeenCalledOnce();
+        session.dispose();
+      },
+    );
+
+    it.each(["timeout", "cancel", "dispose"])(
+      "cleans up pending input after %s without sending or replaying",
+      async (outcome) => {
+        vi.useFakeTimers();
+        const { socket, session } = makeSession();
+        const term = (session as unknown as { term: Terminal }).term;
+        const onResult = vi.fn();
+        try {
+          socket.open();
+          const cancel = session.pasteCommand("printf hello\npwd", onResult);
+          if (outcome === "cancel") cancel();
+          if (outcome === "dispose") session.dispose();
+          await vi.advanceTimersByTimeAsync(4999);
+          expect(onResult).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          if (outcome === "timeout")
+            expect(onResult).toHaveBeenCalledExactlyOnceWith(
+              "The shell is not ready to safely paste this command. Nothing was sent.",
+            );
+          else expect(onResult).not.toHaveBeenCalled();
+          if (outcome !== "dispose") {
+            term.write("\x1b[?2004h");
+            await vi.advanceTimersByTimeAsync(20);
+          }
+          expect(inputFrames(socket)).toEqual([]);
+          expect(onResult).toHaveBeenCalledTimes(outcome === "timeout" ? 1 : 0);
+        } finally {
+          session.dispose();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(["echo \x1b[201~\npwd", "pwd\r", "echo \x7f", "echo \x85"])(
+      "rejects control characters in %j without sending",
+      (command) => {
+        const { socket, session } = makeSession();
+        const onResult = vi.fn();
+        socket.open();
+        session.pasteCommand(command, onResult)();
+        expect(onResult).toHaveBeenCalledExactlyOnceWith(
+          "This command contains terminal control characters.",
+        );
+        expect(inputFrames(socket)).toEqual([]);
+        session.dispose();
+      },
+    );
   });
 
   it("grabs keyboard focus on open when focusOnConnect is set", () => {
@@ -2837,6 +3074,115 @@ describe("TerminalSession", () => {
       } finally {
         session.dispose();
         restoreTouchInput();
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("liveness probe", () => {
+    it("sends an init ping on open, answers alive on matching pong, and coalesces concurrent probes", async () => {
+      vi.useFakeTimers();
+      const onActivity = vi.fn();
+      const onInput = vi.fn();
+      const { session, socket } = makeSession(onActivity, onInput);
+      try {
+        socket.open();
+        expect(socket.sent).toContain(JSON.stringify({ type: "ping", id: "init" }));
+        socket.sent = [];
+
+        // Endpoint proves liveness support by answering the init ping.
+        socket.emit("message", { data: JSON.stringify({ type: "pong", id: "init" }) });
+        expect(onActivity).not.toHaveBeenCalled();
+        expect(onInput).not.toHaveBeenCalled();
+
+        const p1 = session.probeLiveness(3000);
+        const p2 = session.probeLiveness(3000);
+        expect(p2).toBe(p1);
+        expect(socket.sent).toHaveLength(1);
+        const ping = JSON.parse(socket.sent[0] as string) as { type: string; id: string };
+        expect(ping.type).toBe("ping");
+
+        // Mismatched pong does not resolve the probe.
+        socket.emit("message", { data: JSON.stringify({ type: "pong", id: "other" }) });
+        socket.emit("message", { data: JSON.stringify({ type: "pong", id: ping.id }) });
+        await expect(p1).resolves.toBe("alive");
+        expect(onActivity).not.toHaveBeenCalled();
+        expect(onInput).not.toHaveBeenCalled();
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("resolves dead only on open-socket timeout and closed when close/closing owns the socket", async () => {
+      vi.useFakeTimers();
+      const { session, socket } = makeSession();
+      try {
+        socket.open();
+        socket.emit("message", { data: JSON.stringify({ type: "pong", id: "init" }) });
+        socket.sent = [];
+
+        const timedOut = session.probeLiveness(3000);
+        await vi.advanceTimersByTimeAsync(3000);
+        await expect(timedOut).resolves.toBe("dead");
+
+        // Closing or already-closed socket defers to the close event rather than racing it.
+        socket.readyState = 2; // WebSocket.CLOSING
+        await expect(session.probeLiveness(3000)).resolves.toBe("closed");
+
+        socket.readyState = 3; // WebSocket.CLOSED before close event delivery
+        await expect(session.probeLiveness(3000)).resolves.toBe("closed");
+
+        socket.readyState = 1; // WebSocket.OPEN
+        const closedDuringProbe = session.probeLiveness(3000);
+        socket.close();
+        socket.emit("close", { code: 4404, reason: "terminal session ended" });
+        await expect(closedDuringProbe).resolves.toBe("closed");
+
+        // Close already delivered -> still "closed" so the close code remains authoritative.
+        await expect(session.probeLiveness(3000)).resolves.toBe("closed");
+      } finally {
+        session.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("preserves open sockets on older endpoints that never answered a ping, while relay endpoints always probe", async () => {
+      vi.useFakeTimers();
+      const { session, socket } = makeSession();
+      const container = document.createElement("div");
+      const relaySession = new TerminalSession(
+        container,
+        "ws://example.test/v1/sessions/s1/resources/terminals/t1/attach",
+        () => {},
+        false,
+        undefined,
+        undefined,
+        true,
+        undefined,
+        true,
+        false,
+        undefined,
+        undefined,
+        true,
+      );
+      const relaySocket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+      try {
+        socket.open();
+        socket.sent = [];
+        await expect(session.probeLiveness(3000)).resolves.toBe("alive");
+        expect(socket.sent).toEqual([]);
+
+        // Relay socket probes even if stalled before its init pong arrives.
+        relaySocket.open();
+        relaySocket.sent = [];
+        const probe = relaySession.probeLiveness(3000);
+        expect(relaySocket.sent).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(3000);
+        await expect(probe).resolves.toBe("dead");
+      } finally {
+        session.dispose();
+        relaySession.dispose();
         vi.useRealTimers();
       }
     });

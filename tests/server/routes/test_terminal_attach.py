@@ -674,16 +674,29 @@ async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
 
 
 @pytest.mark.parametrize(
-    ("runner_id", "host_live_elsewhere", "expected_code"),
+    ("runner_id", "host_live_elsewhere", "expected_code", "runtime_failure"),
     [
-        ("runner_reconnecting", True, WS_CLOSE_WRONG_REPLICA),
-        ("runner_reconnecting", False, 1013),
-        (None, False, WS_CLOSE_INTERNAL_ERROR),
+        ("runner_reconnecting", True, WS_CLOSE_WRONG_REPLICA, None),
+        ("runner_reconnecting", False, 1013, None),
+        (None, False, WS_CLOSE_INTERNAL_ERROR, None),
+        ("old_runner", False, WS_CLOSE_INTERNAL_ERROR, "capability"),
+        ("old_runner", False, WS_CLOSE_INTERNAL_ERROR, "bundle"),
     ],
-    ids=["wrong_replica", "runner_tunnel_not_connected", "no_runner_pinned"],
+    ids=[
+        "wrong_replica",
+        "runner_tunnel_not_connected",
+        "no_runner_pinned",
+        "capability",
+        "bundle",
+    ],
 )
 async def test_attach_terminal_tunnel_factory_failure_close_code(
-    app: FastAPI, runner_id: str | None, host_live_elsewhere: bool, expected_code: int
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_id: str | None,
+    host_live_elsewhere: bool,
+    expected_code: int,
+    runtime_failure: str | None,
 ) -> None:
     """
     A tunnel-factory failure closes with a code matching its cause: 4400
@@ -711,6 +724,22 @@ async def test_attach_terminal_tunnel_factory_failure_close_code(
         host_registry=HostRegistry(),
         host_store=_HostLiveness(),
     )
+    if runtime_failure:
+        from unittest.mock import Mock
+
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.server.runtime_compatibility import RuntimeSupportError
+
+        failure = (
+            RuntimeSupportError("Cannot load /example/agent.yaml", code=ErrorCode.CONFLICT)
+            if runtime_failure == "bundle"
+            else OmnigentError("TCP egress support", code=ErrorCode.RUNNER_CAPABILITY_MISMATCH)
+        )
+        monkeypatch.setattr(
+            router,
+            "client_for_existing_conversation",
+            Mock(side_effect=failure),
+        )
     set_runner_ws_factory(make_tunnel_ws_factory(router, tunnels))
 
     with (
@@ -722,6 +751,10 @@ async def test_attach_terminal_tunnel_factory_failure_close_code(
         ws.receive_bytes()
 
     assert exc_info.value.code == expected_code
+    if runtime_failure:
+        assert failure.code in exc_info.value.reason
+        assert "upgrade host/runner" in exc_info.value.reason
+        assert "/example/agent.yaml" not in exc_info.value.reason
 
 
 async def test_attach_terminal_await_launch_waits_for_waking_runner(
@@ -863,6 +896,24 @@ async def test_attach_terminal_proxy_forwards_await_launch(app: FastAPI) -> None
     ]
 
 
+async def test_attach_terminal_proxy_carries_conpty_cursor_and_output_ack(app: FastAPI) -> None:
+    epoch = "0123456789abcdef" * 2
+    conn = _FakeRunnerWSConn(wait_close_after=1)
+    factory = _FakeRunnerWSFactory(conn)
+    set_runner_ws_factory(factory)
+    attach = "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    replay = f"conpty_replay=2&replay_epoch={epoch}&since_offset=42"
+
+    with TestClient(app).websocket_connect(f"{attach}?{replay}&unrelated=omit") as ws:
+        ack = '{"type":"output_ack","offset":49}'
+        ws.send_text(ack)
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert factory.calls == [f"{attach}?read_only=false&{replay}"]
+    assert conn.received == [ack]
+
+
 async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     app: FastAPI,
 ) -> None:
@@ -897,6 +948,32 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
         f"Expected runner to receive b'ls\\n', got {conn.received!r}. "
         f"If text appears, the binary-direction translation is wrong."
     )
+
+
+async def test_attach_terminal_proxy_answers_ping_without_forwarding_to_runner(
+    app: FastAPI,
+) -> None:
+    """Liveness pings are answered by the proxy and never forwarded to the runner."""
+    conn = _FakeRunnerWSConn(wait_close_after=3)
+    factory = _FakeRunnerWSFactory(conn)
+    set_runner_ws_factory(factory)
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        ws.send_text('{"type":"ping","id":"init"}')
+        assert ws.receive_text() == '{"type":"pong","id":"init"}'
+        ws.send_text('{"type":"ping","id":"probe-7"}')
+        assert ws.receive_text() == '{"type":"pong","id":"probe-7"}'
+        # Invalid ping IDs (empty, non-ASCII, over 64 chars) never produce a pong.
+        ws.send_text('{"type":"ping","id":""}')
+        ws.send_text('{"type":"ping","id":"' + "a" * 65 + '"}')
+        ws.send_bytes(b"ok\n")
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert b"ok\n" in conn.received
+    assert not any(isinstance(frame, str) and '"probe-7"' in frame for frame in conn.received)
 
 
 async def test_attach_terminal_runner_close_propagates_close_code(
