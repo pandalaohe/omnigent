@@ -8,7 +8,7 @@ export const SANDBOX_SWITCH_HOST_UNSUPPORTED =
 export const SESSION_ACTIONS_LOADING = "Checking session capabilities…";
 export const SESSION_ACTIONS_UNAVAILABLE =
   "Unable to check session capabilities. Reload to try again.";
-export const PERMISSION_TIER_BLOCKED = "Permission state needs recovery. Tools are paused.";
+export const PERMISSION_TIER_BLOCKED = "Permission switching needs recovery. Restart the session.";
 
 /** The server owns both the switch capability and the confirmed revision. */
 export function permissionTierSwitchDisabledReason(

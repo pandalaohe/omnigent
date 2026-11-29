@@ -3418,7 +3418,15 @@ def _build_session_response(
         read_permission_state,
     )
 
-    if permission_tier_active(harness, conv.labels):
+    if harness == "antigravity-native":
+        from omnigent.harnesses.antigravity_native.bridge import resolve_agy_permission_tier
+
+        confirmed = read_permission_state(conv.labels, harness=harness)
+        permission_tier = resolve_agy_permission_tier(conv.labels, conv.terminal_launch_args or [])
+        permission_tier_revision = confirmed.revision
+        permission_tier_state = confirmed.status
+        permission_tiers_capability = True
+    elif permission_tier_active(harness, conv.labels):
         assert harness is not None
         try:
             confirmed = read_permission_state(conv.labels, harness=harness)

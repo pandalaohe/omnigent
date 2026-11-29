@@ -34,6 +34,7 @@ PERMISSION_CAPABILITY_VALUE = "permission_tiers_v1"
 PERMISSION_RUNTIME_ID_LABEL_KEY = "omnigent.permission_tier.runtime_id"
 PERMISSION_PROTOCOL_HEADER = "X-Omnigent-Permission-Tiers"
 PERMISSION_PROTOCOL_VERSION = "1"
+LIVE_PERMISSION_SWITCH_PREFIX = "live-"
 # Sent only on a server-to-runner inspection after catalog and selection checks.
 REGISTRY_TOOL_INSPECTION_HEADER = "X-Omnigent-Registry-Tool-Inspection"
 TIER_HARNESSES = frozenset({"pi", "pi-native"})
@@ -160,6 +161,39 @@ class ConfirmedPermissionState:
         }
 
 
+def publish_permission_tier_state(session_id: str, state: ConfirmedPermissionState) -> None:
+    from omnigent.runtime import session_stream
+
+    session_stream.publish(
+        session_id,
+        {
+            "type": "session.permission_mode",
+            "conversation_id": session_id,
+            "permission_mode": state.tier,
+            "permission_tier_revision": state.revision,
+            "permission_tier_state": state.status,
+        },
+    )
+
+
+def pending_permission_switch(raw: str | None) -> dict[str, object] | None:
+    if raw is None:
+        return None
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        return None
+    if (
+        isinstance(state, dict)
+        and state.get("status") in ("switching", "blocked")
+        and type(state.get("revision")) is int
+        and isinstance(transaction := state.get("transaction_id"), str)
+        and transaction.startswith(LIVE_PERMISSION_SWITCH_PREFIX)
+    ):
+        return state
+    return None
+
+
 def read_permission_state(labels: Mapping[str, str], *, harness: str) -> ConfirmedPermissionState:
     """Read the session tier without failing closed on missing state or capability labels."""
     raw_tier = labels.get(tier_label_key(harness))
@@ -191,9 +225,13 @@ def read_permission_state(labels: Mapping[str, str], *, harness: str) -> Confirm
             not isinstance(transaction_id, str) or not transaction_id
         ):
             transaction_id = None
-        return ConfirmedPermissionState(
-            tier, revision, "ready", transaction_id if status != "ready" else None
-        )
+        if (
+            status in {"switching", "blocked"}
+            and transaction_id
+            and transaction_id.startswith(LIVE_PERMISSION_SWITCH_PREFIX)
+        ):
+            return ConfirmedPermissionState(tier, revision, status, transaction_id)
+        return ConfirmedPermissionState(tier, revision, "ready")
     except (ValueError, TypeError):
         _logger.warning(
             "Malformed permission state label for harness=%s; treating as ready", harness

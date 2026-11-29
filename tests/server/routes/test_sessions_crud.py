@@ -1379,12 +1379,12 @@ async def test_busy_permission_switch_restores_ready_revision(
         headers={"X-Omnigent-Permission-Tiers": "1"},
         json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409, response.text
     conversation = store.get_conversation(session_id)
     assert conversation is not None
     state = read_permission_state(conversation.labels, harness="pi")
-    assert (state.tier, state.revision, state.status) == ("ask", 2, "ready")
-    assert [event["type"] for event in forwarded] == ["permission_tier_update"]
+    assert (state.tier, state.revision, state.status) == ("auto", 1, "ready")
+    assert [event["type"] for event in forwarded] == ["permission_tier_prepare"]
 
 
 async def test_patch_session_not_found(client: httpx.AsyncClient) -> None:

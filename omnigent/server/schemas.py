@@ -3333,7 +3333,7 @@ class UpdateSessionRequest(BaseModel):
     model_override: str | None = None
     collaboration_mode: str | None = None
     permission_mode: str | None = None
-    expected_permission_tier_revision: int | None = Field(default=None, ge=1)
+    expected_permission_tier_revision: int | None = Field(default=None, ge=1, strict=True)
     approval_mode: str | None = None
     speed_tier: str | None = None
     cost_control_mode_override: str | None = None

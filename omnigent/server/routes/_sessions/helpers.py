@@ -10200,6 +10200,10 @@ async def _forward_session_change_to_runner_impl(
     if runner_client is None:
         from omnigent.server.subagent_retry_admission import control_not_sent
 
+        if event_type in {"permission_tier_prepare", "permission_mode_change"} and event.get(
+            "transaction_id"
+        ):
+            return _RunnerForwardResult(409, '{"error":"session_cold"}')
         if event.get("type") in {"interrupt", "stop_session"}:
             control_not_sent()
         return None

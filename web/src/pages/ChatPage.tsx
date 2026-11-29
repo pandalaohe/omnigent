@@ -3344,6 +3344,7 @@ function ComposerImpl(
       (acpPermissionControl && acpOptions.length > 0)) &&
     !isReadOnly &&
     !unreachable &&
+    !(tierPermissionControl && runnerOnline === false) &&
     !nativePermissionOffline &&
     !tierPickerDisabledReason &&
     (!nativePermissionControl || Boolean(nativePermissionReadback)) &&
@@ -3382,6 +3383,7 @@ function ComposerImpl(
     if (
       isReadOnly ||
       unreachable ||
+      (tierPermissionControl && runnerOnline === false) ||
       nativePermissionOffline ||
       tierPickerDisabledReason ||
       permissionOptionDisabled(mode) ||

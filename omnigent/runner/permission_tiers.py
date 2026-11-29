@@ -140,6 +140,8 @@ class PermissionTierRuntime:
         workspace = self._workspace(snapshot) or str(Path.cwd())
         cwd = snapshot.workspace if snapshot.workspace != workspace else None
         confirmed = read_permission_state(snapshot.labels, harness=harness)
+        if confirmed.status == "switching" and envelope.session_id in self._states:
+            return False
         path = self.state_path(envelope.session_id, harness, snapshot.labels)
         ready = HostPermissionState(
             session_id=envelope.session_id,
@@ -176,6 +178,8 @@ class PermissionTierRuntime:
         workspace = self._workspace(snapshot) or str(Path.cwd())
         cwd = snapshot.workspace if snapshot.workspace != workspace else None
         confirmed = read_permission_state(snapshot.labels, harness=harness)
+        if confirmed.status == "switching" and envelope.session_id in self._states:
+            return self.state(envelope.session_id)
         state = HostPermissionState(
             session_id=envelope.session_id,
             host_id=host_id,
@@ -192,27 +196,6 @@ class PermissionTierRuntime:
         self._paths[envelope.session_id] = path
         self._harnesses[envelope.session_id] = harness
         return state
-
-    def update_tier(
-        self, session_id: str, *, tier: PermissionTier, revision: int
-    ) -> HostPermissionState | None:
-        """Update the in-memory and on-disk tier state directly without lockouts."""
-        current = self._states.get(session_id)
-        path = self._paths.get(session_id)
-        if current is None:
-            return None
-        updated = replace(
-            current,
-            tier=tier,
-            revision=max(revision, current.revision),
-            status="ready",
-            transaction_id=None,
-        )
-        if path is not None:
-            with contextlib.suppress(OSError):
-                write_host_permission_state(path, updated)
-        self._states[session_id] = updated
-        return updated
 
     @staticmethod
     def _verify_installation(path: Path, harness: str, tier: PermissionTier) -> None:

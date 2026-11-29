@@ -1190,8 +1190,9 @@ function applyPermissionTools(pi, tier) {
   try {
     pi.setActiveTools(desired);
     const actual = pi.getActiveTools();
-    return Array.isArray(actual) && actual.length === desired.length &&
-      actual.every((name, index) => name === desired[index]) ? actual : null;
+    const expected = new Set(desired);
+    return Array.isArray(actual) && new Set(actual).size === expected.size &&
+      actual.every((name) => expected.has(name)) ? actual : null;
   } catch (_err) { return null; }
 }
 function writePermissionInstallation(pi, confirmedState, confirmedTools) {
@@ -1265,23 +1266,26 @@ function pollPermissionInbox(pi, ctx) {
       catch (_err) { continue; }
       if (!payload || payload.type !== "permission_tier_change") continue;
       const state = permissionState();
+      const expected = readPermissionJson("permission_expected.json");
       const idle = ctx && typeof ctx.isIdle === "function" ? ctx.isIdle() : false;
       const valid = state && state.status === "switching" &&
+        state.transaction_id === payload.transaction_id &&
         state.revision === payload.expected_revision && idle &&
-        ["ask", "plan", "accept-edits", "auto", "full"].includes(payload.target_tier) &&
-        (payload.target_tier === "full" || permissionExtensionOrderProven());
+        expected?.session_id === PERMISSION_SESSION_ID &&
+        ["ask", "plan", "accept-edits", "auto", "full"].includes(payload.target_tier);
       const active = valid ? applyPermissionTools(pi, payload.target_tier) : null;
-      const attested = active && writePermissionInstallation(
-        pi,
-        { ...state, tier: payload.target_tier,
-          revision: state.revision + (payload.target_tier === state.tier ? 0 : 1) },
-        active,
-      );
+      const revision = valid
+        ? state.revision + (payload.target_tier === state.tier ? 0 : 1)
+        : null;
+      if (active) {
+        writePermissionInstallation(pi, { ...state, tier: payload.target_tier, revision }, active);
+      }
       try { writePermissionJson("permission_ack.json", {
         id: payload.id, session_id: PERMISSION_SESSION_ID,
         target_tier: payload.target_tier,
         expected_revision: payload.expected_revision,
-        ok: !!attested, active_tools: active || [],
+        installation_id: expected?.installation_id, revision,
+        ok: !!active, active_tools: active || [],
       }); } catch (_err) {}
       try { fs.unlinkSync(file); } catch (_err) {}
     }
@@ -1310,11 +1314,15 @@ function finishPermissionTool(event) {
 }
 function installPermissionHooks(pi) {
   pi.on("session_start", (_event, ctx) => {
-    writePermissionInstallation(pi);
+    const tools = pi.getActiveTools?.();
+    const state = permissionState();
+    if (state && Array.isArray(tools) && tools.every((name) => typeof name === "string")) {
+      baselineActiveTools = tools;
+      const active = applyPermissionTools(pi, state.tier);
+      if (active) writePermissionInstallation(pi, state, active);
+    }
     pollPermissionInbox(pi, ctx);
   });
-  pi.on("tool_result", (event) => finishPermissionTool(event));
-  pi.on("tool_execution_end", (event) => finishPermissionTool(event));
 }
 """
     return (
@@ -1602,7 +1610,7 @@ def _generate_extension_js(
         if permission_bridge_dir is not None and session_id is not None
         else ""
     )
-    permission_hook = ""
+    permission_hook = "installPermissionHooks(pi);" if permission_setup else ""
     permission_guard = ""
     permission_revision_capture = ""
     permission_source_guard = ""
