@@ -2327,6 +2327,17 @@ async def test_mcp_relay_starts_and_builds_serve_mcp_entry() -> None:
 async def test_acp_relay_advertises_the_whole_tool_catalog(
     command: str, over_budget: bool, compact: bool
 ) -> None:
+    def validation_shape(value):
+        if isinstance(value, dict):
+            return {
+                key: validation_shape(child)
+                for key, child in value.items()
+                if key != "description" or not isinstance(child, str)
+            }
+        if isinstance(value, list):
+            return [validation_shape(item) for item in value]
+        return value
+
     tools = []
     if over_budget:
         manager = ToolManager(
@@ -2354,8 +2365,13 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
                 "minLength": 1,
                 "description": "Explain the input. " * 180,
             },
+            "legacy": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "description": "Preserve other schema dialects. " * 15,
+            },
         },
         "default": {"description": "An input value, not schema text. " * 50},
+        "additionalItems": {"description": "An unknown keyword's annotation value. " * 12},
     }
     image_tools = [
         {"name": f"imagegen__{name}", "description": "Check an image."}
@@ -2376,20 +2392,34 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
     try:
         (server,) = ex._session_mcp_servers()
         bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
-        advertised = _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+        result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        advertised = result["tools"]
         assert [tool["name"] for tool in advertised] == [tool["name"] for tool in tools]
         assert json.dumps(tools) == original
+        original_schemas = [
+            tool.get("parameters", {"type": "object", "properties": {}}) for tool in tools
+        ]
+        advertised_schemas = [tool["inputSchema"] for tool in advertised]
         actual = advertised[-1]
         if compact:
-            assert len(json.dumps(advertised, separators=(",", ":"))) <= 52_000
+            assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
+            assert validation_shape(advertised_schemas) == validation_shape(original_schemas)
             assert len(actual["description"]) < len(image_tools[-1]["description"])
             shortened = actual["inputSchema"]["$defs"]["prompt"].pop("description")
             assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
             assert advertised[-2]["description"] == image_tools[-2]["description"]
+            create = next(tool for tool in advertised if tool["name"] == "sys_session_create")
+            placement_inputs = create["inputSchema"]["properties"]
+            for name in ("host_id", "workspace"):
+                assert (
+                    "required for placement='host'."
+                    in placement_inputs[name]["description"].lower()
+                )
             actual["inputSchema"]["$defs"]["prompt"]["description"] = synthetic_schema["$defs"][
                 "prompt"
             ]["description"]
         else:
+            assert advertised_schemas == original_schemas
             assert [tool["description"] for tool in advertised] == [
                 tool["description"] for tool in tools
             ]

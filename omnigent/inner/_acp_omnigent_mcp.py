@@ -28,6 +28,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 from bisect import bisect_right
 from collections.abc import Iterator
@@ -46,6 +47,8 @@ _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 # agy 1.5.20 dropped a synthetic tool between 56,225 and 56,250 description
 # bytes. Leave room for agy's conversion and tool namespacing.
 _AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
+_MCP_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+_REQUIRED_CONDITION = re.compile(r"(\s)(required for [^.\n]+\.)", re.IGNORECASE)
 
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -56,8 +59,13 @@ def _json_size(value: object) -> int:
 
 
 def _schema_description_nodes(schema: object) -> Iterator[_JsonObject]:
-    """Visit schema annotations without descending into defaults, enums, or examples."""
+    """Visit descriptions in MCP's default dialect, leaving other dialects intact."""
     if not isinstance(schema, dict):
+        return
+    if schema.get("$schema", _MCP_SCHEMA_DIALECT) not in (
+        _MCP_SCHEMA_DIALECT,
+        _MCP_SCHEMA_DIALECT + "#",
+    ):
         return
     if isinstance(schema.get("description"), str):
         yield schema
@@ -65,9 +73,7 @@ def _schema_description_nodes(schema: object) -> Iterator[_JsonObject]:
         "properties",
         "patternProperties",
         "$defs",
-        "definitions",
         "dependentSchemas",
-        "dependencies",
     ):
         children = schema.get(keyword)
         if isinstance(children, dict):
@@ -75,28 +81,31 @@ def _schema_description_nodes(schema: object) -> Iterator[_JsonObject]:
                 yield from _schema_description_nodes(child)
     for keyword in (
         "items",
-        "prefixItems",
-        "additionalItems",
         "contains",
         "additionalProperties",
         "propertyNames",
         "unevaluatedItems",
         "unevaluatedProperties",
-        "allOf",
-        "anyOf",
-        "oneOf",
         "not",
         "if",
         "then",
         "else",
         "contentSchema",
     ):
+        yield from _schema_description_nodes(schema.get(keyword))
+    for keyword in ("prefixItems", "allOf", "anyOf", "oneOf"):
         children = schema.get(keyword)
         if isinstance(children, list):
             for child in children:
                 yield from _schema_description_nodes(child)
-        else:
-            yield from _schema_description_nodes(children)
+
+
+def _required_condition_first(description: str) -> str:
+    """Move a required-input condition before prose that might be clipped."""
+    match = _REQUIRED_CONDITION.search(description)
+    if match is None or description.lower().startswith("required for "):
+        return description
+    return match[2] + match[1] + description[: match.start()] + description[match.end() :]
 
 
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
@@ -108,13 +117,13 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
         return tools
 
     compacted = copy.deepcopy(tools)
-    descriptions: list[tuple[_JsonObject, str]] = []
+    nodes: list[_JsonObject] = []
     for tool in compacted:
-        if isinstance(description := tool.get("description"), str):
-            descriptions.append((tool, description))
-        for node in _schema_description_nodes(tool.get("parameters")):
-            descriptions.append((node, node["description"]))
+        if isinstance(tool.get("description"), str):
+            nodes.append(tool)
+        nodes.extend(_schema_description_nodes(tool.get("parameters")))
 
+    descriptions = [(node, _required_condition_first(node["description"])) for node in nodes]
     fixed_size = size - sum(_json_size(description) for _, description in descriptions)
 
     def size_at_limit(limit: int) -> int:
@@ -129,9 +138,9 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
             _AGY_MCP_CATALOG_BUDGET_BYTES,
             size_at_limit(0),
         )
-    for node, description in descriptions:
-        if len(description) > limit:
-            node["description"] = description[: max(0, limit)].rstrip()
+    for node, prefix in descriptions:
+        if len(prefix) > limit:
+            node["description"] = prefix[: max(0, limit)].rstrip()
     return compacted
 
 
