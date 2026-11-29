@@ -3654,6 +3654,24 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     expect(searchOpenOf("code-viewer")).toBe("false");
   });
 
+  it("sets data-find-owner while active and clears it when clicking outside into chat", () => {
+    renderViewer({ open: true, path: "file1.py" });
+    const viewer = screen.getByTestId("file-viewer");
+    expect(viewer).toHaveAttribute("data-find-owner");
+
+    const chatEl = document.createElement("div");
+    document.body.appendChild(chatEl);
+    try {
+      fireEvent.mouseDown(chatEl);
+      expect(viewer).not.toHaveAttribute("data-find-owner");
+
+      fireEvent.mouseDown(viewer);
+      expect(viewer).toHaveAttribute("data-find-owner");
+    } finally {
+      chatEl.remove();
+    }
+  });
+
   const insideButton = () =>
     within(screen.getByTestId("file-viewer")).getByRole("button", { name: "make dirty" });
 

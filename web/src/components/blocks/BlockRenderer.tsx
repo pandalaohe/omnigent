@@ -32,6 +32,7 @@ import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
 import type { SessionStatus } from "@/lib/types";
 import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
+import { useRevealedOpen } from "@/components/chat/threadFind";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
@@ -123,6 +124,10 @@ interface BlockRendererProps {
   defaultExpanded?: boolean;
   /** Opt-in: fold progress narration (see `narrationFolds`) with the work. */
   foldNarration?: boolean;
+  /** True while Find in chat is highlighting a match inside this bubble. */
+  findRevealActive?: boolean;
+  /** Specific item id targeted by Find in chat inside this bubble, if known. */
+  findRevealItemId?: string | null;
 }
 
 /** The subset of {@link BlockRendererProps} the fold decision reads. */
@@ -251,6 +256,8 @@ export function BlockRenderer({
   showsWorking = false,
   defaultExpanded = false,
   foldNarration = false,
+  findRevealActive = false,
+  findRevealItemId = null,
   onRetryError,
 }: BlockRendererProps) {
   const { isOwnTurnLive, possiblyLive, isTurnLive } = turnLiveness({
@@ -352,12 +359,17 @@ export function BlockRenderer({
         );
         continue;
       }
+      const foldRevealed =
+        findRevealActive &&
+        (findRevealItemId === null ||
+          segment.items.some((segmentItem) => segmentItem.itemId === findRevealItemId));
       rendered.push(
         <TurnWorkedFold
           key={`worked:${segment.startIndex}`}
           workedForS={durations.get(segment)}
           animateCollapse={animateCollapse}
           defaultOpen={defaultExpanded}
+          findRevealed={foldRevealed}
         >
           {renderSequence(segment.items, {
             liveEdge: false,
@@ -721,11 +733,13 @@ function TurnWorkedFold({
   workedForS,
   animateCollapse,
   defaultOpen,
+  findRevealed = false,
   children,
 }: {
   workedForS?: number;
   animateCollapse: boolean;
   defaultOpen: boolean;
+  findRevealed?: boolean;
   children: ReactNode;
 }) {
   const label = workedForS !== undefined ? `Worked for ${formatDuration(workedForS)}` : "Worked";
@@ -771,6 +785,7 @@ function TurnWorkedFold({
     setInPlace(false);
     setOpen(next);
   };
+  const [shownOpen, onShownOpenChange] = useRevealedOpen(findRevealed, open, handleOpenChange);
   useLayoutEffect(() => {
     if (!open || !scrollOnOpenRef.current) return;
     scrollOnOpenRef.current = false;
@@ -805,8 +820,8 @@ function TurnWorkedFold({
     // bare `group` class here would incorrectly trigger).
     <Collapsible
       key="turn-worked-fold"
-      open={open}
-      onOpenChange={handleOpenChange}
+      open={shownOpen}
+      onOpenChange={onShownOpenChange}
       className="group/turn-fold not-prose w-full"
       data-testid="turn-worked-fold"
     >
@@ -833,7 +848,10 @@ function TurnWorkedFold({
           content so the spacing and guide shrink with its existing
           height animation. */}
       <CollapsibleContent
-        className={cn("turn-fold-content", userOpened && "turn-fold-content-instant")}
+        className={cn(
+          "turn-fold-content",
+          (userOpened || findRevealed) && "turn-fold-content-instant",
+        )}
       >
         <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
           {!inPlace && (
@@ -966,6 +984,7 @@ function renderItem(
         <div
           key={key}
           data-testid="assistant-text-section"
+          data-find-item-id={item.itemId ?? undefined}
           className={cn("min-w-0", followsText && "mt-2")}
         >
           <FilePathAwareMessageResponse

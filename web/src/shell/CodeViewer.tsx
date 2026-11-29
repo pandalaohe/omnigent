@@ -840,7 +840,13 @@ export function CodeViewer({
   useEffect(() => {
     if (!panelOpen || !isMarkdownEditor) return;
     const handler = (e: KeyboardEvent) => {
-      if (hasCommandModifier(e) && e.key === "f") {
+      if (
+        hasCommandModifier(e) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key === "f" &&
+        !e.defaultPrevented
+      ) {
         if (ownsFindShortcut && !ownsFindShortcut()) return;
         e.preventDefault();
         setSearchOpen(true);
@@ -860,7 +866,13 @@ export function CodeViewer({
     // above with its own find bar).
     if (!panelOpen || isMarkdownEditor || showMonaco) return;
     const handler = (e: KeyboardEvent) => {
-      if (hasCommandModifier(e) && e.key === "f") {
+      if (
+        hasCommandModifier(e) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key === "f" &&
+        !e.defaultPrevented
+      ) {
         // Beside the chat, Cmd+F belongs to whichever surface the user is in.
         if (ownsFindShortcut && !ownsFindShortcut()) return;
         e.preventDefault();
