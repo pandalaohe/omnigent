@@ -224,6 +224,11 @@ describe("policy edits preserve working copies", () => {
     expect([...refs.pools]).toEqual(["pool-b", "codex:model-x"]);
     expect(refs.complete).toBe(true);
 
+    // Pending product metadata does not mark a routed link with a stale meter complete.
+    const pending = referencedChoicePools(policy, agents, {});
+    expect(pending.complete).toBe(false);
+    expect([...pending.pools]).not.toContain("pool-a");
+
     const agAgents: ChoiceAgent[] = [
       ...agents,
       {
@@ -248,5 +253,13 @@ describe("policy edits preserve working copies", () => {
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-a")).toBe("ag-host-a");
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-b")).toBe("ag-host-b");
     expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-c")).toBeNull();
+    // Even a sole native AG meter tied to host-a is not guessed for host-b.
+    const soleNativeAg = [
+      { id: "antigravity", kind: "native", product: "antigravity", hosts: [{ host_id: "host-a" }] },
+    ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg, "host-a")).toBe(
+      "antigravity",
+    );
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg, "host-b")).toBeNull();
   });
 });

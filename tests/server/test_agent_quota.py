@@ -2588,3 +2588,167 @@ def test_codex_route_pool_edge_cases_review_guards(db_uri, monkeypatch):
         entry["reason"] == "storage_unavailable"
         for entry in outage_payload["harnesses"]["codex-native"]["pools"].values()
     )
+
+
+def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monkeypatch):
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL
+    from omnigent.stores.conversation_store import Conversation
+
+    now = time.time()
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-b"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service = AgentQuotaService(conversations, None, preferences, None, None)
+    # External router pool reported at now-30 with healthy 20% usage; official
+    # native Codex reported newer at now-10 with 98% usage.
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now - 30,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now - 30,
+    )
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {
+            "captured_at": now - 10,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": now + 600_000,
+                }
+            ],
+        },
+        now=now - 10,
+    )
+
+    # 1. Settings overview / meters never merges newer native Codex into pool-b.
+    overview = service.overview(owner, now=now)
+    by_id = {acct.id: acct for acct in overview.accounts}
+    assert by_id["pool-b"].windows[0].percent_used == 20
+    assert by_id["pool-b"].state == "ok"
+
+    # 2. External route mapped to "codex" without "official" never inherits native Codex.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_ext = Conversation(
+        id="conv-ext-codex",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-ext-codex",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+    )
+    ext_payload = service.payload(conv_ext)
+    assert ext_payload["agents"]["codex"]["pool"] == "codex"
+    assert ext_payload["agents"]["codex"]["state"] == "unknown"
+    assert ext_payload["agents"]["codex"]["reason"] == "no_report"
+
+    # 3. Newer empty official report overrides an older retained display snapshot.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-b"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {"captured_at": now, "windows": []},
+        now=now,
+    )
+    conv_official = Conversation(
+        id="conv-official-empty",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-official-empty",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    official_payload = service.payload(conv_official)
+    assert official_payload["agents"]["codex"]["state"] == "unknown"
+    assert official_payload["agents"]["codex"]["reason"] == "empty_report"
+
+    # 4. Clearing codexRoutePools still keeps external sessions and saved bindings isolated.
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {
+            "captured_at": now + 1,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": now + 600_000,
+                }
+            ],
+        },
+        now=now + 1,
+    )
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {}},
+        preferences.session_choice(owner)["revision"],
+    )
+    unmapped_after_clear = service.payload(conv_ext)
+    assert unmapped_after_clear["agents"]["codex"]["state"] == "unknown"
+    assert unmapped_after_clear["agents"]["codex"]["reason"] == "no_report"
+
+    conv_saved = Conversation(
+        id="conv-saved-after-clear",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-saved-after-clear",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+        reported_model="model-x",
+        labels={
+            CHOICE_LABEL: '{"pool":"pool-b","model":"route-b/model-x"}',
+            SLOT_LABEL: f"admitted@{HOST}",
+        },
+    )
+    saved_after_clear = service.payload(conv_saved)
+    assert saved_after_clear["agents"]["codex"]["state"] == "ok"
+
+    # 5. context_line derives source rejections from the single evaluated snapshot.
+    monkeypatch.setattr(
+        service,
+        "_fresh_source_rejections",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not re-read rejections")),
+    )
+    line = service.context_line(service.context(conv_saved))
+    assert "codex: ok" in line
+    assert "codex: low" not in line

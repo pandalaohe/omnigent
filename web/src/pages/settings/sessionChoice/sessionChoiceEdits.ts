@@ -147,9 +147,9 @@ export function guessMeter(
     const sole = matching[0];
     if (
       !hostId ||
-      sole.kind === "native" ||
       !sole.hosts?.length ||
-      sole.hosts.some((h) => h.host_id === hostId)
+      sole.hosts.some((h) => h.host_id === hostId) ||
+      (sole.kind === "native" && product !== "antigravity")
     ) {
       return sole.id;
     }
@@ -183,14 +183,20 @@ export function referencedChoicePools(
     const key = harness ? canonicalNativeHarness(harness.replaceAll("_", "-")) : null;
     const hasProduct = Boolean(key && Object.hasOwn(products, key));
     const product = hasProduct && key ? products[key] : null;
-    if (product === "codex" && link.model?.includes("/")) {
+    if (link.model?.includes("/")) {
       const slash = link.model.indexOf("/");
       const route = link.model.slice(0, slash);
       const rest = link.model.slice(slash + 1);
       const mapped = route && rest ? document.codexRoutePools?.[route] : undefined;
       if (mapped) {
-        pools.add(mapped);
-        continue;
+        if (product === "codex") {
+          pools.add(mapped);
+          continue;
+        }
+        if (!hasProduct) {
+          complete = false;
+          continue;
+        }
       }
     }
     if (link.meter) {
