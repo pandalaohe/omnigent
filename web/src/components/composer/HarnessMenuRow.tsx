@@ -12,13 +12,16 @@ export const HARNESS_MENU_ROW_CLASS_NAME =
 export function PickerSectionHeader({
   children,
   className,
+  "data-testid": testId,
 }: {
   children: ReactNode;
   className?: string;
+  "data-testid"?: string;
 }) {
   return (
     <div
       data-harness-menu-section-label=""
+      data-testid={testId}
       className={cn("px-2 py-1 text-xs leading-5 font-normal text-muted-foreground", className)}
     >
       {children}
@@ -46,6 +49,7 @@ export function HarnessMenuRowContent({
   showDetails = false,
   keyboardNavigation = true,
   warning,
+  statusBadge,
   summaryTestId,
   editTestId,
   onEditPointerDown,
@@ -61,6 +65,8 @@ export function HarnessMenuRowContent({
   showDetails?: boolean;
   keyboardNavigation?: boolean;
   warning?: ReactNode;
+  /** Always-visible status pill (e.g. "Not installed") shown without hover. */
+  statusBadge?: ReactNode;
   summaryTestId?: string;
   editTestId?: string;
   onEditPointerDown?: () => void;
@@ -84,7 +90,16 @@ export function HarnessMenuRowContent({
           </span>
           {warning}
         </span>
-        {description ? (
+        {statusBadge ? (
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
+            {summaryTestId && (
+              <span data-testid={summaryTestId} className="sr-only">
+                {summary}
+              </span>
+            )}
+            {statusBadge}
+          </span>
+        ) : description ? (
           <span className="relative min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
             <span
               className={cn(

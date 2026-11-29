@@ -3,9 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   RECENT_AGENTS_KEY,
+  RECENT_PICKER_ENTRIES_KEY,
   RECENT_SDK_KEY,
   useRecentHarnesses,
   useRecentIds,
+  useRecentPickerEntries,
 } from "./useRecentHarnesses";
 
 const KEY = "omnigent:recent-harnesses";
@@ -140,5 +142,25 @@ describe("useRecentIds (keyed)", () => {
     localStorage.setItem(RECENT_SDK_KEY, JSON.stringify(["codex", 7, null]));
     const { result } = renderHook(() => useRecentIds(RECENT_SDK_KEY));
     expect(result.current.recentIds).toEqual(["codex"]);
+  });
+});
+
+describe("useRecentPickerEntries", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it("tracks up to 12 unified picker entries in most-recent-first order", () => {
+    const { result } = renderHook(() => useRecentPickerEntries());
+    for (let i = 1; i <= 14; i++) {
+      act(() => result.current.addRecentPickerEntry(`ag_${i}`));
+    }
+    expect(result.current.recentPickerEntries).toHaveLength(12);
+    expect(result.current.recentPickerEntries[0]).toBe("ag_14");
+    expect(result.current.recentPickerEntries[11]).toBe("ag_3");
+    expect(JSON.parse(localStorage.getItem(RECENT_PICKER_ENTRIES_KEY) ?? "[]")).toEqual(
+      result.current.recentPickerEntries,
+    );
   });
 });

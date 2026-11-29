@@ -689,8 +689,10 @@ def test_picker_rows_follow_the_row_grid(
         menu = page.locator(".composer-agent-menu").first
         smart_routing = page.get_by_test_id("new-chat-landing-harness-smart-routing")
         expect(smart_routing).to_be_visible()
-        headers = menu.locator("[data-harness-menu-section-label]")
-        expect(headers).to_have_count(2)
+        host_header = page.get_by_test_id("new-chat-landing-picker-host-header")
+        expect(host_header).to_be_visible()
+        multi_agent_header = page.get_by_test_id("new-chat-landing-multi-agent-header")
+        expect(multi_agent_header).to_be_visible()
         navigation_rows = [
             page.get_by_test_id("new-chat-landing-harness-more"),
             page.get_by_test_id("new-chat-landing-custom-agents"),
@@ -699,8 +701,7 @@ def test_picker_rows_follow_the_row_grid(
             row.locator("[data-harness-menu-navigation-label]") for row in navigation_rows
         ]
         navigation_chevrons = [row.locator("svg") for row in navigation_rows]
-        for header_text, row, label, chevron in zip(
-            ("Harnesses", "Agents"),
+        for row, label, chevron in zip(
             navigation_rows,
             navigation_labels,
             navigation_chevrons,
@@ -708,31 +709,30 @@ def test_picker_rows_follow_the_row_grid(
         ):
             expect(row).to_be_visible()
             expect(chevron).to_have_count(1)
-            header = headers.filter(has_text=header_text)
-            header_text_x = header.evaluate(
-                "el => el.getBoundingClientRect().x + parseFloat(getComputedStyle(el).paddingLeft)"
-            )
-            label_text_x = label.evaluate(
-                "el => el.getBoundingClientRect().x + parseFloat(getComputedStyle(el).paddingLeft)"
-            )
-            assert label_text_x == pytest.approx(header_text_x, abs=TOLERANCE)
             assert_same_vertical_center(box(row), box(label))
             assert_same_vertical_center(box(row), box(chevron))
+
+        # The "Other..." label under Multi-agent aligns with the Multi-agent header;
+        # the inline "More (...)" fold row has a leading disclosure chevron.
+        multi_header_x = multi_agent_header.evaluate(
+            "el => el.getBoundingClientRect().x + parseFloat(getComputedStyle(el).paddingLeft)"
+        )
+        other_label_x = navigation_labels[1].evaluate(
+            "el => el.getBoundingClientRect().x + parseFloat(getComputedStyle(el).paddingLeft)"
+        )
+        assert other_label_x == pytest.approx(multi_header_x, abs=TOLERANCE)
 
         navigation_boxes = [box(row) for row in navigation_rows]
         assert navigation_boxes[0]["height"] == pytest.approx(
             navigation_boxes[1]["height"], abs=TOLERANCE
         )
         assert navigation_boxes[0]["height"] == pytest.approx(values[0]["height"], abs=TOLERANCE)
-        assert box(navigation_chevrons[0])["x"] == pytest.approx(
-            box(navigation_chevrons[1])["x"], abs=TOLERANCE
-        )
 
         choice_labels = menu.locator("[data-harness-menu-choice-label]")
         assert choice_labels.count() >= 3
         choice_xs = [box(choice_labels.nth(index))["x"] for index in range(choice_labels.count())]
         assert max(choice_xs) - min(choice_xs) <= TOLERANCE
-        assert choice_xs[0] - box(navigation_labels[0])["x"] > TOLERANCE
+        assert choice_xs[0] - box(navigation_labels[1])["x"] > TOLERANCE
 
 
 def test_model_flyout_stays_inside_the_chat_beside_the_workspace(

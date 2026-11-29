@@ -18,7 +18,10 @@ const RECENT_HARNESSES_KEY = "omnigent:recent-harnesses";
 export const RECENT_SDK_KEY = "omnigent:recent-sdk";
 /** Composed built-in / saved (`ca_`) Agent ids. */
 export const RECENT_AGENTS_KEY = "omnigent:recent-agents";
+/** Unified per-user launched picker agent ids across native, ACP, and SDK entries. */
+export const RECENT_PICKER_ENTRIES_KEY = "omnigent:recent-picker-entries";
 const MAX_RECENT_IDS = 4;
+const MAX_RECENT_PICKER_ENTRIES = 12;
 const emptySnapshot: string[] = [];
 
 interface RecentStore {
@@ -91,7 +94,7 @@ interface RecentIds {
  * @param storageKey - One of the ``RECENT_*_KEY`` constants.
  * @returns The recent ids plus an ``addRecentId`` recorder.
  */
-export function useRecentIds(storageKey: string): RecentIds {
+export function useRecentIds(storageKey: string, maxIds = MAX_RECENT_IDS): RecentIds {
   const store = storeFor(storageKey);
   const subscribeKey = useCallback(
     (listener: () => void) => {
@@ -113,14 +116,30 @@ export function useRecentIds(storageKey: string): RecentIds {
       if (existing[0] === trimmed) return;
       writeAll(
         storageKey,
-        [trimmed, ...existing.filter((entry) => entry !== trimmed)].slice(0, MAX_RECENT_IDS),
+        [trimmed, ...existing.filter((entry) => entry !== trimmed)].slice(0, maxIds),
       );
       store.listeners.forEach((listener) => listener());
     },
-    [store, storageKey],
+    [store, storageKey, maxIds],
   );
 
   return { recentIds, addRecentId };
+}
+
+export interface RecentPickerEntries {
+  /** Most-recent-first launched picker entry ids across native, ACP, and SDK agents. */
+  recentPickerEntries: string[];
+  /** Record a launched entry id at the front of the unified recency list. */
+  addRecentPickerEntry: (id: string) => void;
+}
+
+/** Track recently launched picker entries in one shared per-user order. */
+export function useRecentPickerEntries(): RecentPickerEntries {
+  const { recentIds, addRecentId } = useRecentIds(
+    RECENT_PICKER_ENTRIES_KEY,
+    MAX_RECENT_PICKER_ENTRIES,
+  );
+  return { recentPickerEntries: recentIds, addRecentPickerEntry: addRecentId };
 }
 
 export interface RecentHarnesses {
