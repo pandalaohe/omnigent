@@ -8,6 +8,7 @@ import {
   supportsSdkEffortReset,
 } from "./sessionCapabilities";
 import { effortLevelsFor } from "./modelEffortOptions";
+import { isAcpHarness } from "./agentLabels";
 
 const EFFORT_LEVELS = ["low", "medium", "high"] as const;
 
@@ -90,9 +91,7 @@ export function effortLevelsForConv(
     return effortLevelsForFamily(effortFamily, codexModelOptions, currentModel);
   const harness =
     nativeCodingAgentForWrapper(effectiveWrapperLabel(conv))?.harness ??
-    (isSdkHarnessSession(conv) || conv?.harness === "acp" || conv?.harness?.startsWith("acp:")
-      ? conv?.harness
-      : null);
+    (isSdkHarnessSession(conv) || isAcpHarness(conv?.harness) ? conv?.harness : null);
   return (
     effortLevelsFor(harness, codexModelOptions, currentModel) ??
     (effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS)
@@ -151,9 +150,7 @@ export function modelPickerKindForConv(
       if (conv?.inferenceConfigured) return "configured";
       if (isSdkHarnessSession(conv) || (conv?.harness === "pi" && !effectiveWrapperLabel(conv)))
         return "sdk";
-      // Generic ACP sessions carry no wrapper label; the server canonicalizes
-      // ``acp:<slug>`` ids to "acp" in the snapshot's harness field.
-      if (conv?.harness === "acp" || conv?.harness?.startsWith("acp:")) return "acp";
+      if (isAcpHarness(conv?.harness)) return "acp";
       return null;
   }
 }

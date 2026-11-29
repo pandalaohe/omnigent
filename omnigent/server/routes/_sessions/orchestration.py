@@ -17760,7 +17760,7 @@ async def _create_session_from_existing_agent_impl(
     authored_registry_services: set[str] = set()
     tcp_egress_required = False
     if agent_cache is not None:
-        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.acp_cli_harnesses import is_acp_harness
         from omnigent.runtime.workflow import _find_spec_by_name
 
         try:
@@ -17818,7 +17818,7 @@ async def _create_session_from_existing_agent_impl(
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)
-            and canonicalize_harness(harness_override or _spec_harness(selection_spec)) == "acp"
+            and is_acp_harness(harness_override or _spec_harness(selection_spec))
         ):
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
@@ -19224,7 +19224,7 @@ def _create_session_from_bundle(
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
-    if harness == "acp" and not configured_snapshot(inference_snapshot):
+    if is_acp_permission_harness(harness) and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
     effort = metadata.reasoning_effort
@@ -20199,6 +20199,7 @@ async def _fetch_model_options(
     :returns: Model options, or ``[]`` when the session has no model picker or
         the runner-owned options are not yet available.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
 
     from .common import _bind_model_catalog, _model_catalog_attempt_at, _model_catalog_fetched_at
@@ -20258,7 +20259,7 @@ async def _fetch_model_options(
         # Generic ACP sessions carry no native wrapper label; their picker
         # serves the deployment's curated provider ``models:`` shortlist
         # resolved from the spec instead of a runner-owned catalog.
-        if resolved_harness == "acp":
+        if is_acp_harness(resolved_harness):
             curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
@@ -20269,14 +20270,16 @@ async def _fetch_model_options(
                         session_id,
                         f"/v1/sessions/{session_id}/model-options",
                         publish_on_change_only=True,
-                        accept_empty=True,
+                        accept_empty=resolved_harness != "ag-acp",
                         acp_effort_only=True,
                     )
                 )
                 _model_options_inflight[session_id] = task
                 task.add_done_callback(lambda _task: _model_options_inflight.pop(session_id, None))
             return _acp_model_options_with_effort(
-                curated, _acp_effort_options_cache.get(session_id, [])
+                curated,
+                _acp_effort_options_cache.get(session_id, []),
+                advertised_only=resolved_harness == "ag-acp",
             )
         if resolved_harness in {"claude-sdk", "codex", "pi"}:
             cached = _model_options_cache.get(session_id)
@@ -20354,21 +20357,18 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
-
-    ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    """Return whether *conv* uses the ACP executor.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: Whether the configured or builtin harness uses ACP.
     """
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
 
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return is_acp_harness(harness)
 
 
 def _validate_acp_spec_models(
@@ -20410,6 +20410,7 @@ def _validate_session_model_selection(
     :param agent_store: Store for loading the conversation's bound agent spec.
     :raises OmnigentError: If the harness cannot be resolved or its model policy rejects the pick.
     """
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.harness_aliases import canonicalize_harness
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
     from omnigent.runtime.workflow import _find_spec_by_name
@@ -20418,7 +20419,7 @@ def _validate_session_model_selection(
         return
 
     harness = canonicalize_harness(conv.harness_override)
-    if harness and harness != "acp":
+    if harness and not is_acp_harness(harness):
         return
     if not harness and native_coding_agent_for_wrapper_label(
         conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -20451,12 +20452,15 @@ def _validate_session_model_selection(
             "Cannot resolve the session's harness to validate model selection.",
             code=ErrorCode.INVALID_INPUT,
         )
-    if harness == "acp":
+    if is_acp_harness(harness):
         _validate_acp_spec_models(selection_spec, model, conv.harness_override)
 
 
 def _acp_model_options_with_effort(
-    curated: list[dict[str, Any]], live: list[dict[str, Any]]
+    curated: list[dict[str, Any]],
+    live: list[dict[str, Any]],
+    *,
+    advertised_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Keep a curated shortlist; otherwise serve the agent's own advertisement."""
     effort_fields = (
@@ -20481,6 +20485,7 @@ def _acp_model_options_with_effort(
             },
         }
         for row in curated
+        if not advertised_only or row["id"] in by_id
     ]
 
 
@@ -20987,7 +20992,7 @@ async def _get_session_snapshot(
     # session's live Codex app-server ``model/list`` response. Best-effort
     # and cache-backed so a snapshot poll cannot wedge the
     # runner while a turn is active.
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.acp_cli_harnesses import is_acp_harness
     from omnigent.server.routes.sandbox_inference import configured_snapshot, inference_service
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
@@ -21021,7 +21026,7 @@ async def _get_session_snapshot(
             allow_host_fill=allow_host_fill,
             host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
         )
-        if not conv.reported_model and canonicalize_harness(harness) == "acp":
+        if not conv.reported_model and is_acp_harness(harness):
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)
             if active and active != "__default__":

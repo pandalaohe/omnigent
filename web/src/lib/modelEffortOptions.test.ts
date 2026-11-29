@@ -33,15 +33,15 @@ describe("effortLevelsFor", () => {
     const models = [{ id: "__default__", isDefault: true, efforts: ["precise"] }];
     expect(effortLevelsFor("acp:neutral", models, "agent-current-model")).toEqual(["precise"]);
   });
-  it("uses opaque ACP advertised values without guessing a ladder", () => {
+  it.each(["acp:neutral", "ag-acp"])("uses the advertised ladder for %s", (harness) => {
     const models = [
       { id: "a", isDefault: true, efforts: ["quick", "deliberate"] },
       { id: "b", efforts: [] },
     ];
-    expect(effortLevelsFor("acp:neutral", models, "a")).toEqual(["quick", "deliberate"]);
-    expect(effortLevelsFor("acp:neutral", models, "b")).toEqual([]);
-    expect(effortLevelsFor("acp:neutral", models, null)).toEqual(["quick", "deliberate"]);
-    expect(effortLevelsFor("acp:neutral", [], null)).toEqual([]);
+    expect(effortLevelsFor(harness, models, "a")).toEqual(["quick", "deliberate"]);
+    expect(effortLevelsFor(harness, models, "b")).toEqual([]);
+    expect(effortLevelsFor(harness, models, null)).toEqual(["quick", "deliberate"]);
+    expect(effortLevelsFor(harness, [], null)).toEqual([]);
   });
   it.each([
     ["claude-native", ["low", "medium", "high", "xhigh", "max"]],

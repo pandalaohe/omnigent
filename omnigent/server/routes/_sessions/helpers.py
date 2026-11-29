@@ -2889,11 +2889,11 @@ def _resolve_harness_impl(
         from omnigent.harness_aliases import canonicalize_harness
         from omnigent.runtime import get_agent_cache
 
-        if agent is not None:
+        if agent is not None and agent.id == conv.agent_id:
             pass
         elif agents_by_id is not None:
             agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
+        else:
             if agent_store is None:
                 from omnigent.runtime._globals import _agent_store
 

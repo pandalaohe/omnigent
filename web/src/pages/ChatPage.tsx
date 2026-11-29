@@ -93,7 +93,7 @@ import { useRecordReportedContext } from "@/hooks/useRecordReportedContext";
 import { useStableProviderUsageLimits } from "@/hooks/useStableProviderUsageLimits";
 import { usageContextSourceKey } from "@/lib/usageContextPreferences";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { isAcpHarness, useFileMentionHarnesses } from "@/lib/agentLabels";
 import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
 import {
   effectiveWorktree,
@@ -3128,13 +3128,11 @@ function ComposerImpl(
     (hostMcpRoutingId ? `?host=${encodeURIComponent(hostMcpRoutingId)}` : "");
   const composerBranch = useChatStore((s) => s.gitBranch);
   const storedPermissionMode = useChatStore((s) => s.claudePermissionMode);
-  const acpHarnessId =
-    composerSession?.harnessNamespace ??
-    (sessionHarness?.startsWith("acp:") ? sessionHarness : undefined);
+  const acpHarnessId = composerSession?.harnessNamespace ?? sessionHarness;
   const tierPermissionControl = composerSession?.permissionTierState != null;
   const agyNativePermissionControl = modelPickerKind === "antigravity" && !tierPermissionControl;
   const hostPermissionControl = showClaudePermissionMode || tierPermissionControl;
-  const acpSession = sessionHarness === "acp" || sessionHarness?.startsWith("acp:");
+  const acpSession = isAcpHarness(sessionHarness);
   const acpPermissionControl = acpSession && !tierPermissionControl;
   const acpHostId = composerSession?.effectiveHostId ?? composerSession?.hostId;
   const [acpCatalog, setAcpCatalog] = useState<CallingDefaultsCatalogRow | null>(null);

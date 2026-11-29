@@ -69,7 +69,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -247,12 +247,18 @@ def parse_agy_models_output(text: str) -> list[dict[str, object]]:
     return list(families.values())
 
 
-def list_agy_model_options(*, timeout_s: float = 15.0) -> list[dict[str, object]]:
+def list_agy_model_options(
+    *,
+    timeout_s: float = 15.0,
+    executable: str | None = None,
+    env: Mapping[str, str] | None = None,
+    deny_exact: Sequence[str] = (),
+) -> list[dict[str, object]]:
     """Read the account's catalog from its real Gemini directory."""
     from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 
-    cmd_argv, shim_env = windows_launch_spec(agy_binary_path())
-    probe_env = merge_shim_env(None, shim_env)
+    cmd_argv, shim_env = windows_launch_spec(executable or agy_binary_path(), env=env)
+    probe_env = merge_shim_env(env, shim_env, deny_exact=deny_exact)
     completed = subprocess.run(
         [
             *cmd_argv,

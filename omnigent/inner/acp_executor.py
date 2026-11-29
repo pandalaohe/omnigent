@@ -5044,6 +5044,7 @@ class AcpExecutor(Executor):
         self._terminal_permission_calls.clear()
         await self._drain_stale_queue()
         managed_agy = self._managed_agy
+        agy_command = self._is_agy_command()
         if managed_agy:
             # In agy Auto, tools can run without a client permission request.
             # Keep the CLI in its request-producing mode for a host-tier session.
@@ -5059,8 +5060,10 @@ class AcpExecutor(Executor):
             return
         try:
             await self._apply_model_override(session_id, requested_model)
+            if agy_command and requested_model and self._active_model != requested_model:
+                raise _AcpModelSwitchError("AG ACP did not confirm the requested model")
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if self._config.available_models or (agy_command and requested_model):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
@@ -5084,6 +5087,12 @@ class AcpExecutor(Executor):
         try:
             effort = config.extra.get("reasoning_effort") if config is not None else None
             await self._apply_effort_override(session_id, effort)
+            if (
+                agy_command
+                and effort is not None
+                and (self._effort_option or {}).get("currentValue") != effort
+            ):
+                raise _AcpEffortSelectionError("AG ACP did not confirm the requested effort")
         except Exception as exc:  # noqa: BLE001
             retryable = not isinstance(exc, _AcpEffortSelectionError)
             recovery = (

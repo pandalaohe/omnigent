@@ -139,11 +139,11 @@ export function SideChatSettings({
   const probeHarness =
     kind === "codex" || kind === "claude" || kind === "devin"
       ? `${kind}-native`
-      : kind === "sdk"
-        ? (session.harness ?? null)
+      : kind === "sdk" || kind === "acp"
+        ? (session.harnessNamespace ?? session.harness ?? null)
         : null;
   const { data: hostOptions } = useHostModelOptions(
-    session.hostId ?? parent?.hostId ?? null,
+    session.effectiveHostId ?? session.hostId ?? parent?.hostId ?? null,
     probeHarness ?? "",
     settingsSupported &&
       !session.inferenceConfigured &&
@@ -179,6 +179,8 @@ export function SideChatSettings({
       ? { ...capabilities, parentSessionId: sourceId }
       : capabilities,
     family,
+    options,
+    model,
   );
   const efforts = supportsEffort ? effortLevelsForConv(capabilities, options, model, family) : [];
   const showModels = kind !== null;

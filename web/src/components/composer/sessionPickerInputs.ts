@@ -237,13 +237,13 @@ export function useSessionPickerInputs(
     harness: session?.harness ?? null,
   });
   const hostProbeHarness =
-    fallbackPickerKind === "sdk"
-      ? (session?.harness ?? null)
+    fallbackPickerKind === "sdk" || fallbackPickerKind === "acp"
+      ? (session?.harnessNamespace ?? session?.harness ?? null)
       : fallbackPickerKind === null
         ? null
         : (HOST_PROBE_HARNESS[fallbackPickerKind] ?? null);
   const { data: hostProbeOptions } = useHostModelOptions(
-    session?.hostId ?? null,
+    session?.effectiveHostId ?? session?.hostId ?? null,
     hostProbeHarness ?? "",
     !session?.inferenceConfigured && hostProbeHarness !== null && sessionModelOptions.length === 0,
   );

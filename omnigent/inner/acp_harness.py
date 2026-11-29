@@ -61,6 +61,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import tempfile
 import time
 from typing import Any, TypedDict
@@ -68,6 +69,7 @@ from typing import Any, TypedDict
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from omnigent.acp_cli_harnesses import is_antigravity_acp_command
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner import _proc
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
@@ -159,6 +161,42 @@ class _CatalogProbeExecutor(AcpExecutor):
             self._pending.clear()
 
 
+async def _read_agy_cli_models(executor: AcpExecutor) -> list[dict[str, object]]:
+    from omnigent.harnesses.antigravity_native.main import list_agy_model_options
+
+    try:
+        return await asyncio.to_thread(
+            list_agy_model_options,
+            executable=executor._argv[0],
+            env=executor._build_spawn_env(),
+            deny_exact=executor._config.env_unset,
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return []
+
+
+def _catalog_probe_config(entry: AcpAgentEntry) -> AcpAgentConfig:
+    return AcpAgentConfig(
+        command=entry.command,
+        name="model probe",
+        env_passthrough=entry.env_passthrough,
+        env_unset=_csv_names("OMNIGENT_ACP_ENV_UNSET"),
+        omnigent_mcp=False,
+    )
+
+
+async def probe_agy_startup_models(entry: AcpAgentEntry) -> list[dict[str, object]]:
+    """Read the CLI's launch choices without opening an ACP session."""
+    if not is_antigravity_acp_command(entry.command):
+        return []
+    with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
+        executor = AcpExecutor(config=_catalog_probe_config(entry), cwd=cwd)
+        try:
+            return await _read_agy_cli_models(executor)
+        finally:
+            executor._cleanup_agy_runtime_temp_dir()
+
+
 async def probe_acp_model_options(
     entry: AcpAgentEntry, *, timeout_s: float | None = None
 ) -> AcpProbeResult:
@@ -176,16 +214,7 @@ async def probe_acp_model_options(
         # The default leaves 55s active: 32.3s observed plus 22.7s margin, and 5s cleanup.
         cleanup_budget = min(5.0, effective_timeout_s / 5)
         with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
-            executor = _CatalogProbeExecutor(
-                config=AcpAgentConfig(
-                    command=entry.command,
-                    name="model probe",
-                    env_passthrough=entry.env_passthrough,
-                    env_unset=_csv_names("OMNIGENT_ACP_ENV_UNSET"),
-                    omnigent_mcp=False,
-                ),
-                cwd=cwd,
-            )
+            executor = _CatalogProbeExecutor(config=_catalog_probe_config(entry), cwd=cwd)
             try:
                 async with asyncio.timeout(effective_timeout_s - cleanup_budget):
                     await executor._start_process()
@@ -322,6 +351,14 @@ async def probe_acp_model_options(
             except TimeoutError:
                 timed_out_at = time.monotonic()
                 raise
+            else:
+                if models and is_antigravity_acp_command(entry.command):
+                    vendor = await _read_agy_cli_models(executor)
+                    vendor_efforts = {item["id"]: item.get("efforts") for item in vendor}
+                    for row in models:
+                        levels = vendor_efforts.get(row["id"])
+                        if levels and not row.get("efforts"):
+                            row.setdefault("start_efforts", levels)
             finally:
                 process = executor._proc
                 _proc.refresh_process_tree(process)

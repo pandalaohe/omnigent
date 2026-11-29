@@ -1,5 +1,6 @@
 /** UI-only session capability gates, derived from the live session snapshot. */
 import { effortLevelsFor } from "./modelEffortOptions";
+import { isAcpHarness } from "./agentLabels";
 import type { NativeModelOption } from "./types";
 
 export const SANDBOX_SWITCH_HOST_UNSUPPORTED =
@@ -173,7 +174,7 @@ export function supportsEffortControl(
   models?: readonly NativeModelOption[],
   currentModel?: string | null,
 ): boolean {
-  if (session?.harness === "acp" || session?.harness?.startsWith("acp:")) {
+  if (session != null && isAcpHarness(session.harness)) {
     const rows = models ?? session.codexModelOptions ?? [];
     const active = rows.find((row) => row.isActive);
     return (effortLevelsFor(session.harness, rows, active?.id)?.length ?? 0) > 0;

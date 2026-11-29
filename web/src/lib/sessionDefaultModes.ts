@@ -3,6 +3,7 @@ import { CODEX_APPROVAL_PRESETS } from "@/lib/codexApprovalMode";
 import { AGY_NATIVE_PERMISSION_TIERS } from "@/lib/nativeHarnessModes";
 import { speedOptionsForModel } from "@/lib/speedTiers";
 import type { HarnessCapability, SessionModeSet } from "@/lib/agentLabels";
+import { isAcpHarness } from "@/lib/agentLabels";
 import type { NativeModelOption } from "@/lib/types";
 
 export const SPEED_TIER_HARNESSES = [
@@ -78,13 +79,7 @@ export function sessionDefaultModeOptions(
   context: SessionModeContext = "default",
   capabilities?: HarnessCapabilityMap,
 ) {
-  if (
-    field === "permission" &&
-    context === "default" &&
-    (harness === "acp" ||
-      harness.startsWith("acp:") ||
-      capabilities?.[harness]?.integration_mode === "acp-subprocess")
-  ) {
+  if (field === "permission" && context === "default" && isAcpHarness(harness, capabilities)) {
     return ACP_HOST_TIER_OPTIONS;
   }
   const declared = declaredModeSet(harness, field, capabilities);
