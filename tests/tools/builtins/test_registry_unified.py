@@ -163,6 +163,11 @@ def test_builtin_names_size_matches_registry() -> None:
                 "browser_type",
                 "browser_screenshot",
                 "browser_fill_saved_login",
+                "browser_wait_for",
+                "browser_dialog",
+                "browser_upload",
+                "browser_set_viewport",
+                "browser_set_theme",
                 # Artifact-relay panel tool: always registered (schema-only;
                 # execution is runner-dispatched via the _PANEL_TOOLS branch
                 # in runner/tool_dispatch.py).

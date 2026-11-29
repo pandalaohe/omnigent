@@ -45,6 +45,11 @@ def _gated() -> frozenset[str]:
     gated = frozenset(_registered(_spec(_ALL_ON)) - _registered(_spec(_ALL_OFF)))
     assert {
         "browser_fill_saved_login",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
         "sys_reminder_set",
         *_FILE_TOOL_NAMES,
         *JOURNAL_TOOL_NAMES,

@@ -2031,3 +2031,155 @@ describe("fetchSessionHostId — concurrent walks", () => {
     expect(getSessionSlim).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("useBrowserAgentRelay — extended browser actions", () => {
+  beforeEach(() => {
+    authenticatedFetch.mockResolvedValue(WON);
+  });
+
+  it("dispatches wait_for, dialog, upload, set_viewport and set_theme via browserPerformAction", async () => {
+    const browserPerformAction = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        result: JSON.stringify({ matched: true, elapsed_ms: 10 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        result: JSON.stringify({ armed: true, action: "accept" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        result: JSON.stringify({ uploaded: ["a.txt"], count: 1 }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        result: JSON.stringify({ width: 390, height: 844, mobile: true, preset: "mobile" }),
+      })
+      .mockResolvedValueOnce({ ok: true, result: JSON.stringify({ theme: "dark" }) });
+    installBridge({ browserPerformAction });
+
+    const cases: [string, Record<string, unknown>, Record<string, unknown>][] = [
+      ["wait_for", { selector: "#ready", timeout_ms: 500 }, { matched: true, elapsed_ms: 10 }],
+      ["dialog", { action: "accept" }, { armed: true, action: "accept" }],
+      [
+        "upload",
+        { selector: "#file", paths: ["/opt/work/omnigent/a.txt"] },
+        { uploaded: ["a.txt"], count: 1 },
+      ],
+      [
+        "set_viewport",
+        { preset: "mobile" },
+        { width: 390, height: 844, mobile: true, preset: "mobile" },
+      ],
+      ["set_theme", { theme: "dark" }, { theme: "dark" }],
+    ];
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "local-host", parentSessionId: null });
+
+    renderRelay(CONV);
+    for (const [idx, [action, args, expectedData]] of cases.entries()) {
+      authenticatedFetch.mockClear();
+      emitBrowserActionRequest(actionEvent(action, args, `baction_ext_${idx}`), CONV);
+      // oxlint-disable-next-line no-await-in-loop -- sequential actions assert ordered responses
+      await vi.waitFor(() => {
+        expect(
+          authenticatedFetch.mock.calls.some((c) =>
+            String(c[0]).includes("/browser/action_result/"),
+          ),
+        ).toBe(true);
+      });
+      const posted = postedResult().result as { ok: boolean; data?: Record<string, unknown> };
+      expect(posted.ok).toBe(true);
+      expect(posted.data).toMatchObject(expectedData);
+    }
+    expect(browserPerformAction).toHaveBeenCalledTimes(cases.length);
+  });
+
+  it("requires snapshot_id when ref is passed to upload", async () => {
+    const browserPerformAction = vi.fn();
+    installBridge({ browserPerformAction });
+    renderRelay(CONV);
+    authenticatedFetch.mockClear();
+    emitBrowserActionRequest(
+      actionEvent("upload", { ref: 1, paths: ["/opt/work/omnigent/a.txt"] }, "baction_ref_0"),
+      CONV,
+    );
+    await vi.waitFor(() => {
+      expect(
+        authenticatedFetch.mock.calls.some((c) => String(c[0]).includes("/browser/action_result/")),
+      ).toBe(true);
+    });
+    const posted = postedResult().result as { ok: boolean; error?: string };
+    expect(posted.ok).toBe(false);
+    expect(posted.error).toMatch(/snapshot_id is required with ref/);
+    expect(browserPerformAction).not.toHaveBeenCalled();
+  });
+
+  it("revalidates host provenance for extended actions on host-local views and fails cleanly on older desktops", async () => {
+    const browserPerformAction = vi
+      .fn()
+      .mockResolvedValue({ ok: true, result: JSON.stringify({ theme: "light" }) });
+    installBridge({
+      browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: true }),
+      browserPerformAction,
+    });
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "local-host", parentSessionId: null });
+    const first = renderRelay(CONV);
+    emitBrowserActionRequest(actionEvent("set_theme", { theme: "light" }, "baction_host_1"), CONV);
+    await vi.waitFor(() => {
+      expect(
+        authenticatedFetch.mock.calls.some((c) => String(c[0]).includes("/browser/action_result/")),
+      ).toBe(true);
+    });
+    expect(browserPerformAction).toHaveBeenCalledWith(
+      CONV,
+      "set_theme",
+      { theme: "light" },
+      {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "local-host",
+      },
+    );
+    first.unmount();
+
+    // Older desktop without browserPerformAction fails cleanly without touching browserExecute.
+    const oldBridge = installBridge({ browserPerformAction: undefined });
+    authenticatedFetch.mockClear();
+    await runAction(actionEvent("wait_for", { selector: "#ok" }, "baction_old_1"));
+    const posted = postedResult().result as { ok: boolean; error?: string };
+    expect(posted.ok).toBe(false);
+    expect(posted.error).toMatch(/does not support browser_wait_for/);
+    expect(oldBridge.browserExecute).not.toHaveBeenCalled();
+  });
+
+  it("always sends fresh host provenance for upload even on ordinary non-local web views", async () => {
+    const browserPerformAction = vi
+      .fn()
+      .mockResolvedValue({ ok: true, result: JSON.stringify({ uploaded: ["a.txt"], count: 1 }) });
+    installBridge({
+      browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: false }),
+      browserPerformAction,
+    });
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "remote-host", parentSessionId: null });
+    await runAction(
+      actionEvent(
+        "upload",
+        { selector: "#file", paths: ["/opt/work/omnigent/a.txt"] },
+        "baction_upload_prov",
+      ),
+    );
+    expect(browserPerformAction).toHaveBeenCalledWith(
+      CONV,
+      "upload",
+      { selector: "#file", paths: ["/opt/work/omnigent/a.txt"] },
+      {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "remote-host",
+      },
+    );
+  });
+});

@@ -36,6 +36,13 @@ BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_type",
         "browser_screenshot",
         "browser_fill_saved_login",
+        "browser_wait_for",
+        "browser_dialog",
+        "browser_press_key",
+        "browser_select_option",
+        "browser_upload",
+        "browser_set_viewport",
+        "browser_set_theme",
     }
 )
 
@@ -393,6 +400,286 @@ class BrowserFillSavedLoginTool(Tool):
         }
 
 
+_TAB_ID_PROP: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "An open tab_id from this session's browser_snapshot; "
+        "omit to use the user's selected browser tab."
+    ),
+}
+
+
+def _target_props(noun: str) -> dict[str, Any]:
+    """Schema properties identifying one element by ref or CSS selector."""
+    return {
+        "ref": {
+            "type": "integer",
+            "description": (
+                f"Non-negative integer id of the {noun} from a recent "
+                "browser_snapshot. Preferred over selector."
+            ),
+        },
+        "snapshot_id": {
+            "type": "string",
+            "description": (
+                "Required with ref: the snapshot_id the ref came from, "
+                "so stale or cross-tab refs are rejected."
+            ),
+        },
+        "selector": {
+            "type": "string",
+            "description": (
+                "CSS selector fallback when you already know a stable selector. "
+                "Provide either ref or selector, not both."
+            ),
+        },
+    }
+
+
+class BrowserWaitForTool(Tool):
+    """Wait for an element, text, or URL condition in the browser (schema only)."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "browser_wait_for"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Wait for a CSS selector, visible text, or URL substring to appear "
+            "(or disappear with state='hidden') in the embedded browser tab. "
+            "Provide at least one of selector, text, or url; survives page "
+            "navigations while polling up to timeout_ms (max 25000)."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "selector": {
+                            "type": "string",
+                            "description": "CSS selector to wait for.",
+                        },
+                        "text": {
+                            "type": "string",
+                            "description": "Visible text substring to wait for on the page.",
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Substring to wait for in the current URL.",
+                        },
+                        "state": {
+                            "type": "string",
+                            "enum": ["visible", "attached", "hidden"],
+                            "description": "Condition to wait for. Defaults to visible.",
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 100,
+                            "maximum": 25000,
+                            "description": "Maximum wait time in ms (100-25000, default 10000).",
+                        },
+                        "tab_id": _TAB_ID_PROP,
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class BrowserDialogTool(Tool):
+    """Handle or pre-arm JavaScript alert/confirm/prompt dialogs (schema only)."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "browser_dialog"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Accept, dismiss, or inspect a JavaScript alert/confirm/prompt "
+            "dialog in the embedded browser tab. Call accept or dismiss before "
+            "an action that opens a modal dialog to arm tracking and handle it "
+            "without blocking; status reports dialogs observed while tracking is active."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["accept", "dismiss", "status"],
+                            "description": (
+                                "accept or dismiss an open dialog (or arm the next one); "
+                                "status reports open, armed, and last handled dialogs."
+                            ),
+                        },
+                        "prompt_text": {
+                            "type": "string",
+                            "description": "Optional text to submit when accepting a prompt().",
+                        },
+                        "tab_id": _TAB_ID_PROP,
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class BrowserUploadTool(Tool):
+    """Attach local files to an <input type='file'> element (schema only)."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "browser_upload"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Attach one or more local files on the desktop machine to an "
+            "<input type='file'> element in the embedded browser without "
+            "opening the OS file chooser. Identify the file input by ref "
+            "(+ snapshot_id) or selector. Credential and secret paths are blocked."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        **_target_props("file input element"),
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "description": "Absolute local file paths to attach (1-20 files).",
+                        },
+                        "tab_id": _TAB_ID_PROP,
+                    },
+                    "required": ["paths"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class BrowserSetViewportTool(Tool):
+    """Emulate a viewport size or device preset on a browser tab (schema only)."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "browser_set_viewport"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Switch the viewport dimensions of the embedded browser tab using "
+            "a preset (mobile 390x844, tablet 768x1024, desktop 1280x800, or "
+            "reset to restore the pane's natural size) or custom width and height."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "preset": {
+                            "type": "string",
+                            "enum": ["mobile", "tablet", "desktop", "reset"],
+                            "description": (
+                                "Viewport preset: mobile (390x844), tablet (768x1024), "
+                                "desktop (1280x800), or reset."
+                            ),
+                        },
+                        "width": {
+                            "type": "integer",
+                            "minimum": 240,
+                            "maximum": 3840,
+                            "description": "Custom CSS viewport width in px (240-3840).",
+                        },
+                        "height": {
+                            "type": "integer",
+                            "minimum": 240,
+                            "maximum": 2160,
+                            "description": "Custom CSS viewport height in px (240-2160).",
+                        },
+                        "mobile": {
+                            "type": "boolean",
+                            "description": "Emulate mobile viewport metrics and pointer.",
+                        },
+                        "device_scale_factor": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 3,
+                            "description": "Optional device scale factor (1-3).",
+                        },
+                        "tab_id": _TAB_ID_PROP,
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
+class BrowserSetThemeTool(Tool):
+    """Switch emulated prefers-color-scheme on a browser tab (schema only)."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "browser_set_theme"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Switch the emulated prefers-color-scheme media feature (dark, "
+            "light, or system to clear the override) for this embedded browser "
+            "tab without changing the rest of the desktop app's theme."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "theme": {
+                            "type": "string",
+                            "enum": ["dark", "light", "system"],
+                            "description": "Color scheme to emulate: dark, light, or system.",
+                        },
+                        "tab_id": _TAB_ID_PROP,
+                    },
+                    "required": ["theme"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+
 # Ordered tuple of the schema-only browser tool classes, in the same
 # order as ``BROWSER_TOOL_NAMES`` reads. The registration factory in
 # ``builtins/__init__.py`` iterates this to construct instances.
@@ -403,4 +690,9 @@ BROWSER_TOOL_CLASSES: tuple[type[Tool], ...] = (
     BrowserTypeTool,
     BrowserScreenshotTool,
     BrowserFillSavedLoginTool,
+    BrowserWaitForTool,
+    BrowserDialogTool,
+    BrowserUploadTool,
+    BrowserSetViewportTool,
+    BrowserSetThemeTool,
 )

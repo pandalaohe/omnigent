@@ -3250,3 +3250,103 @@ describe("browser IPC sessions on this machine", () => {
     });
   }
 });
+
+describe("browserIpc — extended agent browser actions", () => {
+  it("routes extended actions through browser-perform-action with origin/host gates and rejects them on legacy execute", async () => {
+    const wc = makeWebContents({ url: "https://example.com/app" });
+    const dbgCommands = [];
+    let dbgAttached = false;
+    wc.debugger = {
+      isAttached: () => dbgAttached,
+      attach: () => {
+        dbgAttached = true;
+      },
+      detach: () => {
+        dbgAttached = false;
+      },
+      on: () => {},
+      removeListener: () => {},
+      sendCommand: async (method, params) => {
+        dbgCommands.push({ method, params });
+        return {};
+      },
+    };
+    let viewportSpec = undefined;
+    const { ipcMain, event, registry } = setup({ webContents: wc });
+    registry.setViewportOverride = (_id, spec) => {
+      viewportSpec = spec;
+      return { ok: true };
+    };
+
+    const viewportRes = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "set_viewport",
+      params: { preset: "mobile" },
+    });
+    assert.equal(viewportRes.ok, true);
+    assert.equal(viewportSpec.width, 390);
+    assert.equal(JSON.parse(viewportRes.result).mobile, true);
+
+    const themeRes = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "set_theme",
+      params: { theme: "dark" },
+    });
+    assert.equal(themeRes.ok, true);
+    assert.equal(dbgCommands.at(-1).method, "Emulation.setEmulatedMedia");
+
+    const waitRes = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "wait_for",
+      params: { url: "/app", timeout_ms: 200 },
+    });
+    assert.equal(waitRes.ok, true);
+    assert.equal(JSON.parse(waitRes.result).matched, true);
+
+    // Unpinned sender is still refused.
+    const { ipcMain: untrustedIpc, event: untrustedEvent } = setup({
+      webContents: wc,
+      pinned: false,
+    });
+    const refused = await untrustedIpc.invoke("omnigent:browser-perform-action", untrustedEvent, {
+      conversationId: "conv_1",
+      action: "set_theme",
+      params: { theme: "dark" },
+    });
+    assert.equal(refused.ok, false);
+
+    // Legacy omnigent:browser-execute still rejects non-v0.18 actions.
+    const legacyRefused = await ipcMain.invoke("omnigent:browser-execute", event, {
+      conversationId: "conv_1",
+      js: "1 + 1",
+    });
+    assert.equal(legacyRefused.ok, false);
+  });
+
+  it("denies browser_upload on ordinary web views when session host provenance is missing or remote", async () => {
+    const wc = makeWebContents({ url: "https://example.com/upload" });
+    const { ipcMain, event } = setup({
+      webContents: wc,
+      getAgentContextForEvent: (_ev, opts) => ({
+        hostIsThisMachine: opts?.sourceHostId === "local-host",
+      }),
+    });
+
+    const missingOpts = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "upload",
+      params: { selector: "#file", paths: ["/opt/work/omnigent/sample.txt"] },
+    });
+    assert.equal(missingOpts.ok, false);
+    assert.match(missingOpts.error, /Current session host is required/);
+
+    const remoteHost = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "upload",
+      params: { selector: "#file", paths: ["/opt/work/omnigent/sample.txt"] },
+      opts: { sessionHostProtocol: 1, sourceHostId: "remote-host" },
+    });
+    assert.equal(remoteHost.ok, false);
+    assert.match(remoteHost.error, /run on this desktop machine/);
+  });
+});

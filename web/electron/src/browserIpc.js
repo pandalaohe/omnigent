@@ -12,6 +12,7 @@ const { hasHostLocalAccess } = require("./hostIdentity");
 const crypto = require("node:crypto");
 const { captureCredentialSafePage } = require("./browserCredentialWatch");
 const { buildBrowserActionScriptForExecution } = require("./browserActionScript.mjs");
+const { EXTRA_BROWSER_ACTIONS, performExtraBrowserAction } = require("./browserExtraActions");
 const chromeCookieStoreModule = require("./chromeCookieStore");
 const { decodeLegacyBrowserAction } = require("./browserLegacyAction");
 const { agentInputInFlight, watchDocumentChange } = require("./browserInput");
@@ -969,6 +970,31 @@ function registerBrowserIpc({
         },
       );
       if (agent) return agent;
+      if (!legacy && EXTRA_BROWSER_ACTIONS.has(action)) {
+        if (action === "upload") {
+          const opts = args?.opts;
+          if (
+            opts?.sessionHostProtocol !== SESSION_HOST_PROTOCOL ||
+            typeof opts.sourceHostId !== "string" ||
+            !opts.sourceHostId
+          ) {
+            return {
+              ok: false,
+              error: "Current session host is required to upload local files",
+            };
+          }
+          const currentContext = getAgentContextForEvent(event, opts);
+          if (currentContext?.hostIsThisMachine !== true) {
+            return {
+              ok: false,
+              error: "browser_upload requires the session to run on this desktop machine",
+            };
+          }
+        }
+        return await performExtraBrowserAction(entry, g.registry, action, params ?? {}, {
+          deadlineAt,
+        });
+      }
       const js = buildBrowserActionScriptForExecution(action, params);
       page.assertCurrentPage();
       const result = await beforeAgentDeadline(
