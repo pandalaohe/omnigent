@@ -53,10 +53,15 @@ import {
 } from "@/lib/callingDefaultsApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { agentRootName } from "@/lib/forkHarness";
 import { harnessReadinessOnHost } from "@/lib/harnessSetup";
-import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
+import {
+  nativeCodingAgentForAgentName,
+  nativeCodingAgentForHarness,
+} from "@/lib/nativeCodingAgents";
+import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { setProjectHostAgent, useProjectHostAgents } from "@/lib/projectHostAgents";
 import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 
@@ -96,6 +101,7 @@ export function CallingDefaultsSection() {
   const { data: hosts } = useHosts();
   const capabilities = useHarnessCapabilities();
   const registry = useAgentRegistry();
+  const curatedOut = useCuratedOutHarnesses();
   const info = useServerInfo();
   const agentDetailsAvailable =
     info !== "loading" && info.agent_detail === true && customAgentsSettingsEnabled(info);
@@ -177,7 +183,13 @@ export function CallingDefaultsSection() {
       ),
     ],
     capabilities,
-  ).filter((harness) => hostList.some((candidate) => agentPresentOnHost(harness, candidate)));
+  ).filter((harness) => {
+    const native = nativeCodingAgentForHarness(canonicalNativeHarness(harness));
+    return !(native && curatedOut.has(native.harness));
+  });
+  const installedHarnesses = harnesses.filter((harness) =>
+    hostList.some((candidate) => agentPresentOnHost(harness, candidate)),
+  );
   const names = Object.fromEntries(
     harnesses.map((harness) => [
       harness,
@@ -239,7 +251,7 @@ export function CallingDefaultsSection() {
     { value: "permission", label: "Permission" },
     { value: "prompt", label: "Prompt" },
     { value: "provider", label: "Provider" },
-    ...(harnesses.some(
+    ...(installedHarnesses.some(
       (harness) =>
         sessionDefaultModeOptions(harness, "speed", [], null, "default", capabilities).length > 0,
     )
@@ -330,7 +342,7 @@ export function CallingDefaultsSection() {
               agentIds={agentIds}
               capabilities={capabilities}
               detailRows={detailRows}
-              foldUnconfigured
+              foldUnavailable
             />
           ) : (
             <AgentDefaultsTable
@@ -345,7 +357,7 @@ export function CallingDefaultsSection() {
               agentIds={agentIds}
               linkToDetails
               detailRows={detailRows}
-              foldUnconfigured
+              foldUnavailable
               onLoadCatalog={loadCatalog}
               onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
             />
