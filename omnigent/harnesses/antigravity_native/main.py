@@ -1171,58 +1171,14 @@ async def _launch_and_record(
     from omnigent.agent_controls import (
         agy_launch_args_for_session,
         decode_launch_fallback_plan,
-        decode_permission_entry_label,
     )
 
     label_map = labels if isinstance(labels, dict) else {}
-    agy_tier_args: list[str] | None = None
-    if resume:
-        # On restart/resume, re-resolve against the owner's latest agent_controls when reachable.
-        try:
-            controls_resp = await client.get("/v1/agent-controls", timeout=5.0)
-            if controls_resp.status_code == 200:
-                controls_body = controls_resp.json()
-                ag_agent = (
-                    controls_body.get("agents", {}).get("antigravity-native")
-                    if isinstance(controls_body, dict)
-                    else None
-                )
-                entry_binding = decode_permission_entry_label(
-                    label_map.get("omnigent.permission.entry")
-                )
-                desired_id = entry_binding["tier"] if entry_binding is not None else tier
-                if isinstance(ag_agent, dict) and isinstance(ag_agent.get("entries"), list):
-                    matched_entry = next(
-                        (
-                            item
-                            for item in ag_agent["entries"]
-                            if isinstance(item, dict) and item.get("id") == desired_id
-                        ),
-                        None,
-                    )
-                    if isinstance(matched_entry, dict):
-                        raw_args = matched_entry.get("launch_args")
-                        if isinstance(raw_args, list) and all(
-                            isinstance(a, str) for a in raw_args
-                        ):
-                            agy_tier_args = list(raw_args)
-                        else:
-                            mode_val = matched_entry.get("mode")
-                            if isinstance(mode_val, str) and mode_val:
-                                if mode_val == "full":
-                                    agy_tier_args = ["--dangerously-skip-permissions"]
-                                elif mode_val in {"default", "ask"}:
-                                    agy_tier_args = []
-                                else:
-                                    agy_tier_args = ["--mode", mode_val]
-        except Exception:
-            agy_tier_args = None
-    if agy_tier_args is None:
-        agy_tier_args = agy_launch_args_for_session(
-            label_map or None,
-            launch_args,
-            supports_auto=supports_auto,
-        )
+    agy_tier_args = agy_launch_args_for_session(
+        label_map or None,
+        launch_args,
+        supports_auto=supports_auto,
+    )
     fallback_plan = decode_launch_fallback_plan(label_map or None)
     launch = await asyncio.to_thread(
         build_agy_launch,

@@ -730,8 +730,19 @@ async def _switch_session_permission_tier(
                 launch_args=agy_native_args_for_entry(entry),
             )
 
-    # Same underlying native tier on AG (e.g. accept-edits <-> omni-auto): no TUI mode cycle needed.
-    if native_ag and resolved_base_tier == state.tier:
+    # Same underlying confirmed native tier on AG (e.g. accept-edits <-> omni-auto):
+    # only skip runner apply when launch was already confirmed (raw_state present) and
+    # the stamped mode matches the target entry's resolved mode.
+    from omnigent.agent_controls import decode_agy_stamped_setting
+
+    stamped_ag = decode_agy_stamped_setting(conversation.labels)
+    stamped_ag_mode = stamped_ag.get("mode") if stamped_ag is not None else None
+    same_confirmed_recipe = (
+        raw_state is not None
+        and resolved_base_tier == state.tier
+        and (stamped_ag is None or entry is None or stamped_ag_mode == entry.mode)
+    )
+    if native_ag and same_confirmed_recipe:
         ready = ConfirmedPermissionState(
             cast(PermissionTier, resolved_base_tier), state.revision + 1, "ready"
         )
@@ -9903,7 +9914,12 @@ def register_core_routes(
                     "Use permission_tier for tiered forks", code=ErrorCode.INVALID_INPUT
                 )
             extra_labels.update(application.labels)
-            if application.args:
+            if application.args or target_harness in {
+                "claude-native",
+                "codex-native",
+                "cursor-native",
+                "devin-native",
+            }:
                 override_launch_args = _validate_terminal_launch_args(
                     [*(override_launch_args or []), *application.args]
                 )

@@ -2487,6 +2487,36 @@ class SqlAlchemyUserPreferencesStore:
                 **({"agents": current["agents"]} if current.get("agents") else {}),
                 "failures": failures,
             }
+            from omnigent.agent_controls import AGENT_CONTROLS_MAX_BYTES
+
+            encoded_len = len(
+                json.dumps(
+                    updated,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+            if encoded_len > AGENT_CONTROLS_MAX_BYTES:
+                # Stay within the 16 KiB read cap by retaining only this newest failure.
+                updated["failures"] = {harness: {entry_id: harness_failures[entry_id]}}
+                encoded_len = len(
+                    json.dumps(
+                        updated,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ).encode("utf-8")
+                )
+                if encoded_len > AGENT_CONTROLS_MAX_BYTES:
+                    logger.warning(
+                        "Skipping agent_controls failure mark for %s/%s: document at 16 KiB cap",
+                        harness,
+                        entry_id,
+                    )
+                    return
             settings[AGENT_CONTROLS_NAMESPACE] = updated
             merged = _assemble_envelope(settings, validate_choice_size=False)
             self._upsert_row(
@@ -2581,6 +2611,15 @@ class SqlAlchemyUserPreferencesStore:
         worktree_location = validated["settings"].get(WORKTREE_LOCATION_NAMESPACE)
         if worktree_location is not None:
             _validate_worktree_location(worktree_location)
+        if "agent_controls" in validated["settings"]:
+            from omnigent.agent_controls import validate_agent_controls
+
+            try:
+                validated["settings"]["agent_controls"] = validate_agent_controls(
+                    validated["settings"]["agent_controls"]
+                )
+            except ValueError as exc:
+                raise UserPreferencesValidationError(str(exc)) from exc
 
         def write(session: Session) -> PreferencesEnvelope:
             _require_user_row(session, user_id, create_if_missing)
@@ -2718,7 +2757,56 @@ class SqlAlchemyUserPreferencesStore:
                     else:
                         settings[namespace] = {**existing, **deepcopy(value)}
                 else:
-                    settings[namespace] = deepcopy(value)
+                    merged_value = deepcopy(value)
+                    if (
+                        namespace == "agent_controls"
+                        and isinstance(existing, dict)
+                        and isinstance(merged_value, dict)
+                        and isinstance(existing.get("failures"), dict)
+                    ):
+                        # Preserve server failures for entries whose config did not change.
+                        preserved_failures: dict[str, dict[str, Any]] = {}
+                        existing_agents = (
+                            existing.get("agents")
+                            if isinstance(existing.get("agents"), dict)
+                            else {}
+                        )
+                        new_agents = (
+                            merged_value.get("agents")
+                            if isinstance(merged_value.get("agents"), dict)
+                            else {}
+                        )
+                        explicit_failures = (
+                            merged_value.get("failures")
+                            if isinstance(merged_value.get("failures"), dict)
+                            else {}
+                        )
+                        for f_harness, f_map in existing["failures"].items():
+                            if not isinstance(f_map, dict):
+                                continue
+                            old_entries = (
+                                existing_agents.get(f_harness, {})
+                                .get("permission", {})
+                                .get("entries", {})
+                            )
+                            new_entries = (
+                                new_agents.get(f_harness, {})
+                                .get("permission", {})
+                                .get("entries", {})
+                            )
+                            for f_entry, f_info in f_map.items():
+                                if (
+                                    f_entry in old_entries
+                                    and new_entries.get(f_entry) == old_entries.get(f_entry)
+                                    and f_entry not in explicit_failures.get(f_harness, {})
+                                ):
+                                    preserved_failures.setdefault(f_harness, {})[f_entry] = f_info
+                        if preserved_failures:
+                            combined_failures = deepcopy(explicit_failures)
+                            for f_harness, f_map in preserved_failures.items():
+                                combined_failures.setdefault(f_harness, {}).update(f_map)
+                            merged_value["failures"] = combined_failures
+                    settings[namespace] = merged_value
                     if (
                         namespace == SESSION_COLLAB_NAMESPACE
                         and isinstance(existing, dict)

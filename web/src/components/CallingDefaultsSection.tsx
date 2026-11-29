@@ -367,9 +367,9 @@ export function CallingDefaultsSection() {
           </Button>
         </div>
       )}
-      {(error !== null || catalogQuery.error) && (
+      {(error !== null || catalogQuery.error || agentControlsQuery.error) && (
         <p role="alert" className="text-sm text-destructive">
-          {error ?? errorText(catalogQuery.error)}
+          {error ?? errorText(catalogQuery.error ?? agentControlsQuery.error)}
         </p>
       )}
       {(hostList.length > 0 || detailRows.length > 0) && (
@@ -422,29 +422,29 @@ export function CallingDefaultsSection() {
               onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
             />
           )}
-          {agentControls && editingPermissionHarness !== null && (
-            <AgentPermissionEditorSheet
-              open={editingPermissionHarness !== null}
-              onOpenChange={(open) => {
-                if (!open) setEditingPermissionHarness(null);
-              }}
-              harness={editingPermissionHarness}
-              agentName={names[editingPermissionHarness] ?? editingPermissionHarness}
-              agent={agentControls.agents[editingPermissionHarness] ?? null}
-              document={agentControls.document}
-              onSaveDocument={saveAgentControlsDoc}
-            />
-          )}
-          {agentControls && (
-            <CompositeTiersEditorSheet
-              open={tiersEditorOpen}
-              onOpenChange={setTiersEditorOpen}
-              tiers={agentControls.tiers}
-              document={agentControls.document}
-              onSaveDocument={saveAgentControlsDoc}
-            />
-          )}
         </>
+      )}
+      {agentControls && editingPermissionHarness !== null && (
+        <AgentPermissionEditorSheet
+          open={editingPermissionHarness !== null}
+          onOpenChange={(open) => {
+            if (!open) setEditingPermissionHarness(null);
+          }}
+          harness={editingPermissionHarness}
+          agentName={names[editingPermissionHarness] ?? editingPermissionHarness}
+          agent={agentControls.agents[editingPermissionHarness] ?? null}
+          document={agentControls.document}
+          onSaveDocument={saveAgentControlsDoc}
+        />
+      )}
+      {agentControls && (
+        <CompositeTiersEditorSheet
+          open={tiersEditorOpen}
+          onOpenChange={setTiersEditorOpen}
+          tiers={agentControls.tiers}
+          document={agentControls.document}
+          onSaveDocument={saveAgentControlsDoc}
+        />
       )}
       {agentDetailsAvailable && (
         <SettingsPager label="Installed agents pages" {...installedPager} />

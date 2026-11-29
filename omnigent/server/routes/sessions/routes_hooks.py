@@ -3484,13 +3484,27 @@ def register_hooks_routes(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        current = read_permission_state(conv.labels, harness="antigravity-native")
-        confirmed = ConfirmedPermissionState(tier, max(1, current.revision), "ready")
+        from omnigent.server.permission_tiers import PERMISSION_STATE_LABEL_KEY
+
+        confirmed = ConfirmedPermissionState(tier, 1, "ready")
+        # Only confirm initial unconfirmed launch; never overwrite a live switch or newer revision.
+        inserted = await asyncio.to_thread(
+            conversation_store.insert_label_if_absent,
+            session_id,
+            PERMISSION_STATE_LABEL_KEY,
+            confirmed.state_label(),
+        )
+        if inserted != confirmed.state_label():
+            return Response(
+                content=json.dumps(
+                    {"confirmed": False, "reason": "already_confirmed_or_switching"}
+                ),
+                media_type="application/json",
+            )
         await asyncio.to_thread(
             conversation_store.set_labels,
             session_id,
             {
-                **confirmed.labels("antigravity-native"),
                 tier_label_key("antigravity-native"): tier,
                 PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
             },
@@ -3573,6 +3587,21 @@ def register_hooks_routes(
             payload.get("message") or "Agent rejected the customised permission setting."
         )[:512]
         retry_succeeded = payload.get("retry_succeeded") is not False
+
+        # Deduplicate repeated fallback reports for the same session launch.
+        dedup_key = "omnigent.permission.fallback_reported"
+        dedup_val = f"{harness}:{entry_id}"
+        existing_dedup = await asyncio.to_thread(
+            conversation_store.insert_label_if_absent,
+            session_id,
+            dedup_key,
+            dedup_val,
+        )
+        if existing_dedup != dedup_val or conv.labels.get(dedup_key) == dedup_val:
+            return Response(
+                content=json.dumps({"recorded": False, "deduplicated": True}),
+                media_type="application/json",
+            )
 
         prefs_store = user_preferences_store or getattr(
             request.app.state, "user_preferences_store", None

@@ -387,6 +387,7 @@ def apply_mode(
                 entry.source == "builtin"
                 and declared is not None
                 and harness not in {"antigravity-native", "pi", "pi-native"}
+                and not (harness == "codex-native" and entry.id == "bypass")
             ):
                 from omnigent.harness_plugins import mode_handlers
 

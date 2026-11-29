@@ -244,9 +244,12 @@ def browser_contract(
     contract.route(contract._matcher("/"), serve_build_check)
     # Routes the SPA shell calls on every page that per-test contracts do not
     # model; tests override them by registering their own mocks later.
+    from omnigent.agent_controls import agent_controls_snapshot
+
     for path, body in (
         ("/v1/system/status", {"revision": 0, "level": "ok", "findings": []}),
         ("/v1/custom-agents", {"object": "list", "data": [], "has_more": False}),
+        ("/v1/agent-controls", agent_controls_snapshot(None)),
         (
             re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/sessions/[^/]+/auto-rotation(?:\?.*)?$"

@@ -18202,21 +18202,36 @@ async def _create_session_from_existing_agent_impl(
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     permission_launch_args: list[str] | None = None
     if delegated_permission_mode is not None:
+        from omnigent.agent_controls import (
+            effective_controls as _del_eff_controls,
+        )
+        from omnigent.agent_controls import (
+            is_approval_skipping_entry as _del_is_skipping,
+        )
         from omnigent.native.permission_modes import created_session_launch_args
 
-        try:
-            permission_launch_args = created_session_launch_args(
-                selected_harness, delegated_permission_mode, controls_doc=owner_controls_doc
+        if selected_harness in {"pi", "pi-native"}:
+            if not valid_mode(
+                delegated_permission_mode,
+                selected_harness,
+                "permission",
+                "create",
+                controls_doc=owner_controls_doc,
+            ):
+                raise OmnigentError(
+                    f"permission_mode {delegated_permission_mode!r} is not a mode of "
+                    f"{selected_harness!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            pi_entry = _del_eff_controls(selected_harness, owner_controls_doc).entry_for(
+                delegated_permission_mode
             )
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if selected_harness in {"antigravity-native", "pi", "pi-native"} and valid_mode(
-            delegated_permission_mode,
-            selected_harness,
-            "permission",
-            "create",
-            controls_doc=owner_controls_doc,
-        ):
+            if pi_entry is not None and _del_is_skipping(pi_entry):
+                raise OmnigentError(
+                    f"permission_mode {delegated_permission_mode!r} skips approval, which a "
+                    "created session can't use; choose a mode that asks for approval",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             explicit_permission_application = apply_mode(
                 selected_harness,
                 "permission",
@@ -18224,6 +18239,27 @@ async def _create_session_from_existing_agent_impl(
                 controls_doc=owner_controls_doc,
             )
             sdk_permission_labels.update(explicit_permission_application.labels)
+        else:
+            try:
+                permission_launch_args = created_session_launch_args(
+                    selected_harness, delegated_permission_mode, controls_doc=owner_controls_doc
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            if selected_harness == "antigravity-native" and valid_mode(
+                delegated_permission_mode,
+                selected_harness,
+                "permission",
+                "create",
+                controls_doc=owner_controls_doc,
+            ):
+                explicit_permission_application = apply_mode(
+                    selected_harness,
+                    "permission",
+                    delegated_permission_mode,
+                    controls_doc=owner_controls_doc,
+                )
+                sdk_permission_labels.update(explicit_permission_application.labels)
 
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored

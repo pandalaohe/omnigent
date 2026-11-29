@@ -625,27 +625,30 @@ def _infer_stance_from_launch_args(
         return fallback
 
     if harness in {"codex-native", "codex"}:
-        stances: list[str] = []
+        sandbox_stance: str | None = None
+        approval_stance: str | None = None
+        reviewer_stance: str | None = None
         idx = 0
         while idx < len(arg_list):
             arg = arg_list[idx]
             next_arg = arg_list[idx + 1] if idx + 1 < len(arg_list) else None
             if arg in {"--dangerously-bypass-approvals-and-sandbox", "--yolo"}:
-                stances.append("full-access")
+                sandbox_stance = "full-access"
+                approval_stance = "full-access"
                 idx += 1
                 continue
             if arg == "--approve-for-me":
-                stances.append("automatic")
+                reviewer_stance = "automatic"
                 idx += 1
                 continue
             if arg in {"--sandbox", "-s"} or arg.startswith(("--sandbox=", "-s=")):
                 _flag, val, step = _split_flag_token(arg, next_arg)
                 if val == "danger-full-access":
-                    stances.append("full-access")
+                    sandbox_stance = "full-access"
                 elif val == "read-only":
-                    stances.append("read-only")
+                    sandbox_stance = "read-only"
                 elif val == "workspace-write":
-                    stances.append("manual")
+                    sandbox_stance = "manual"
                 else:
                     return "unknown"
                 idx += step
@@ -655,9 +658,9 @@ def _infer_stance_from_launch_args(
             ):
                 _flag, val, step = _split_flag_token(arg, next_arg)
                 if val == "never":
-                    stances.append("full-access")
+                    approval_stance = "full-access"
                 elif val in {"untrusted", "on-request", "on-failure"}:
-                    stances.append("manual")
+                    approval_stance = "manual"
                 else:
                     return "unknown"
                 idx += step
@@ -670,30 +673,37 @@ def _infer_stance_from_launch_args(
                 cfg_val = cfg_val.strip().strip('"').strip("'")
                 if key == "approval_policy":
                     if cfg_val == "never":
-                        stances.append("full-access")
+                        approval_stance = "full-access"
                     elif cfg_val in {"untrusted", "on-request", "on-failure"}:
-                        stances.append("manual")
+                        approval_stance = "manual"
                     else:
                         return "unknown"
                 elif key == "sandbox_mode":
                     if cfg_val == "danger-full-access":
-                        stances.append("full-access")
+                        sandbox_stance = "full-access"
                     elif cfg_val == "read-only":
-                        stances.append("read-only")
+                        sandbox_stance = "read-only"
                     elif cfg_val == "workspace-write":
-                        stances.append("manual")
+                        sandbox_stance = "manual"
                     else:
                         return "unknown"
                 elif key == "approvals_reviewer" and cfg_val == "auto_review":
-                    stances.append("automatic")
+                    reviewer_stance = "automatic"
                 else:
                     return "unknown"
                 idx += step
                 continue
             return "unknown"
-        if not stances:
+        if sandbox_stance is None and approval_stance is None and reviewer_stance is None:
             return "unknown"
-        return max(stances, key=lambda item: CONCEPT_ORDER.get(item, 99))
+        if sandbox_stance == "full-access" or approval_stance == "full-access":
+            return "full-access"
+        # Read-only sandbox stays read-only even with on-request/untrusted approval.
+        if sandbox_stance == "read-only":
+            return "read-only"
+        if reviewer_stance == "automatic":
+            return "automatic"
+        return sandbox_stance or approval_stance or "unknown"
 
     stances = []
     idx = 0
@@ -1399,7 +1409,18 @@ def build_launch_fallback_plan(harness: str, entry: EffectiveEntry) -> dict[str,
             "fallback_args": [],
             "fallback_tier": "ask" if harness == "antigravity-native" else None,
         }
-    if is_builtin_not_wider(builtin_entry.stance, entry.stance):
+    # For a composite with a customized base, compare against the actual native base stance
+    # (never omni-automatic) so e.g. a customized Plan base never widens to built-in Accept edits.
+    effective_native_stance = entry.stance
+    if is_custom_composite:
+        if entry.launch_args is not None:
+            effective_native_stance = _infer_stance_from_launch_args(
+                entry.launch_args, "unknown", harness=harness
+            )
+        elif entry.mode is not None:
+            mode_entry = effective_controls(harness, None, builtin_only=True).entry_for(entry.mode)
+            effective_native_stance = mode_entry.stance if mode_entry is not None else "unknown"
+    if is_builtin_not_wider(builtin_entry.stance, effective_native_stance):
         fallback_args = list(builtin_entry.default_launch_args or ())
         return {
             "harness": harness,
@@ -1460,7 +1481,8 @@ def replace_codex_permission_args(
     args: Sequence[str],
     replacement: Sequence[str],
 ) -> list[str]:
-    """Strip Codex permission/sandbox CLI flags from *args* and append *replacement*."""
+    """Strip Codex permission/sandbox CLI flags and config overrides, then append *replacement*."""
+    perm_cfg_keys = {"approval_policy", "sandbox_mode", "approvals_reviewer"}
     cleaned: list[str] = []
     idx = 0
     while idx < len(args):
@@ -1474,6 +1496,16 @@ def replace_codex_permission_args(
         if token.startswith(("--sandbox=", "-s=", "--ask-for-approval=", "-a=")):
             idx += 1
             continue
+        if token in {"--config", "-c"} and idx + 1 < len(args):
+            key = args[idx + 1].partition("=")[0].strip()
+            if key in perm_cfg_keys:
+                idx += 2
+                continue
+        if token.startswith(("--config=", "-c=")):
+            key = token.split("=", 1)[1].partition("=")[0].strip()
+            if key in perm_cfg_keys:
+                idx += 1
+                continue
         cleaned.append(token)
         idx += 1
     cleaned.extend(replacement)
@@ -1540,10 +1572,9 @@ def answer_native_permission(
     if confirmed_state.tier != bound_base:
         return "ask_user", "confirmed_base_mismatch"
 
-    # Strict positive list: AG native command permission requests only.
+    # Strict positive list: AG native form-mode command permission requests only.
     params_dict = params.model_dump() if hasattr(params, "model_dump") else dict(params)
-    mode = params_dict.get("mode")
-    if mode is not None and mode != "form":
+    if params_dict.get("mode") != "form":
         return "ask_user", "non_form_elicitation"
     if params_dict.get("url"):
         return "ask_user", "url_elicitation"
@@ -1566,8 +1597,8 @@ def answer_native_permission(
         return "ask_user", "non_command_permission"
     command = resource.get("target")
     if not isinstance(command, str):
-        command = params_dict.get("command")
-    if not isinstance(command, str) or not command.strip():
+        return "ask_user", "missing_command_target"
+    if not command.strip():
         _logger.info(
             "omni-auto decision=allow_once reason=unclassifiable_allowed_once session=%s tier=%s",
             getattr(conversation, "id", ""),
