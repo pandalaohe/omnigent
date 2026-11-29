@@ -326,6 +326,7 @@ from omnigent.server.routes._sessions.helpers import (
     _blocked_on_for,
     _build_new_item,
     _build_policy_engine_from_spec,
+    _cached_codex_sdk_model_options,
     _can_wake_for_card_answer,
     _canonical_worktree_path,
     _child_session_summary_from_conversation,
@@ -21006,6 +21007,7 @@ async def _get_session_snapshot(
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
     else:
+        catalog_host_id = await asyncio.to_thread(effective_host_id, conv_store, conv)
         model_options = await _fetch_model_options(
             runner_client,
             session_id,
@@ -21016,8 +21018,12 @@ async def _get_session_snapshot(
             harness=harness,
             agent_cache=agent_cache,
             allow_host_fill=allow_host_fill,
-            host_id=await asyncio.to_thread(effective_host_id, conv_store, conv),
+            host_id=catalog_host_id,
         )
+        if not model_options and allow_host_fill:
+            model_options = await _cached_codex_sdk_model_options(
+                request, conv, catalog_host_id, canonicalize_harness(harness)
+            )
         if not conv.reported_model and canonicalize_harness(harness) == "acp":
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)

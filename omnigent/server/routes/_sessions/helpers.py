@@ -16591,6 +16591,29 @@ def _model_options_from_wire(raw_models: Any) -> list[dict[str, Any]]:
     return options
 
 
+async def _cached_codex_sdk_model_options(
+    request: Request | None, conv: Conversation, host_id: str | None, harness: str | None
+) -> list[dict[str, Any]]:
+    """Read the last synced catalog for an unconfigured Codex SDK session's host."""
+    if (
+        request is None
+        or host_id is None
+        or harness != "codex"
+        or conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) is not None
+    ):
+        return []
+    from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+    if configured_snapshot(conv.inference_snapshot):
+        return []
+    store = getattr(request.app.state, "host_model_catalog_cache_store", None)
+    if store is None:
+        return []
+    records = await asyncio.to_thread(store.list, [host_id])
+    rows = next((record["models"] for record in records if record["harness"] == harness), [])
+    return _model_options_from_wire(rows)
+
+
 async def _load_model_options(
     runner_client: httpx.AsyncClient,
     session_id: str,

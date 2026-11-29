@@ -12747,6 +12747,50 @@ async def test_post_external_model_change_does_not_forward_to_runner(
     )
 
 
+@pytest.mark.parametrize("inherits_host", [False, True])
+async def test_codex_sdk_picker_reads_its_cached_host_catalog_during_probe_outage(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, inherits_host: bool
+) -> None:
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    agent = await create_test_agent(
+        client,
+        name="codex-sdk",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        include_llm=False,
+    )
+    host_id = "a" * 32
+    parent = await _create_session(client, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(parent["id"], host_id, "/workspace")
+    session_id = parent["id"]
+    if inherits_host:
+        created = await client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": session_id}
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+
+    models = [{"id": "gpt-example", "displayName": "Example model", "isDefault": True}]
+    catalog = HostModelCatalogCacheStore(db_uri)
+    app.state.host_model_catalog_cache_store = catalog
+    catalog.upsert(host_id, "codex", models, 10)
+    catalog.upsert(host_id, "codex-native", [{"id": "other-harness"}], 10)
+    catalog.upsert("b" * 32, "codex", [{"id": "other-host"}], 10)
+
+    route = f"/v1/sessions/{session_id}"
+    snapshot = await client.get(route)
+    assert snapshot.status_code == 200, snapshot.text
+    assert [row["id"] for row in snapshot.json()["model_options"]] == ["gpt-example"]
+
+    for query in ("", "?refresh=auto"):
+        response = await client.get(f"{route}/model-options{query}")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"models": models}
+
+    forced = await client.get(f"{route}/model-options?refresh=force")
+    assert forced.status_code == 503, forced.text
+
+
 async def test_post_external_model_options_populates_picker_and_publishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
