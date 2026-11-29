@@ -1980,9 +1980,11 @@ function startInboxPoller(
         // reaches Pi's queue, and a throw leaves the file for the next tick,
         // which recomputes the mode.
         const deliverAs =
-          typeof isTurnActive === "function" && isTurnActive()
-            ? "steer"
-            : "followUp";
+          payload.deliverAs === "steer" || payload.deliverAs === "followUp"
+            ? payload.deliverAs
+            : typeof isTurnActive === "function" && isTurnActive()
+              ? "steer"
+              : "followUp";
         try {
           pi.sendUserMessage(payload.content, { deliverAs });
         } catch (_err) {

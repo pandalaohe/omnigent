@@ -596,6 +596,7 @@ class TurnContext:
         self._pending_policy_evaluations: dict[str, asyncio.Future[PolicyVerdictPayload]] = {}
         self._pending_startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._pending_input_claims: dict[str, asyncio.Future[InputExecutionReceipt]] = {}
+        self._pending_steer_results: dict[str, asyncio.Future[tuple[bool | None, str | None]]] = {}
         self.retry_input = False
         # In-band injections (steering, async completions) the
         # scaffold's ``message`` /events handler pushes here when
@@ -1029,6 +1030,31 @@ class TurnContext:
         """
         self._injection_queue.put_nowait(request)
 
+    def _register_steer_result(self, key: str) -> asyncio.Future[tuple[bool | None, str | None]]:
+        """Register a waiter for one strict steer's executor outcome."""
+        fut: asyncio.Future[tuple[bool | None, str | None]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._pending_steer_results[key] = fut
+        return fut
+
+    def resolve_steer_result(
+        self, key: str | None, accepted: bool | None, reason: str | None = None
+    ) -> None:
+        """Resolve a pending strict steer waiter if still waiting."""
+        if key is None:
+            return
+        fut = self._pending_steer_results.pop(key, None)
+        if fut is not None and not fut.done():
+            fut.set_result((accepted, reason))
+
+    def _discard_steer_result(self, key: str) -> None:
+        self._pending_steer_results.pop(key, None)
+
+    def _fail_pending_steers(self, reason: str = "no_active_turn") -> None:
+        for key in list(self._pending_steer_results):
+            self.resolve_steer_result(key, False, reason)
+
     def _cancel_pending(self) -> None:
         """
         Internal: cancel every pending tool / elicitation Future.
@@ -1038,6 +1064,7 @@ class TurnContext:
         :class:`asyncio.CancelledError`. The subclass's
         ``run_turn`` then unwinds to its termination path.
         """
+        self._fail_pending_steers("no_active_turn")
         for tool_future in self._pending_tool_calls.values():
             if not tool_future.done():
                 tool_future.cancel()
@@ -1871,6 +1898,94 @@ class HarnessApp:
     ) -> bool:
         return not request.input_admission_required or await ctx.claim_input_execution(request)
 
+    @staticmethod
+    def _steer_refusal_detail(reason: str | None) -> str:
+        details = {
+            "no_active_turn": "No active turn to steer.",
+            "harness_unsupported": "This harness does not support mid-turn steering.",
+            "awaiting_approval": (
+                "Session is waiting on an approval or prompt and cannot be steered."
+            ),
+            "empty_message": "Cannot steer with an empty message.",
+        }
+        return details.get(reason or "", "Steering was refused by the active turn.")
+
+    async def _handle_strict_steer(self, request: CreateResponseRequest) -> JSONResponse:
+        """Strictly inject into an active turn or refuse with 409 (never start a new turn)."""
+        target_ctx: TurnContext | None = None
+        if (
+            request.previous_response_id is not None
+            and request.previous_response_id in self._in_flight
+            and not self._in_flight[request.previous_response_id].cancelled.is_set()
+        ):
+            target_ctx = self._in_flight[request.previous_response_id]
+        else:
+            async with self._lock:
+                if (
+                    request.previous_response_id is None
+                    and self._active_turn_ctx is not None
+                    and not self._active_turn_ctx.cancelled.is_set()
+                ):
+                    target_ctx = self._active_turn_ctx
+        if target_ctx is None:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "error": "steer_refused",
+                    "reason": "no_active_turn",
+                    "detail": self._steer_refusal_detail("no_active_turn"),
+                },
+            )
+        if target_ctx.retry_input or not await self._admit_live_injection(request, target_ctx):
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "error": "steer_refused",
+                    "reason": "steer_rejected",
+                    "detail": self._steer_refusal_detail("steer_rejected"),
+                },
+            )
+        steer_key = request.injection_id or f"steer_{uuid.uuid4().hex[:16]}"
+        if request.injection_id is None:
+            request = request.model_copy(update={"injection_id": steer_key})
+        fut = target_ctx._register_steer_result(steer_key)
+        target_ctx._push_injection(request)
+        try:
+            accepted, reason = await asyncio.wait_for(fut, timeout=10.0)
+        except TimeoutError:
+            target_ctx._discard_steer_result(steer_key)
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content={
+                    "error": "steer_ambiguous",
+                    "reason": "delivery_ambiguous",
+                    "detail": "Timed out waiting for steering confirmation.",
+                },
+            )
+        except asyncio.CancelledError:
+            target_ctx._discard_steer_result(steer_key)
+            raise
+        if accepted is True:
+            return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "steered"})
+        if accepted is None:
+            return JSONResponse(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                content={
+                    "error": "steer_ambiguous",
+                    "reason": reason or "delivery_ambiguous",
+                    "detail": "Steering delivery outcome could not be confirmed.",
+                },
+            )
+        refusal_reason = reason or "steer_rejected"
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "steer_refused",
+                "reason": refusal_reason,
+                "detail": self._steer_refusal_detail(refusal_reason),
+            },
+        )
+
     async def _start_or_inject_turn(
         self, request: CreateResponseRequest, *, session_id: str | None = None
     ) -> StreamingResponse | Response:
@@ -1899,6 +2014,9 @@ class HarnessApp:
         :raises OmnigentError: 409 for a steer with no live turn; 503 on
             shutdown.
         """
+        if request.delivery_mode == "steer":
+            return await self._handle_strict_steer(request)
+
         if request.retry_guard is not None and (
             self._active_turn_ctx is not None and not self._active_turn_ctx.cancelled.is_set()
         ):
@@ -2143,6 +2261,7 @@ class HarnessApp:
             run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await run_task
+        ctx._fail_pending_steers("no_active_turn")
         async with self._lock:
             self._in_flight.pop(ctx.response_id, None)
             if self._active_turn_ctx is ctx:

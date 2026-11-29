@@ -377,6 +377,10 @@ class ExecutorAdapter(HarnessApp):
             extra["permission_tier"] = request.permission_tier
         if request.host_permission_full:
             extra["host_permission_full"] = True
+        if request.delivery_mode is not None:
+            extra["delivery_mode"] = request.delivery_mode
+        elif request.strict_native_steer:
+            extra["delivery_mode"] = "steer"
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,
@@ -1176,6 +1180,18 @@ class ExecutorAdapter(HarnessApp):
                         SDKPeerOutcome.for_input(delivery, "unknown", "submission_failed")
                     )
                 continue
+            steer_key = injection.injection_id if injection.delivery_mode == "steer" else None
+
+            def _resolve_steer(
+                accepted_val: bool | None,
+                reason: str | None = None,
+                *,
+                _key: str | None = steer_key,
+            ) -> None:
+                resolver = getattr(ctx, "resolve_steer_result", None)
+                if resolver is not None:
+                    resolver(_key, accepted_val, reason)
+
             content = _extract_injection_content(
                 injection.input,
                 preserve_content_blocks=executor.preserves_message_content_blocks(),
@@ -1185,17 +1201,28 @@ class ExecutorAdapter(HarnessApp):
                     "skipping in-band injection with no supported payload: %r",
                     injection.input,
                 )
+                _resolve_steer(False, "empty_message")
                 continue
             if ctx.cancelled.is_set():
+                _resolve_steer(False, "no_active_turn")
                 return
+            if steer_key is not None:
+                if not executor.supports_live_message_queue():
+                    _resolve_steer(False, "harness_unsupported")
+                    continue
+                if getattr(ctx, "_pending_human_waits", 0):
+                    _resolve_steer(False, "awaiting_approval")
+                    continue
             if injection.input_admission_required:
                 try:
                     if not await ctx.claim_input_execution(
                         injection, boundary="injection_reserve"
                     ):
+                        _resolve_steer(False, "steer_rejected")
                         continue
                 except RuntimeError:
                     _logger.warning("in-band injection reservation unresolved", exc_info=True)
+                    _resolve_steer(None, "delivery_ambiguous")
                     continue
             try:
                 with (
@@ -1209,9 +1236,17 @@ class ExecutorAdapter(HarnessApp):
                         _logger, "native_input_steering_started", session_id=ctx.session_id
                     )
                     try:
-                        accepted = await executor.enqueue_session_message(
-                            self._session_key, content
+                        strict_fn = (
+                            getattr(executor, "enqueue_strict_steer", None)
+                            if steer_key is not None
+                            else None
                         )
+                        if strict_fn is not None:
+                            accepted = await strict_fn(self._session_key, content)
+                        else:
+                            accepted = await executor.enqueue_session_message(
+                                self._session_key, content
+                            )
                         outcome = "executor_accepted" if accepted else "executor_refused"
                     except InjectionDeliveryAmbiguous:
                         # The harness may already hold the message; resending could duplicate it.
@@ -1234,6 +1269,7 @@ class ExecutorAdapter(HarnessApp):
                         outcome=outcome,
                     )
             except asyncio.CancelledError:
+                _resolve_steer(False, "no_active_turn")
                 if injection.input_admission_required:
                     _emit_injection_unconfirmed(ctx, injection)
                 raise
@@ -1241,12 +1277,14 @@ class ExecutorAdapter(HarnessApp):
                 _logger.exception(
                     "inner executor.enqueue_session_message failed; in-band injection lost"
                 )
+                _resolve_steer(False, "steer_rejected")
                 if injection.input_admission_required:
                     _emit_injection_unconfirmed(ctx, injection)
                 continue
             if accepted is None:
                 # Keep the reservation fenced and drop the replay copy without
                 # claiming the draft reached the current turn.
+                _resolve_steer(None, "delivery_ambiguous")
                 _emit_injection_unconfirmed(ctx, injection)
                 watcher = asyncio.current_task()
                 if watcher is not None and watcher.cancelling():
@@ -1266,7 +1304,9 @@ class ExecutorAdapter(HarnessApp):
                 # Turn completion may cancel settlement after the executor accepted.
                 if accepted:
                     _emit_injection_consumed(ctx, injection)
+                    _resolve_steer(True, None)
             if not accepted:
+                _resolve_steer(False, "no_active_turn")
                 _logger.warning(
                     "inner executor refused in-band injection "
                     "(supports_live_message_queue=False?); LLM will "

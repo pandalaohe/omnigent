@@ -125,6 +125,12 @@ class PiNativeExecutor(Executor):
             yield ExecutorError(message="Pi native turn had no user text to send")
             return
         model = config.model if config is not None else None
+        delivery_mode = (config.extra or {}).get("delivery_mode") if config is not None else None
+        deliver_as = (
+            "steer"
+            if delivery_mode == "steer"
+            else ("followUp" if delivery_mode == "queue" else None)
+        )
         async with self._enqueue_lock:
             await asyncio.to_thread(self._refresh_auth_headers)
             try:
@@ -138,7 +144,10 @@ class PiNativeExecutor(Executor):
             with submission_scope(self._bridge_dir):
                 if model:
                     enqueue_model_change(self._bridge_dir, model)
-                enqueue_user_message(self._bridge_dir, text)
+                if deliver_as is not None:
+                    enqueue_user_message(self._bridge_dir, text, deliver_as=deliver_as)
+                else:
+                    enqueue_user_message(self._bridge_dir, text)
         yield TurnComplete(response=None)
 
     def _prepare_retry(self, text: str) -> None:

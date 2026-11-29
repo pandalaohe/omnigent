@@ -327,6 +327,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    SteerRefusedError,
     _append_pending_deferred_approvals,
     _archive_close_in_progress,
     _await_exit_report,
@@ -1844,7 +1845,7 @@ def register_events_routes(
         response: Response,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
-    ) -> dict[str, bool | str | None] | list[dict[str, bool | str | None]]:
+    ) -> dict[str, bool | str | None] | list[dict[str, bool | str | None]] | Response:
         """
         Route entry for :func:`_post_event_impl`.
 
@@ -1945,6 +1946,17 @@ def register_events_routes(
                     session_id,
                     body,
                     in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                )
+            except SteerRefusedError as exc:
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={
+                        "error": "steer_ambiguous" if exc.status_code == 502 else "steer_refused",
+                        "reason": exc.reason,
+                        "detail": exc.detail,
+                    },
                 )
             except HTTPException as exc:
                 waited = body.data.get("_input_approval_wait_seconds")
@@ -2795,22 +2807,33 @@ def register_events_routes(
                     and attempt[0] == identity.attempt_id
                     and attempt[1] in ("wait", "unknown")
                 ):
+                    from omnigent.sdk_peer_delivery import sdk_attempt_delivery
+
+                    attempt_delivery = sdk_attempt_delivery(record.reason)
                     phases: dict[str, AttemptPhase] = {
                         "accepted": "accepted",
                         "refused": "refused",
                         "unknown": "unknown",
                     }
                     phase = phases[outcome]
+                    next_state = (
+                        "failed"
+                        if outcome == "refused" and attempt_delivery == "steer"
+                        else {
+                            "accepted": "delivered",
+                            "refused": "queued",
+                            "unknown": "delivering",
+                        }[outcome]
+                    )
                     moved = await asyncio.to_thread(
                         peer_message_store.transition,
                         record.id,
-                        {"accepted": "delivered", "refused": "queued", "unknown": "delivering"}[
-                            outcome
-                        ],
+                        next_state,
                         sdk_attempt_reason(
                             identity.attempt_id,
                             phase,
                             released=(record.reason or "").startswith("released:"),
+                            delivery=attempt_delivery,
                         ),
                         ("delivering",),
                         expected_reason=record.reason,
@@ -5858,6 +5881,17 @@ def register_events_routes(
         relaunch_refusal_visible = False
         host_wait_started = time.monotonic()
         _host_conn: HostConnection | None = None
+        from omnigent.server.routes._sessions.orchestration import SteerRefusedError
+
+        if (
+            runner_client is None
+            and body.type == "message"
+            and body.data.get("delivery_mode") == "steer"
+        ):
+            raise SteerRefusedError(
+                "runner_offline",
+                "Cannot steer: session runner is offline.",
+            )
         if runner_client is None and conv.host_id is not None:
             known_exit = (
                 runner_exit_reports.get(conv.runner_id)
@@ -6600,6 +6634,8 @@ def register_events_routes(
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True, "forwarded": dispatch.forwarded}
+        if getattr(dispatch, "delivery_outcome", None) is not None:
+            response["delivery_outcome"] = dispatch.delivery_outcome
         if getattr(dispatch, "native_receipt_pending", False) is True:
             response["native_receipt_pending"] = True
         if dispatch.item_id is not None:

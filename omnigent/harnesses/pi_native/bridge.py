@@ -223,7 +223,7 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     return bool(config) and (Path(config).parent / _INPUT_READY_FILE).is_file()
 
 
-def enqueue_user_message(bridge_dir: Path, content: str) -> str:
+def enqueue_user_message(bridge_dir: Path, content: str, *, deliver_as: str | None = None) -> str:
     """
     Queue a web-originated user message for the resident Pi extension.
 
@@ -233,6 +233,8 @@ def enqueue_user_message(bridge_dir: Path, content: str) -> str:
 
     :param bridge_dir: Native Pi bridge directory.
     :param content: Plain text user message.
+    :param deliver_as: Optional explicit Pi delivery mode (``"steer"`` or
+        ``"followUp"``). Omitted lets the extension choose from live turn state.
     :returns: Opaque message id.
     """
     message_id = f"msg_{uuid.uuid4().hex}"
@@ -242,6 +244,8 @@ def enqueue_user_message(bridge_dir: Path, content: str) -> str:
         "content": content,
         "created_at": time.time(),
     }
+    if deliver_as in ("steer", "followUp"):
+        payload["deliverAs"] = deliver_as
     _enqueue_payload(bridge_dir, message_id, payload)
     return message_id
 

@@ -1027,6 +1027,15 @@ async def _set_codex_goal(client: CodexAppServerClient, *, thread_id: str, objec
         ) from exc
 
 
+class _CodexStrictSteerRefused(Exception):
+    """Strict steer cannot be honoured without falling back to ``turn/start``."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
 async def _inject_codex_turn(
     client: CodexAppServerClient,
     *,
@@ -1034,8 +1043,26 @@ async def _inject_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    strict_steer: bool = False,
 ) -> _CodexInjectionResult:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
+    if strict_steer:
+        try:
+            return await _inject_codex_turn_once(
+                client,
+                bridge_dir=bridge_dir,
+                state=state,
+                input_items=input_items,
+                settings_overrides=settings_overrides,
+                strict_steer=True,
+            )
+        except CodexAppServerResponseError as error:
+            if state.active_turn_id is not None and is_compaction_steer_refusal(error):
+                raise _CodexStrictSteerRefused(
+                    "compacting",
+                    "Codex is compacting and cannot accept mid-turn steering right now.",
+                ) from error
+            raise
     state = await _wait_for_shell_completion(client, bridge_dir, state)
     try:
         return await _inject_codex_turn_once(
@@ -1125,9 +1152,12 @@ async def _inject_codex_turn_once(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    strict_steer: bool = False,
 ) -> _CodexInjectionResult:
     """Steer an active turn or start one, recovering one proven stale steer."""
     if state.active_turn_id is None:
+        if strict_steer:
+            raise _CodexStrictSteerRefused("no_active_turn", "No active Codex turn to steer.")
         return await _start_codex_turn(
             client,
             bridge_dir=bridge_dir,
@@ -1153,6 +1183,11 @@ async def _inject_codex_turn_once(
     # newer turn B replaced it). Clear A only if it is still the bridge's value;
     # a concurrent turn/started(B) must survive this recovery.
     clear_active_turn_id_if_matches(bridge_dir, expected_turn_id)
+    if strict_steer:
+        raise _CodexStrictSteerRefused(
+            "no_active_turn",
+            "Codex turn ended before steering could be injected.",
+        )
     recovered_state = read_bridge_state(bridge_dir)
     if recovered_state is None or recovered_state.session_id != state.session_id:
         raise RuntimeError("Codex native bridge changed while recovering a stale turn")
@@ -1660,15 +1695,37 @@ class CodexNativeExecutor(Executor):
                                 await _set_codex_goal(
                                     client, thread_id=state.thread_id, objective=goal_objective
                                 )
-                            native_acceptance, started_state = await _inject_codex_turn(
-                                client,
-                                bridge_dir=self._bridge_dir,
-                                state=state,
-                                input_items=input_items,
-                                settings_overrides=settings_overrides,
+                            strict_steer = bool(
+                                config is not None
+                                and (config.extra or {}).get("delivery_mode") == "steer"
                             )
+                            if strict_steer:
+                                native_acceptance, started_state = await _inject_codex_turn(
+                                    client,
+                                    bridge_dir=self._bridge_dir,
+                                    state=state,
+                                    input_items=input_items,
+                                    settings_overrides=settings_overrides,
+                                    strict_steer=True,
+                                )
+                            else:
+                                native_acceptance, started_state = await _inject_codex_turn(
+                                    client,
+                                    bridge_dir=self._bridge_dir,
+                                    state=state,
+                                    input_items=input_items,
+                                    settings_overrides=settings_overrides,
+                                )
                             if started_state is not None:
                                 self._record_owned_turn(started_state)
+                    except _CodexStrictSteerRefused as exc:
+                        from omnigent.native.auto_retry import abandon_submission
+
+                        abandon_submission(self._bridge_dir)
+                        refusal_code = exc.reason
+                        error_msg = exc.detail
+                        undelivered = True
+                        preserve_session = True
                     except Exception as exc:
                         from omnigent.native.auto_retry import (
                             NativeRetryRejected,

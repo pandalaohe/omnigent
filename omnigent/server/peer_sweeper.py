@@ -56,8 +56,10 @@ from omnigent.server.routes.sessions.routes_peer import (
     _PEER_INBOUND_HOLD,
     _PEER_INBOUND_LABEL,
     _PEER_INBOUND_REFUSE,
+    _PEER_QUEUE_NEXT_TURN_REASON,
     _PEER_RELEASED_REASON,
     _first_text_block,
+    _is_queue_next_turn_reason,
     _native_attempt_id,
     _native_claimed,
     _needs_native_peer_receipt,
@@ -474,6 +476,8 @@ class PeerSweeper:
         # back the same mutable row on every read, so ``record.state``
         # itself can flip to ``delivering`` as a side effect of that CAS.
         origin_state = record.state
+        queue_only = _is_queue_next_turn_reason(record.reason)
+        allowed_states = ("idle",) if queue_only else ("idle", "steerable")
         sdk_capable = self._sdk_capable(receiver)
         if sdk_attempt(record.reason) is not None and not sdk_capable:
             # A receipt-controlled attempt must never fall back to legacy delivery.
@@ -481,13 +485,16 @@ class PeerSweeper:
         attempt_reason = _PEER_RELEASED_REASON if _released_peer_reason(record.reason) else None
         if sdk_capable:
             attempt_reason = sdk_attempt_reason(
-                secrets.token_hex(16), "wait", released=_released_peer_reason(record.reason)
+                secrets.token_hex(16),
+                "wait",
+                released=_released_peer_reason(record.reason),
+                delivery="queue" if queue_only else None,
             )
         elif _needs_native_peer_receipt(receiver):
             prefix = f"{_PEER_RELEASED_REASON}:" if _released_peer_reason(record.reason) else ""
             attempt_reason = f"{prefix}{_NATIVE_ATTEMPT_REASON_PREFIX}{secrets.token_hex(16)}"
         state, _runner_online = await self._true_state(receiver, receiver=True)
-        if state not in ("idle", "steerable"):
+        if state not in allowed_states:
             return
         moved = await asyncio.to_thread(
             self._store.claim_oldest,
@@ -519,9 +526,13 @@ class PeerSweeper:
         # abandons this attempt for a later tick (a dialog / approval or a
         # non-steerable harness must not be interrupted mid-turn).
         recheck_state, _recheck_runner_online = await self._true_state(receiver, receiver=True)
-        if recheck_state not in ("idle", "steerable"):
+        if recheck_state not in allowed_states:
             await self._revert_delivering(
-                record, origin_state, "busy_recheck", expected_reason=attempt_reason
+                record,
+                origin_state,
+                "busy_recheck",
+                expected_reason=attempt_reason,
+                queue_only=queue_only,
             )
             return
         request = self._synthetic_request(receiver.id, self._app)
@@ -530,6 +541,17 @@ class PeerSweeper:
         )
         try:
             sdk_identity = sdk_attempt(attempt_reason)
+            deliver_kwargs: dict[str, Any] = {
+                "attempt_id": (
+                    sdk_identity[0]
+                    if sdk_identity is not None
+                    else _native_attempt_id(attempt_reason)
+                ),
+                "expected_reason": attempt_reason,
+                "acting_user_id": receiver_owner,
+            }
+            if queue_only:
+                deliver_kwargs["delivery_mode"] = "queue"
             result_state, reason = await self._deliver(
                 request,
                 sender,
@@ -537,13 +559,7 @@ class PeerSweeper:
                 record.ref,
                 record.id,
                 record.text,
-                attempt_id=(
-                    sdk_identity[0]
-                    if sdk_identity is not None
-                    else _native_attempt_id(attempt_reason)
-                ),
-                expected_reason=attempt_reason,
-                acting_user_id=receiver_owner,
+                **deliver_kwargs,
             )
         except Exception:
             # ``_deliver`` already maps its own expected failures to a
@@ -556,7 +572,11 @@ class PeerSweeper:
             # Revert to the state it came from so the next tick retries;
             # only the closed check above ends a record from here.
             await self._revert_delivering(
-                record, origin_state, reason or "not_ready", expected_reason=attempt_reason
+                record,
+                origin_state,
+                reason or "not_ready",
+                expected_reason=attempt_reason,
+                queue_only=queue_only,
             )
             return
         if result_state == "rejected":
@@ -602,6 +622,7 @@ class PeerSweeper:
         reason: str,
         *,
         expected_reason: str | None = None,
+        queue_only: bool = False,
     ) -> None:
         """Abandon a claimed ``delivering`` record without a terminal state.
 
@@ -613,11 +634,22 @@ class PeerSweeper:
         ``None``, and overwriting it with the revert cause would make the
         next sweep re-hold a message the user explicitly released.
         """
+        released = _released_peer_reason(record.reason)
+        if queue_only:
+            revert_reason = (
+                f"{_PEER_RELEASED_REASON}:{_PEER_QUEUE_NEXT_TURN_REASON}"
+                if released
+                else _PEER_QUEUE_NEXT_TURN_REASON
+            )
+        elif released:
+            revert_reason = _PEER_RELEASED_REASON
+        else:
+            revert_reason = reason
         await asyncio.to_thread(
             self._store.transition,
             record.id,
             origin_state,
-            _PEER_RELEASED_REASON if _released_peer_reason(record.reason) else reason,
+            revert_reason,
             ("delivering",),
             expected_reason=expected_reason,
             exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
@@ -852,12 +884,17 @@ class PeerSweeper:
                         record, "expired", None, receiver.title if receiver else None, self._app
                     )
             elif phase == "wait" and (age_from is None or now - age_from >= _RECONCILE_GRACE_S):
+                from omnigent.sdk_peer_delivery import sdk_attempt_delivery
+
                 await asyncio.to_thread(
                     self._store.transition,
                     record.id,
                     "delivering",
                     sdk_attempt_reason(
-                        attempt_id, "unknown", released=_released_peer_reason(record.reason)
+                        attempt_id,
+                        "unknown",
+                        released=_released_peer_reason(record.reason),
+                        delivery=sdk_attempt_delivery(record.reason),
                     ),
                     ("delivering",),
                     expected_reason=record.reason,

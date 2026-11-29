@@ -2798,6 +2798,8 @@ class _PiSessionState:
     peer_turn_active: bool = False
     peer_pending: dict[str, _PiPeerPending] = field(default_factory=dict)
     peer_commands: set[str] = field(default_factory=set)
+    steer_waiters: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
+    strict_steer_ids: set[str] = field(default_factory=set)
     # Set once the current prompt has been aborted; cleared once Pi accepts the next prompt.
     abort_requested: bool = False
 
@@ -3858,12 +3860,56 @@ class PiExecutor(Executor):
         except Exception:  # noqa: BLE001 — a partial write has no definitive delivery outcome
             await report(SDKPeerOutcome.for_input(delivery, "unknown", "pi_steer_write"))
 
+    async def enqueue_strict_steer(  # type: ignore[explicit-any]
+        self,
+        session_key: str,
+        content: str | dict[str, Any],
+    ) -> bool:
+        """Send a strict steering message to Pi and await its RPC acceptance response."""
+        from omnigent.runtime.harnesses._executor_adapter import InjectionDeliveryAmbiguous
+
+        state = self._session_states.get(session_key)
+        if state is None or state.rpc is None or not state.peer_turn_active:
+            return False
+        proc = getattr(state.rpc, "process", None)
+        if proc is not None and getattr(proc, "stdin", None) is None:
+            return False
+        text = content if isinstance(content, str) else str(content)
+        command_id = f"steer_{uuid4().hex[:12]}"
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        state.strict_steer_ids.add(command_id)
+        state.steer_waiters[command_id] = fut
+        try:
+            await state.rpc.send_command(
+                {
+                    "id": command_id,
+                    "type": "steer",
+                    "message": text,
+                }
+            )
+            return bool(await asyncio.wait_for(fut, timeout=10.0))
+        except TimeoutError as exc:
+            raise InjectionDeliveryAmbiguous(
+                "Timed out waiting for Pi RPC steer response"
+            ) from exc
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("PiExecutor: strict steer ambiguous error: %s", exc)
+            raise InjectionDeliveryAmbiguous(f"Pi RPC steer delivery ambiguous: {exc}") from exc
+        finally:
+            state.steer_waiters.pop(command_id, None)
+
     async def finish_peer_messages(self, session_key: str) -> None:
         """Drop executable pending input at turn end; never blindly resubmit it."""
         state = self._session_states.get(session_key)
         pending = []
         if state is not None:
             state.peer_turn_active = False
+            for waiter in state.steer_waiters.values():
+                if not waiter.done():
+                    waiter.set_result(False)
+            state.steer_waiters.clear()
             pending.extend(state.peer_pending.values())
             state.peer_pending.clear()
         initial = self._peer_initial.pop(session_key, None)
@@ -5228,6 +5274,7 @@ class PiExecutor(Executor):
             raise
         log_bootstrap("installed")
         state.rpc = rpc
+        state.strict_steer_ids.clear()
         state.system_prompt = system_prompt
         state.model = effective_model
         state.model_selection = pi_model
@@ -5594,6 +5641,19 @@ class PiExecutor(Executor):
             # Skip the command-ack response.
             if event_type == "response":
                 command_id = event.get("id")
+                if (
+                    turn_state is not None
+                    and isinstance(command_id, str)
+                    and (
+                        command_id in turn_state.steer_waiters
+                        or command_id in turn_state.strict_steer_ids
+                    )
+                ):
+                    turn_state.strict_steer_ids.discard(command_id)
+                    waiter = turn_state.steer_waiters.pop(command_id, None)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_result(bool(event.get("success", True)))
+                    continue
                 if (
                     turn_state is not None
                     and isinstance(command_id, str)

@@ -70,11 +70,37 @@ class SDKPeerOutcome:
 ReportPeerOutcome = Callable[[SDKPeerOutcome], Awaitable[None]]
 
 
-def sdk_attempt_reason(attempt_id: str, phase: AttemptPhase, *, released: bool = False) -> str:
+_DELIVERY_PREFIXES: dict[Literal["queue", "steer"], str] = {
+    "queue": "q:",
+    "steer": "s:",
+}
+
+
+def sdk_attempt_reason(
+    attempt_id: str,
+    phase: AttemptPhase,
+    *,
+    released: bool = False,
+    delivery: Literal["queue", "steer"] | None = None,
+) -> str:
     """Encode an attempt in the existing bounded reason column."""
     if not _ID.fullmatch(attempt_id):
         raise ValueError("Invalid SDK peer attempt ID")
-    return ("released:" if released else "") + _PREFIXES[phase] + attempt_id
+    prefix = "released:" if released else ""
+    if delivery is not None:
+        prefix += _DELIVERY_PREFIXES[delivery]
+    return prefix + _PREFIXES[phase] + attempt_id
+
+
+def sdk_attempt_delivery(reason: str | None) -> Literal["queue", "steer"] | None:
+    """Decode an optional explicit delivery tag from an SDK attempt reason."""
+    if reason is None:
+        return None
+    raw = reason.removeprefix("released:")
+    for mode, prefix in _DELIVERY_PREFIXES.items():
+        if raw.startswith(prefix):
+            return mode
+    return None
 
 
 def sdk_attempt(reason: str | None) -> tuple[str, AttemptPhase] | None:
@@ -82,6 +108,10 @@ def sdk_attempt(reason: str | None) -> tuple[str, AttemptPhase] | None:
     if reason is None:
         return None
     raw = reason.removeprefix("released:")
+    for prefix in _DELIVERY_PREFIXES.values():
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :]
+            break
     for phase, prefix in _PREFIXES.items():
         if raw.startswith(prefix) and _ID.fullmatch(raw[len(prefix) :]):
             return raw[len(prefix) :], phase

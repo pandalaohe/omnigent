@@ -792,3 +792,218 @@ def test_wait_seconds_negative_rejected() -> None:
     """A negative wait fails fast with the non-negative message."""
     with pytest.raises(ValueError, match="non-negative integer"):
         tool_dispatch._peer_send_opts_from_args({"wait_seconds": -1})
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_rejects_invalid_delivery_mode() -> None:
+    """Invalid ``delivery`` values fail loudly before touching the server."""
+    import asyncio as _asyncio
+
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+
+    async with _client(lambda _req: httpx.Response(500)) as client:
+        out = await _execute_subagent_tool(
+            {"session_id": _TARGET, "args": "hi", "delivery": "interrupt"},
+            server_client=client,
+            conversation_id=_CALLER,
+            agent_spec=AgentSpec(spec_version=1),
+            session_inbox=inbox,
+        )
+    assert "invalid 'delivery'" in out
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_steer_refuses_new_or_idle_child() -> None:
+    """Strict steer refuses creating a new child or steering an idle child."""
+    import asyncio as _asyncio
+
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request.url.path)
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "agent_id": "agent_1", "labels": {}})
+        if request.method == "GET" and request.url.path in (
+            "/v1/sessions",
+            f"/v1/sessions/{_CALLER}/children",
+            f"/v1/sessions/{_CALLER}/child_sessions",
+        ):
+            return httpx.Response(200, json={"data": [], "sessions": [], "children": []})
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            return httpx.Response(
+                200,
+                json={**_snapshot(parent=_CALLER), "status": "idle"},
+            )
+        return httpx.Response(404)
+
+    spec = AgentSpec(
+        spec_version=1,
+        sub_agents=[AgentSpec(spec_version=1, name="worker")],
+    )
+    async with _client(handler) as client:
+        out_new = json.loads(
+            await _execute_subagent_tool(
+                {"agent": "worker", "title": "fresh", "args": "stop", "delivery": "steer"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+        out_idle = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "stop", "delivery": "steer"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+    assert out_new["error"] == "steer_refused"
+    assert out_new["reason"] == "no_active_turn"
+    assert out_idle["error"] == "steer_refused"
+    assert out_idle["reason"] == "no_active_turn"
+    assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_steer_and_queue_to_running_child() -> None:
+    """Explicit ``steer`` and ``queue`` forward ``delivery_mode`` and surface refusal reasons."""
+    import asyncio as _asyncio
+
+    from omnigent.spec.types import AgentSpec
+
+    inbox: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+    posted_bodies: list[dict[str, Any]] = []
+    mode_response: dict[str, tuple[int, dict[str, Any]]] = {
+        "steer_ok": (202, {"queued": True, "forwarded": True, "delivery_outcome": "steered"}),
+        "steer_refused": (
+            409,
+            {
+                "error": "steer_refused",
+                "reason": "harness_unsupported",
+                "detail": "Harness 'ag-acp' does not support mid-turn steering.",
+            },
+        ),
+        "queue_ok": (202, {"queued": True, "forwarded": True, "delivery_outcome": "queued"}),
+    }
+    current_case = "steer_ok"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            return httpx.Response(
+                200,
+                json={**_snapshot(parent=_CALLER), "status": "running", "runner_online": True},
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "labels": {}})
+        if request.method == "PATCH":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{_TARGET}/events":
+            posted_bodies.append(json.loads(request.content))
+            code, payload = mode_response[current_case]
+            return httpx.Response(code, json=payload)
+        return httpx.Response(404)
+
+    spec = AgentSpec(spec_version=1)
+    async with _client(handler) as client:
+        current_case = "steer_ok"
+        steered = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "nudge", "delivery": "steer"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+        current_case = "steer_refused"
+        refused = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "nudge", "delivery": "steer"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+        current_case = "queue_ok"
+        queued = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "next step", "delivery": "queue"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+
+    assert posted_bodies[0]["data"]["delivery_mode"] == "steer"
+    assert steered["delivery"] == "steer"
+    assert steered["delivery_outcome"] == "steered"
+    assert steered["status"] == "running"
+
+    assert posted_bodies[1]["data"]["delivery_mode"] == "steer"
+    assert refused["error"] == "steer_refused"
+    assert refused["reason"] == "harness_unsupported"
+    assert "ag-acp" in refused["message"]
+
+    assert posted_bodies[2]["data"]["delivery_mode"] == "queue"
+    assert queued["delivery"] == "queue"
+    assert queued["delivery_outcome"] == "queued"
+    assert queued["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_peer_forwards_delivery_mode() -> None:
+    """Peer sends pass explicit ``delivery`` and omit it on default calls."""
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_TARGET}":
+            return httpx.Response(200, json=_snapshot(parent="conv_other"))
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_CALLER}":
+            return httpx.Response(200, json={"id": _CALLER, "labels": {}})
+        if (
+            request.method == "POST"
+            and request.url.path == f"/v1/sessions/{_TARGET}/peer-messages"
+        ):
+            body = json.loads(request.content)
+            seen.append(body)
+            return httpx.Response(200, json=_send_response())
+        return httpx.Response(404)
+
+    async with _client(handler) as client:
+        await _send_to_existing_session(
+            _TARGET,
+            "default msg",
+            server_client=client,
+            conversation_id=_CALLER,
+            peer_messaging_enabled=True,
+        )
+        await _send_to_existing_session(
+            _TARGET,
+            "queued msg",
+            server_client=client,
+            conversation_id=_CALLER,
+            peer_messaging_enabled=True,
+            delivery="queue",
+        )
+        await _send_to_existing_session(
+            _TARGET,
+            "steered msg",
+            server_client=client,
+            conversation_id=_CALLER,
+            peer_messaging_enabled=True,
+            delivery="steer",
+        )
+
+    assert "delivery" not in seen[0]
+    assert seen[1]["delivery"] == "queue"
+    assert seen[2]["delivery"] == "steer"

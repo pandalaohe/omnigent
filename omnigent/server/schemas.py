@@ -1528,6 +1528,10 @@ class CreateResponseRequest(BaseModel):
     injection_id: str | None = None
     peer_delivery: dict[str, str] | None = None
     peer_delivery_start: bool = False
+    delivery_mode: SkipJsonSchema[Literal["queue", "steer"] | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    strict_native_steer: SkipJsonSchema[bool] = False
     # Trusted runner control metadata; excluded from the public request schema.
     startup_attempt: SkipJsonSchema[StartupAttemptRef | None] = None
     startup_required: SkipJsonSchema[bool] = False

@@ -38,7 +38,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -2221,6 +2221,7 @@ async def _post_child_message_event(
     content: list[_JsonObject],
     created_by: str | None,
     input_id: str | None = None,
+    delivery_mode: Literal["queue", "steer"] | None = None,
 ) -> httpx.Response:
     """Post a child message, retrying once without best-effort attribution."""
     from omnigent.server.session_collab import AGENT_SESSION_HEADER
@@ -2228,13 +2229,16 @@ async def _post_child_message_event(
     input_id = input_id or uuid.uuid4().hex
 
     def _payload(actor: str | None) -> _JsonObject:
+        data: _JsonObject = {
+            "role": "user",
+            "content": content,
+            "stable_id": input_id,
+        }
+        if delivery_mode is not None:
+            data["delivery_mode"] = delivery_mode
         return {
             "type": "message",
-            "data": {
-                "role": "user",
-                "content": content,
-                "stable_id": input_id,
-            },
+            "data": data,
             **({"created_by": actor} if actor is not None else {}),
         }
 
@@ -2262,6 +2266,105 @@ async def _post_child_message_event(
     return await post(None)
 
 
+def _delivery_mode_from_args(args: _JsonObject) -> Literal["queue", "steer"] | None:
+    """Validate optional top-level ``delivery`` argument for ``sys_session_send``."""
+    raw = args.get("delivery")
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw == "queue":
+        return "queue"
+    if isinstance(raw, str) and raw == "steer":
+        return "steer"
+    raise ValueError("must be 'queue' or 'steer'")
+
+
+def _steer_refused_json(
+    reason: str,
+    message: str,
+    *,
+    conversation_id: str | None = None,
+) -> str:
+    payload: _JsonObject = {
+        "error": "steer_refused",
+        "reason": reason,
+        "delivery": "steer",
+        "message": message,
+    }
+    if conversation_id is not None:
+        payload["conversation_id"] = conversation_id
+    return json.dumps(payload)
+
+
+def _steer_ambiguous_json(
+    reason: str,
+    detail: str,
+    *,
+    conversation_id: str | None = None,
+) -> str:
+    payload: _JsonObject = {
+        "status": "steer_ambiguous",
+        "delivery": "steer",
+        "delivery_outcome": "ambiguous",
+        "reason": reason,
+        "detail": detail,
+        "message": (
+            f"Steering outcome ambiguous ({reason}): {detail}. "
+            "Check the target session before retrying to avoid duplicate work."
+        ),
+    }
+    if conversation_id is not None:
+        payload["conversation_id"] = conversation_id
+    return json.dumps(payload)
+
+
+def _parse_steer_refused_http(
+    resp: httpx.Response,
+    *,
+    conversation_id: str | None = None,
+) -> str | None:
+    """Extract structured steer refusal (409) or ambiguous (502) JSON, if present."""
+    if resp.status_code not in (409, 502):
+        return None
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    inner = body.get("detail") if isinstance(body.get("detail"), dict) else body
+    if not isinstance(inner, dict):
+        return None
+    err = inner.get("error")
+    reason = inner.get("reason")
+    detail = inner.get("detail")
+    if resp.status_code == 409 and err == "steer_refused":
+        return _steer_refused_json(
+            reason if isinstance(reason, str) and reason else "steer_rejected",
+            detail if isinstance(detail, str) and detail else "Steering was refused.",
+            conversation_id=conversation_id,
+        )
+    if resp.status_code == 502 and err == "steer_ambiguous":
+        return _steer_ambiguous_json(
+            reason if isinstance(reason, str) and reason else "delivery_ambiguous",
+            detail
+            if isinstance(detail, str) and detail
+            else "Steering delivery outcome could not be confirmed.",
+            conversation_id=conversation_id,
+        )
+    return None
+
+
+def _response_delivery_outcome(resp: httpx.Response) -> str | None:
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    outcome = body.get("delivery_outcome")
+    return outcome if isinstance(outcome, str) and outcome else None
+
+
 async def _send_to_in_flight_child(
     child_session_id: str,
     message: str,
@@ -2276,6 +2379,7 @@ async def _send_to_in_flight_child(
     remote: bool = False,
     host_id: str | None = None,
     placement_label: str | None = None,
+    delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
     """Steer a message into a sub-agent whose turn is already in flight.
 
@@ -2347,6 +2451,7 @@ async def _send_to_in_flight_child(
             child_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            delivery_mode=delivery,
         )
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
@@ -2355,12 +2460,29 @@ async def _send_to_in_flight_child(
             f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
             f"{type(exc).__name__}: {exc}"
         )
+    if delivery == "steer":
+        refused = _parse_steer_refused_http(msg_resp, conversation_id=child_session_id)
+        if refused is not None:
+            return refused
+        if not _message_post_accepted(msg_resp):
+            if _message_post_needs_runner_wait(msg_resp):
+                return _steer_refused_json(
+                    "runner_offline",
+                    "Cannot steer: child session runner is offline.",
+                    conversation_id=child_session_id,
+                )
+            return _steer_refused_json(
+                "steer_rejected",
+                _undelivered_child_message_error(msg_resp),
+                conversation_id=child_session_id,
+            )
     if not _message_post_accepted(msg_resp):
         return (
             f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
             f"{_undelivered_child_message_error(msg_resp)}"
         )
 
+    delivery_outcome = _response_delivery_outcome(msg_resp)
     flows.note_child_dispatch(conversation_id, child_session_id)
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
@@ -2415,23 +2537,51 @@ async def _send_to_in_flight_child(
                     stamp_error,
                 )
 
-    return json.dumps(
-        {
-            "task_id": child_session_id,
-            "handle_id": child_session_id,
-            "conversation_id": child_session_id,
-            "kind": "sub_agent",
-            "agent": agent,
-            "title": title,
-            "status": "running",
-            "message": (
-                f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
-                "message was injected into the running turn, which picks it up as it yields. "
-                "The turn's single result still arrives via sys_read_inbox — don't resend to "
-                "await it."
-            ),
-        }
-    )
+    if delivery == "queue":
+        resolved_outcome = delivery_outcome or "queued"
+        return json.dumps(
+            {
+                "task_id": child_session_id,
+                "handle_id": child_session_id,
+                "conversation_id": child_session_id,
+                "kind": "sub_agent",
+                "agent": agent,
+                "title": title,
+                "delivery": "queue",
+                "delivery_outcome": resolved_outcome,
+                "status": "queued" if resolved_outcome == "queued" else "running",
+                "message": (
+                    f"Queued for the next turn of sub-agent {agent!r} title {title!r}: the "
+                    "message will wait for the running turn to finish and will not be injected "
+                    "mid-turn. The result arrives via sys_read_inbox — don't resend to await it."
+                ),
+            }
+        )
+    handle_payload: _JsonObject = {
+        "task_id": child_session_id,
+        "handle_id": child_session_id,
+        "conversation_id": child_session_id,
+        "kind": "sub_agent",
+        "agent": agent,
+        "title": title,
+        "status": "running",
+        "message": (
+            f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
+            "message was injected into the running turn, which picks it up as it yields. "
+            "The turn's single result still arrives via sys_read_inbox — don't resend to "
+            "await it."
+        ),
+    }
+    if delivery == "steer":
+        if delivery_outcome != "steered":
+            return _steer_ambiguous_json(
+                "steer_unconfirmed",
+                "Server did not positively confirm mid-turn steering.",
+                conversation_id=child_session_id,
+            )
+        handle_payload["delivery"] = "steer"
+        handle_payload["delivery_outcome"] = "steered"
+    return json.dumps(handle_payload)
 
 
 def _subagent_model_from_args(args: _JsonObject) -> str | None:
@@ -4021,6 +4171,11 @@ async def _execute_subagent_tool(
     except ValueError as exc:
         return f"Error: sys_session_send invalid peer option: {exc}"
 
+    try:
+        delivery = _delivery_mode_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'delivery': {exc}"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -4081,6 +4236,7 @@ async def _execute_subagent_tool(
             correlation_id=peer_opts.correlation_id,
             wait_seconds=peer_opts.wait_seconds,
             wait_for_reply_seconds=peer_opts.wait_for_reply_seconds,
+            delivery=delivery,
         )
 
     # Named mode: (agent, title) spawn-or-continue.
@@ -4225,6 +4381,13 @@ async def _execute_subagent_tool(
             "launching",
             "launch_unconfirmed",
         }:
+            if delivery == "steer":
+                return _steer_refused_json(
+                    "turn_starting",
+                    f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
+                    "its turn is still starting.",
+                    conversation_id=child_session_id,
+                )
             # The child's turn hasn't started streaming yet, so there is no
             # active turn to inject into and a send now could race a parallel
             # start. Ask the caller to retry once it is running (a matter of a
@@ -4262,8 +4425,22 @@ async def _execute_subagent_tool(
                 placement_label=_placement_label(
                     member_host_name, _optional_string(existing.get("workspace"))
                 ),
+                delivery=delivery,
+            )
+        if delivery == "steer":
+            return _steer_refused_json(
+                "no_active_turn",
+                f"Cannot steer sub-agent {sub_agent_name!r} title {session_name!r}: "
+                "no active turn is running.",
+                conversation_id=child_session_id,
             )
     else:
+        if delivery == "steer":
+            return _steer_refused_json(
+                "no_active_turn",
+                f"Cannot steer sub-agent {sub_agent_name!r} title "
+                f"{session_name or '(new)'!r}: no active session or running turn exists.",
+            )
         _auto_ordinal = False
         if not session_name:
             # No title hint — auto-generate a structured session name
@@ -4802,6 +4979,7 @@ async def _execute_subagent_tool(
             child_session_id,
             content=message_content,
             created_by=dispatch_created_by,
+            delivery_mode=delivery,
         )
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
@@ -4842,18 +5020,23 @@ async def _execute_subagent_tool(
 
     # Return the structured handle mirrored from ``spawn.py``. The debug panel
     # parses this to discover child sessions in the sidebar.
-    return json.dumps(
-        {
-            "task_id": child_session_id,
-            "handle_id": child_session_id,
-            "conversation_id": child_session_id,
-            "kind": "sub_agent",
-            "agent": sub_agent_name,
-            "title": session_name,
-            "status": "launching",
-            "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
-        }
-    )
+    fresh_handle: _JsonObject = {
+        "task_id": child_session_id,
+        "handle_id": child_session_id,
+        "conversation_id": child_session_id,
+        "kind": "sub_agent",
+        "agent": sub_agent_name,
+        "title": session_name,
+        "status": "launching",
+        "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
+    }
+    if delivery == "queue":
+        fresh_outcome = _response_delivery_outcome(msg_resp) or "started"
+        fresh_handle["delivery"] = "queue"
+        fresh_handle["delivery_outcome"] = fresh_outcome
+        if fresh_outcome == "queued":
+            fresh_handle["status"] = "queued"
+    return json.dumps(fresh_handle)
 
 
 async def _send_peer_message(
@@ -4865,6 +5048,7 @@ async def _send_peer_message(
     correlation_id: str | None = None,
     wait_seconds: int = 0,
     wait_for_reply_seconds: int = 0,
+    delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
     """Send a chat-style message to a non-child session via the peer route.
 
@@ -4891,6 +5075,8 @@ async def _send_peer_message(
     }
     if correlation_id is not None:
         body["correlation_id"] = correlation_id
+    if delivery is not None:
+        body["delivery"] = delivery
     try:
         resp = await server_client.post(
             f"/v1/sessions/{target_session_id}/peer-messages",
@@ -5181,6 +5367,7 @@ async def _send_to_descendant_session(
     server_client: httpx.AsyncClient,
     snap_data: _JsonObject,
     created_by: str | None,
+    delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
     """Post to a descendant without tracking it on the caller (D1).
 
@@ -5220,12 +5407,19 @@ async def _send_to_descendant_session(
     )
     instance_title = parsed.title if parsed.title is not None else (display_title or "")
     parent_id = _optional_string(snap_data.get("parent_session_id")) or "unknown"
+    if delivery == "steer" and snap_data.get("status") not in ("running", "waiting"):
+        return _steer_refused_json(
+            "no_active_turn",
+            f"Cannot steer descendant session {target_session_id!r}: no active turn is running.",
+            conversation_id=target_session_id,
+        )
     try:
         msg_resp = await _post_child_message_recovering(
             server_client,
             target_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            delivery_mode=delivery,
         )
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
@@ -5234,28 +5428,55 @@ async def _send_to_descendant_session(
             f"Error: sys_session_send failed to send message to descendant "
             f"{target_session_id!r}: {type(exc).__name__}: {exc}"
         )
+    if delivery == "steer":
+        refused = _parse_steer_refused_http(msg_resp, conversation_id=target_session_id)
+        if refused is not None:
+            return refused
+        if not _message_post_accepted(msg_resp):
+            return _steer_refused_json(
+                "runner_offline"
+                if _message_post_needs_runner_wait(msg_resp)
+                else "steer_rejected",
+                _undelivered_child_message_error(msg_resp),
+                conversation_id=target_session_id,
+            )
     if not _message_post_accepted(msg_resp):
         return (
             f"Error: sys_session_send failed to send message to descendant "
             f"{target_session_id!r}: {_undelivered_child_message_error(msg_resp)}"
         )
-    return json.dumps(
-        {
-            "task_id": target_session_id,
-            "handle_id": target_session_id,
-            "conversation_id": target_session_id,
-            "kind": "sub_agent",
-            "agent": agent_label,
-            "title": instance_title,
-            "status": "running",
-            "parent_session_id": parent_id,
-            "message": (
-                f"Message sent to descendant sub-agent {agent_label} title "
-                f"{instance_title!r} ({target_session_id}); the result returns to "
-                f"its parent {parent_id}, not to you. Read that session to collect it."
-            ),
-        }
-    )
+    desc_payload: _JsonObject = {
+        "task_id": target_session_id,
+        "handle_id": target_session_id,
+        "conversation_id": target_session_id,
+        "kind": "sub_agent",
+        "agent": agent_label,
+        "title": instance_title,
+        "status": "running",
+        "parent_session_id": parent_id,
+        "message": (
+            f"Message sent to descendant sub-agent {agent_label} title "
+            f"{instance_title!r} ({target_session_id}); the result returns to "
+            f"its parent {parent_id}, not to you. Read that session to collect it."
+        ),
+    }
+    if delivery == "steer":
+        desc_outcome = _response_delivery_outcome(msg_resp)
+        if desc_outcome != "steered":
+            return _steer_ambiguous_json(
+                "steer_unconfirmed",
+                "Server did not positively confirm mid-turn steering.",
+                conversation_id=target_session_id,
+            )
+        desc_payload["delivery"] = "steer"
+        desc_payload["delivery_outcome"] = "steered"
+    elif delivery == "queue":
+        desc_outcome = _response_delivery_outcome(msg_resp) or "queued"
+        desc_payload["delivery"] = "queue"
+        desc_payload["delivery_outcome"] = desc_outcome
+        if desc_outcome == "queued":
+            desc_payload["status"] = "queued"
+    return json.dumps(desc_payload)
 
 
 async def _send_to_existing_session(
@@ -5270,6 +5491,7 @@ async def _send_to_existing_session(
     correlation_id: str | None = None,
     wait_seconds: int = 0,
     wait_for_reply_seconds: int = 0,
+    delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
     """
     Post a message to an existing direct-child session, return a handle.
@@ -5310,7 +5532,12 @@ async def _send_to_existing_session(
     from omnigent.runner import subagent_work as _subagent_work
 
     try:
-        snap = await _get_session_metadata(server_client, target_session_id, timeout=30.0)
+        snap = await _get_session_metadata(
+            server_client,
+            target_session_id,
+            timeout=30.0,
+            include_live_status=(delivery == "steer"),
+        )
     except Exception as exc:  # noqa: BLE001
         return f"Error: sys_session_send failed to look up session: {exc}"
     if snap.status_code == 404:
@@ -5333,6 +5560,7 @@ async def _send_to_existing_session(
                 server_client=server_client,
                 snap_data=snap_data,
                 created_by=created_by,
+                delivery=delivery,
             )
         if peer_messaging_enabled:
             return await _send_peer_message(
@@ -5343,6 +5571,7 @@ async def _send_to_existing_session(
                 correlation_id=correlation_id,
                 wait_seconds=wait_seconds,
                 wait_for_reply_seconds=wait_for_reply_seconds,
+                delivery=delivery,
             )
         return json.dumps(
             {
@@ -5398,6 +5627,12 @@ async def _send_to_existing_session(
     )
     existing_work = _subagent_work.get_subagent_work(target_session_id)
     if existing_work is not None and existing_work.status in {"launching", "launch_unconfirmed"}:
+        if delivery == "steer":
+            return _steer_refused_json(
+                "turn_starting",
+                f"Cannot steer session {target_session_id!r}: its turn is still starting.",
+                conversation_id=target_session_id,
+            )
         # No active turn to inject into yet; a send now could race a parallel
         # start. Ask the caller to retry once it is running.
         return (
@@ -5428,6 +5663,13 @@ async def _send_to_existing_session(
             remote=remote_child,
             host_id=child_host if remote_child else None,
             placement_label=child_placement,
+            delivery=delivery,
+        )
+    if delivery == "steer":
+        return _steer_refused_json(
+            "no_active_turn",
+            f"Cannot steer session {target_session_id!r}: no active turn is running.",
+            conversation_id=target_session_id,
         )
     work_id = _subagent_work.new_subagent_work_id()
     prior_result_key, stamp_error = await _prepare_child_dispatch(
@@ -5471,6 +5713,7 @@ async def _send_to_existing_session(
             target_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            delivery_mode=delivery,
         )
     except _ChildMessageDeliveryUnknown as exc:
         return exc.handle()
@@ -5489,18 +5732,23 @@ async def _send_to_existing_session(
         # the work started before it would treat an unsent dispatch as running.
         _subagent_work.mark_subagent_work_started(target_session_id)
 
-    return json.dumps(
-        {
-            "task_id": target_session_id,
-            "handle_id": target_session_id,
-            "conversation_id": target_session_id,
-            "kind": "sub_agent",
-            "agent": agent_label,
-            "title": instance_title,
-            "status": "launching",
-            "message": _subagent_launching_message(agent_label, instance_title, target_session_id),
-        }
-    )
+    idle_handle: _JsonObject = {
+        "task_id": target_session_id,
+        "handle_id": target_session_id,
+        "conversation_id": target_session_id,
+        "kind": "sub_agent",
+        "agent": agent_label,
+        "title": instance_title,
+        "status": "launching",
+        "message": _subagent_launching_message(agent_label, instance_title, target_session_id),
+    }
+    if delivery == "queue":
+        idle_outcome = _response_delivery_outcome(msg_resp) or "started"
+        idle_handle["delivery"] = "queue"
+        idle_handle["delivery_outcome"] = idle_outcome
+        if idle_outcome == "queued":
+            idle_handle["status"] = "queued"
+    return json.dumps(idle_handle)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -5869,6 +6117,7 @@ async def _post_child_message_recovering(
     *,
     content: list[_JsonObject],
     created_by: str | None,
+    delivery_mode: Literal["queue", "steer"] | None = None,
 ) -> httpx.Response:
     """Post a child message, relaunching an offline runner and reposting once.
 
@@ -5883,6 +6132,7 @@ async def _post_child_message_recovering(
     :param session_id: The existing child session id.
     :param content: The message content blocks.
     :param created_by: Human actor that sent the message, if known.
+    :param delivery_mode: Optional explicit delivery mode (``"queue"`` or ``"steer"``).
     :returns: The accepted repost, or the last refused/error response.
     """
     input_id = uuid.uuid4().hex
@@ -5895,11 +6145,14 @@ async def _post_child_message_recovering(
                 content=content,
                 created_by=created_by,
                 input_id=input_id,
+                delivery_mode=delivery_mode,
             )
         except httpx.TransportError as exc:
             raise _ChildMessageDeliveryUnknown(session_id, input_id) from exc
 
     resp = await post()
+    if delivery_mode == "steer":
+        return resp
     if _message_post_accepted(resp) or not _message_post_needs_runner_wait(resp):
         return resp
     if await _wait_for_runner_online(
