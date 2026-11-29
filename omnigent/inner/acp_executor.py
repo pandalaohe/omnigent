@@ -2491,6 +2491,7 @@ class AcpExecutor(Executor):
                 ),
                 loop=asyncio.get_event_loop(),
                 enabled=True,
+                compact_for_agy=self._is_agy_acp,
             )
         servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
         servers.discard("")

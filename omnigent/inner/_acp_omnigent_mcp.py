@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import json
 import logging
 import os
 import shutil
+from bisect import bisect_right
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -39,8 +43,96 @@ logger = logging.getLogger(__name__)
 # also disable it (the generic ``acp`` harness exposes a per-agent knob).
 _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 
+# agy 1.5.20 dropped a synthetic tool between 56,225 and 56,250 description
+# bytes. Leave room for agy's conversion and tool namespacing.
+_AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
+
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+
+
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def _schema_description_nodes(schema: object) -> Iterator[_JsonObject]:
+    """Visit schema annotations without descending into defaults, enums, or examples."""
+    if not isinstance(schema, dict):
+        return
+    if isinstance(schema.get("description"), str):
+        yield schema
+    for keyword in (
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    ):
+        children = schema.get(keyword)
+        if isinstance(children, dict):
+            for child in children.values():
+                yield from _schema_description_nodes(child)
+    for keyword in (
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "contains",
+        "additionalProperties",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+    ):
+        children = schema.get(keyword)
+        if isinstance(children, list):
+            for child in children:
+                yield from _schema_description_nodes(child)
+        else:
+            yield from _schema_description_nodes(children)
+
+
+def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
+    """Fit the advertisement by shortening the longest descriptions first."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
+    if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        return tools
+
+    compacted = copy.deepcopy(tools)
+    descriptions: list[tuple[_JsonObject, str]] = []
+    for tool in compacted:
+        if isinstance(description := tool.get("description"), str):
+            descriptions.append((tool, description))
+        for node in _schema_description_nodes(tool.get("parameters")):
+            descriptions.append((node, node["description"]))
+
+    fixed_size = size - sum(_json_size(description) for _, description in descriptions)
+
+    def size_at_limit(limit: int) -> int:
+        return fixed_size + sum(_json_size(description[:limit]) for _, description in descriptions)
+
+    # Find the largest prefix length that fits. Shorter descriptions stay intact.
+    longest = max((len(description) for _, description in descriptions), default=0)
+    limit = bisect_right(range(longest + 1), _AGY_MCP_CATALOG_BUDGET_BYTES, key=size_at_limit) - 1
+    if limit < 0:
+        logger.warning(
+            "agy MCP catalog exceeds the %d-byte budget even with empty descriptions (%d bytes)",
+            _AGY_MCP_CATALOG_BUDGET_BYTES,
+            size_at_limit(0),
+        )
+    for node, description in descriptions:
+        if len(description) > limit:
+            node["description"] = description[: max(0, limit)].rstrip()
+    return compacted
 
 
 def _mcp_enabled() -> bool:
@@ -94,6 +186,7 @@ class OmnigentAcpMcp:
         tool_executor: ToolExecutor | None,
         loop: asyncio.AbstractEventLoop,
         enabled: bool = True,
+        compact_for_agy: bool = False,
     ) -> list[_JsonObject]:
         """Return the ACP ``mcpServers`` array for ``session/new`` (may be empty).
 
@@ -107,6 +200,7 @@ class OmnigentAcpMcp:
             ``None`` (standalone / unit tests) → no relay.
         :param loop: The running event loop (owns ``tool_executor``).
         :param enabled: Per-executor enable (ANDed with the global kill switch).
+        :param compact_for_agy: Fit tool descriptions to agy's MCP catalog budget.
         """
         if self._acp_servers is not None:
             return self._acp_servers
@@ -128,7 +222,7 @@ class OmnigentAcpMcp:
             self._bridge_dir = prepare_acp_mcp_bridge_dir()
             self._relay = start_tool_relay(
                 bridge_dir=self._bridge_dir,
-                tools=list(tools),
+                tools=_fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools),
                 tool_executor=tool_executor,
                 loop=loop,
             )
