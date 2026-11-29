@@ -17107,12 +17107,17 @@ async def _create_session_from_existing_agent(
         )
 
 
+def _is_host_admission_lease_busy(error: OmnigentError) -> bool:
+    return error.code == ErrorCode.CONFLICT and "Host admission lease is busy" in error.message
+
+
 async def _retry_host_admission_lease(
     fn: Callable[..., Any],
     *args: Any,
     timeout_s: float = 5.0,
     interval_s: float = 0.05,
     run_in_thread: bool = True,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Retry a store operation while another writer holds its host admission lease."""
@@ -17123,13 +17128,11 @@ async def _retry_host_admission_lease(
                 return fn(*args, **kwargs)
             return await asyncio.to_thread(fn, *args, **kwargs)
         except OmnigentError as exc:
-            if (
-                exc.code != ErrorCode.CONFLICT
-                or "Host admission lease is busy" not in exc.message
-                or time.monotonic() >= deadline
-            ):
+            if not _is_host_admission_lease_busy(exc) or time.monotonic() >= deadline:
                 raise
         await asyncio.sleep(interval_s)
+        if before_retry is not None:
+            await before_retry()
 
 
 async def _create_session_from_existing_agent_impl(
