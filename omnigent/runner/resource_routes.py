@@ -1568,6 +1568,67 @@ def register_resource_routes(
         )
         return JSONResponse(result)
 
+    @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/files-index")
+    async def list_environment_files_index(
+        session_id: str,
+        environment_id: str,
+        q: str | None = Query(default=None, max_length=512),
+        limit: int = Query(default=5000, ge=1, le=20000),
+        refresh: bool = Query(default=False),
+    ) -> JSONResponse:
+        """Return a bounded, .gitignore-aware cached list of workspace files."""
+        from omnigent.runner.environment_filesystem import (
+            CallerProcessFilesystem,
+            _python_script_command,
+        )
+        from omnigent.workspace_file_index import (
+            LIST_TIMEOUT_S,
+            MAX_INDEX_OUTPUT_BYTES,
+            FileIndexEntry,
+            build_files_index_payload,
+            default_file_index_cache,
+            list_workspace_files_script,
+            parse_listed_files_payload,
+        )
+
+        agent_spec = await _require_os_env(session_id)
+        await _ensure_session_registered(session_id)
+        env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+        fs = CallerProcessFilesystem(env)
+        root_key = f"{session_id}:{environment_id}:{fs._resolve('')}"
+
+        async def _build() -> FileIndexEntry:
+            script = list_workspace_files_script()
+            result = await env.shell(
+                _python_script_command(script),
+                timeout=LIST_TIMEOUT_S + 5,
+                max_output=MAX_INDEX_OUTPUT_BYTES,
+            )
+            if result.get("error") or result.get("exit_code"):
+                raise OmnigentError(
+                    "Workspace file index could not run in this environment.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                )
+            try:
+                return parse_listed_files_payload(str(result.get("stdout", "")))
+            except (ValueError, KeyError) as exc:
+                raise OmnigentError(
+                    "Workspace file index returned invalid output.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+
+        entry = await default_file_index_cache().get_or_build_async(
+            root_key, _build, refresh=refresh
+        )
+        payload = await run_slow_io(
+            build_files_index_payload,
+            entry,
+            query=q,
+            limit=limit,
+            cache_key=root_key,
+        )
+        return JSONResponse(status_code=200, content=payload)
+
     @app.get("/v1/sessions/{session_id}/resources/environments/{environment_id}/search")
     async def search_environment_files(
         session_id: str,

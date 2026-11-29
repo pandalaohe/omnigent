@@ -205,6 +205,7 @@ import { AppShellWorkspacePanels } from "./AppShellWorkspacePanels";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import { PeerHeldPanel } from "@/components/PeerHeldPanel";
 import { AppShellOverlays } from "./AppShellOverlays";
+import { WorkspaceFileFinder } from "./WorkspaceFileFinder";
 import { AppShellRootProviders } from "./AppShellRootProviders";
 import { replaceThemePicker } from "@/store/themePicker";
 import { commandViewForPath, useCommandSession } from "./commandContext";
@@ -4284,6 +4285,21 @@ function AppShellImpl() {
             allConversations={allConversations}
             serverConversationId={serverConversationId}
             updateOverlayHeight={updateOverlayHeight}
+          />
+          <WorkspaceFileFinder
+            sessionId={serverConversationId ?? null}
+            available={showFilesPanel}
+            openFile={openFileViewer}
+            selectedFilePath={selectedFilePath}
+            onBeforeOpen={() => setCommandPaletteOpen(false)}
+            onTextSearch={() => {
+              if (tabsModeRef.current) showTabsPage("content-search");
+              else if (classicDrawers()) openContentSearchPanel();
+              else {
+                selectRightRailTab("content-search");
+                setRightPanelOpenImmediately(true);
+              }
+            }}
           />
         </ForkDialogContextProvider>
       </TerminalFirstContextProvider>

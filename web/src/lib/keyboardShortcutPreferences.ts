@@ -113,6 +113,7 @@ export type ShortcutScope = "global" | "composer" | "suggestions" | "questionCar
 export type ShortcutActionId =
   | "newSession"
   | "commandPalette"
+  | "findFile"
   | "openSettings"
   | "findSession"
   | "showShortcuts"
@@ -253,6 +254,13 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     group: "general",
     scope: "global",
     defaultBindings: [chord("KeyK", ["primary"])],
+  },
+  findFile: {
+    id: "findFile",
+    label: "Go to file",
+    group: "general",
+    scope: "global",
+    defaultBindings: [chord("KeyP", ["primary"])],
   },
   openSettings: {
     id: "openSettings",

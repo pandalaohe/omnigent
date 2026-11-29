@@ -7,6 +7,7 @@ import {
   BotIcon,
   EllipsisVerticalIcon,
   FileIcon,
+  FileSearchIcon,
   FolderPlusIcon,
   GitCompareIcon,
   GitForkIcon,
@@ -33,8 +34,14 @@ import {
   SHOW_CANVAS_LABEL,
 } from "@/canvas/canvasHeaderActions";
 import { useCanvasHeaderPaletteCommands } from "@/canvas/useCanvasHeaderPaletteCommands";
-import { ARIA_MOD_KEY, MOD_KEY, useShortcutHint } from "@/components/KeyboardShortcut";
+import {
+  ARIA_MOD_KEY,
+  MOD_KEY,
+  shortcutText,
+  useShortcutHint,
+} from "@/components/KeyboardShortcut";
 import { requestChatFind } from "@/lib/hotkeys";
+import { requestFileFinder } from "@/store/fileFinder";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -436,6 +443,7 @@ export function ChatHeader({
   const phoneComposerHidden =
     isMobile && !!terminalFirst && (terminalFirst.isShellView || terminalFirst.view === "terminal");
   const rightPanelShortcut = useShortcutHint("toggleWorkspaceSidebar");
+  const findFileShortcut = useShortcutHint("findFile");
   // Floating panes give the switch to the chat pane's own strip.
   const viewToggleHost = useChatPaneViewToggleHost(conversationId);
   const canvas = useCanvasWorkspace();
@@ -893,6 +901,26 @@ export function ChatHeader({
           ) : (
             <ViewModeToggle />
           ))}
+        {/* Go to file: keyboard-free trigger to the same fuzzy finder Cmd/Ctrl+P opens. */}
+        {!pending && conversationId && showFilesPanel && !settingsMode && !showTerminal && (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Go to file"
+            aria-keyshortcuts={findFileShortcut.aria}
+            title={
+              findFileShortcut.keys.length > 0
+                ? `Go to file (${shortcutText(findFileShortcut.keys)})`
+                : "Go to file"
+            }
+            onClick={() => requestFileFinder(conversationId)}
+            componentId="chat.header.file_finder"
+            className="shrink-0 border-none text-muted-foreground hover:text-foreground"
+          >
+            <FileSearchIcon className="size-4 max-md:size-5" />
+          </MobileHeaderButton>
+        )}
         {/* Find in chat: keyboard-free trigger to the same bar Cmd/Ctrl+F opens. */}
         {!pending && conversationId && !settingsMode && !showTerminal && (
           <MobileHeaderButton

@@ -67,4 +67,11 @@ describe("shortcutGroupsFor", () => {
       "Search workspace contents",
     );
   });
+
+  it("lists Go to file in the General shortcut group", () => {
+    const general = shortcutGroupsFor(BROWSER_TAB).find((group) => group.title === "General");
+    const row = general?.items.find((item) => item.label === "Go to file");
+    expect(row).toBeDefined();
+    expect(row?.keys).toContain("P");
+  });
 });

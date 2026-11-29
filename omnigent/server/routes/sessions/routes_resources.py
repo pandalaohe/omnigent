@@ -3717,6 +3717,39 @@ def register_resources_routes(
         return ConnectCallResponse(cast("ASGIApp", app), f"/{service}/{method}")
 
     @router.get(
+        "/sessions/{session_id}/resources/environments/{environment_id}/files-index",
+        response_model=None,
+    )
+    async def list_environment_files_index(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        q: str | None = Query(default=None, max_length=512),
+        limit: int = Query(default=5000, ge=1, le=20000),
+        refresh: bool = Query(default=False),
+    ) -> Any:
+        """Return a bounded, .gitignore-aware cached list of workspace files for quick-open."""
+        conv = await _authorize_browse_read(session_id, request, "")
+        params: dict[str, str] = {"limit": str(limit)}
+        if q is not None and q.strip():
+            params["q"] = q
+        if refresh:
+            params["refresh"] = "1"
+        qs = urllib.parse.urlencode(params)
+        runner_path = (
+            f"/v1/sessions/{session_id}/resources/environments"
+            f"/{_runner_environment_segment(environment_id)}/files-index?{qs}"
+        )
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="files_index",
+            host_params={"q": q, "limit": limit, "refresh": refresh},
+            runner_path=runner_path,
+            runner_timeout=20.0,
+        )
+
+    @router.get(
         "/sessions/{session_id}/resources/environments/{environment_id}/search",
         response_model=None,
     )
