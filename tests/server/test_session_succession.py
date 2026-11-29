@@ -27,6 +27,7 @@ from fastapi import FastAPI
 
 from omnigent.db.utils import generate_task_id
 from omnigent.entities import MessageData, NewConversationItem, SessionPeerMessage
+from omnigent.errors import OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.session_init_protocol import parse_runner_session_init_envelope
 from omnigent.runtime import pending_elicitations
@@ -58,6 +59,7 @@ from omnigent.stores.conversation_store import (
     ARCHIVE_REMOVED_WORKTREE_LABEL_KEY,
     HANDOVER_ITEM_LABEL_KEY,
     ROTATE_REQUESTED_LABEL_KEY,
+    ROTATION_SUCCESSOR_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
@@ -2897,3 +2899,105 @@ async def test_successor_allowed_after_agent_blocked_on_project(
     assert created.status_code == 200, created.text
     successor = store.get_conversation(created.json()["id"])
     assert successor is not None and successor.agent_id == blocked_agent
+
+
+@pytest.mark.parametrize("while_waiting", ["released", "permission_downgraded", "still_busy"])
+async def test_successor_host_admission(
+    runtime_init: None,
+    store: SqlAlchemyConversationStore,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    while_waiting: str,
+) -> None:
+    host_id = "1" * 32
+    member = "member@example.com"
+    host_store = HostStore(db_uri)
+    host_store.upsert_on_connect(host_id, "test-host", RESERVED_USER_LOCAL)
+    source = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        host_id=host_id,
+        workspace="/opt/work/omnigent/fork/tree",
+        harness_override="claude-native",
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(member, source.id, LEVEL_EDIT)
+    monkeypatch.setattr(permissions, "_resolve_cache_clock", lambda: 0.0)
+    assert permissions.resolve_access(member, source.id).user_grant_level == LEVEL_EDIT
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        auth_provider=UnifiedAuthProvider(source="header"),
+        permission_store=permissions,
+    )
+    lease = host_store.acquire_worktree_admission(host_id, required=True)
+    assert lease is not None
+    acquire = HostStore.acquire_worktree_admission
+    conflicts = 0
+
+    def acquire_with_contention(hosts: HostStore, target_host: str, **kwargs: Any) -> str | None:
+        nonlocal conflicts
+        try:
+            return acquire(hosts, target_host, **kwargs)
+        except OmnigentError:
+            conflicts += 1
+            assert target_host == host_id
+            if while_waiting == "permission_downgraded":
+                SqlAlchemyPermissionStore(db_uri).grant(member, source.id, LEVEL_READ)
+            if while_waiting != "still_busy":
+                assert host_store.release_cli_retention(host_id, lease)
+            raise
+
+    monkeypatch.setattr(HostStore, "acquire_worktree_admission", acquire_with_contention)
+    if while_waiting == "still_busy":
+        clock = iter([0.0, 0.25, 5.0])
+        monkeypatch.setattr(orchestration, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    path = f"/v1/sessions/{source.id}/successor"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"X-Forwarded-Email": member},
+        ) as client:
+            prepared = await client.post(path)
+            if while_waiting == "released":
+                assert prepared.status_code == 200, prepared.text
+                repeated = await client.post(path)
+                assert repeated.status_code == 200, repeated.text
+                assert repeated.json() == prepared.json()
+                return
+    finally:
+        host_store.release_cli_retention(host_id, lease)
+
+    if while_waiting == "permission_downgraded":
+        assert prepared.status_code == 403, prepared.text
+    else:
+        assert conflicts == 2
+        assert prepared.status_code == 409, prepared.text
+        assert prepared.json()["error"]["code"] == "conflict"
+        assert prepared.json()["error"]["reason"] == "host_admission_busy"
+        assert f"session={source.id} reason=host_admission_busy" in caplog.text
+    current = store.get_conversation(source.id)
+    assert current is not None and ROTATION_SUCCESSOR_LABEL_KEY not in current.labels
+
+
+async def test_successor_refusal_exposes_store_reason(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = store.create_conversation(
+        agent_id="a" * 32, runner_id=RUNNER_ID, harness_override="claude-native"
+    )
+    store.update_conversation(source.id, archived=True)
+    response = await client.post(f"/v1/sessions/{source.id}/successor")
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "conflict"
+    assert response.json()["error"]["reason"] == "archived"
+    assert f"session={source.id} reason=archived" in caplog.text
