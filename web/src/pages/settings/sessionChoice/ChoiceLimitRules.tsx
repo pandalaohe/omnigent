@@ -295,7 +295,7 @@ function GroupRuleFields({
             onChange(next);
           }}
         />
-        sessions
+        child sessions
       </label>
     </div>
   );
@@ -353,7 +353,7 @@ function NumberPatch({
               onChange(event.target.value === "" ? undefined : Number(event.target.value))
             }
           />
-          {max ? "%" : "sessions"}
+          {max ? "%" : "child sessions"}
         </label>
       )}
     </div>
@@ -480,7 +480,7 @@ function RuleFields({
           </div>
         )}
         <p className="text-xs text-muted-foreground">
-          Exemptions apply to warnings only. Stop thresholds and session caps still apply.
+          Exemptions apply to warnings only. Stop thresholds and child session caps still apply.
         </p>
       </div>
     </div>
@@ -522,7 +522,8 @@ export function ChoiceLimitRules({
       <div className="mt-3 space-y-3">
         <p className="text-sm text-muted-foreground">
           Single-scope rules: more specific wins per field. Group caps sum across their members;
-          every matching cap applies and the tightest decides.
+          every matching cap applies and the tightest decides. Max running counts running child
+          sessions only.
         </p>
         {!canEdit && (
           <p className="text-sm text-muted-foreground">

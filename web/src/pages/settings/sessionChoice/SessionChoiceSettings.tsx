@@ -459,6 +459,9 @@ export function SessionChoiceSettings() {
               No legacy pool limits configured. Unlisted counters have no legacy policy restriction.
             </p>
           )}
+          <p className="mt-2 text-xs text-muted-foreground">
+            Max running and Running count running child sessions only.
+          </p>
           <div className="mt-3 overflow-x-auto">
             {meters.isError ? (
               <p role="alert" className="text-sm">

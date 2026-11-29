@@ -481,7 +481,7 @@ def evaluate_binding_caps(
     running: Mapping[str, tuple[str, ...]],
     groups: ProviderGroups | None = None,
 ) -> tuple[EvaluatedBindingCap, ...]:
-    """Count running sessions per cap and order tightest-first independent of rule list order."""
+    """Count running child sessions per cap, ordered tightest-first independent of rule order."""
     evaluated = [
         EvaluatedBindingCap(
             cap=cap,
@@ -2382,7 +2382,7 @@ def state_for(app: Any) -> ChoiceState:
 
 
 def holds_slot(session: Conversation, now: float) -> bool:
-    if session.archived:
+    if session.archived or session.parent_conversation_id is None:
         return False
     marker = session.labels.get(SLOT_LABEL, "")
     if marker.startswith("queued@"):

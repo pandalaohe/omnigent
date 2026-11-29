@@ -76,7 +76,9 @@ it("checks the exact draft outside tiers and distinguishes unknown counts, legac
     settings: document,
   });
   expect(screen.getByText(/Outside tiers/)).toHaveTextContent("does not reserve a session");
-  expect(screen.getByText(/Running:/)).toHaveTextContent("Unknown");
+  expect(screen.getByText(/Running:/)).toHaveTextContent(
+    "Unknown · Reserved: Unknown · Counts running child sessions in the source rule’s scope",
+  );
   expect(screen.getByText(/Legacy pool constraints/)).toHaveTextContent("pool-a");
   expect(screen.getByText(/Source: rule 1/)).toHaveTextContent("All hosts / All models");
   expect(screen.getByText(/Quota check:/)).toHaveTextContent(

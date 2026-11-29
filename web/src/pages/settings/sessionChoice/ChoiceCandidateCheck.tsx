@@ -255,8 +255,8 @@ export function ChoiceCandidateCheck({
                   {name === "maxRunning" && field.defined && (
                     <dd className="text-muted-foreground">
                       Running: {field.countState === "known" ? field.runningCount : "Unknown"} ·
-                      Reserved: {field.reservedCount ?? "Unknown"} · Counted across the source
-                      rule’s scope
+                      Reserved: {field.reservedCount ?? "Unknown"} · Counts running child sessions
+                      in the source rule’s scope
                     </dd>
                   )}
                   {name === "maxRunning" && Boolean(field.bindingRules?.length) && (

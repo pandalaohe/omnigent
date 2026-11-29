@@ -13,6 +13,7 @@ accessor's defaults, never an error.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 from omnigent.entities import Conversation
@@ -154,6 +155,8 @@ def collab_owners_for(
     convs: list[Conversation],
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    *,
+    known_rows: Sequence[Conversation] = (),
 ) -> dict[str, str | None]:
     """Resolve owners within one read batch, sharing ancestor rows and root grants.
 
@@ -166,7 +169,10 @@ def collab_owners_for(
     from omnigent.server.routes._auth_helpers import get_session_owner_id
     from omnigent.server.routes.sessions.routes_peer import _OWNER_CHAIN_MAX_HOPS
 
-    rows: dict[str, Conversation | None] = {conv.id: conv for conv in convs}
+    rows: dict[str, Conversation | None] = {
+        **{conv.id: conv for conv in known_rows},
+        **{conv.id: conv for conv in convs},
+    }
     tops = {conv.id: conv for conv in convs}
     failed_rows: set[str] = set()
     failed_sessions: set[str] = set()
