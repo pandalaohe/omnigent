@@ -976,6 +976,10 @@ class SessionResourceRegistry:
         with self._lock:
             return self._published_session_status.get(session_id)
 
+    def _published_status_edge(self, session_id: str) -> tuple[str, str | None, int | None] | None:
+        """Keep the former private accessor working for existing callers."""
+        return self.published_status_edge(session_id)
+
     def _active_turn_generation(self, session_id: str) -> int | None:
         """Return the active turn's generation, or ``None`` between turns."""
         with self._lock:
