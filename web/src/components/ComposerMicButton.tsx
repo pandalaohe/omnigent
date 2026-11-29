@@ -16,7 +16,7 @@ import { DictationBusyError, DictationSession, restoreDictationPunctuation } fro
 import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
+import { Loader2Icon, MicIcon, MicOffIcon, SquareIcon } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
 
 // Local-only types; speech-input.tsx already augments Window globally.
@@ -135,6 +135,31 @@ const isPermissionError = (error: unknown): boolean =>
   error instanceof DOMException &&
   (error.name === "NotAllowedError" || error.name === "SecurityError");
 
+/** Explain which speech engine is missing and where to switch when none can run. */
+const getUnavailableReason = ({
+  speechSource,
+  electron,
+  systemDictationBridge,
+  hasInputRef,
+}: {
+  speechSource: string;
+  electron: boolean;
+  systemDictationBridge: boolean;
+  hasInputRef: boolean;
+}): string => {
+  if (electron) {
+    if (systemDictationBridge && !hasInputRef) {
+      return "Server dictation is unavailable and system dictation requires a text input here. Switch to a third-party provider in Settings › Voice input.";
+    }
+    return speechSource === "server"
+      ? "Server dictation is unavailable and this desktop app doesn't support local speech recognition. Switch to a third-party provider in Settings › Voice input."
+      : "This desktop app doesn't support browser or system dictation and server dictation is unavailable. Switch to a third-party provider in Settings › Voice input.";
+  }
+  return speechSource === "server"
+    ? "Server dictation is unavailable and this browser doesn't support speech recognition. Switch to a third-party provider in Settings › Voice input."
+    : "This browser doesn't support speech recognition and server dictation is unavailable. Switch to a third-party provider in Settings › Voice input.";
+};
+
 export const ComposerMicButton = ({
   onTranscript,
   className,
@@ -159,6 +184,7 @@ export const ComposerMicButton = ({
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
   const [speechSource, setSpeechSource] = useState("server");
+  const [settingsSettled, setSettingsSettled] = useState(false);
   const cleanupEnabledRef = useRef(false);
   const oneStepRef = useRef(false);
   useEffect(() => {
@@ -173,7 +199,10 @@ export const ComposerMicButton = ({
               settings.speech_source === "third" && settings.speech_method === "chat_audio";
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setSettingsSettled(true);
+        });
     };
     refresh();
     window.addEventListener(VOICE_INPUT_CHANGED_EVENT, refresh);
@@ -194,6 +223,15 @@ export const ComposerMicButton = ({
     serverInfo !== "loading" &&
     (speechSource === "browser" || !serverAvailable);
   const canDictate = serverAvailable || (Ctor !== null && !electron) || systemDictation;
+  const unavailableReason =
+    !canDictate && serverInfo !== "loading" && settingsSettled
+      ? getUnavailableReason({
+          speechSource,
+          electron,
+          systemDictationBridge,
+          hasInputRef: inputRef !== undefined,
+        })
+      : null;
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const thirdSelectedRef = useRef(thirdSelected);
@@ -1022,6 +1060,10 @@ export const ComposerMicButton = ({
       void toggleServer();
       return;
     }
+    if (!canDictate) {
+      if (unavailableReason) showToast(unavailableReason);
+      return;
+    }
     if (systemDictation) {
       activeTake?.cancel();
       activeTake = null;
@@ -1085,6 +1127,8 @@ export const ComposerMicButton = ({
     processing,
     Ctor,
     electron,
+    canDictate,
+    unavailableReason,
     serverAvailable,
     systemDictation,
     startMacDictation,
@@ -1163,18 +1207,22 @@ export const ComposerMicButton = ({
       </span>
     );
   }
-  if (!canDictate) return null;
+  // Keep the mic hidden only while /v1/info or saved voice settings are still
+  // loading and no working engine is known yet; once settled, keep it visible to explain.
+  if (!canDictate && (serverInfo === "loading" || !settingsSettled)) return null;
 
   // Stable accessible name with aria-pressed signals toggle state to
-  // screen readers. Error text takes over the tooltip when set.
+  // screen readers. Unavailable / error text takes over the tooltip when set.
   const a11yLabel = "Voice dictation";
-  const tooltip =
-    error ??
-    (processing
-      ? "Processing voice input… Click to cancel."
-      : connecting
-        ? "Starting voice input…"
-        : a11yLabel);
+  const showUnavailable = unavailableReason !== null && !isListening && !connecting && !processing;
+  const tooltip = showUnavailable
+    ? unavailableReason
+    : (error ??
+      (processing
+        ? "Processing voice input… Click to cancel."
+        : connecting
+          ? "Starting voice input…"
+          : a11yLabel));
 
   return (
     <KeyboardShortcutTooltip
@@ -1199,7 +1247,7 @@ export const ComposerMicButton = ({
           "size-9 mobile-touch-target md:size-8",
           isListening &&
             "bg-muted/60 text-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive",
-          error && "text-destructive",
+          showUnavailable ? "text-muted-foreground" : error && "text-destructive",
           className,
         )}
       >
@@ -1227,6 +1275,8 @@ export const ComposerMicButton = ({
             </span>
             <SquareIcon className="absolute size-3 fill-current opacity-0 transition-opacity group-hover/button:opacity-100 group-focus-visible/button:opacity-100" />
           </span>
+        ) : showUnavailable ? (
+          <MicOffIcon className="size-4" data-icon-size="16" />
         ) : (
           <MicIcon className="size-4" data-icon-size="16" />
         )}

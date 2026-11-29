@@ -1027,9 +1027,19 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(screen.getByRole("button", { name: "Voice dictation" })).toBeInTheDocument();
   });
 
-  it("renders nothing when neither Web Speech nor the server can help", () => {
-    const { container } = renderServerMode({}, NO_DICTATION_INFO);
-    expect(container).toBeEmptyDOMElement();
+  it("keeps the button visible and explains what is missing when neither Web Speech nor the server can help", async () => {
+    renderServerMode({}, NO_DICTATION_INFO);
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    const message =
+      "Server dictation is unavailable and this browser doesn't support speech recognition. Switch to a third-party provider in Settings › Voice input.";
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(await hoverMicTooltip(button)).toHaveTextContent(message);
+
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledWith(message);
+    expect(sessionStartMock).not.toHaveBeenCalled();
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(button).toHaveAttribute("aria-pressed", "false");
   });
 
   it("starts a session on click and reflects the recording state", async () => {
@@ -1388,16 +1398,23 @@ describe("ComposerMicButton (server dictation)", () => {
     });
   });
 
-  it("in Electron without server dictation or macOS Dictation, offers no mic and an inert hotkey", async () => {
+  it("in Electron without server dictation or macOS Dictation, keeps the mic visible to explain while keeping the hotkey inert", async () => {
     // Electron's Web Speech has no backend, so without the server (or the macOS
-    // shell's Dictation) no path can work — a mic there could only fail.
+    // shell's Dictation) no built-in path can run — keep the mic visible so the
+    // user sees why and where to switch, while leaving ⌘⌥V unbound.
     await inElectronShell(async () => {
       render(
         <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
           <ComposerMicButton onTranscript={vi.fn()} enableHotkey />
         </CapabilitiesContext.Provider>,
       );
-      expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+      const button = await screen.findByRole("button", { name: "Voice dictation" });
+      const message =
+        "Server dictation is unavailable and this desktop app doesn't support local speech recognition. Switch to a third-party provider in Settings › Voice input.";
+      const tooltip = await hoverMicTooltip(button);
+      expect(tooltip).toHaveTextContent(message);
+      expect(tooltip.querySelector('[data-slot="kbd"]')).toBeNull();
+
       const chord = dictationChord();
       await act(async () => {
         window.dispatchEvent(chord);
@@ -1408,6 +1425,11 @@ describe("ComposerMicButton (server dictation)", () => {
       expect(startSpy).not.toHaveBeenCalled();
       expect(sessionStartMock).not.toHaveBeenCalled();
       expect(showToastMock).not.toHaveBeenCalled();
+
+      await clickMic();
+      expect(showToastMock).toHaveBeenCalledWith(message);
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(sessionStartMock).not.toHaveBeenCalled();
     });
   });
 
@@ -1591,13 +1613,22 @@ describe("ComposerMicButton (server dictation)", () => {
     );
   });
 
-  it("on macOS, offers no fallback without a message box to type into", async () => {
+  it("on macOS without a message box, keeps the mic visible and explains why system dictation cannot start", async () => {
+    const startSystemDictation = vi.fn(async () => true);
     await inElectronShell(
-      () => {
+      async () => {
         render(<MacDesktopComposer info={NO_DICTATION_INFO} withInput={false} />);
-        expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+        const button = await screen.findByRole("button", { name: "Voice dictation" });
+        const message =
+          "Server dictation is unavailable and system dictation requires a text input here. Switch to a third-party provider in Settings › Voice input.";
+        expect(await hoverMicTooltip(button)).toHaveTextContent(message);
+
+        await clickMic();
+        expect(showToastMock).toHaveBeenCalledWith(message);
+        expect(startSystemDictation).not.toHaveBeenCalled();
+        expect(sessionStartMock).not.toHaveBeenCalled();
       },
-      { startSystemDictation: vi.fn(async () => true) },
+      { startSystemDictation },
     );
   });
 
@@ -2494,4 +2525,230 @@ it("keeps a transient question partial out of the selected answer until finalize
   await act(async () => fireEvent.click(button));
   expect(screen.getByRole("status")).toHaveTextContent("");
   expect(onChange).not.toHaveBeenCalled();
+});
+
+describe("speech engine availability matrix", () => {
+  type SpeechSource = voiceApi.VoiceInputSettings["speech_source"];
+  type ClientEnv = "browser" | "electron-bridge" | "electron-no-bridge";
+  type ExpectedEngine = "web-speech" | "server" | "system" | "none";
+
+  const MATRIX_CASES: {
+    speechSource: SpeechSource;
+    client: ClientEnv;
+    webSpeech: boolean;
+    serverDictation: boolean;
+    expected: ExpectedEngine;
+  }[] = (["browser", "server", "third"] as const).flatMap((speechSource) =>
+    (["browser", "electron-bridge", "electron-no-bridge"] as const).flatMap((client) =>
+      ([true, false] as const).flatMap((webSpeech) =>
+        ([true, false] as const).map((serverDictation) => {
+          let expected: ExpectedEngine;
+          if (speechSource === "third") {
+            expected = "server";
+          } else if (client === "electron-bridge") {
+            expected = speechSource === "browser" || !serverDictation ? "system" : "server";
+          } else if (client === "electron-no-bridge") {
+            expected = serverDictation ? "server" : "none";
+          } else if (speechSource === "server" && serverDictation) {
+            expected = "server";
+          } else if (webSpeech) {
+            expected = "web-speech";
+          } else if (serverDictation) {
+            expected = "server";
+          } else {
+            expected = "none";
+          }
+          return { speechSource, client, webSpeech, serverDictation, expected };
+        }),
+      ),
+    ),
+  );
+
+  it.each(MATRIX_CASES)(
+    "source=$speechSource client=$client webSpeech=$webSpeech server=$serverDictation -> $expected",
+    async ({ speechSource, client, webSpeech, serverDictation, expected }) => {
+      vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+        ...voiceApi.defaultVoiceInputSettings,
+        speech_source: speechSource,
+      });
+      if (!webSpeech) {
+        vi.stubGlobal("SpeechRecognition", undefined);
+        vi.stubGlobal("webkitSpeechRecognition", undefined);
+      }
+      const startSystemDictation = vi.fn(async () => true);
+      const info = serverDictation ? DICTATION_INFO : NO_DICTATION_INFO;
+
+      const run = async () => {
+        await act(async () => {
+          render(<MacDesktopComposer info={info} />);
+        });
+        const button = screen.getByRole("button", { name: "Voice dictation" });
+
+        if (expected === "none") {
+          const tooltip = await hoverMicTooltip(button);
+          expect(tooltip).toHaveTextContent("Settings › Voice input");
+          expect(tooltip).toHaveTextContent(/server dictation is unavailable/i);
+          if (client === "browser") {
+            expect(tooltip).toHaveTextContent(/this browser doesn't support speech recognition/i);
+          } else {
+            expect(tooltip).toHaveTextContent(/this desktop app doesn't support/i);
+          }
+        } else {
+          expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+        }
+
+        await clickMic();
+
+        if (expected === "web-speech") {
+          expect(startSpy).toHaveBeenCalledTimes(1);
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else if (expected === "server") {
+          expect(sessionStartMock).toHaveBeenCalledTimes(1);
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else if (expected === "system") {
+          expect(startSystemDictation).toHaveBeenCalledTimes(1);
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(showToastMock).not.toHaveBeenCalled();
+        } else {
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(startSystemDictation).not.toHaveBeenCalled();
+          expect(button).toHaveAttribute("aria-pressed", "false");
+          expect(showToastMock).toHaveBeenCalledTimes(1);
+          expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+        }
+      };
+
+      if (client === "browser") {
+        await run();
+      } else {
+        await inElectronShell(run, client === "electron-bridge" ? { startSystemDictation } : {});
+      }
+    },
+  );
+
+  it("waits for saved voice settings before showing unavailable guidance for a third-party user", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    let resolveSettings!: (settings: voiceApi.VoiceInputSettings) => void;
+    vi.mocked(voiceApi.getVoiceInputSettings).mockReturnValue(
+      new Promise((resolve) => {
+        resolveSettings = resolve;
+      }),
+    );
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+
+    // While voice settings are still loading, do not flash unavailable guidance.
+    expect(screen.queryByRole("button", { name: "Voice dictation" })).toBeNull();
+
+    await act(async () => {
+      resolveSettings({
+        ...voiceApi.defaultVoiceInputSettings,
+        speech_source: "third",
+      });
+    });
+
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+
+  it("still shows the unavailable explanation if loading voice settings fails", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    vi.mocked(voiceApi.getVoiceInputSettings).mockRejectedValue(new Error("offline"));
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Settings › Voice input");
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+  });
+
+  it("clears the unavailable state and starts dictating once the user switches to a third-party provider", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </CapabilitiesContext.Provider>,
+    );
+    const button = await screen.findByRole("button", { name: "Voice dictation" });
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(sessionStartMock).not.toHaveBeenCalled();
+
+    showToastMock.mockClear();
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "third",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event(voiceApi.VOICE_INPUT_CHANGED_EVENT));
+    });
+
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Voice dictation");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(showToastMock).not.toHaveBeenCalled();
+  });
+
+  it("lets an active third-party take finish cleanly if settings switch to an unavailable source mid-take", async () => {
+    vi.stubGlobal("SpeechRecognition", undefined);
+    vi.stubGlobal("webkitSpeechRecognition", undefined);
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "third",
+    });
+    sessionStopMock = vi.fn(async () => "final third-party words");
+    const onTranscript = vi.fn();
+    render(
+      <CapabilitiesContext.Provider value={NO_DICTATION_INFO}>
+        <ComposerMicButton onTranscript={onTranscript} />
+      </CapabilitiesContext.Provider>,
+    );
+    await act(async () => {});
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    vi.mocked(voiceApi.getVoiceInputSettings).mockResolvedValue({
+      ...voiceApi.defaultVoiceInputSettings,
+      speech_source: "browser",
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event(voiceApi.VOICE_INPUT_CHANGED_EVENT));
+    });
+    expect(button).toHaveAttribute("aria-pressed", "true");
+
+    // Clicking stops the active take and delivers its transcript rather than showing unavailable.
+    await clickMic();
+    expect(sessionStopMock).toHaveBeenCalledTimes(1);
+    expect(onTranscript).toHaveBeenCalledWith("final third-party words");
+    expect(showToastMock).not.toHaveBeenCalled();
+    expect(button).toHaveAttribute("aria-pressed", "false");
+
+    // Now that the take has ended, clicking explains the missing engine.
+    expect(await hoverMicTooltip(button)).toHaveTextContent("Settings › Voice input");
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(String(showToastMock.mock.calls[0]?.[0])).toContain("Settings › Voice input");
+  });
 });

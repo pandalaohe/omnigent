@@ -1,5 +1,6 @@
 // The desktop mic follows the server's dictation capability (GET /v1/info);
-// without it, only macOS offers a mic (macOS Dictation).
+// without it, macOS hands off to macOS Dictation and other platforms keep the
+// mic visible to explain what is missing and where to switch.
 // Run from web/electron after building the SPA (see e2e/README.md):
 //   OMNIGENT_PW_NO_SANDBOX=1 OMNIGENT_PYTHON=../../.venv/bin/python xvfb-run -a node --test e2e/desktop_dictation_availability.e2e.js
 
@@ -132,7 +133,7 @@ describe(
       if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
-    it("offers no mic without server dictation, except macOS Dictation on a Mac", async () => {
+    it("hands off to macOS Dictation or explains missing engines without server dictation", async () => {
       const clipName = "mic-without-server-dictation";
       const server = await spawnServer(fs.mkdtempSync(path.join(tmpDir, "no-dictation-")), {
         env: () => ({ OMNIGENT_DICTATION_ENGINE: UNAVAILABLE_ENGINE }),
@@ -148,15 +149,28 @@ describe(
           // The mic could only appear once the capability probe has resolved.
           const probed = await pollUntil(window, () => capabilityProbeDone(window), 15_000);
           assert.ok(probed, "the SPA never completed its GET /v1/info capability probe");
-          // Watch for a mic through the whole hold that the clip shows, not at one instant.
-          const mic = window.getByRole("button", { name: MIC_NAME });
-          const appeared = await pollUntil(window, async () => (await mic.count()) > 0, 3000);
+          // Watch for the mic once /v1/info and voice settings have settled.
+          const mic = window.getByRole("button", { name: MIC_NAME }).first();
+          const appeared = await pollUntil(window, async () => (await mic.count()) > 0, 5000);
+          assert.equal(appeared, true, "the mic button should stay visible");
+          assert.equal(await mic.getAttribute("data-server-dictation-available"), "false");
           if (process.platform === "darwin") {
-            // Stop at the offer: a click would start the real macOS Dictation.
-            assert.equal(appeared, true, "the macOS Dictation mic was not offered");
-            assert.equal(await mic.getAttribute("data-server-dictation-available"), "false");
+            // Hover without clicking to prove macOS offered system dictation rather than unavailable guidance.
+            await mic.hover();
+            const tooltip = window.getByRole("tooltip");
+            await tooltip.waitFor({ state: "visible", timeout: 5000 });
+            const tipText = (await tooltip.textContent()) || "";
+            assert.equal(
+              tipText.includes("Settings › Voice input"),
+              false,
+              `macOS should offer system dictation, got tooltip: ${tipText}`,
+            );
           } else {
-            assert.equal(appeared, false, "a mic was offered although no dictation path can work");
+            // Non-macOS without server dictation explains what is missing instead of vanishing.
+            await mic.click();
+            const toast = window.getByTestId("toast").filter({ hasText: "Settings › Voice input" });
+            await toast.waitFor({ state: "visible", timeout: 5000 });
+            assert.equal(await mic.getAttribute("aria-pressed"), "false");
           }
         } finally {
           saved = await teardownDesktop(desktop, clipName);
