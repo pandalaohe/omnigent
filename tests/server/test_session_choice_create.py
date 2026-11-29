@@ -3620,8 +3620,9 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     assert handle["permission_tier_source"] == "link"
     assert handle["session_choice"]["permissionTierSource"] == "link"
 
-    # 7. ACP harnesses use their own permission settings; Omnigent refuses link and explicit
-    #    permission_tier on ACP regardless of legacy host capabilities.
+    # 7. ag-acp (acp:ag) answers ACP permission requests by the session's selected tier, so
+    #    link and explicit permission_tier succeed with state ready regardless of legacy host
+    #    capability flags.
     acp_agent = await create_test_agent(
         env.client,
         name="choice-acp",
@@ -3642,15 +3643,20 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             },
         }
     )
-    refused_acp_link = await env.client.post(
+    acp_from_link = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
-    assert refused_acp_link.status_code == 400, refused_acp_link.text
-    assert "permission_tier" in refused_acp_link.text
+    assert acp_from_link.status_code == 201, acp_from_link.text
+    acp_link_body = acp_from_link.json()
+    assert acp_link_body["permission_tier"] == "accept-edits"
+    assert acp_link_body["permission_tier_source"] == "link"
+    assert acp_link_body["permission_tier_state"] == "ready"
+    assert acp_link_body["session_choice"]["permissionTier"] == "accept-edits"
+    assert acp_link_body["session_choice"]["permissionTierSource"] == "link"
 
-    refused_acp_explicit = await env.client.post(
+    acp_from_explicit = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={
@@ -3659,8 +3665,13 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "permission_tier": "plan",
         },
     )
-    assert refused_acp_explicit.status_code == 400, refused_acp_explicit.text
-    assert "permission_tier" in refused_acp_explicit.text
+    assert acp_from_explicit.status_code == 201, acp_from_explicit.text
+    acp_explicit_body = acp_from_explicit.json()
+    assert acp_explicit_body["permission_tier"] == "plan"
+    assert acp_explicit_body["permission_tier_source"] == "explicit"
+    assert acp_explicit_body["permission_tier_state"] == "ready"
+    assert acp_explicit_body["session_choice"]["permissionTier"] == "plan"
+    assert acp_explicit_body["session_choice"]["permissionTierSource"] == "explicit"
 
     from omnigent.host.frames import HostHelloFrame
 
@@ -3681,12 +3692,16 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             return self._conn if host_id == HOST else None
 
     env.app.state.host_registry = _AcpHostRegistry(["agy_acp_permissions:acp:ag"])
-    acp_still_unmanaged = await env.client.post(
+    acp_with_cap = await env.client.post(
         "/v1/sessions",
         headers=headers,
         json={"parent_session_id": env.parent.id, "work_type": "acp-tiered"},
     )
-    assert acp_still_unmanaged.status_code == 400, acp_still_unmanaged.text
+    assert acp_with_cap.status_code == 201, acp_with_cap.text
+    acp_cap_body = acp_with_cap.json()
+    assert acp_cap_body["permission_tier"] == "accept-edits"
+    assert acp_cap_body["permission_tier_source"] == "link"
+    assert acp_cap_body["permission_tier_state"] == "ready"
 
     # 8. Independent (same_host / sys_session_open / non-child) admission selects the link
     #    without applying link permissionTier, matching explicit permission_tier placement rules.
