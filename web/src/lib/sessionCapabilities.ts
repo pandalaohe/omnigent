@@ -8,7 +8,7 @@ export const SANDBOX_SWITCH_HOST_UNSUPPORTED =
 export const SESSION_ACTIONS_LOADING = "Checking session capabilities…";
 export const SESSION_ACTIONS_UNAVAILABLE =
   "Unable to check session capabilities. Reload to try again.";
-export const PERMISSION_TIER_BLOCKED = "Permission state needs recovery. Tools are paused.";
+export const PERMISSION_TIER_BLOCKED = "Permission switching needs recovery. Restart the session.";
 
 /** The server owns both the switch capability and the confirmed revision. */
 export function permissionTierSwitchDisabledReason(
@@ -178,6 +178,16 @@ export function supportsEffortControl(
     const rows = models ?? session.codexModelOptions ?? [];
     const active = rows.find((row) => row.isActive);
     return (effortLevelsFor(session.harness, rows, active?.id)?.length ?? 0) > 0;
+  }
+  if (session?.harness === "pi") {
+    return (
+      session.parentSessionId == null &&
+      (effortLevelsFor(
+        "pi",
+        models ?? session.codexModelOptions ?? [],
+        currentModel ?? session.modelOverride ?? session.llmModel,
+      )?.length ?? 0) > 0
+    );
   }
   const wrapper = session?.labels?.["omnigent.wrapper"];
   if (

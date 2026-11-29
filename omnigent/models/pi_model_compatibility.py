@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from enum import Enum
@@ -100,6 +100,25 @@ class PiModelEntry(TypedDict):
     # defaults (128000 / 16384).
     contextWindow: NotRequired[int]
     maxTokens: NotRequired[int]
+
+
+def pi_catalog_efforts(model: Mapping[str, object]) -> tuple[str, ...] | None:
+    """Project Pi's model reasoning flags into the picker vocabulary."""
+    from omnigent.util.reasoning_effort import PI_THINKING_LADDER, PI_THINKING_OFF
+
+    reasoning = model.get("reasoning")
+    if reasoning is False:
+        return ("none",)
+    if reasoning is not True:
+        return None
+    level_map = model.get("thinkingLevelMap")
+    mapped = level_map if isinstance(level_map, dict) else {}
+    return tuple(
+        "none" if level == PI_THINKING_OFF else level
+        for level in PI_THINKING_LADDER
+        if mapped.get(level, level) is not None
+        and (level not in {"xhigh", "max"} or isinstance(mapped.get(level), str))
+    )
 
 
 def pi_model_with_thinking_defaults(entry: PiModelEntry) -> PiModelEntry:

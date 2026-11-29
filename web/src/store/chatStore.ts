@@ -223,7 +223,7 @@ import {
 } from "@/lib/userInputDelivery";
 import type { ActiveResponse } from "./types";
 import { supportsEffortControl, supportsSdkEffortReset } from "@/lib/sessionCapabilities";
-import { fetchHarnessCatalog, type HarnessCatalog } from "@/lib/agentLabels";
+import { fetchHarnessCatalog, isAcpHarness, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
 import {
   codexApprovalModeFromSession,
@@ -1024,6 +1024,7 @@ export interface ConversationState {
    * re-projects this rather than re-binding.
    */
   sessionReasoningEffort: string | null;
+  piSettings: Session["piSettings"] | null;
   sessionModelSeeded: boolean;
   /**
    * Selected host id seeded at optimistic create, so the temp composer can run
@@ -1617,7 +1618,7 @@ export interface ChatActions {
    */
   setModel: (
     model: string | null,
-    opts?: { expectConfirmation?: boolean; sessionId?: string },
+    opts?: { expectConfirmation?: boolean; sessionId?: string; reasoningEffort?: string },
   ) => Promise<void>;
   /**
    * Set the active session's cost-control switch — optimistic local
@@ -2743,6 +2744,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sessionMetadataStale: false,
   sessionModelOverride: null,
   sessionReasoningEffort: null,
+  piSettings: null,
   sessionModelSeeded: false,
   sessionHostId: null,
   costControlModeOverride: null,
@@ -4610,15 +4612,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           setterFor(conversationId)({ sessionReasoningEffort: null });
           return;
         }
-        updated =
-          session.harness === "acp" || session.harness?.startsWith("acp:")
-            ? await updateSession(
-                conversationId,
-                { reasoningEffort: effort },
-                { literalEffort: true },
-              )
-            : await updateSession(conversationId, { reasoningEffort: effort });
-        pick.confirm(effort);
+        updated = isAcpHarness(session.harness)
+          ? await updateSession(
+              conversationId,
+              { reasoningEffort: effort },
+              { literalEffort: true },
+            )
+          : await updateSession(conversationId, { reasoningEffort: effort });
+        pick.confirm(updated.reasoningEffort ?? null);
+        if (updated.acpSettings || updated.piSettings) {
+          cacheSessionSnapshot(updated, permissionBeforeFetch, modelDisplayBeforeFetch);
+          if (
+            updated.acpSettings?.state === "deferred" ||
+            updated.piSettings?.state === "deferred"
+          ) {
+            showToast(`Effort saved for the next ${updated.piSettings ? "Pi" : "ACP"} turn.`);
+          }
+        }
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
@@ -4665,7 +4675,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const modelDisplayBeforeFetch = streamModelDisplayRevisions(conversationId);
       let session;
       try {
-        session = await updateSession(conversationId, { modelOverride: model });
+        session = await updateSession(conversationId, {
+          modelOverride: model,
+          ...(opts?.reasoningEffort === undefined ? {} : { reasoningEffort: opts.reasoningEffort }),
+        });
         pick.confirm(session.modelOverride ?? null);
       } catch (err) {
         // Nothing will confirm a refused ask; adopt the server's settled model unless
@@ -4686,7 +4699,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const canonical = session.modelOverride ?? null;
       // The override belongs to the session that was PATCHed, so apply it there
       // even if the user has since switched away.
-      setterFor(conversationId)({ sessionModelOverride: canonical });
+      const deferred =
+        session.acpSettings?.state === "deferred" || session.piSettings?.state === "deferred";
+      setterFor(conversationId)((s) => ({
+        sessionModelOverride: canonical,
+        ...(session.piSettings ? { sessionReasoningEffort: session.reasoningEffort ?? null } : {}),
+        ...(deferred && s.pendingModelChange === model ? { pendingModelChange: null } : {}),
+      }));
+      if (deferred)
+        showToast(`Model selection saved for the next ${session.piSettings ? "Pi" : "ACP"} turn.`);
       recordStreamRequestedModel(conversationId, session.requested ?? null);
       if (
         streamModelDisplayRevisions(conversationId).launched === modelDisplayBeforeFetch.launched &&
@@ -5455,9 +5476,10 @@ function cacheSessionSnapshot(
   }
   snapshot = preserveStreamModelDisplay(snapshot, modelDisplayBeforeFetch);
   queryClient?.setQueryData(["session", session.id], snapshot);
-  setterFor(session.id)((state) =>
-    state.sessionMetadataStale ? { sessionMetadataStale: false } : {},
-  );
+  setterFor(session.id)((state) => ({
+    ...(state.sessionMetadataStale ? { sessionMetadataStale: false } : {}),
+    ...(session.harness === "pi" ? { piSettings: snapshot.piSettings ?? null } : {}),
+  }));
   followSupersededSession(session.id, snapshot.labels?.["omnigent.succeeded_by"]);
 }
 

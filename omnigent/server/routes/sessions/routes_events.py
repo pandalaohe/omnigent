@@ -2415,6 +2415,17 @@ def register_events_routes(
                     }
         answer_id = None
         receipt = None
+        if body.type in ("message", _SLASH_COMMAND_TYPE):
+            from omnigent.server.permission_tiers import (
+                PERMISSION_STATE_LABEL_KEY,
+                pending_permission_switch,
+            )
+
+            if pending_permission_switch(conv.labels.get(PERMISSION_STATE_LABEL_KEY)):
+                raise OmnigentError(
+                    "Wait for permission switching or stop and reopen the session to recover.",
+                    code=ErrorCode.CONFLICT,
+                )
         if body.type == "message":
             answer_id = body.data.pop("workflow_answer", None)
             # Only the server's own notices and a bound runner may mark a runtime notice.
@@ -3690,6 +3701,12 @@ def register_events_routes(
                 )
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
+            from omnigent.server.permission_tiers import (
+                PERMISSION_STATE_LABEL_KEY,
+                pending_permission_switch,
+            )
+
+            stopped_runtime = False
             control_runner = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
@@ -3790,30 +3807,51 @@ def register_events_routes(
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
-            if (
-                stop_delivered
-                and not owns_runner
-                and (
-                    (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
-                    or (
-                        conv.parent_conversation_id is not None
-                        and await asyncio.to_thread(routing_host_id, conv, conversation_store)
-                        is not None
+            stops_host_runner = (
+                stop_conv is not None
+                and bool(stop_conv.host_id and stop_conv.runner_id)
+                and owns_runner
+            )
+            pending_switch = (
+                pending_permission_switch(stop_conv.labels.get(PERMISSION_STATE_LABEL_KEY))
+                if stop_conv is not None
+                else None
+            )
+            if stop_delivered and (
+                (pending_switch is not None and not stops_host_runner)
+                or (
+                    not owns_runner
+                    and (
+                        (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
+                        or (
+                            conv.parent_conversation_id is not None
+                            and await asyncio.to_thread(routing_host_id, conv, conversation_store)
+                            is not None
+                        )
                     )
                 )
             ):
-                # A shared-runner chat owns its harness resources, while the
-                # parent owns the runner. Keep the persisted transcript.
+                # Release session-scoped resources and preserve the transcript.
                 try:
                     cleanup_client = await _get_runner_client(
                         session_id, runner_router, for_control=True
                     )
+                    if (
+                        cleanup_client is None
+                        and stop_conv is not None
+                        and not stop_conv.host_id
+                        and not stop_conv.runner_id
+                    ):
+                        from omnigent.runtime import get_runner_client
+
+                        cleanup_client = get_runner_client()
                     if cleanup_client is None:
                         raise ConnectionError("Shared session runner is unavailable")
                     cleanup_resp = await cleanup_client.delete(
                         f"/v1/sessions/{session_id}", timeout=60.0
                     )
                     cleanup_resp.raise_for_status()
+                    stopped_runtime = True
                 except (httpx.HTTPError, ConnectionError) as exc:
                     raise OmnigentError(
                         "Couldn't release the session's resources. Please try again.",
@@ -3833,6 +3871,7 @@ def register_events_routes(
                         request.app.state, "host_session_recoverer", None
                     ),
                 )
+                stopped_runtime = host_stopped
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)
@@ -3851,6 +3890,7 @@ def register_events_routes(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
                         )
+                    stopped_runtime = runner_status == "dead"
             if not stop_delivered:
                 # False-success backstop. The stop reached NO live runner
                 # (``_stop_session_via_runner`` returned False, so there was
@@ -3913,6 +3953,26 @@ def register_events_routes(
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
                         host_session_recoverer=getattr(
                             request.app.state, "host_session_recoverer", None
+                        ),
+                    )
+            if stopped_runtime and stop_conv is not None:
+                raw = stop_conv.labels.get(PERMISSION_STATE_LABEL_KEY)
+                if raw is not None and pending_switch is not None:
+                    revision = pending_switch["revision"]
+                    assert type(revision) is int
+                    await asyncio.to_thread(
+                        conversation_store.compare_and_set_label,
+                        session_id,
+                        PERMISSION_STATE_LABEL_KEY,
+                        raw,
+                        json.dumps(
+                            {
+                                "revision": revision + 1,
+                                "status": "ready",
+                                "transaction_id": None,
+                            },
+                            separators=(",", ":"),
+                            sort_keys=True,
                         ),
                     )
             # Stop is non-sticky: no persistent marker is written. The

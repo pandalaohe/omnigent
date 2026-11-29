@@ -866,6 +866,32 @@ async def test_default_reset_and_catalog_use_saved_config_after_operator_edit(en
     assert len(env.catalog.calls) == calls
 
 
+async def test_cold_pi_settings_use_the_saved_inference_ladder(env: _Env, monkeypatch):
+    bindings = env.catalog.runtime_config["inference"]["harnesses"]
+    bindings["pi"] = copy.deepcopy(bindings["codex"])
+    agent_id = await _builtin(env, "pi")
+    snapshot = await env.catalog.prepare("agent_sandbox", "pi", "local")
+    snapshot["catalog"]["models"][1]["supportedReasoningEfforts"] = [{"reasoningEffort": "high"}]
+    session = env.store.create_conversation(agent_id=agent_id, inference_snapshot=snapshot)
+    host_options = AsyncMock(return_value=[{"id": "gateway/fast", "efforts": ["low"]}])
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._host_model_options_via_registry",
+        host_options,
+    )
+    path = f"/v1/sessions/{session.id}"
+    rejected = await env.client.patch(
+        path, json={"model_override": "gateway/fast", "reasoning_effort": "low"}
+    )
+    assert rejected.status_code == 400, rejected.text
+    saved = await env.client.patch(
+        path, json={"model_override": "gateway/fast", "reasoning_effort": "high"}
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["pi_settings"]["state"] == "deferred"
+    assert saved.json()["reasoning_effort"] == "high"
+    host_options.assert_not_awaited()
+
+
 @pytest.mark.parametrize("event_type", ["message", "slash_command"])
 async def test_unavailable_saved_provider_rejects_input_before_dispatch_or_items(
     env: _Env, monkeypatch: pytest.MonkeyPatch, event_type: str

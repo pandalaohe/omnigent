@@ -177,6 +177,10 @@ class TestModelFamilyMismatch:
             ("agy", "gemini-3.5-flash"),
             ("google-antigravity", "gemini-2.5-flash"),
             ("antigravity", "gemini-2.5-pro"),
+            ("antigravity-native", "claude-opus-4-8"),
+            ("native-antigravity", "gpt-5.4-mini"),
+            ("ag-acp", "claude-opus-4-8"),
+            ("ag-acp", "gpt-5.4-mini"),
             ("kiro-native", "claude-sonnet-4.5"),
             ("native-kiro", "gpt-5.4-mini"),
         ],
@@ -218,6 +222,9 @@ class TestModelFamilyMismatch:
             ("antigravity", "claude-opus-4-8", "Gemini-native"),
             ("agy", "gpt-5.4-mini", "Gemini-native"),
             ("google-antigravity", "databricks-gpt-5-4", "Gemini-native"),
+            ("antigravity-native", "databricks-gpt-5-4", "no Databricks gateway"),
+            ("native-antigravity", "databricks/fixture-model", "no Databricks gateway"),
+            ("antigravity-native", "system.ai.fixture-model", "no Databricks gateway"),
         ],
     )
     def test_wrong_or_unknown_family_is_rejected(

@@ -57,6 +57,7 @@ from omnigent.models.pi_model_compatibility import (
     PiModelEntry,
     databricks_pi_surface_for_model,
     enrich_databricks_model_catalog,
+    pi_catalog_efforts,
     pi_generic_model_json_entry,
     pi_model_json_entry,
     pi_model_with_reasoning_metadata,
@@ -535,6 +536,7 @@ def _pi_own_login_models(root: Path) -> list[ScopableModel]:
                 provider=provider_id,
                 model_id=model_id,
                 name=name if isinstance(name, str) and name else None,
+                efforts=pi_catalog_efforts(model),
             )
             catalog[entry.reference] = entry
     return list(catalog.values())
@@ -553,16 +555,29 @@ def pi_own_login_model_options(agent_dir: Path | None = None) -> list[dict[str, 
     """
     root = agent_dir if agent_dir is not None else global_pi_agent_dir()
     entries = _pi_own_login_models(root)
+    settings = _read_json_object(root / "settings.json")
+    provider_id, model_id = settings.get("defaultProvider"), settings.get("defaultModel")
+    default = (
+        f"{provider_id}/{model_id}"
+        if isinstance(provider_id, str) and isinstance(model_id, str)
+        else None
+    )
+    if default is None and len(entries) == 1:
+        default = entries[0].reference
     patterns = _pi_enabled_model_patterns(root)
     if patterns:
         scoped = scope_models(patterns, entries)
         if scoped:
             entries = scoped
+            if not any(entry.reference == default for entry in scoped):
+                default = scoped[0].reference
     return [
         {
             "id": entry.reference,
             "model": entry.reference,
             "displayName": entry.name or entry.model_id,
+            **({"isDefault": True} if entry.reference == default else {}),
+            **({"efforts": list(entry.efforts)} if entry.efforts is not None else {}),
         }
         for entry in sorted(entries, key=lambda entry: entry.reference)
     ]
@@ -657,11 +672,13 @@ def pi_native_model_options(
         for model in payload["models"]:
             model_id = model["id"]
             qualified = f"{provider_id}/{model_id}"
+            efforts = pi_catalog_efforts(model)
             options[qualified] = {
                 "id": qualified,
                 "model": qualified,
                 "displayName": model.get("name") or model_id,
                 "isDefault": qualified == default_option,
+                **({"efforts": list(efforts)} if efforts is not None else {}),
             }
     return [options[model_id] for model_id in sorted(options)]
 

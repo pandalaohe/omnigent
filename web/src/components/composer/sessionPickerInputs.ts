@@ -218,6 +218,7 @@ export function useSessionPickerInputs(
   const sessionModelOptions = useSessionField(sessionId, (state) => state.codexModelOptions);
   const llmModel = useSessionField(sessionId, (state) => state.llmModel);
   const sessionModelOverride = useSessionField(sessionId, (state) => state.sessionModelOverride);
+  const piSettings = useSessionField(sessionId, (state) => state.piSettings);
   const sessionReasoningEffort = useSessionField(
     sessionId,
     (state) => state.sessionReasoningEffort,
@@ -272,9 +273,16 @@ export function useSessionPickerInputs(
     harnessEffortFamilies,
   );
   const effortModel =
-    modelPickerKind === "sdk"
-      ? (sessionModelOverride ?? llmModel)
-      : (llmModel ?? sessionModelOverride);
+    session?.harness === "pi"
+      ? piSettings?.state === "deferred"
+        ? sessionModelOverride
+        : (codexModelOptions.find((row) => row.isActive)?.id ??
+          piSettings?.model ??
+          sessionModelOverride ??
+          llmModel)
+      : modelPickerKind === "sdk"
+        ? (sessionModelOverride ?? llmModel)
+        : (llmModel ?? sessionModelOverride);
   const effortLevels = useMemo(
     () => effortLevelsForConv(capabilitySource, codexModelOptions, effortModel, sdkEffortFamily),
     [capabilitySource, codexModelOptions, effortModel, sdkEffortFamily],

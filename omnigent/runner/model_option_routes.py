@@ -62,7 +62,7 @@ def register_model_option_routes(
     _session_harness_name: Callable[[str], str | None],
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
-    _acp_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]] | None = None,
+    _runtime_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]] | None = None,
 ) -> None:
     """Register the ``/models``, ``/*-model-options``, and ``/skills/resolve`` routes on *app*.
 
@@ -396,9 +396,9 @@ def register_model_option_routes(
         harness = _session_harness_name(session_id)
         from omnigent.acp_cli_harnesses import is_acp_harness
 
-        if is_acp_harness(harness) and _acp_model_options is not None:
+        if (is_acp_harness(harness) or harness == "pi") and _runtime_model_options is not None:
             try:
-                return JSONResponse(content={"models": await _acp_model_options(session_id)})
+                return JSONResponse(content={"models": await _runtime_model_options(session_id)})
             except (httpx.HTTPError, RuntimeError):
                 return JSONResponse(status_code=503, content={"models": []})
         if harness == "claude-native":

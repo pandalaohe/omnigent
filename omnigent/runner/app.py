@@ -50,7 +50,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.debug_logging import (
     PRIMARY_SESSION_ID_ENV_VAR,
     debug_event,
@@ -6527,6 +6527,8 @@ def create_runner_app(
                 raise RuntimeError("harness subprocess did not exit during CLI release")
 
         await resource_registry.cleanup_session(session_id)
+        _permission_tier_targets.pop(session_id, None)
+        _permission_tier_commits.pop(session_id, None)
 
         await _delete_native_bridge_dirs(
             server_client=server_client,
@@ -10525,6 +10527,48 @@ def create_runner_app(
             _background_tasks.add(_notify_task)
             _notify_task.add_done_callback(_background_tasks.discard)
 
+    async def _permission_turn_refusal(session_id: str) -> JSONResponse | None:
+        """Confirm the tier before admitting a turn to the live runtime."""
+        from omnigent.server.permission_tiers import (
+            LIVE_PERMISSION_SWITCH_PREFIX,
+            read_permission_state,
+        )
+
+        permission_state = permission_tiers.state(session_id)
+        if (
+            permission_state is not None
+            and permission_state.status in {"switching", "blocked"}
+            and (permission_state.transaction_id or "").startswith(LIVE_PERMISSION_SWITCH_PREFIX)
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "permission_tier_switching",
+                    "detail": "Wait for permission switching to finish.",
+                },
+            )
+        committed_tier = _permission_tier_commits.get(session_id)
+        if committed_tier is not None and committed_tier[0].startswith(
+            LIVE_PERMISSION_SWITCH_PREFIX
+        ):
+            harness = _session_harness_name(session_id)
+            snapshot = await _session_payload_for_host_spawn_check(server_client, session_id)
+            labels = snapshot.get("labels") if isinstance(snapshot, dict) else None
+            if not isinstance(labels, dict) or harness is None:
+                return JSONResponse(status_code=503, content={"error": "server_state_unavailable"})
+            state = read_permission_state(labels, harness=harness)
+            if (state.status, state.tier, state.revision) != (
+                "ready",
+                committed_tier[1],
+                committed_tier[2],
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "permission_tier_switching"}
+                )
+            if _permission_tier_commits.get(session_id) == committed_tier:
+                _permission_tier_commits.pop(session_id)
+        return None
+
     async def _run_turn_bg(
         msg_body: _JsonObject,
         conv: str,
@@ -10659,6 +10703,8 @@ def create_runner_app(
         :returns: ``{"effort": "<level>"}`` or ``None``.
         """
         raw = msg_body.get("reasoning")
+        if "reasoning" in msg_body and raw is None:
+            return None
         if isinstance(raw, dict):
             effort = raw.get("effort")
             if isinstance(effort, str) and effort:
@@ -13239,6 +13285,8 @@ def create_runner_app(
                         "detail": "session message body must be a JSON object",
                     },
                 )
+            if permission_refusal := await _permission_turn_refusal(conversation_id):
+                return permission_refusal
             message_body = _TurnMessage(body, current_scheduled_run())
             message_body["conversation_id"] = conversation_id
             execution_claim = None
@@ -13567,7 +13615,7 @@ def create_runner_app(
                     new_item["peer_message_id"] = _peer_delivery.peer_id
                 if conversation_id in _session_histories:
                     await _restore_pending_session_attachments(conversation_id)
-                    _session_histories[conversation_id].append(new_item)
+                    history = _session_histories[conversation_id]
                 else:
                     _attachment_restore_pending.discard(conversation_id)
                     persisted_item_id = message_body.get("persisted_item_id")
@@ -13584,19 +13632,24 @@ def create_runner_app(
                     )
                     if _replayed_forward is not None:
                         return _replayed_forward
-                    loaded.append(new_item)
-                    _session_histories[conversation_id] = loaded
+                    history = loaded
 
-                if _peer_delivery is not None and conversation_id in _active_turns:
-                    _track_sdk_peer(conversation_id, _peer_delivery)
-                    _settle_sdk_peer(
-                        conversation_id,
-                        SDKPeerOutcome.for_input(
-                            _peer_delivery, "refused", "runner_peer_start_raced"
-                        ),
-                    )
-                    return JSONResponse(status_code=202, content={"status": "refused"})
-                _begin_turn_slot(conversation_id, message_body, history_entries=[new_item])
+                async with _cli_runtime_lock(conversation_id).shared():
+                    # Reserve the turn before releasing the lock that permission switches own.
+                    if refusal := await _permission_turn_refusal(conversation_id):
+                        return refusal
+                    if _peer_delivery is not None and conversation_id in _active_turns:
+                        _track_sdk_peer(conversation_id, _peer_delivery)
+                        _settle_sdk_peer(
+                            conversation_id,
+                            SDKPeerOutcome.for_input(
+                                _peer_delivery, "refused", "runner_peer_start_raced"
+                            ),
+                        )
+                        return JSONResponse(status_code=202, content={"status": "refused"})
+                    history.append(new_item)
+                    _session_histories[conversation_id] = history
+                    _begin_turn_slot(conversation_id, message_body, history_entries=[new_item])
                 if _peer_delivery is not None:
                     _track_sdk_peer(conversation_id, _peer_delivery)
                     if _session_harness_name(conversation_id) == "pi":
@@ -14140,6 +14193,40 @@ def create_runner_app(
             await _settle_control_input(body, control_response)
             return control_response
 
+        if body_type in {"acp_settings_change", "pi_settings_change"}:
+            harness = _session_harness_name(conversation_id)
+            pi_request = body_type == "pi_settings_change"
+            runtime = "Pi" if pi_request else "ACP"
+            if not (harness == "pi" if pi_request else is_acp_harness(harness)):
+                return JSONResponse(
+                    {"detail": f"Session is not bound to {runtime}."}, status_code=409
+                )
+            if conversation_id in _active_turns:
+                return JSONResponse(
+                    {"detail": f"{runtime} session is running a turn."}, status_code=409
+                )
+            fields = (
+                ("model", "effort", "preserve_effort")
+                if pi_request
+                else ("model", "effort", "permission_mode")
+            )
+            changes = {key: body[key] for key in fields if key in body}
+            result = await _apply_idle_runtime_settings(conversation_id, changes, runtime)
+            if result.status_code == 200 and not pi_request:
+                if "effort" in changes:
+                    effort = changes["effort"]
+                    if isinstance(effort, str):
+                        _session_reasoning_effort[conversation_id] = effort
+                    else:
+                        _session_reasoning_effort.pop(conversation_id, None)
+                mode = changes.get("permission_mode")
+                if isinstance(mode, str):
+                    _session_acp_mode[conversation_id] = mode
+                    _session_acp_mode_selection[conversation_id] = str(
+                        body.get("selection_id") or mode
+                    )
+            return result
+
         if body_type == "effort_change":
             harness = _session_harness_name(conversation_id)
             effort = body.get("effort") if isinstance(body, dict) else None
@@ -14461,48 +14548,31 @@ def create_runner_app(
                 return JSONResponse(status_code=409, content={"error": "permission_tier_stale"})
             return JSONResponse(content={"finished": True})
 
-        if body_type == "permission_tier_update":
-            if not isinstance(body, dict):
-                return JSONResponse(status_code=400, content={"error": "invalid_input"})
-            from omnigent.permission_tiers import PERMISSION_TIERS
-
-            target = body.get("permission_tier")
-            revision = body.get("revision")
-            if target not in PERMISSION_TIERS or type(revision) is not int or revision < 1:
-                return JSONResponse(status_code=400, content={"error": "invalid_input"})
-            updated_state = permission_tiers.update_tier(
-                conversation_id, tier=target, revision=revision
-            )
-            harness = _session_harness_name(conversation_id)
-            if harness in ("pi", "pi-native"):
-                from omnigent.harnesses.pi_native.bridge import apply_pi_permission_tier
-
-                with contextlib.suppress(Exception):
-                    await apply_pi_permission_tier(conversation_id, harness, target)
-            return JSONResponse(
-                content={
-                    "updated": True,
-                    "permission_tier": target,
-                    "tier_revision": updated_state.revision if updated_state else revision,
-                }
-            )
-
         if body_type == "permission_tier_block":
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"error": "invalid_input"})
             state = permission_tiers.state(conversation_id)
             transaction_id = body.get("transaction_id")
+            committed = _permission_tier_commits.get(conversation_id)
             if (
                 state is None
-                or state.revision != body.get("expected_revision")
                 or not isinstance(transaction_id, str)
                 or not transaction_id
+                or not (
+                    (
+                        state.transaction_id == transaction_id
+                        and state.revision == body.get("expected_revision")
+                    )
+                    or committed == (transaction_id, state.tier, state.revision)
+                )
             ):
                 return JSONResponse(status_code=409, content={"error": "permission_tier_stale"})
             try:
                 permission_tiers.force_block(conversation_id, transaction_id)
             except (OSError, ValueError):
                 return JSONResponse(status_code=503, content={"error": "permission_block_failed"})
+            _permission_tier_targets.pop(conversation_id, None)
+            _permission_tier_commits.pop(conversation_id, None)
             return JSONResponse(content={"blocked": True, "tier_revision": state.revision})
 
         if body_type in {
@@ -14511,7 +14581,10 @@ def create_runner_app(
             "permission_tier_rollback",
         }:
             from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS
-            from omnigent.server.permission_tiers import read_permission_state
+            from omnigent.server.permission_tiers import (
+                LIVE_PERMISSION_SWITCH_PREFIX,
+                read_permission_state,
+            )
 
             harness = _session_harness_name(conversation_id)
             if harness not in {"pi", "pi-native", "antigravity-native"} and not (
@@ -14533,6 +14606,7 @@ def create_runner_app(
                 or type(expected_revision) is not int
             ):
                 return JSONResponse(status_code=400, content={"error": "invalid_input"})
+            live_switch = transaction_id.startswith(LIVE_PERMISSION_SWITCH_PREFIX)
             lifecycle_lock = _cli_runtime_lifecycle.lock_for(conversation_id)
             if lifecycle_lock.locked():
                 return JSONResponse(
@@ -14541,6 +14615,8 @@ def create_runner_app(
                 )
             async with lifecycle_lock.exclusive():
                 state = permission_tiers.state(conversation_id)
+                if live_switch and state is None and body_type == "permission_tier_prepare":
+                    return JSONResponse(status_code=409, content={"error": "session_cold"})
                 committed = _permission_tier_commits.get(conversation_id)
                 if (
                     body_type == "permission_tier_commit"
@@ -14608,6 +14684,45 @@ def create_runner_app(
                         return JSONResponse(
                             status_code=409, content={"error": "permission_tier_stale"}
                         )
+                    if live_switch and harness == "pi-native":
+                        registry = resource_registry.terminal_registry
+                        terminal = (
+                            registry.get_native(conversation_id, "pi", "main")
+                            if registry
+                            else None
+                        )
+                        if terminal is None or not await terminal.is_alive():
+                            return JSONResponse(status_code=409, content={"error": "session_cold"})
+                    if live_switch and (harness == "pi" or is_acp_permission_harness(harness)):
+                        if process_manager is None:
+                            return JSONResponse(status_code=409, content={"error": "session_cold"})
+                        try:
+                            await process_manager.get_client(conversation_id, "any")
+                        except NoLiveHarnessError:
+                            return JSONResponse(status_code=409, content={"error": "session_cold"})
+                        except RuntimeError:
+                            return JSONResponse(
+                                status_code=503, content={"error": "runtime_unavailable"}
+                            )
+                    if live_switch:
+                        snapshot = await _session_payload_for_host_spawn_check(
+                            server_client, conversation_id
+                        )
+                        labels = snapshot.get("labels") if isinstance(snapshot, dict) else None
+                        if not isinstance(labels, dict):
+                            return JSONResponse(
+                                status_code=503, content={"error": "server_state_unavailable"}
+                            )
+                        proposed = read_permission_state(labels, harness=harness)
+                        if (
+                            proposed.status != "switching"
+                            or proposed.transaction_id != transaction_id
+                            or proposed.revision != expected_revision
+                            or proposed.tier != state.tier
+                        ):
+                            return JSONResponse(
+                                status_code=409, content={"error": "permission_tier_stale"}
+                            )
                     try:
                         permission_tiers.prepare(
                             conversation_id,
@@ -14705,12 +14820,22 @@ def create_runner_app(
                         status_code=503, content={"error": "server_state_unavailable"}
                     )
                 new_revision = body.get("revision")
-                if (
-                    type(new_revision) is not int
-                    or server_state.status != "ready"
-                    or server_state.revision != new_revision
-                    or server_state.tier != target
-                ):
+                if live_switch:
+                    server_matches = (
+                        body_type == "permission_tier_commit"
+                        and new_revision == expected_revision + 1
+                        and server_state.status == "switching"
+                        and server_state.transaction_id == transaction_id
+                        and server_state.revision == expected_revision
+                        and server_state.tier == state.tier
+                    )
+                else:
+                    server_matches = (
+                        server_state.status == "ready"
+                        and server_state.revision == new_revision
+                        and server_state.tier == target
+                    )
+                if type(new_revision) is not int or not server_matches:
                     return JSONResponse(
                         status_code=409, content={"error": "permission_tier_stale"}
                     )
@@ -14824,15 +14949,29 @@ def create_runner_app(
                     )
                 if harness == "antigravity-native":
                     lock = _cli_runtime_lifecycle.lock_for(conversation_id)
-                    if lock.locked():
+                    if lock.locked() or _native_turn_in_flight(conversation_id):
+                        if body.get("transaction_id") is not None:
+                            return JSONResponse(status_code=409, content={"error": "session_busy"})
                         return JSONResponse(
                             status_code=503,
                             content={"detail": "Antigravity is busy; wait for the active turn"},
                         )
                     async with lock.exclusive():
-                        return await _handle_antigravity_native_permission_mode_change(
-                            conversation_id, mode
+                        result = await _handle_antigravity_native_permission_mode_change(
+                            conversation_id, mode, body
                         )
+                        if (
+                            result.status_code == 200
+                            and isinstance(transaction_id := body.get("transaction_id"), str)
+                            and isinstance(revision := body.get("revision"), int)
+                            and isinstance(mode, str)
+                        ):
+                            _permission_tier_commits[conversation_id] = (
+                                transaction_id,
+                                mode,
+                                revision,
+                            )
+                        return result
                 if harness == "devin-native":
                     return await _handle_devin_native_permission_mode_change(
                         conversation_id,
@@ -15636,12 +15775,51 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    async def _acp_model_options(session_id: str) -> list[_JsonObject]:
+    async def _apply_idle_runtime_settings(
+        session_id: str, changes: _JsonObject, runtime: str
+    ) -> Response:
+        if process_manager is None:
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
+        try:
+            client = await process_manager.get_client(session_id, "any")
+        except NoLiveHarnessError:
+            return JSONResponse({"state": "deferred"}, status_code=202)
+        except RuntimeError:
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
+        try:
+            session_path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}"
+            response = await client.post(
+                f"{session_path}/{runtime.lower()}-settings",
+                json=changes,
+                timeout=36.0,
+            )
+        except httpx.TimeoutException:
+            return JSONResponse(
+                {"detail": f"{runtime} settings readback timed out."}, status_code=504
+            )
+        except httpx.HTTPError:
+            return JSONResponse({"detail": f"{runtime} runtime unavailable."}, status_code=503)
+        if response.status_code == 404:
+            return JSONResponse(
+                {"detail": f"Update the {runtime} session runtime."}, status_code=503
+            )
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type="application/json",
+        )
+
+    async def _runtime_model_options(session_id: str) -> list[_JsonObject]:
         # "any" reads an existing harness and cannot launch a new one.
         if process_manager is None:
-            raise RuntimeError("ACP harness process manager is not ready")
-        client = await process_manager.get_client(session_id, "any")
-        response = await client.get("/v1/model-options", timeout=5.0)
+            raise RuntimeError("Harness process manager is not ready")
+        try:
+            client = await process_manager.get_client(session_id, "any")
+        except NoLiveHarnessError:
+            if _session_harness_name(session_id) == "pi":
+                return []
+            raise
+        response = await client.get("/v1/model-options", timeout=13.0)
         response.raise_for_status()
         rows = response.json().get("models", [])
         return [row for row in rows if isinstance(row, dict)]
@@ -15652,7 +15830,7 @@ def create_runner_app(
         _claude_model_options_rows=_claude_model_options_rows,
         _codex_native_model_options=_codex_native_model_options,
         _opencode_native_model_options=_opencode_native_model_options,
-        _acp_model_options=_acp_model_options,
+        _runtime_model_options=_runtime_model_options,
         _resolve_session_agent_spec=_resolve_session_agent_spec,
         _resolve_session_claude_launch_config=_resolve_session_claude_launch_config,
         _resolve_session_skills=_resolve_session_skills,
@@ -17240,18 +17418,15 @@ def _build_spawn_env_from_spec(
             executor=dataclasses.replace(
                 spec.executor,
                 config={**spec.executor.config, "harness": identity},
-                model=model_override if model_override is not None else spec.executor.model,
             ),
         )
+    launch_default_spec = effective_spec
     if model_override is not None:
         executor = getattr(spec, "executor", None)
-        if (
-            not has_inference_bindings
-            and dataclasses.is_dataclass(spec)
-            and dataclasses.is_dataclass(executor)
-        ):
+        if dataclasses.is_dataclass(effective_spec) and dataclasses.is_dataclass(executor):
             effective_spec = dataclasses.replace(
-                spec, executor=dataclasses.replace(spec.executor, model=model_override)
+                effective_spec,
+                executor=dataclasses.replace(effective_spec.executor, model=model_override),
             )
         elif hasattr(spec, "model_copy") and hasattr(executor, "model_copy"):
             copied_executor = cast(_ModelCopyValue, executor).model_copy(
@@ -17262,21 +17437,16 @@ def _build_spawn_env_from_spec(
                 cast(_ModelCopyValue, spec).model_copy(update={"executor": copied_executor}),
             )
     acp_default_model: str | None = None
-    if harness == "acp":
+    if is_acp_harness(harness):
         from omnigent.models.model_catalog import _acp_launch_model, validate_acp_model
 
-        policy_spec = effective_spec if has_inference_bindings else spec
-        acp_default_model = _acp_launch_model(policy_spec)
-        validate_acp_model(policy_spec, acp_default_model)
-        validate_acp_model(policy_spec, model_override)
-    elif harness in ACP_CLI_HARNESSES:
-        base_model = getattr(spec.executor, "model", None)
-        if (
-            isinstance(base_model, str)
-            and base_model.strip()
-            and not base_model.startswith(("databricks-", "databricks/"))
-        ):
-            acp_default_model = base_model.strip()
+        acp_identity = requested_harness if requested_harness.startswith("acp:") else None
+        acp_default_model = _acp_launch_model(
+            launch_default_spec, harness=harness if harness in ACP_CLI_HARNESSES else acp_identity
+        )
+        if harness == "acp":
+            validate_acp_model(launch_default_spec, acp_default_model)
+            validate_acp_model(launch_default_spec, model_override)
     try:
         from omnigent.runtime.workflow import (
             _build_acp_cli_spawn_env,
@@ -17306,6 +17476,9 @@ def _build_spawn_env_from_spec(
             )
         elif harness == "pi":
             env = _build_pi_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
+            if model_override is not None:
+                default_env = _build_pi_spawn_env(launch_default_spec, cwd=cwd, workdir=workdir)
+                env["HARNESS_PI_DEFAULT_MODEL"] = default_env.get("HARNESS_PI_MODEL", "")
         elif harness == "openai-agents":
             env = _build_openai_agents_sdk_spawn_env(effective_spec)
         elif harness == "cursor":

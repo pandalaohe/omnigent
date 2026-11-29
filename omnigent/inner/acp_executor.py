@@ -424,6 +424,23 @@ class _AcpEffortSelectionError(RuntimeError):
     """An effort refusal or unconfirmed selection that retrying cannot resolve."""
 
 
+class AcpLiveSettingsRejected(ValueError):
+    """An ACP selection that the current session cannot apply."""
+
+
+class _AcpSettingsUnconfirmed(RuntimeError):
+    """A setter acknowledged the request without reporting the resulting value."""
+
+
+@dataclass
+class _AcpSettingsRecovery:
+    settings: _AcpJsonObject
+    effort_overridden: bool
+    effort_override: str | None
+    uncertain_field: str | None = None
+    pending_rpc: asyncio.Future[_AcpJsonObject] | None = None
+
+
 class _AcpRequestError(Exception):
     """A handler failure to return as a JSON-RPC error on a server request.
 
@@ -1507,6 +1524,8 @@ class AcpExecutor(Executor):
         # and the live model value, both learned from ``config_option_update``.
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
+        self._model_report_revision = 0
+        self._settings_recovery: _AcpSettingsRecovery | None = None
         self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
         self._effort_option: _AcpJsonObject | None = None
@@ -2152,14 +2171,19 @@ class AcpExecutor(Executor):
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
+        recovery = self._settings_recovery
+        if recovery is not None:
+            recovery.pending_rpc = fut
+            fut.add_done_callback(lambda reply: None if reply.cancelled() else reply.exception())
 
         try:
             if self._initialization_deadline is not None:
                 timeout = min(timeout, max(0.0, self._initialization_deadline - loop.time()))
             await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(
+                asyncio.shield(fut) if recovery is not None else fut, timeout=timeout
+            )
         except TimeoutError as exc:
-            self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
             # by str() would surface a blank failure. Name the stalled call.
             reported_timeout = (
@@ -2173,7 +2197,8 @@ class AcpExecutor(Executor):
                 f"(command: {self._config.command!r})"
             ) from exc
         finally:
-            self._pending.pop(req_id, None)
+            if recovery is None or fut.done():
+                self._pending.pop(req_id, None)
 
     # ------------------------------------------------------------------
     # ACP handshake
@@ -2465,6 +2490,7 @@ class AcpExecutor(Executor):
         if isinstance(current, str) and current and self._model_config_option_id is None:
             # A live config-option notification may precede this legacy snapshot.
             self._active_model = current
+            self._model_report_revision += 1
             if self._initial_model is None:
                 self._initial_model = current
         if self._session_model_ids and not any(
@@ -3914,6 +3940,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._active_model = None
         self._active_mode = None
+        self._settings_recovery = None
         self._mode_config_option_id = None
         self._session_mode_options = []
         self._config_option_ids.clear()
@@ -4499,6 +4526,7 @@ class AcpExecutor(Executor):
             current = model_option.get("currentValue")
             if isinstance(current, str) and current:
                 self._active_model = current
+                self._model_report_revision += 1
                 if self._initial_model is None:
                     self._initial_model = current
                 model_value = current
@@ -4577,11 +4605,15 @@ class AcpExecutor(Executor):
             )
             self._write_permission_catalog()
 
-    async def _apply_session_mode(self, session_id: str, mode: str | None) -> str | None:
+    async def _apply_session_mode(
+        self, session_id: str, mode: str | None, *, require_live: bool = False, force: bool = False
+    ) -> str | None:
         """Set the agent's own mode; Omnigent's tool approval stance is separate."""
-        if not mode or mode == self._active_mode:
+        if not mode or (mode == self._active_mode and not force):
             return None
         report_revision = self._mode_report_revision
+        config_option = self._mode_config_option_id
+        accepted = False
         try:
             response = await self._rpc(
                 _AGENT_METHOD_SET_CONFIG_OPTION
@@ -4597,6 +4629,7 @@ class AcpExecutor(Executor):
                 },
             )
             if "error" not in response:
+                accepted = True
                 result = response.get("result") or {}
                 if self._mode_config_option_id:
                     options = result.get("configOptions")
@@ -4618,11 +4651,23 @@ class AcpExecutor(Executor):
                     )
                     self._note_session_modes(modes)
                 await self._drain_stale_queue()
-                if not echoed and self._mode_report_revision == report_revision:
+                if (
+                    not echoed
+                    and self._mode_report_revision == report_revision
+                    and (not require_live or config_option is None)
+                ):
                     self._active_mode = mode
-        except Exception:  # noqa: BLE001 — a refused mode leaves the reported state in place
-            pass
-        if self._active_mode != mode:
+        except Exception:
+            if require_live:
+                raise
+        if (
+            accepted
+            and require_live
+            and config_option is not None
+            and self._mode_report_revision == report_revision
+        ):
+            raise _AcpSettingsUnconfirmed(f"ACP did not report the applied mode {mode!r}.")
+        if self._active_mode != mode or (require_live and not accepted):
             return f"Agent kept {self._active_mode or 'its current mode'}.\n\n"
         return None
 
@@ -4677,10 +4722,17 @@ class AcpExecutor(Executor):
             merged.append(dict(row))
         write_catalog("acp", key, merged)
 
-    def model_options(self) -> list[_AcpJsonObject]:
+    def model_options(self, *, include_observation: bool = False) -> list[_AcpJsonObject]:
         """Return current and last-advertised efforts for the session's models."""
         return [
-            dict(row)
+            {
+                **row,
+                **(
+                    {"acpSettings": self.live_settings()}
+                    if include_observation and row.get("isActive") is True
+                    else {}
+                ),
+            }
             for row in self._model_options
             if not self._config.available_models or row["id"] in self._config.available_models
         ]
@@ -4688,9 +4740,16 @@ class AcpExecutor(Executor):
     @property
     def model_options_ready(self) -> bool:
         """An initialized session's empty advertisement is authoritative."""
-        return self._session_id is not None
+        return self._session_id is not None and self._settings_recovery is None
 
-    async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
+    async def _apply_effort_override(
+        self,
+        session_id: str,
+        effort: str | None,
+        *,
+        force: bool = False,
+        require_live: bool = False,
+    ) -> None:
         option = self._effort_option
         if option is None:
             if effort is not None and self._effort_after_model_switch:
@@ -4732,6 +4791,15 @@ class AcpExecutor(Executor):
                 f"ACP effort {effort!r} is not advertised for model "
                 f"{self._active_model!r}; offered: {offered}"
             )
+        if (
+            self._effort_option_model == self._active_model
+            and option.get("currentValue") == effort
+            and not force
+        ):
+            self._effort_overridden = overridden
+            self._effort_override_value = effort if overridden else None
+            self._effort_after_model_switch = False
+            return
         self._effort_overridden = True
         # A failed call leaves the applied value uncertain until a confirmed retry.
         self._effort_override_value = None
@@ -4740,13 +4808,18 @@ class AcpExecutor(Executor):
             {"sessionId": session_id, "configId": option["id"], "value": effort},
         )
         if "error" in response:
-            raise _AcpEffortSelectionError(
-                f"ACP agent rejected effort {effort!r}: {response['error']}"
-            )
+            raise _AcpEffortSelectionError(f"ACP agent rejected effort {effort!r}.")
         result = response.get("result")
         echoed = result.get("configOptions") if isinstance(result, dict) else None
         self._note_config_options(echoed)
         confirmed = self._effort_option.get("currentValue") if self._effort_option else None
+        if require_live and not any(
+            isinstance(row, dict)
+            and row.get("id") == option["id"]
+            and isinstance(row.get("currentValue"), str)
+            for row in (echoed if isinstance(echoed, list) else ())
+        ):
+            raise _AcpSettingsUnconfirmed(f"ACP did not report the applied effort {effort!r}.")
         if not isinstance(echoed, list) or confirmed != effort:
             raise _AcpEffortSelectionError(
                 f"ACP effort {effort!r} was not confirmed (currentValue={confirmed!r})"
@@ -4800,11 +4873,18 @@ class AcpExecutor(Executor):
         default_model = self._config.default_model
         if default_model is None:
             default_model = self._config.model
-        elif not default_model:
+        if not default_model:
             default_model = self._initial_model
         return model or default_model
 
-    async def _apply_model_override(self, session_id: str, model: str | None) -> None:
+    async def _apply_model_override(
+        self,
+        session_id: str,
+        model: str | None,
+        *,
+        require_live: bool = False,
+        force: bool = False,
+    ) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
         Standard ACP (not a vendor extension), so this works for any agent that
@@ -4828,21 +4908,21 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
-        if model == self._active_model:
+        if model == self._active_model and not force:
             return
         if not self._model_switch_supported:
-            if available:
+            if available or require_live:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
             return
-        # An agent that returned a model catalog from ``session/new`` selects
-        # models with ``session/set_model`` and never advertises a ``model``
-        # config option, so the config-option path below would bail out and leave
-        # it on its own default. Take the catalog route first when we have one.
-        if self._session_model_ids:
-            await self._set_model_via_catalog(session_id, model)
+        # Prefer the current config option and fall back to session/set_model
+        # for older agents that advertise only a models catalog.
+        if self._session_model_ids and self._model_config_option_id is None:
+            await self._set_model_via_catalog(session_id, model, require_live=require_live)
             return
         # Before the first config update, the RPC response determines support.
         if self._config_option_ids and self._model_config_option_id is None:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
@@ -4855,6 +4935,7 @@ class AcpExecutor(Executor):
             )
             return
 
+        report_revision = self._model_report_revision
         response = await self._model_selection_rpc(
             model,
             _AGENT_METHOD_SET_CONFIG_OPTION,
@@ -4865,6 +4946,8 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
@@ -4890,7 +4973,13 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else None
         )
-        if echoed_model is None:
+        if require_live:
+            await self._drain_stale_queue()
+            if self._model_report_revision == report_revision:
+                raise _AcpSettingsUnconfirmed(f"ACP did not report the applied model {model!r}.")
+            if self._active_model != model:
+                raise _AcpModelSwitchError(f"ACP agent did not confirm model {model!r}.")
+        elif echoed_model is None:
             self._active_model = model
         elif available and echoed_model != model:
             raise _AcpModelSwitchError(
@@ -4901,7 +4990,9 @@ class AcpExecutor(Executor):
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
 
-    async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
+    async def _set_model_via_catalog(
+        self, session_id: str, model: str, *, require_live: bool = False
+    ) -> None:
         """Warm-switch the model with ``session/set_model``.
 
         Used for agents that advertise a catalog in ``session/new`` rather than a
@@ -4922,6 +5013,8 @@ class AcpExecutor(Executor):
             model, _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
+            if require_live:
+                raise _AcpModelSwitchError(f"ACP agent rejected model {model!r}.")
             if self._config.available_models:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
@@ -4938,6 +5031,8 @@ class AcpExecutor(Executor):
             return
         self._active_model = model
         result = response.get("result")
+        if isinstance(result, dict):
+            self._note_session_models(result.get("models", result))
         self._note_config_options(
             result.get("configOptions") if isinstance(result, dict) else None,
             model_switch=True,
@@ -4949,6 +5044,140 @@ class AcpExecutor(Executor):
             model,
             _AGENT_METHOD_SET_MODEL,
         )
+
+    def live_settings(self) -> _AcpJsonObject:
+        effort = (self._effort_option or {}).get("currentValue")
+        return {
+            "model": self._active_model,
+            "effort": effort if self._effort_option_model == self._active_model else None,
+            "permission_mode": self._active_mode,
+        }
+
+    async def _recover_live_settings(self, session_id: str) -> None:
+        recovery = self._settings_recovery
+        if recovery is None:
+            return
+        before = recovery.settings
+        async with asyncio.timeout(7):
+            if recovery.pending_rpc is not None:
+                # A late setter can undo compensation. Wait for its terminal
+                # result before sending any further setting or prompt.
+                await asyncio.shield(recovery.pending_rpc)
+            model = before["model"]
+            if isinstance(model, str) and (
+                model != self._active_model or recovery.uncertain_field == "model"
+            ):
+                await self._apply_model_override(session_id, model, require_live=True, force=True)
+                await self._drain_stale_queue()
+            effort = before["effort"]
+            if isinstance(effort, str) and (
+                effort != self.live_settings()["effort"] or recovery.uncertain_field == "effort"
+            ):
+                await self._apply_effort_override(
+                    session_id, effort, force=True, require_live=True
+                )
+            mode = before["permission_mode"]
+            if isinstance(mode, str) and (
+                mode != self._active_mode or recovery.uncertain_field == "permission_mode"
+            ):
+                if (
+                    await self._apply_session_mode(session_id, mode, require_live=True, force=True)
+                    is not None
+                ):
+                    raise RuntimeError("ACP did not confirm its previous mode.")
+            if self.live_settings() != before or (
+                recovery.uncertain_field is not None and before[recovery.uncertain_field] is None
+            ):
+                raise RuntimeError("ACP did not restore its previous settings.")
+        self._effort_overridden = recovery.effort_overridden
+        self._effort_override_value = recovery.effort_override
+        self._settings_recovery = None
+
+    async def apply_live_settings(
+        self, changes: dict[str, str | None], *, timeout_s: float = 18
+    ) -> _AcpJsonObject | None:
+        """Apply idle controls in protocol order, using the newly selected model's options."""
+        session_id = self._session_id
+        if session_id is None or self._proc is None or self._proc.returncode is not None:
+            return None
+        await self._drain_stale_queue()
+        await self._recover_live_settings(session_id)
+        before = self.live_settings()
+        model = self._model_override_target(changes.get("model")) if "model" in changes else None
+        mode = changes.get("permission_mode")
+        if (
+            mode is not None
+            and mode != self._active_mode
+            and (
+                self._managed_agy
+                or mode not in {row["value"] for row in self._session_mode_options}
+            )
+        ):
+            raise AcpLiveSettingsRejected(f"ACP permission mode {mode!r} is unavailable.")
+        model_choices = {row["id"] for row in self._model_options} - {"__default__"}
+        if (
+            model
+            and not self._config.available_models
+            and model_choices
+            and model not in model_choices
+        ):
+            raise AcpLiveSettingsRejected(f"ACP model {model!r} is unavailable.")
+        recovery = _AcpSettingsRecovery(
+            before, self._effort_overridden, self._effort_override_value
+        )
+        self._settings_recovery = recovery
+        active_field = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                if "model" in changes:
+                    active_field = "model"
+                    if model is None and self._active_model is not None:
+                        raise _AcpModelSwitchError("ACP has no reported default model to restore.")
+                    await self._apply_model_override(
+                        session_id, changes["model"], require_live=True
+                    )
+                    await self._drain_stale_queue()
+                    if model != self._active_model:
+                        raise _AcpModelSwitchError(f"ACP agent did not confirm model {model!r}.")
+                if "effort" in changes:
+                    active_field = "effort"
+                    effort = changes["effort"]
+                    if effort is not None and (
+                        self._effort_option is None
+                        or self._effort_option_model != self._active_model
+                    ):
+                        raise _AcpEffortSelectionError(
+                            "ACP does not advertise effort for this model."
+                        )
+                    await self._apply_effort_override(session_id, effort, require_live=True)
+                expected_effort = self.live_settings()["effort"]
+                if mode is not None:
+                    active_field = "permission_mode"
+                    if (
+                        await self._apply_session_mode(session_id, mode, require_live=True)
+                        is not None
+                    ):
+                        raise AcpLiveSettingsRejected(f"ACP agent did not confirm mode {mode!r}.")
+                if "model" in changes and self._active_model != model:
+                    raise _AcpModelSwitchError(f"ACP agent did not retain model {model!r}.")
+                if "effort" in changes and self.live_settings()["effort"] != expected_effort:
+                    raise _AcpEffortSelectionError(
+                        "ACP agent did not retain the confirmed effort."
+                    )
+        except (Exception, asyncio.CancelledError) as exc:
+            rejected = isinstance(
+                exc, (_AcpModelSwitchError, _AcpEffortSelectionError, AcpLiveSettingsRejected)
+            )
+            recovery.uncertain_field = None if rejected else active_field
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            await self._recover_live_settings(session_id)
+            if rejected:
+                raise AcpLiveSettingsRejected(str(exc)) from exc
+            raise
+        self._settings_recovery = None
+        current = self.live_settings()
+        return {**current, "state": "unchanged" if current == before else "applied"}
 
     async def _drain_stale_queue(self) -> None:
         """Drain items queued before the next prompt without losing what they carry.
@@ -5043,6 +5272,15 @@ class AcpExecutor(Executor):
         self._answered_permission_calls.clear()
         self._terminal_permission_calls.clear()
         await self._drain_stale_queue()
+        try:
+            await self._recover_live_settings(session_id)
+        except (TimeoutError, OSError, RuntimeError, EOFError):
+            yield ExecutorError(
+                message="ACP settings could not be restored. No prompt was sent.",
+                retryable=True,
+                preserve_session=True,
+            )
+            return
         managed_agy = self._managed_agy
         agy_command = self._is_agy_command()
         if managed_agy:
