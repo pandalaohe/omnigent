@@ -2391,10 +2391,19 @@ describe("NewChatLandingScreen initial picker loading", () => {
       expect(screen.getByTestId("new-chat-landing-branch-chip")).not.toHaveTextContent(
         "No host selected",
       );
-      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
-        "No host selected",
-      );
-      expect(screen.getByTestId("new-chat-landing-agent-select")).toBeDisabled();
+      if (scenario === "no connected hosts") {
+        expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+          "No host selected",
+        );
+        expect(screen.getByTestId("new-chat-landing-agent-select")).toBeDisabled();
+      } else {
+        // When another host is connected, the agent picker stays enabled so the
+        // user can select a host directly from its top bar.
+        expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+          "Select host",
+        );
+        expect(screen.getByTestId("new-chat-landing-agent-select")).toBeEnabled();
+      }
       expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
         "Permission mode: No host selected",
       );
@@ -2759,6 +2768,9 @@ describe("NewChatLandingScreen cached picker preview", () => {
         const first = renderLanding();
         const expectedSummary = catalogState === "absent" ? "saved-model" : "Default";
         fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        if (!screen.queryByTestId("new-chat-landing-agent-summary-a1")) {
+          fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+        }
         expect(screen.getByTestId("new-chat-landing-agent-summary-a1")).toHaveTextContent(
           expectedSummary,
         );
@@ -2776,6 +2788,9 @@ describe("NewChatLandingScreen cached picker preview", () => {
           { poll: true },
         ]);
         fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        if (!screen.queryByTestId("new-chat-landing-agent-summary-a1")) {
+          fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
+        }
         expect(screen.getByTestId("new-chat-landing-agent-summary-a1")).toHaveTextContent(
           expectedSummary,
         );
@@ -6704,6 +6719,7 @@ describe("NewChatLandingScreen", () => {
           "codex-native": true,
           "pi-native": true,
           "kiro-native": true,
+          "claude-sdk": true,
         },
       } as Host,
     ]);
@@ -6724,11 +6740,16 @@ describe("NewChatLandingScreen", () => {
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     const claude = screen.getByTestId("new-chat-landing-agent-a_claude");
-    const cursor = screen.getByTestId("new-chat-landing-agent-a_cursor");
     const codex = screen.getByTestId("new-chat-landing-agent-a_codex");
+    const cursor = screen.getByTestId("new-chat-landing-agent-a_cursor");
+    const pi = screen.getByTestId("new-chat-landing-agent-a_pi");
+    const kiro = screen.getByTestId("new-chat-landing-agent-a_kiro");
     const polly = screen.getByTestId("new-chat-landing-agent-a_polly");
-    expect(claude.compareDocumentPosition(cursor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(cursor.compareDocumentPosition(codex) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(claude.compareDocumentPosition(codex) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(codex.compareDocumentPosition(cursor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(cursor.compareDocumentPosition(pi) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(pi.compareDocumentPosition(kiro) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(kiro.compareDocumentPosition(polly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const claudeIconSource = decodeURIComponent(
       claude.querySelector("img")?.getAttribute("src") ?? "",
     );
@@ -6739,20 +6760,10 @@ describe("NewChatLandingScreen", () => {
     expect(decodeURIComponent(codex.querySelector("img")?.getAttribute("src") ?? "")).toContain(
       "#B1A7FF",
     );
-    expect(codex.compareDocumentPosition(polly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    for (const id of ["a_pi", "a_kiro"]) {
-      expect(screen.queryByTestId(`new-chat-landing-agent-${id}`)).toBeNull();
-    }
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    const morePi = screen.getByTestId("new-chat-landing-agent-a_pi");
-    const moreKiro = screen.getByTestId("new-chat-landing-agent-a_kiro");
-    expect(morePi.querySelector("img")).toHaveClass("size-4", "dark:invert");
-    expect(
-      morePi.compareDocumentPosition(moreKiro) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(pi.querySelector("img")).toHaveClass("size-4", "dark:invert");
   });
 
-  it("groups standalone SDK products above composed agents", () => {
+  it("places standalone SDK products in the top list above the Multi-agent section without an SDK split", () => {
     mockAgents([
       {
         id: "a_codex_sdk",
@@ -6779,21 +6790,32 @@ describe("NewChatLandingScreen", () => {
         skills: [],
       },
     ]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: {
+          "claude-native": true,
+          codex: true,
+          "claude-sdk": true,
+        },
+      } as Host,
+    ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    const sdk = screen.getByText("SDK", {
-      exact: true,
-      selector: "[data-harness-menu-section-label]",
-    });
-    const agents = screen.getByText("Agents", { exact: true });
+    expect(
+      screen.queryByText("SDK", {
+        exact: true,
+        selector: "[data-harness-menu-section-label]",
+      }),
+    ).toBeNull();
+    const multiAgent = screen.getByTestId("new-chat-landing-multi-agent-header");
     const codex = screen.getByTestId("new-chat-landing-agent-a_codex_sdk");
     const claude = screen.getByTestId("new-chat-landing-agent-a_claude_sdk");
     const polly = screen.getByTestId("new-chat-landing-agent-a_polly");
     for (const [first, second] of [
-      [sdk, codex],
       [codex, claude],
-      [claude, agents],
-      [agents, polly],
+      [claude, multiAgent],
+      [multiAgent, polly],
     ]) {
       expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
@@ -7109,7 +7131,7 @@ describe("NewChatLandingScreen", () => {
     ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    const heading = screen.getByText("Harnesses");
+    const heading = screen.getByTestId("new-chat-landing-picker-host-header");
     expect(heading.nextElementSibling).toContainElement(
       screen.getByTestId("new-chat-landing-agent-a_opencode"),
     );
@@ -7140,12 +7162,41 @@ describe("NewChatLandingScreen", () => {
     );
   });
 
-  it("promotes the selected secondary harness on reopen without interrupting configuration", () => {
+  it("opens configuration for a folded overflow harness without interrupting selection", () => {
+    localStorage.setItem(
+      "omnigent:recent-picker-entries",
+      JSON.stringify(["a_claude", "a_codex", "a_opencode", "a_devin", "a_cursor", "a_kiro"]),
+    );
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: {
+          "claude-native": true,
+          "codex-native": true,
+          "opencode-native": true,
+          "devin-native": true,
+          "cursor-native": true,
+          "kiro-native": true,
+          "pi-native": true,
+        },
+      } as Host,
+    ]);
     mockAgents([
       testAgent("a_claude", "claude-native-ui", {
         display_name: "Claude Code",
         harness: "claude-native",
       }),
+      testAgent("a_codex", "codex-native-ui", { display_name: "Codex", harness: "codex-native" }),
+      testAgent("a_opencode", "opencode-native-ui", {
+        display_name: "OpenCode",
+        harness: "opencode-native",
+      }),
+      testAgent("a_devin", "devin-native-ui", { display_name: "Devin", harness: "devin-native" }),
+      testAgent("a_cursor", "cursor-native-ui", {
+        display_name: "Cursor",
+        harness: "cursor-native",
+      }),
+      testAgent("a_kiro", "kiro-native-ui", { display_name: "Kiro", harness: "kiro-native" }),
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
     ]);
     renderLanding();
@@ -7153,20 +7204,14 @@ describe("NewChatLandingScreen", () => {
     fireEvent.pointerDown(picker, { button: 0 });
     fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
     const pi = screen.getByTestId("new-chat-landing-agent-a_pi");
-    const otherMenu = pi.closest('[role="menu"]');
+    expect(pi).toBeVisible();
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
     expect(pi).toHaveAttribute("data-active", "true");
-    expect(otherMenu).toContainElement(pi);
     expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
     closeMenu();
 
     fireEvent.pointerDown(picker, { button: 0 });
-    const promotedPi = screen.getByTestId("new-chat-landing-agent-a_pi");
-    expect(screen.getByRole("menu")).toContainElement(promotedPi);
-    expect(promotedPi).toHaveAttribute("data-active", "true");
-    expect(screen.getByTestId("new-chat-landing-harness-more")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
-    expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-harness-more")).toHaveTextContent("More (1) · Pi");
     closeMenu();
 
     selectAgent("a_claude");
@@ -7324,9 +7369,9 @@ describe("NewChatLandingScreen", () => {
     ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    expect(screen.getByText("Harnesses").nextElementSibling).toContainElement(
-      screen.getByTestId("new-chat-landing-agent-a_pi"),
-    );
+    expect(
+      screen.getByTestId("new-chat-landing-picker-host-header").nextElementSibling,
+    ).toContainElement(screen.getByTestId("new-chat-landing-agent-a_pi"));
   });
 
   it("leaves an unreported harness under Other", () => {
@@ -7350,15 +7395,21 @@ describe("NewChatLandingScreen", () => {
     ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    expect(screen.getByText("Harnesses").nextElementSibling).toContainElement(
-      screen.getByTestId("new-chat-landing-agent-a_pi"),
-    );
+    expect(
+      screen.getByTestId("new-chat-landing-picker-host-header").nextElementSibling,
+    ).toContainElement(screen.getByTestId("new-chat-landing-agent-a_pi"));
   });
 
   it("ignores a malformed recent-harnesses entry", () => {
-    // A corrupted value must not crash the picker; the unreported row stays under Other.
+    // A corrupted value must not crash the picker; an unconfigured row stays folded.
     localStorage.setItem("omnigent:recent-harnesses", "{not json");
     mockClaudeAndPi();
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "pi-native": false },
+      } as Host,
+    ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.getByTestId("new-chat-landing-agent-a_claude")).toBeTruthy();
@@ -11010,6 +11061,12 @@ describe("NewChatLandingScreen skill pills", () => {
     // Claude Code ranks first (AGENT_DISPLAY_ORDER), so debby is NOT the
     // default selection — no pills until the user picks her. This is the
     // core interaction: click debby in the picker, her skills appear.
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "claude-sdk": true },
+      } as Host,
+    ]);
     mockAgents([
       testAgent("a1", "claude-native-ui", {
         display_name: "Claude Code",
@@ -12354,6 +12411,12 @@ describe("NewChatLandingScreen Edit on Agent rows", () => {
   });
 
   it("keeps a config-editable built-in's flyout and views it from its first item", async () => {
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "codex-native": true, "claude-sdk": true },
+      } as Host,
+    ]);
     renderLanding();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     fireEvent.click(await screen.findByTestId("new-chat-landing-agent-config-ag_polly"));
@@ -12491,6 +12554,12 @@ describe("NewChatLandingScreen pinned Agents", () => {
   }
 
   it("defaults to Polly + Debby on top and keeps a saved Agent inside Other...", () => {
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "codex-native": true, "claude-sdk": true },
+      } as Host,
+    ]);
     mockAgents([...DEFAULT_LANDING_AGENTS, polly, debby, saved]);
     renderLanding();
     openPicker();
@@ -12506,6 +12575,12 @@ describe("NewChatLandingScreen pinned Agents", () => {
 
   it("promotes a stored pin and moves Polly into Other...", () => {
     localStorage.setItem("omnigent:agent-pins", JSON.stringify({ ids: ["ca_reviewer"] }));
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "codex-native": true, "claude-sdk": true },
+      } as Host,
+    ]);
     mockAgents([...DEFAULT_LANDING_AGENTS, polly, debby, saved]);
     renderLanding();
     openPicker();
@@ -12591,6 +12666,12 @@ describe("NewChatLandingScreen pinned Agents", () => {
 
   it("labels Other... with the selected submenu Agent", () => {
     localStorage.setItem("omnigent:agent-pins", JSON.stringify({ ids: [] }));
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "codex-native": true, "claude-sdk": true },
+      } as Host,
+    ]);
     mockAgents([...DEFAULT_LANDING_AGENTS, polly]);
     renderLanding();
     openPicker();
@@ -12709,10 +12790,28 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     },
   );
 
-  it("promotes a secondary harness after returning from mobile configuration", () => {
+  it("expands the folded section and returns from mobile configuration", () => {
+    localStorage.setItem(
+      "omnigent:recent-picker-entries",
+      JSON.stringify(["a_claude", "a_codex", "a_opencode", "a_devin", "a_cursor", "a_kiro"]),
+    );
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: {
+          "claude-native": true,
+          "codex-native": true,
+          "opencode-native": true,
+          "devin-native": true,
+          "cursor-native": true,
+          "kiro-native": true,
+          "pi-native": true,
+        },
+      } as Host,
+    ]);
     mockAgents(
       NATIVE_CODING_AGENTS.filter((native) =>
-        ["claude", "pi", "opencode"].includes(native.key),
+        ["claude", "codex", "opencode", "devin", "cursor", "kiro", "pi"].includes(native.key),
       ).map((native) =>
         testAgent(`a_${native.key}`, native.agentName, {
           display_name: native.displayName,
@@ -12726,13 +12825,7 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-a_pi"));
     expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
     fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_pi")).toHaveAttribute(
-      "data-active",
-      "true",
-    );
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(screen.getByTestId("new-chat-landing-agent-a_opencode")).toBeVisible();
-    expect(screen.queryByTestId("new-chat-landing-agent-a_pi")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-harness-more")).toHaveTextContent("More (1) · Pi");
   });
 
   it("drills into the Other page in place and returns via Back", () => {
@@ -12762,7 +12855,13 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     expect(screen.queryByTestId("new-chat-landing-agent-ag_custom")).toBeNull();
   });
 
-  it("drills into the Other page for secondary harnesses", () => {
+  it("expands the folded section inline on mobile for unconfigured harnesses", () => {
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "claude-native": true, "opencode-native": false },
+      } as Host,
+    ]);
     mockAgents([
       testAgent("a1", "claude-native-ui", {
         display_name: "Claude Code",
@@ -12782,7 +12881,9 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
     expect(decodeURIComponent(opencode.querySelector("img")?.getAttribute("src") ?? "")).toContain(
       "M16 6H8v12h8V6zm4 16H4V2h16v20z",
     );
-    fireEvent.click(screen.getByTestId("new-chat-landing-page-back"));
+    expect(screen.getByTestId("new-chat-landing-agent-status-a_opencode")).toHaveTextContent(
+      "Not installed",
+    );
     expect(screen.getByTestId("new-chat-landing-agent-a1")).toBeTruthy();
   });
 });
@@ -13661,7 +13762,7 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
 
   function expectSmartRoutingHidden(): void {
     expect(screen.queryByTestId(SMART_ROUTING_ROW)).toBeNull();
-    const heading = screen.getByText("Harnesses");
+    const heading = screen.getByTestId("new-chat-landing-picker-host-header");
     expect(
       heading.closest('[role="menu"]')?.querySelector("[data-harness-menu-section-label]"),
     ).toBe(heading);
@@ -13681,17 +13782,15 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     fireEvent.click(screen.getByTestId(SMART_ROUTING_ROW));
   }
 
-  it("offers the row in its own unlabeled group above the harnesses", () => {
+  it("offers the row in its own unlabeled group above the host's agents", () => {
     renderLanding({ smart_routing_enabled: true });
     openPicker();
     const row = screen.getByTestId(SMART_ROUTING_ROW);
     expect(row.textContent).toBe("Smart RoutingHarness + model");
-    // The row leads the menu, above the "Harnesses" heading and its rows.
-    const heading = screen.getByText("Harnesses");
-    expect(row.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const firstAgent = screen.getByTestId("new-chat-landing-agent-a1");
+    expect(row.compareDocumentPosition(firstAgent) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(row).not.toHaveAttribute("data-disabled");
     expect(row.nextElementSibling).toHaveAttribute("role", "separator");
-    expect(row.nextElementSibling?.nextElementSibling).toBe(heading);
   });
 
   it.each([false, true])(
@@ -13702,11 +13801,10 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
         renderLanding({ smart_routing_enabled: false });
         openPicker();
         expectSmartRoutingHidden();
-        // The separator between Harnesses and Agents must remain.
-        expect(screen.getByText("Agents").previousElementSibling).toHaveAttribute(
-          "role",
-          "separator",
-        );
+        // The separator between top agents and Multi-agent must remain.
+        expect(
+          screen.getByTestId("new-chat-landing-multi-agent-header").previousElementSibling,
+        ).toHaveAttribute("role", "separator");
       } finally {
         restoreViewport();
       }
@@ -13887,7 +13985,7 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     // Two rows lit at once would misreport what runs.
     openPicker();
     expect(screen.getByTestId(SMART_ROUTING_ROW)).toHaveAttribute("data-active", "true");
-    expect(screen.queryByTestId("new-chat-landing-agent-a1")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-a1")).not.toHaveAttribute("data-active");
   });
 
   it("shows only a locked Permissions control for Smart Routing", () => {
@@ -14022,7 +14120,7 @@ describe("NewChatLandingScreen Smart Routing harness row", () => {
     );
     openPicker();
     expect(screen.getByTestId(SMART_ROUTING_ROW)).toHaveAttribute("data-active", "true");
-    expect(screen.queryByTestId("new-chat-landing-agent-a1")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-agent-a1")).not.toHaveAttribute("data-active");
   });
 
   it.each([
@@ -15181,7 +15279,6 @@ describe("managed sandbox inference models", () => {
     } as Response);
     renderConfiguredSandbox({ managed_sandboxes_enabled: true, sandbox_provider: "agent_sandbox" });
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
     expect(screen.getByTestId("new-chat-landing-agent-summary-a2")).toHaveTextContent("Default");
     expect(screen.getByTestId("new-chat-landing-agent-summary-a2")).not.toHaveTextContent(
       "host-only-model",
@@ -15596,13 +15693,9 @@ describe("managed sandbox gateway preview", () => {
     renderGatewaySandbox();
     expect(prefetch).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
-    await waitFor(() => expect(prefetch).toHaveBeenCalledWith(["a1"]));
+    await waitFor(() => expect(prefetch).toHaveBeenCalledWith(["a1", "a2"]));
     expect(prefetch).toHaveBeenCalledTimes(1);
-    // The remembered harness stays visible; the other unconfirmed harness is in Other.
     closeMenu();
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
-    expect(prefetch).toHaveBeenLastCalledWith(["a2"]);
   });
 
   it("keeps the picker usable while the selected agent's catalog loads", () => {
@@ -16073,7 +16166,7 @@ describe("NewChatLandingScreen picker curation", () => {
     if (!row("a1")) fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
     expect(row("a1")).not.toHaveAttribute("data-active");
     expect(screen.queryByTestId("new-chat-landing-curated")).toBeNull();
-    expect(screen.getByText("Harnesses")).toBeVisible();
+    expect(screen.getByTestId("new-chat-landing-picker-host-header")).toBeVisible();
   });
 
   it("drops a remembered Smart Routing pick the curated menu cannot show", async () => {
