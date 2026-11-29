@@ -3114,10 +3114,8 @@ def _switch_agy_permission_tier(
         for step in steps:
             attempted.append(step)
             apply(step[0], step[1])
-        if auto_unavailable:
-            apply_agy_permission_tier(bridge_dir, tier, supports_auto=False)
-        else:
-            apply_agy_permission_tier(bridge_dir, tier)
+        effective_supports_auto = False if auto_unavailable else supports_auto
+        apply_agy_permission_tier(bridge_dir, tier, supports_auto=effective_supports_auto)
     except (OSError, RuntimeError, ValueError) as exc:
         rollback_token = _CONTROL_DEADLINE.set(
             min(rollback_deadline, time.monotonic() + timeout_s)
@@ -3125,10 +3123,8 @@ def _switch_agy_permission_tier(
         try:
             for component, _, old in reversed(attempted):
                 apply(component, old)
-            if auto_unavailable:
-                apply_agy_permission_tier(bridge_dir, previous, supports_auto=False)
-            else:
-                apply_agy_permission_tier(bridge_dir, previous)
+            effective_supports_auto = False if auto_unavailable else supports_auto
+            apply_agy_permission_tier(bridge_dir, previous, supports_auto=effective_supports_auto)
         except (OSError, RuntimeError, ValueError) as undo:
             detail = str(undo)
             try:

@@ -795,12 +795,12 @@ async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
         snapshot=_confirmed_permission_snapshot(
             "auto", terminal_launch_args=["--dangerously-skip-permissions"]
         ),
-        antigravity_args=(),
+        antigravity_args=("--mode", "accept-edits", "--add-dir=/opt/work/extra"),
     )
     assert len(launch_calls) == 1
     extra_args = launch_calls[0]["extra_args"]
     assert "--dangerously-skip-permissions" not in extra_args
-    assert list(extra_args) == ["--mode", "auto"]
+    assert list(extra_args) == ["--add-dir=/opt/work/extra", "--mode", "auto"]
 
 
 # ---------------------------------------------------------------------------

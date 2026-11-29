@@ -1069,6 +1069,7 @@ async def _launch_and_record(
         agy_tier_launch_args,
         apply_agy_permission_tier,
         resolve_agy_permission_tier,
+        strip_agy_tier_launch_args,
     )
 
     snapshot = await _fetch_antigravity_session(client, session_id)
@@ -1080,12 +1081,10 @@ async def _launch_and_record(
         raise click.ClickException("Invalid Antigravity terminal_launch_args in session snapshot.")
     launch_args = tuple(raw_launch_args) if isinstance(raw_launch_args, list) else antigravity_args
     tier = resolve_agy_permission_tier(labels if isinstance(labels, dict) else None, launch_args)
-    # The resolved tier is the single source for the skip-permissions flag: a
-    # copy in the passthrough args must not survive a later non-full tier; the
-    # persisted snapshot args only resolve the tier, never reach agy.
-    passthrough_args = tuple(
-        arg for arg in antigravity_args if arg != "--dangerously-skip-permissions"
-    )
+    # The resolved tier is the single source for skip-permissions and --mode flags:
+    # copies in passthrough args must not survive a later tier; the persisted
+    # snapshot args only resolve the tier, never reach agy.
+    passthrough_args = strip_agy_tier_launch_args(antigravity_args)
     bridge_dir = prepare_bridge_dir(bridge_id)
     from omnigent.runtime.prompt import native_startup_instructions, session_instruction_parts
     from omnigent.spec import load as load_agent_spec
