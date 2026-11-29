@@ -2947,3 +2947,36 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     )
     host_b_payload = service.payload(conv_host_b)
     assert host_b_payload["agents"]["codex"]["pool"] == "pool-a"
+
+    # 12. An unmetered host row never suppresses a matching shared preset's meter.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "codex"},
+            "presets": [
+                {
+                    "id": "shared",
+                    "name": "Shared",
+                    "links": [{"agent": "codex-native", "model": "model-x", "meter": "codex"}],
+                }
+            ],
+            "workTypes": [{"id": "w", "label": "Work"}],
+            "hosts": {
+                HOST: {"w": [[{"links": [{"agent": "codex-native", "model": "model-x"}]}]]},
+            },
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_preset_fallback = Conversation(
+        id="conv-preset-fallback",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-preset-fallback",
+        host_id=HOST,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    preset_fallback_payload = service.payload(conv_preset_fallback)
+    assert preset_fallback_payload["agents"]["codex"]["pool"] == "codex"
+    assert preset_fallback_payload["agents"]["codex"]["state"] == "ok"

@@ -1887,13 +1887,24 @@ class AgentQuotaService:
                 == canonical_model(effective_model or "", model_groups)
             ):
                 matches.append(link)
-        own = next((link for link in matches if link.agent_id == context.agent_id), None)
-        chosen = own or (matches[0] if matches else None)
+        own_metered = next(
+            (
+                link
+                for link in matches
+                if link.agent_id == context.agent_id and (link._bound_pool or link.meter)
+            ),
+            None,
+        )
+        has_own = any(link.agent_id == context.agent_id for link in matches)
+        chosen = own_metered or (
+            None
+            if has_own
+            else next((link for link in matches if link._bound_pool or link.meter), None)
+        )
         if chosen is not None:
-            if chosen._bound_pool:
-                return canonical_pool(chosen._bound_pool, model_groups)
-            if chosen.meter:
-                return canonical_pool(chosen.meter, model_groups)
+            pool_name = chosen._bound_pool or chosen.meter
+            assert pool_name is not None
+            return canonical_pool(pool_name, model_groups)
         return default_pool
 
     def _pool_agent_quota(
