@@ -357,6 +357,7 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import { sdkInitialPermissionMode, sdkPermissionOptions } from "@/lib/sdkPermissionModes";
+import { effectivePermissionOptions, useAgentControls } from "@/lib/agentControlsApi";
 import {
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
   normalizeAgyPermissionTier,
@@ -4775,6 +4776,8 @@ function NewChatLandingContent({
   const supportsAgyPermissionTier =
     selectionHarness !== null &&
     sessionModeHandler(selectionHarness, "permission", harnessCapabilities) === "agy-tier";
+  const agentControlsQuery = useAgentControls();
+  const agentControls = agentControlsQuery.data ?? null;
   const declaredPermissionOptions = useMemo(
     () =>
       acpHarness
@@ -4793,16 +4796,21 @@ function NewChatLandingContent({
             })),
           ]
         : selectionHarness
-          ? sessionDefaultModeOptions(
+          ? effectivePermissionOptions(
               selectionHarness,
-              "permission",
-              [],
-              null,
+              agentControls,
+              sessionDefaultModeOptions(
+                selectionHarness,
+                "permission",
+                [],
+                null,
+                "create",
+                harnessCapabilities,
+              ),
               "create",
-              harnessCapabilities,
             )
           : [],
-    [selectionHarness, harnessCapabilities, acpHarness, acpPermissionOptions],
+    [selectionHarness, harnessCapabilities, acpHarness, acpPermissionOptions, agentControls],
   );
   const hasDeclaredPermissionMode =
     selectionHarness !== null &&
@@ -4989,8 +4997,16 @@ function NewChatLandingContent({
       return [{ label: "Mode", value: modeValue }, ...routingRow];
     }
     if (supportsAgyPermissionTier) {
+      const agyOptions = effectivePermissionOptions(
+        selectionHarness ?? "antigravity-native",
+        agentControls,
+        AGY_NATIVE_PERMISSION_TIERS,
+        "create",
+      );
       const skipValue =
-        AGY_NATIVE_PERMISSION_TIERS.find((m) => m.value === agySkipMode)?.label ?? agySkipMode;
+        agyOptions.find((m) => m.value === agySkipMode)?.label ??
+        AGY_NATIVE_PERMISSION_TIERS.find((m) => m.value === agySkipMode)?.label ??
+        agySkipMode;
       const modelOptions =
         sdkHarness === "pi"
           ? sdkModelOptions
@@ -5093,6 +5109,7 @@ function NewChatLandingContent({
     bypassSandbox,
     cursorExecMode,
     agySkipMode,
+    agentControls,
     pickedHarness,
     selectedNativeHarness,
     selectionHarness,
@@ -5883,14 +5900,18 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
-  const directModeOptions = smartRoutingHarnessSelected
+  const baseDirectModeOptions = smartRoutingHarnessSelected
     ? []
     : hasDeclaredPermissionMode
       ? selectedNativeHarness === "codex-native"
         ? [
             CODEX_CONFIGURED_PERMISSION_OPTION,
             ...declaredPermissionOptions,
-            CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
+            ...(declaredPermissionOptions.some(
+              (option) => option.value === CODEX_NATIVE_BYPASS_APPROVAL_OPTION.value,
+            )
+              ? []
+              : [CODEX_NATIVE_BYPASS_APPROVAL_OPTION]),
           ]
         : declaredPermissionOptions
       : sdkHarness === "claude-sdk" || sdkHarness === "codex"
@@ -5908,6 +5929,10 @@ function NewChatLandingContent({
                 : supportsDevinPermission
                   ? DEVIN_NATIVE_PERMISSION_MODES
                   : [];
+  const directModeOptions =
+    !smartRoutingHarnessSelected && !acpHarness && selectionHarness && !hasDeclaredPermissionMode
+      ? effectivePermissionOptions(selectionHarness, agentControls, baseDirectModeOptions, "create")
+      : baseDirectModeOptions;
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -6135,8 +6160,14 @@ function NewChatLandingContent({
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
     } else if (supportsAgyPermissionTier) {
       const savedTier = normalizeAgyPermissionTier(seededPermission ?? stored.mode);
+      const validTiers = effectivePermissionOptions(
+        selectionHarness,
+        agentControls,
+        AGY_NATIVE_PERMISSION_TIERS,
+        "create",
+      );
       setAgySkipMode(
-        AGY_NATIVE_PERMISSION_TIERS.some((option) => option.value === savedTier)
+        validTiers.some((option) => option.value === savedTier)
           ? savedTier!
           : AGY_NATIVE_DEFAULT_PERMISSION_TIER,
       );
@@ -8298,22 +8329,31 @@ function NewChatLandingContent({
             ...(smartRoutingHarnessSelected ? {} : createLabels),
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
-          // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
-          terminal_launch_args: smartRoutingHarnessSelected
-            ? undefined
+          // Send the selected permission entry id so the server resolves any
+          // account-level agent_controls mapping into concrete CLI flags.
+          ...(smartRoutingHarnessSelected
+            ? {}
             : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-              ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode
-                ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                  ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
+                (permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE ||
+                  agentControls?.agents?.[selectionHarness ?? "claude-native"]?.entries?.some(
+                    (entry) => entry.id === permissionMode && entry.source === "custom",
+                  ))
+              ? { permission_mode: permissionMode }
+              : agentSupportsApprovalMode && !bypassSandbox && approvalMode !== "configured"
+                ? { permission_mode: approvalMode }
+                : agentSupportsCursorMode &&
+                    (cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE ||
+                      agentControls?.agents?.["cursor-native"]?.entries?.some(
+                        (entry) => entry.id === cursorExecMode && entry.source === "custom",
+                      ))
+                  ? { permission_mode: cursorExecMode }
                   : agentSupportsDevinPermission &&
-                      devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                    ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                        ?.args ?? [])
-                    : undefined,
+                      (devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE ||
+                        agentControls?.agents?.["devin-native"]?.entries?.some(
+                          (entry) => entry.id === devinPermissionMode && entry.source === "custom",
+                        ))
+                    ? { permission_mode: devinPermissionMode }
+                    : {}),
           // Model + reasoning effort, persisted on the session row before
           // the runner launches. An unselected ("") knob is normally omitted;
           // on a project visit a knob the user touched and cleared must ride
@@ -9868,6 +9908,7 @@ function NewChatLandingContent({
                         iconOnly
                         options={directModeOptions}
                         onSelect={selectDirectMode}
+                        onEditTiers={() => navigate("/settings/agents?tab=permission")}
                         testIdPrefix="new-chat-landing"
                       />
                     ) : pickerLoading && !interactiveWhileLoading && cachedPermission === null ? (
@@ -9905,6 +9946,7 @@ function NewChatLandingContent({
                         interactiveWhileLoading={interactiveWhileLoading}
                         options={directModeOptions}
                         onSelect={selectDirectMode}
+                        onEditTiers={() => navigate("/settings/agents?tab=permission")}
                         testIdPrefix="new-chat-landing"
                       />
                     ) : null}

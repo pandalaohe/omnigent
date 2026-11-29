@@ -174,6 +174,10 @@ const ROUTES: readonly SettingsRoute[] = [
   { url: "/v1/agents?scope=user&limit=50", body: page([USER_AGENT]) },
   { url: "/v1/custom-agents?limit=100&offset=0", body: page([]) },
   { url: "/v1/calling-defaults/catalogs", body: { rows: [] } },
+  {
+    url: "/v1/agent-controls",
+    body: { version: 1, unreadable: false, warnings: [], document: {}, tiers: {}, agents: {} },
+  },
   { url: "/v1/hosts/host_1/harnesses/claude-sdk/model-options", body: { models: [] } },
   {
     url: "/v1/instruction-layers",

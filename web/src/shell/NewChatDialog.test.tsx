@@ -406,6 +406,10 @@ vi.mock("@/lib/callingDefaultsApi", async (importOriginal) => ({
   resolveCallingDefaults: resolveCallingDefaultsMock,
   listCallingDefaultCatalogs: listCallingDefaultCatalogsMock,
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 // The base-branch fallback reads the project's collaboration config; stub it
 // so a project-scoped case doesn't fire an authenticatedFetch of its own.
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
@@ -8142,7 +8146,7 @@ describe("NewChatLandingScreen", () => {
       ["--sandbox", "danger-full-access", "--ask-for-approval", "never"],
     ],
     ["read-only", "Read Only", ["--sandbox", "read-only", "--ask-for-approval", "on-request"]],
-  ] as const)("clears bypass when the hand dropdown selects %s", async (mode, label, args) => {
+  ] as const)("clears bypass when the hand dropdown selects %s", async (mode, label, _args) => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -8160,7 +8164,8 @@ describe("NewChatLandingScreen", () => {
     expect(
       (body.labels as Record<string, string>)["omnigent.codex_native.bypass_sandbox"],
     ).toBeUndefined();
-    expect(body.terminal_launch_args).toEqual(args);
+    expect(body.permission_mode).toBe(mode);
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it("shows a conflict banner in the file browser for an occupied directory", async () => {

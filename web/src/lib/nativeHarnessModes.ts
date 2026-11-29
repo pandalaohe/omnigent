@@ -21,7 +21,14 @@ export interface NativeHarnessMode {
 }
 
 export type PermissionModeConcept =
-  "manual" | "automatic" | "edit-automatic" | "read-only" | "deny" | "full-access" | "default";
+  | "manual"
+  | "automatic"
+  | "omni-automatic"
+  | "edit-automatic"
+  | "read-only"
+  | "deny"
+  | "full-access"
+  | "default";
 
 const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConcept>> = {
   "claude-native": {
@@ -52,20 +59,23 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     plan: "read-only",
     "accept-edits": "edit-automatic",
     auto: "automatic",
+    "omni-auto": "omni-automatic",
     full: "full-access",
   },
   pi: {
     ask: "manual",
     plan: "read-only",
     "accept-edits": "edit-automatic",
-    auto: "automatic",
+    auto: "omni-automatic",
+    "omni-auto": "omni-automatic",
     full: "full-access",
   },
   "pi-native": {
     ask: "manual",
     plan: "read-only",
     "accept-edits": "edit-automatic",
-    auto: "automatic",
+    auto: "omni-automatic",
+    "omni-auto": "omni-automatic",
     full: "full-access",
   },
 };
@@ -136,7 +146,9 @@ export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
     args: [],
   },
 ];
-export const PI_PERMISSION_TIERS = AGY_NATIVE_PERMISSION_TIERS;
+export const PI_PERMISSION_TIERS: NativeHarnessMode[] = AGY_NATIVE_PERMISSION_TIERS.map((option) =>
+  option.value === "auto" ? { ...option, label: "Omni auto" } : option,
+);
 export const PI_DEFAULT_PERMISSION_TIER = AGY_NATIVE_DEFAULT_PERMISSION_TIER;
 
 export function agyPermissionTierFromSession(

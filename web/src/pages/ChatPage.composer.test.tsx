@@ -343,6 +343,10 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
   ...(await importOriginal<typeof GoalApiModule>()),
   getGoal: vi.fn(),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";

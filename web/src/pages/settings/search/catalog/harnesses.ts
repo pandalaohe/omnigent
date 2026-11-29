@@ -481,6 +481,7 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
   section: "agents",
   label: "Agents",
   description: "Review agent settings across hosts, including agents installed on no host.",
+  keywords: ["permission tiers", "Omni auto", "composite tiers", "agent controls"],
   parts: { fold: "Not installed" },
   nameTemplates: { fold: { before: "Not installed (", after: ")" } },
   presence: { fold: { states: ["uninstalled rows"] } },

@@ -79,6 +79,7 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
   claudePermissionModeFromSession,
 } from "@/lib/claudePermissionMode";
+import { effectivePermissionOptions, useAgentControls } from "@/lib/agentControlsApi";
 import {
   agyPermissionTierFromSession,
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
@@ -576,6 +577,8 @@ export function ForkRunConfig({
   // `model_override: "default"` — so a fast clone can't silently reset the
   // source's model. Only a deliberate pick emits an explicit value (including
   // an explicit "Default", which then means clear-to-agent-default).
+  const agentControlsQuery = useAgentControls();
+  const agentControls = agentControlsQuery.data ?? null;
   const [touched, setTouched] = useState({
     model: false,
     effort: false,
@@ -853,11 +856,12 @@ export function ForkRunConfig({
             <DescribedSelect
               value={mode}
               onValueChange={changeMode}
-              options={
-                permissionOptions.length > 0
-                  ? permissionOptions.map((option) => ({ ...option, description: "" }))
-                  : AGY_NATIVE_PERMISSION_TIERS
-              }
+              options={effectivePermissionOptions(
+                targetHarness,
+                agentControls,
+                permissionOptions.length > 0 ? permissionOptions : AGY_NATIVE_PERMISSION_TIERS,
+                "create",
+              ).map((option) => ({ ...option, description: "" }))}
               testId="fork-session-config-agy-skip"
               ariaLabel="Permissions"
               triggerClassName="text-sm"

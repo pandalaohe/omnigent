@@ -71,6 +71,10 @@ vi.mock("@/lib/callingDefaultsApi", async (importOriginal) => ({
   })),
   listCallingDefaultCatalogs: vi.fn(async () => []),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 // The base-branch fallback reads the project's collaboration config; stub it
 // so a project-scoped case doesn't fire an authenticatedFetch of its own.
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
@@ -3147,10 +3151,10 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
-    // Exactly the two-token flag pair Claude expects. A wrong value (or a
-    // bare single token) means the runner would launch claude with the wrong
-    // permission mode.
-    expect(body.terminal_launch_args).toEqual(["--permission-mode", "bypassPermissions"]);
+    // The selected entry id travels as permission_mode so the server resolves
+    // any account-level agent_controls mapping into concrete CLI flags.
+    expect(body.permission_mode).toBe("bypassPermissions");
+    expect(body.terminal_launch_args).toBeUndefined();
     expect(
       JSON.parse(localStorage.getItem("omnigent:last-mode-by-harness") ?? "{}")["claude-native"]
         ?.mode,
@@ -3181,7 +3185,8 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
-    expect(body.terminal_launch_args).toEqual(["--permission-mode", "plan"]);
+    expect(body.permission_mode).toBe("plan");
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it.each([
@@ -3190,21 +3195,24 @@ describe("NewChatLandingScreen create flow", () => {
       agentName: "codex-native-ui",
       displayName: "Codex",
       mode: "full-access",
-      expectedArgs: ["--sandbox", "danger-full-access", "--ask-for-approval", "never"],
+      expectedField: "permission_mode",
+      expectedValue: "full-access",
     },
     {
       harness: "cursor-native",
       agentName: "cursor-native-ui",
       displayName: "Cursor",
       mode: "plan",
-      expectedArgs: ["--mode", "plan"],
+      expectedField: "permission_mode",
+      expectedValue: "plan",
     },
     {
       harness: "antigravity-native",
       agentName: "antigravity-native-ui",
       displayName: "Antigravity",
       mode: "full",
-      expectedArgs: undefined,
+      expectedField: "permission_tier",
+      expectedValue: "full",
     },
   ])("seeds the last launched mode for $harness", async (testCase) => {
     localStorage.setItem(
@@ -3230,7 +3238,9 @@ describe("NewChatLandingScreen create flow", () => {
 
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string).terminal_launch_args).toEqual(testCase.expectedArgs);
+    const parsed = JSON.parse(init.body as string);
+    expect(parsed[testCase.expectedField]).toBe(testCase.expectedValue);
+    expect(parsed.terminal_launch_args).toBeUndefined();
   });
 
   it("persists the picked permission mode for claude-native so the next session seeds it", async () => {
@@ -3600,7 +3610,9 @@ describe("NewChatLandingScreen create flow", () => {
 
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string).terminal_launch_args).toEqual(["--mode", "plan"]);
+    const parsed = JSON.parse(init.body as string);
+    expect(parsed.permission_mode).toBe("plan");
+    expect(parsed.terminal_launch_args).toBeUndefined();
     const stored = JSON.parse(localStorage.getItem("omnigent:last-mode-by-harness") ?? "{}")[
       "cursor-native"
     ];
@@ -3936,12 +3948,8 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
-    expect(body.terminal_launch_args).toEqual([
-      "--sandbox",
-      "danger-full-access",
-      "--ask-for-approval",
-      "never",
-    ]);
+    expect(body.permission_mode).toBe("full-access");
+    expect(body.terminal_launch_args).toBeUndefined();
     expect(
       JSON.parse(localStorage.getItem("omnigent:last-mode-by-harness") ?? "{}")["codex-native"]
         ?.mode,
@@ -3965,14 +3973,8 @@ describe("NewChatLandingScreen create flow", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
     expect(body.labels?.["omnigent.wrapper"]).toBe("codex-native-ui");
-    expect(body.terminal_launch_args).toEqual([
-      "--ask-for-approval",
-      "on-request",
-      "--sandbox",
-      "workspace-write",
-      "-c",
-      'approvals_reviewer="user"',
-    ]);
+    expect(body.permission_mode).toBe("ask-for-approval");
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it.each([false, true])(
@@ -4022,7 +4024,8 @@ describe("NewChatLandingScreen create flow", () => {
       const body = JSON.parse(
         (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
       );
-      expect(body.terminal_launch_args).toEqual(["--approve-for-me"]);
+      expect(body.permission_mode).toBe("approve-for-me");
+      expect(body.terminal_launch_args).toBeUndefined();
       expect(body.labels["omnigent.speed_tier"]).toBe("fast");
     },
   );
@@ -4109,7 +4112,8 @@ describe("NewChatLandingScreen create flow", () => {
       (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
     );
     expect(body.labels["omnigent.speed_tier"]).toBe("ultrafast");
-    expect(body.terminal_launch_args).toEqual(["--approve-for-me"]);
+    expect(body.permission_mode).toBe("approve-for-me");
+    expect(body.terminal_launch_args).toBeUndefined();
   });
 
   it("leaves speed unset when the displayed host default is untouched", async () => {

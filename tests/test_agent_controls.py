@@ -1,0 +1,464 @@
+"""Unit tests for editable agent permission controls and composite Omni auto."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from omnigent.agent_controls import (
+    AGENT_CONTROLS_MAX_BYTES,
+    AGY_STAMPED_SETTING_LABEL_KEY,
+    PERMISSION_ENTRY_LABEL_KEY,
+    agy_launch_args_for_session,
+    answer_native_permission,
+    build_launch_fallback_plan,
+    decode_permission_entry_label,
+    effective_controls,
+    encode_permission_entry_label,
+    is_approval_skipping_entry,
+    is_builtin_not_wider,
+    parse_agent_controls_lenient,
+    validate_agent_controls,
+)
+from omnigent.native.permission_modes import created_session_launch_args, inherited_permission_mode
+from omnigent.server.routes._antigravity_elicitation import to_elicitation_params
+from omnigent.session_default_modes import apply_mode, mode_for_concept, mode_values
+
+
+def test_validate_agent_controls_accepts_sparse_valid_document() -> None:
+    doc = {
+        "version": 1,
+        "tiers": {
+            "omni-auto": {"label": "Omni auto", "answerer": "rules", "agents": "all"},
+            "fast-review": {
+                "label": "Fast review",
+                "answerer": "rules",
+                "agents": ["antigravity-native"],
+            },
+        },
+        "agents": {
+            "antigravity-native": {
+                "permission": {
+                    "entries": {
+                        "auto": {"native": {"mode": "auto"}},
+                        "omni-auto": {"base": "accept-edits"},
+                    },
+                    "hidden": ["plan"],
+                }
+            },
+            "codex-native": {
+                "permission": {
+                    "entries": {
+                        "approve-for-me": {"native": {"launch_args": ["--sandbox", "read-only"]}}
+                    }
+                }
+            },
+        },
+    }
+    validated = validate_agent_controls(doc)
+    assert validated["version"] == 1
+    assert "fast-review" in validated["tiers"]
+
+
+def test_validate_agent_controls_rejects_structural_errors() -> None:
+    # Over 16 KiB cap
+    big_args = ["x" * 1000] * 20
+    with pytest.raises(ValueError, match="16 KiB"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {
+                    "claude-native": {
+                        "permission": {"entries": {"auto": {"native": {"launch_args": big_args}}}}
+                    }
+                },
+            }
+        )
+
+    # Bare -- in launch_args
+    with pytest.raises(ValueError, match="--"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {
+                    "claude-native": {
+                        "permission": {
+                            "entries": {"auto": {"native": {"launch_args": ["--flag", "--"]}}}
+                        }
+                    }
+                },
+            }
+        )
+
+    # Codex unknown mode id must use launch_args
+    with pytest.raises(ValueError, match="use Launch arguments for this agent"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {
+                    "codex-native": {
+                        "permission": {
+                            "entries": {"approve-for-me": {"native": {"mode": "custom-x"}}}
+                        }
+                    }
+                },
+            }
+        )
+
+    # Composite whose base is itself a composite
+    with pytest.raises(ValueError, match="composite"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "tiers": {
+                    "second": {"label": "Second", "answerer": "rules", "agents": "all"},
+                },
+                "agents": {
+                    "antigravity-native": {
+                        "permission": {"entries": {"second": {"base": "omni-auto"}}}
+                    }
+                },
+            }
+        )
+
+    # More than 8 user-defined tiers
+    too_many = {
+        f"tier-{i}": {"label": f"Tier {i}", "answerer": "rules", "agents": "all"} for i in range(9)
+    }
+    with pytest.raises(ValueError, match="8"):
+        validate_agent_controls({"version": 1, "tiers": too_many})
+
+    # Unsupported answerer kind
+    with pytest.raises(ValueError, match="answerer"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "tiers": {"omni-auto": {"label": "Omni auto", "answerer": "reviewer"}},
+            }
+        )
+
+    # Bad agent key shape
+    with pytest.raises(ValueError, match="agent"):
+        validate_agent_controls({"version": 1, "agents": {"BAD AGENT!": {}}})
+
+
+def test_parse_agent_controls_lenient_ignores_malformed_keys() -> None:
+    doc, warnings = parse_agent_controls_lenient({"version": 1, "agents": ["not-a-dict"]})
+    assert doc["agents"] == {}
+    assert warnings
+
+    doc2, warnings2 = parse_agent_controls_lenient("not-an-object")
+    assert doc2["agents"] == {}
+    assert warnings2
+
+
+def test_separate_tiers_and_pi_relabel_empty_document() -> None:
+    ag = effective_controls("antigravity-native", None)
+    ag_ids = [entry.id for entry in ag.entries]
+    assert "auto" in ag_ids
+    assert "omni-auto" in ag_ids
+    assert ag.entry_for("auto") is not None
+    assert ag.entry_for("auto").label == "Auto"
+    assert ag.entry_for("auto").concept == "automatic"
+    omni = ag.entry_for("omni-auto")
+    assert omni is not None
+    assert omni.label == "Omni auto"
+    assert omni.concept == "omni-automatic"
+    assert omni.base == "accept-edits"
+    assert omni.answerer == "rules"
+    assert omni.live_switch is True
+    assert omni.source == "composite"
+    assert omni.recipe_digest
+
+    # Pi has no official Auto; its built-in auto is relabelled Omni auto with id unchanged
+    pi = effective_controls("pi-native", None)
+    pi_ids = [entry.id for entry in pi.entries]
+    assert "auto" in pi_ids
+    assert "omni-auto" not in pi_ids
+    pi_auto = pi.entry_for("auto")
+    assert pi_auto is not None
+    assert pi_auto.label == "Omni auto"
+    assert pi_auto.id == "auto"
+    assert pi_auto.concept == "omni-automatic"
+    assert pi_auto.answerer == "rules"
+    assert pi.entry_for("omni-auto") == pi_auto
+
+    # Claude has its own Auto and no Omni auto (deferred per D2)
+    claude = effective_controls("claude-native", None)
+    claude_ids = [entry.id for entry in claude.entries]
+    assert "auto" in claude_ids
+    assert "omni-auto" not in claude_ids
+
+
+def test_concept_translation_d3_rule() -> None:
+    assert mode_for_concept("pi-native", "automatic") == "auto"
+    assert mode_for_concept("pi", "automatic") == "auto"
+    assert mode_for_concept("antigravity-native", "automatic") == "auto"
+    assert mode_for_concept("claude-native", "automatic") == "auto"
+    assert mode_for_concept("codex-native", "automatic") == "approve-for-me"
+
+    assert mode_for_concept("antigravity-native", "omni-automatic") == "omni-auto"
+    assert mode_for_concept("pi-native", "omni-automatic") == "auto"
+    assert mode_for_concept("claude-native", "omni-automatic") is None
+
+
+def test_overridden_ag_entry_stamps_setting_and_launch_consumes_it() -> None:
+    doc = {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {
+                "permission": {
+                    "entries": {
+                        "auto": {"native": {"mode": "custom-auto"}},
+                    }
+                }
+            }
+        },
+    }
+    applied = apply_mode("antigravity-native", "permission", "auto", controls_doc=doc)
+    assert applied.args == ("--mode", "custom-auto")
+    assert AGY_STAMPED_SETTING_LABEL_KEY in applied.labels
+    assert agy_launch_args_for_session(applied.labels, (), supports_auto=False) == [
+        "--mode",
+        "custom-auto",
+    ]
+    ag = effective_controls("antigravity-native", doc)
+    auto_entry = ag.entry_for("auto")
+    assert auto_entry is not None
+    assert auto_entry.source == "custom"
+    assert "unverified" in auto_entry.marks
+    assert "start_only" in auto_entry.marks
+    assert auto_entry.live_switch is False
+
+
+def test_ag_omni_auto_application_and_launch_args() -> None:
+    assert "omni-auto" in mode_values("antigravity-native", "permission", "create")
+    assert "omni-auto" in mode_values("antigravity-native", "permission", "default")
+    applied = apply_mode("antigravity-native", "permission", "omni-auto")
+    assert applied.tier == "accept-edits"
+    assert applied.args == ("--mode", "accept-edits")
+    assert PERMISSION_ENTRY_LABEL_KEY in applied.labels
+    decoded = decode_permission_entry_label(applied.labels[PERMISSION_ENTRY_LABEL_KEY])
+    assert decoded is not None
+    assert decoded["tier"] == "omni-auto"
+    assert decoded["base"] == "accept-edits"
+    assert decoded["digest"]
+    assert agy_launch_args_for_session(applied.labels, (), supports_auto=True) == [
+        "--mode",
+        "accept-edits",
+    ]
+
+
+def test_launch_fallback_authority_comparison() -> None:
+    assert is_builtin_not_wider("manual", "automatic") is True
+    assert is_builtin_not_wider("automatic", "automatic") is True
+    assert is_builtin_not_wider("automatic", "read-only") is False
+
+    # Scenario 5: Claude default (manual) overridden to unknown mode -> built-in is not wider
+    doc_claude = {
+        "version": 1,
+        "agents": {
+            "claude-native": {
+                "permission": {"entries": {"default": {"native": {"mode": "future-mode"}}}}
+            }
+        },
+    }
+    entry_claude = effective_controls("claude-native", doc_claude).entry_for("default")
+    assert entry_claude is not None
+    plan_claude = build_launch_fallback_plan("claude-native", entry_claude)
+    assert plan_claude is not None
+    assert plan_claude["strategy"] == "builtin"
+    assert plan_claude["fallback_args"] == ["--permission-mode", "default"]
+
+    # Scenario 6: Codex approve-for-me overridden to read-only args -> built-in is wider!
+    doc_codex = {
+        "version": 1,
+        "agents": {
+            "codex-native": {
+                "permission": {
+                    "entries": {
+                        "approve-for-me": {
+                            "native": {"launch_args": ["--sandbox", "read-only", "--bad-flag"]}
+                        }
+                    }
+                }
+            }
+        },
+    }
+    entry_codex = effective_controls("codex-native", doc_codex).entry_for("approve-for-me")
+    assert entry_codex is not None
+    assert entry_codex.stance == "read-only"
+    assert entry_codex.live_switch is False
+    assert "start_only" in entry_codex.marks
+    plan_codex = build_launch_fallback_plan("codex-native", entry_codex)
+    assert plan_codex is not None
+    assert plan_codex["strategy"] == "default_stance"
+    assert plan_codex["fallback_args"] == []
+
+
+def test_delegated_create_checks_resolved_stance() -> None:
+    # Scenario 9: override tries to launder bypassPermissions under "default"
+    launder_doc = {
+        "version": 1,
+        "agents": {
+            "claude-native": {
+                "permission": {"entries": {"default": {"native": {"mode": "bypassPermissions"}}}}
+            }
+        },
+    }
+    entry = effective_controls("claude-native", launder_doc).entry_for("default")
+    assert entry is not None
+    assert entry.stance == "full-access"
+    assert is_approval_skipping_entry(entry) is True
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args("claude-native", "default", controls_doc=launder_doc)
+
+    # Selecting omni-auto is allowed on AG (stance omni-automatic)
+    args = created_session_launch_args("antigravity-native", "omni-auto")
+    assert args == ["--mode", "accept-edits"]
+
+    # Overriding omni-auto base to full is refused for delegated creates
+    full_base_doc = {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {"permission": {"entries": {"omni-auto": {"base": "full"}}}}
+        },
+    }
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args("antigravity-native", "omni-auto", controls_doc=full_base_doc)
+
+
+def test_inherited_permission_mode_respects_concepts() -> None:
+    assert inherited_permission_mode("claude-native", "auto", "codex-native") == "approve-for-me"
+    assert inherited_permission_mode("claude-native", "auto", "antigravity-native") == "auto"
+    assert inherited_permission_mode("claude-native", "auto", "pi-native") == "auto"
+
+
+def test_answer_native_permission_omni_auto_rules() -> None:
+    ag = effective_controls("antigravity-native", None)
+    omni = ag.entry_for("omni-auto")
+    assert omni is not None
+    conv = SimpleNamespace(
+        labels={
+            "omnigent.antigravity_native.permission_tier": "accept-edits",
+            PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
+        },
+        terminal_launch_args=["--mode", "accept-edits"],
+    )
+
+    # 1. Normal workspace command -> allow_once
+    benign_params = to_elicitation_params(
+        {
+            "kind": "permission",
+            "trajectory_id": "traj-1",
+            "step_index": 2,
+            "spec": {
+                "resource": {"action": "command", "target": "pwd"},
+                "persistSuggestionType": "PERSIST_SUGGESTION_TYPE_SUGGESTED",
+                "suggestedPersistPattern": "pwd",
+                "actionDescription": "Running pwd command",
+            },
+        }
+    )
+    decision, reason = answer_native_permission(conv, None, benign_params)
+    assert decision == "allow_once", reason
+
+    # 2. Severe floor-matched command -> ask_user
+    severe_params = to_elicitation_params(
+        {
+            "kind": "permission",
+            "trajectory_id": "traj-1",
+            "step_index": 3,
+            "spec": {
+                "resource": {"action": "command", "target": "rm -rf /"},
+                "actionDescription": "Deleting root",
+            },
+        }
+    )
+    decision, _ = answer_native_permission(conv, None, severe_params)
+    assert decision == "ask_user"
+
+    # 3. Ask question -> ask_user (not on positive list)
+    ask_params = to_elicitation_params(
+        {
+            "kind": "ask_question",
+            "trajectory_id": "traj-1",
+            "step_index": 4,
+            "spec": {
+                "questions": [{"question": "Pick one", "options": [{"id": "1", "text": "A"}]}]
+            },
+        }
+    )
+    decision, _ = answer_native_permission(conv, None, ask_params)
+    assert decision == "ask_user"
+
+    # 4. Non-command permission prompt -> ask_user
+    edit_params = to_elicitation_params(
+        {
+            "kind": "permission",
+            "trajectory_id": "traj-1",
+            "step_index": 5,
+            "spec": {
+                "resource": {"action": "file_edit", "target": "/tmp/file.txt"},
+                "actionDescription": "Editing file",
+            },
+        }
+    )
+    decision, _ = answer_native_permission(conv, None, edit_params)
+    assert decision == "ask_user"
+
+    # 5. Scenario 12: tier edited while session in use -> digest/base mismatch -> ask_user
+    changed_doc = {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {"permission": {"entries": {"omni-auto": {"base": "ask"}}}}
+        },
+    }
+    decision, reason = answer_native_permission(conv, changed_doc, benign_params)
+    assert decision == "ask_user"
+    assert reason in {"composite_recipe_changed", "recipe_digest_mismatch"}
+
+    # 5b. Base native entry changed while base id stayed "accept-edits" -> recipe_digest_mismatch
+    digest_changed_doc = {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {
+                "permission": {"entries": {"accept-edits": {"native": {"mode": "custom-edit"}}}}
+            }
+        },
+    }
+    decision, reason = answer_native_permission(conv, digest_changed_doc, benign_params)
+    assert decision == "ask_user"
+    assert reason == "recipe_digest_mismatch"
+
+    # 6. Confirmed native mode mismatch -> ask_user
+    mismatched_conv = SimpleNamespace(
+        labels={
+            "omnigent.antigravity_native.permission_tier": "plan",
+            PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
+        },
+        terminal_launch_args=["--mode", "plan"],
+    )
+    decision, _ = answer_native_permission(mismatched_conv, None, benign_params)
+    assert decision == "ask_user"
+
+
+def test_agent_controls_size_constant() -> None:
+    assert AGENT_CONTROLS_MAX_BYTES == 16 * 1024
+    raw = json.dumps({"version": 1, "tiers": {}, "agents": {}}).encode("utf-8")
+    assert len(raw) < AGENT_CONTROLS_MAX_BYTES
+
+
+def test_replace_claude_permission_args() -> None:
+    from omnigent.agent_controls import replace_claude_permission_args
+
+    assert replace_claude_permission_args(
+        ["--model", "opus", "--permission-mode", "badMode", "--verbose"],
+        ["--permission-mode", "auto"],
+    ) == ["--model", "opus", "--verbose", "--permission-mode", "auto"]
+    assert replace_claude_permission_args(
+        ["--dangerously-skip-permissions", "--permission-mode=plan", "--print"],
+        [],
+    ) == ["--print"]

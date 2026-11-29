@@ -364,6 +364,11 @@ async def resolve_create_calling_stores(
         return _create_resolved_harness(agent, None, agent_cache)
 
     master = await load_master(user_id, preferences_store, warnings=warnings)
+    controls_doc: dict[str, Any] | None = None
+    if preferences_store is not None:
+        controls_doc, _ = await asyncio.to_thread(
+            preferences_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
+        )
     records = (
         await asyncio.to_thread(catalog_store.list, [host_id]) if host_id and catalog_store else []
     )
@@ -385,6 +390,7 @@ async def resolve_create_calling_stores(
         host_id=host_id,
         agent_harness=agent_harness,
         model_resolver=model_context.resolve,
+        agent_controls=controls_doc,
         permission_options=lambda host_id, harness: next(
             (
                 row.get("permission_options", [])

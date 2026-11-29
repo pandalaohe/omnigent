@@ -101,6 +101,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "builtin_agent_prompts",
         "voice_input",
         "mobile_menu_pins",
+        "agent_controls",
         ALIASES_NAMESPACE,
     }
 )
@@ -2119,6 +2120,10 @@ def validate_preferences_envelope(
             VoiceInputSettings.model_validate(settings["voice_input"])
         except ValueError as exc:
             raise UserPreferencesValidationError("Invalid voice input settings") from exc
+    from omnigent.agent_controls import (
+        AGENT_CONTROLS_NAMESPACE,
+        validate_agent_controls,
+    )
     from omnigent.server.builtin_agent_prompts import NAMESPACE, validate_prompt_preferences
 
     if NAMESPACE in settings:
@@ -2126,11 +2131,20 @@ def validate_preferences_envelope(
             validate_prompt_preferences(settings[NAMESPACE])
         except ValueError as exc:
             raise UserPreferencesValidationError(str(exc)) from exc
+    if AGENT_CONTROLS_NAMESPACE in settings:
+        try:
+            validate_agent_controls(settings[AGENT_CONTROLS_NAMESPACE])
+        except ValueError as exc:
+            raise UserPreferencesValidationError(str(exc)) from exc
 
     copied: PreferencesEnvelope = {
         "version": USER_PREFERENCE_VERSION,
         "settings": deepcopy(settings),
     }
+    if AGENT_CONTROLS_NAMESPACE in copied["settings"]:
+        copied["settings"][AGENT_CONTROLS_NAMESPACE] = validate_agent_controls(
+            copied["settings"][AGENT_CONTROLS_NAMESPACE]
+        )
     if SESSION_COLLAB_NAMESPACE in copied["settings"]:
         copied["settings"][SESSION_COLLAB_NAMESPACE] = _approval_preference(
             copied["settings"][SESSION_COLLAB_NAMESPACE]
@@ -2148,7 +2162,7 @@ def validate_preferences_envelope(
             raise UserPreferencesValidationError(str(exc)) from exc
     shared_settings: dict[str, Any] = {}
     for key, value in copied["settings"].items():
-        if key == NAMESPACE:
+        if key in {NAMESPACE, AGENT_CONTROLS_NAMESPACE}:
             continue
         if (
             key == SESSION_COLLAB_NAMESPACE
@@ -2201,22 +2215,33 @@ def _encode_namespace(namespace: str, value: Any) -> str:
 
 
 def _namespace_max_decoded_bytes(namespace: str) -> int:
+    from omnigent.agent_controls import AGENT_CONTROLS_MAX_BYTES, AGENT_CONTROLS_NAMESPACE
     from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPTS_MAX_BYTES
 
     if namespace == NAMESPACE:
         return PROMPTS_MAX_BYTES
+    if namespace == AGENT_CONTROLS_NAMESPACE:
+        return AGENT_CONTROLS_MAX_BYTES
     if namespace == SESSION_COLLAB_NAMESPACE:
         return _SESSION_COLLAB_MAX_DECODED_BYTES
     return USER_PREFERENCES_MAX_BYTES
 
 
-def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool]:
+def _read_settings(
+    session: Session,
+    user_id: str,
+    *,
+    unreadable_namespaces: set[str] | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Read the user's namespace rows and whether an envelope was initialized.
 
     Values are decoded from raw bytes so a corrupt compression frame raises the
     store's own validation error instead of failing inside the ORM result
-    processor.
+    processor. Decode errors on ``agent_controls`` are isolated so other
+    preferences remain readable and Reset can delete the corrupt row.
     """
+    from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
+
     rows = session.execute(
         select(
             SqlPreference.key,
@@ -2236,15 +2261,27 @@ def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool
                 max_decoded_bytes=_namespace_max_decoded_bytes(namespace),
             )
         except (ValueError, zstandard.ZstdError) as exc:
+            if namespace == AGENT_CONTROLS_NAMESPACE:
+                logger.warning("Ignoring unreadable agent_controls row for user %s", user_id)
+                if unreadable_namespaces is not None:
+                    unreadable_namespaces.add(namespace)
+                continue
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
         if key == _ENVELOPE_VERSION_KEY:
             continue
         try:
             value = json.loads(text or "")
+            if namespace == AGENT_CONTROLS_NAMESPACE and not isinstance(value, dict):
+                raise ValueError("agent_controls must be a JSON object")
             settings[namespace] = (
                 _approval_preference(value) if namespace == SESSION_COLLAB_NAMESPACE else value
             )
-        except (TypeError, json.JSONDecodeError) as exc:
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            if namespace == AGENT_CONTROLS_NAMESPACE:
+                logger.warning("Ignoring corrupt JSON in agent_controls row for user %s", user_id)
+                if unreadable_namespaces is not None:
+                    unreadable_namespaces.add(namespace)
+                continue
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
     return settings, bool(rows)
 
@@ -2396,6 +2433,80 @@ class SqlAlchemyUserPreferencesStore:
             if not initialized:
                 return None
             return _assemble_envelope(settings, validate_choice_size=False)
+
+    def read_agent_controls(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """Return ``(document, unreadable)`` for ``agent_controls`` with decode isolation."""
+        from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
+
+        with self._session("read_agent_controls") as session:
+            unreadable: set[str] = set()
+            settings, _initialized = _read_settings(
+                session, user_id, unreadable_namespaces=unreadable
+            )
+            if AGENT_CONTROLS_NAMESPACE in unreadable:
+                return None, True
+            doc = settings.get(AGENT_CONTROLS_NAMESPACE)
+            return (doc if isinstance(doc, dict) else None), False
+
+    def record_agent_control_failure(
+        self,
+        user_id: str,
+        *,
+        harness: str,
+        entry_id: str,
+        host: str,
+        message: str,
+        date_str: str | None = None,
+    ) -> None:
+        """Record a launch/switch failure mark for a customised agent-control row."""
+        from datetime import UTC, datetime
+
+        from omnigent.agent_controls import (
+            AGENT_CONTROLS_NAMESPACE,
+            AGENT_CONTROLS_VERSION,
+            parse_agent_controls_lenient,
+        )
+
+        day = date_str or datetime.now(tz=UTC).strftime("%Y-%m-%d")
+
+        def write(session: Session) -> None:
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_ENVELOPE_VERSION_KEY,
+                value=_encode_value(USER_PREFERENCE_VERSION),
+            )
+            unreadable: set[str] = set()
+            settings, _ = _read_settings(session, user_id, unreadable_namespaces=unreadable)
+            if AGENT_CONTROLS_NAMESPACE in unreadable:
+                return
+            current, _ = parse_agent_controls_lenient(settings.get(AGENT_CONTROLS_NAMESPACE))
+            failures = dict(current.get("failures", {}))
+            harness_failures = dict(failures.get(harness, {}))
+            harness_failures[entry_id] = {
+                "host": host[:128] or "host",
+                "date": day,
+                "message": message[:512],
+            }
+            failures[harness] = harness_failures
+            updated = {
+                "version": AGENT_CONTROLS_VERSION,
+                **({"tiers": current["tiers"]} if current.get("tiers") else {}),
+                **({"agents": current["agents"]} if current.get("agents") else {}),
+                "failures": failures,
+            }
+            settings[AGENT_CONTROLS_NAMESPACE] = updated
+            merged = _assemble_envelope(settings, validate_choice_size=False)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_settings_key(AGENT_CONTROLS_NAMESPACE),
+                value=_encode_namespace(
+                    AGENT_CONTROLS_NAMESPACE, merged["settings"][AGENT_CONTROLS_NAMESPACE]
+                ),
+            )
+
+        run_write_transaction(self._write_session, "record_agent_control_failure", write)
 
     def stop_line_owners(self) -> list[tuple[int, str, SessionChoice]]:
         """Find persisted stop lines across workspaces, including after a restart."""
@@ -2594,7 +2705,7 @@ class SqlAlchemyUserPreferencesStore:
                     settings.pop(namespace, None)
             else:
                 if (
-                    namespace != WORKTREE_ARCHIVE_NAMESPACE
+                    namespace not in {WORKTREE_ARCHIVE_NAMESPACE, "agent_controls"}
                     and isinstance(existing, dict)
                     and isinstance(value, dict)
                 ):

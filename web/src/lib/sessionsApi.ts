@@ -204,6 +204,7 @@ interface SessionResponseWire {
   sandbox_profile?: SandboxProfile | null;
   id: string;
   permission_tier?: string | null;
+  permission_entry?: string | null;
   permission_tier_revision?: number | null;
   permission_tier_state?: "ready" | "switching" | "blocked" | null;
   permission_tiers_capability?: boolean;
@@ -500,6 +501,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     id: wire.id,
     ...(wire.warnings?.length ? { warnings: wire.warnings } : {}),
     permissionTier: wire.permission_tier ?? null,
+    permissionEntry: wire.permission_entry ?? null,
     permissionTierRevision: wire.permission_tier_revision ?? null,
     permissionTierState: wire.permission_tier_state ?? null,
     permissionTiersCapability: wire.permission_tiers_capability ?? false,

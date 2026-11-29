@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
+from omnigent.agent_controls import (
+    AGY_STAMPED_SETTING_LABEL_KEY,
+    PERMISSION_ENTRY_LABEL_KEY,
+    PERMISSION_FALLBACK_LABEL_KEY,
+    agy_native_args_for_entry,
+    build_launch_fallback_plan,
+    effective_controls,
+    encode_agy_stamped_setting,
+    encode_permission_entry_label,
+)
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_PRESETS
 from omnigent.harness_capabilities import ModeContext, ModeOption, ModeSet, SessionModes
 from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS, PermissionTier
@@ -155,6 +166,16 @@ _TIER_CONCEPTS = {
 TIER_OPTIONS = _options(
     tuple((tier, _TIER_LABELS[tier], _TIER_CONCEPTS[tier]) for tier in (*NON_FULL_TIERS, "full")),
 )
+PI_TIER_OPTIONS = _options(
+    tuple(
+        (
+            tier,
+            "Omni auto" if tier == "auto" else _TIER_LABELS[tier],
+            "omni-automatic" if tier == "auto" else _TIER_CONCEPTS[tier],
+        )
+        for tier in (*NON_FULL_TIERS, "full")
+    ),
+)
 SPEED_OPTIONS = _options((("standard", "Standard", "default"), ("fast", "Fast", "automatic")))
 
 BUILTIN_SESSION_MODES: dict[str, SessionModes] = {
@@ -174,8 +195,8 @@ BUILTIN_SESSION_MODES: dict[str, SessionModes] = {
         ModeSet("codex-sdk-approval", CODEX_PERMISSION_OPTIONS),
         ModeSet("codex-service-tier", "per-model"),
     ),
-    "pi-native": SessionModes(ModeSet("agy-tier", TIER_OPTIONS)),
-    "pi": SessionModes(ModeSet("agy-tier", TIER_OPTIONS)),
+    "pi-native": SessionModes(ModeSet("agy-tier", PI_TIER_OPTIONS)),
+    "pi": SessionModes(ModeSet("agy-tier", PI_TIER_OPTIONS)),
     "antigravity-native": SessionModes(ModeSet("agy-tier", TIER_OPTIONS)),
 }
 
@@ -204,6 +225,8 @@ def mode_values(
     field: str,
     context: ModeContext,
     acp_options: Sequence[Mapping[str, str]] | None = None,
+    *,
+    controls_doc: Mapping[str, Any] | None = None,
 ) -> frozenset[str]:
     from omnigent.acp_cli_harnesses import is_acp_harness
 
@@ -212,6 +235,10 @@ def mode_values(
     if field == "permission" and is_acp_harness(harness):
         reported = frozenset(row["value"] for row in (acp_options or []) if row.get("value"))
         return reported | ACP_HOST_TIER_VALUES if context == "default" else reported
+    if field == "permission" and harness is not None:
+        controls = effective_controls(harness, controls_doc)
+        if controls.entries:
+            return frozenset(entry.id for entry in controls.entries if context in entry.contexts)
     declared = mode_set(harness, field)
     if declared is None or declared.options == "per-model":
         return frozenset()
@@ -222,6 +249,8 @@ def mode_for_concept(
     harness: str,
     concept: str,
     acp_options: Sequence[Mapping[str, str]] | None = None,
+    *,
+    controls_doc: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Find the first declared permission mode with this meaning."""
     from omnigent.acp_cli_harnesses import is_acp_harness
@@ -235,6 +264,9 @@ def mode_for_concept(
             ),
             None,
         )
+    controls = effective_controls(harness, controls_doc)
+    if controls.entries:
+        return controls.mode_for_concept(concept)
     declared = mode_set(harness, "permission")
     if declared is None or declared.options == "per-model":
         return None
@@ -247,6 +279,8 @@ def valid_mode(
     field: str,
     context: ModeContext,
     acp_options: Sequence[Mapping[str, str]] | None = None,
+    *,
+    controls_doc: Mapping[str, Any] | None = None,
 ) -> bool:
     from omnigent.acp_cli_harnesses import is_acp_harness
 
@@ -256,13 +290,23 @@ def valid_mode(
         return False
     value = _normalized_mode(value, harness, field)
     if field == "permission" and is_acp_harness(harness):
-        return value in mode_values(harness, field, context, acp_options)
+        return value in mode_values(
+            harness, field, context, acp_options, controls_doc=controls_doc
+        )
+    if field == "permission" and harness is not None:
+        allowed = mode_values(harness, field, context, acp_options, controls_doc=controls_doc)
+        if allowed:
+            if value in allowed:
+                return True
+            if harness in {"pi", "pi-native"} and value == "omni-auto":
+                return "auto" in allowed
+            return False
     declared = mode_set(harness, field)
     if declared is None:
         return False
     if declared.options == "per-model":
         return field == "speed" and bool(_SERVICE_TIER_ID.fullmatch(value))
-    return value in mode_values(harness, field, context)
+    return value in mode_values(harness, field, context, controls_doc=controls_doc)
 
 
 def _normalized_mode(value: str, harness: str | None, field: str) -> str:
@@ -291,11 +335,12 @@ def apply_mode(
     *,
     context: ModeContext = "create",
     acp_options: Sequence[Mapping[str, str]] | None = None,
+    controls_doc: Mapping[str, Any] | None = None,
 ) -> ModeApplication:
     """Validate a declared value, then dispatch only its registered handler."""
     from omnigent.acp_cli_harnesses import is_acp_harness
 
-    if not valid_mode(value, harness, field, context, acp_options):
+    if not valid_mode(value, harness, field, context, acp_options, controls_doc=controls_doc):
         raise ValueError(f"unsupported {field} mode {value!r} for {harness!r}")
     if field == "permission" and is_acp_harness(harness):
         host_tier = parse_acp_host_tier(value)
@@ -307,8 +352,102 @@ def apply_mode(
                 ACP_SESSION_MODE_SELECTION_LABEL_KEY: secrets.token_hex(16),
             }
         )
+    normalized = _normalized_mode(value, harness, field)
+    if field == "permission" and harness is not None:
+        controls = effective_controls(harness, controls_doc)
+        entry = controls.entry_for(normalized)
+        if entry is not None:
+            return _apply_permission_entry(harness, entry)
     declared = mode_set(harness, field)
     assert declared is not None and harness is not None
     from omnigent.harness_plugins import mode_handlers
 
-    return mode_handlers()[declared.handler](harness, _normalized_mode(value, harness, field))
+    return mode_handlers()[declared.handler](harness, normalized)
+
+
+def _apply_permission_entry(harness: str, entry: Any) -> ModeApplication:
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY, normalize_permission_tier
+    from omnigent.server.permission_tiers import ConfirmedPermissionState
+    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+
+    labels: dict[str, str] = {}
+    fallback_plan = build_launch_fallback_plan(harness, entry)
+    if fallback_plan is not None:
+        labels[PERMISSION_FALLBACK_LABEL_KEY] = json.dumps(
+            fallback_plan, sort_keys=True, separators=(",", ":")
+        )
+
+    if harness == "antigravity-native":
+        base_tier_raw = entry.base if entry.source == "composite" and entry.base else entry.id
+        tier = normalize_permission_tier(base_tier_raw, harness=harness, legacy=False)
+        args = tuple(agy_native_args_for_entry(entry))
+        labels[AGY_PERMISSION_TIER_LABEL_KEY] = tier
+        if entry.source == "composite":
+            labels[PERMISSION_ENTRY_LABEL_KEY] = encode_permission_entry_label(entry)
+        if entry.source in {"custom", "composite"}:
+            labels[AGY_STAMPED_SETTING_LABEL_KEY] = encode_agy_stamped_setting(
+                entry, base_tier=tier, launch_args=args
+            )
+        return ModeApplication(args=args, labels=labels, tier=tier)
+
+    if harness in {"pi", "pi-native"}:
+        tier = normalize_permission_tier(entry.id, harness=harness, legacy=False)
+        labels.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
+        args = tuple(entry.launch_args) if entry.launch_args is not None else ()
+        return ModeApplication(args=args, labels=labels, tier=tier)
+
+    if harness == "claude-native":
+        mode_val = entry.mode or entry.id
+        args = (
+            tuple(entry.launch_args)
+            if entry.launch_args is not None
+            else ("--permission-mode", mode_val)
+        )
+        return ModeApplication(args=args, labels=labels)
+
+    if harness == "claude-sdk":
+        mode_val = entry.mode or entry.id
+        labels[CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY] = mode_val
+        return ModeApplication(labels=labels)
+
+    if harness == "codex-native":
+        if entry.launch_args is not None:
+            return ModeApplication(args=tuple(entry.launch_args), labels=labels)
+        mode_val = entry.mode or entry.id
+        if mode_val == "bypass":
+            labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+            return ModeApplication(args=(), labels=labels)
+        if mode_val in CODEX_NATIVE_PERMISSION_DEFAULT_ARGS:
+            return ModeApplication(
+                args=tuple(CODEX_NATIVE_PERMISSION_DEFAULT_ARGS[mode_val]), labels=labels
+            )
+        return ModeApplication(
+            args=tuple(PERMISSION_LAUNCH_ARGS.get("codex-native", {}).get(mode_val, ())),
+            labels=labels,
+        )
+
+    if harness == "codex":
+        mode_val = entry.mode or entry.id
+        labels[CODEX_SDK_APPROVAL_MODE_LABEL_KEY] = mode_val
+        return ModeApplication(labels=labels)
+
+    if harness in {"cursor-native", "devin-native"}:
+        if entry.launch_args is not None:
+            return ModeApplication(args=tuple(entry.launch_args), labels=labels)
+        mode_val = entry.mode or entry.id
+        args = tuple(PERMISSION_LAUNCH_ARGS.get(harness, {}).get(mode_val, ()))
+        if not args and harness == "devin-native" and mode_val != "normal":
+            args = ("--permission-mode", mode_val)
+        elif not args and harness == "cursor-native" and mode_val != "default":
+            args = ("--mode", mode_val)
+        return ModeApplication(args=args, labels=labels)
+
+    declared = mode_set(harness, "permission")
+    assert declared is not None
+    from omnigent.harness_plugins import mode_handlers
+
+    base_app = mode_handlers()[declared.handler](harness, entry.mode or entry.id)
+    merged_labels = {**base_app.labels, **labels}
+    final_args = tuple(entry.launch_args) if entry.launch_args is not None else base_app.args
+    return ModeApplication(args=final_args, labels=merged_labels, tier=base_app.tier)

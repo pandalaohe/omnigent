@@ -70,19 +70,58 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
-def created_session_launch_args(harness: str | None, mode: str) -> list[str] | None:
+def created_session_launch_args(
+    harness: str | None,
+    mode: str,
+    *,
+    controls_doc: dict[str, object] | None = None,
+) -> list[str] | None:
     """
     Launch args for a session created with ``permission_mode``, e.g. by ``sys_session_create``.
 
     The creating agent chooses the mode, and what it reads (a ticket, a message)
-    can try to steer that choice, so a mode that skips approval is refused: the
-    new session keeps an approval prompt or the harness's own reviewer.
+    can try to steer that choice, so a mode whose resolved stance skips approval
+    is refused: the new session keeps an approval prompt or the harness's own
+    reviewer.
 
     :param harness: The new session's canonical harness, e.g. ``"codex-native"``.
     :param mode: A mode in that harness's vocabulary, e.g. ``"approve-for-me"``.
+    :param controls_doc: Optional owner ``agent_controls`` override document.
     :returns: The CLI args, or ``None`` when the mode is the harness's own default.
     :raises ValueError: The mode skips approval, or the harness doesn't offer it.
     """
+    from omnigent.agent_controls import (
+        agy_native_args_for_entry,
+        effective_controls,
+        is_approval_skipping_entry,
+    )
+
+    controls = effective_controls(harness or "", controls_doc) if harness else None
+    entry = controls.entry_for(mode) if controls is not None else None
+    if entry is not None:
+        if is_approval_skipping_entry(entry):
+            raise ValueError(
+                f"permission_mode {mode!r} skips approval, which a created session can't use; "
+                "choose a mode that asks for approval or uses the harness's reviewer"
+            )
+        if entry.launch_args is not None:
+            return list(entry.launch_args) or None
+        if harness == "antigravity-native":
+            if mode == "default" and entry.source == "builtin":
+                return None
+            return agy_native_args_for_entry(entry) or None
+        if harness in {"pi", "pi-native"}:
+            return None
+        resolved_mode = entry.mode or entry.id
+        modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
+        if resolved_mode in modes:
+            return list(modes[resolved_mode]) or None
+        if harness == "claude-native":
+            return ["--permission-mode", resolved_mode]
+        if harness == "devin-native":
+            return [] if resolved_mode == "normal" else ["--permission-mode", resolved_mode]
+        return None
+
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise ValueError(
             f"permission_mode {mode!r} skips approval, which a created session can't use; "
@@ -135,7 +174,11 @@ _INHERITED_PERMISSION_CONCEPTS: frozenset[str] = frozenset(
 
 
 def inherited_permission_mode(
-    parent_harness: str, parent_mode: str, child_harness: str | None
+    parent_harness: str,
+    parent_mode: str,
+    child_harness: str | None,
+    *,
+    controls_doc: dict[str, object] | None = None,
 ) -> str | None:
     """
     The mode a sub-agent inherits from its parent's live permission mode.
@@ -148,18 +191,35 @@ def inherited_permission_mode(
     :param parent_harness: The parent's canonical harness, e.g. ``"claude-native"``.
     :param parent_mode: The parent's current mode in that harness, e.g. ``"auto"``.
     :param child_harness: The child's canonical harness, e.g. ``"codex-native"``.
+    :param controls_doc: Optional owner ``agent_controls`` override document.
     :returns: A mode in the child's vocabulary, or ``None`` to keep its default.
     """
+    from omnigent.agent_controls import effective_controls, is_approval_skipping_entry
+
     if parent_mode == "default" or parent_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return None
-    concept = PERMISSION_MODE_CONCEPTS.get(parent_harness, {}).get(parent_mode)
-    if concept not in _INHERITED_PERMISSION_CONCEPTS:
+    parent_controls = effective_controls(parent_harness, controls_doc)
+    parent_entry = parent_controls.entry_for(parent_mode)
+    if parent_entry is not None:
+        if is_approval_skipping_entry(parent_entry):
+            return None
+        concept = parent_entry.concept
+    else:
+        concept = PERMISSION_MODE_CONCEPTS.get(parent_harness, {}).get(parent_mode)
+    if not isinstance(concept, str) or concept not in _INHERITED_PERMISSION_CONCEPTS:
         return None
     if child_harness == parent_harness:
         return parent_mode
+    if not child_harness:
+        return None
+    child_controls = effective_controls(child_harness, controls_doc)
+    if child_controls.entries:
+        matched = child_controls.mode_for_concept(concept)
+        if matched and matched != "default":
+            return matched
     matches = [
         mode
-        for mode, mode_concept in PERMISSION_MODE_CONCEPTS.get(child_harness or "", {}).items()
+        for mode, mode_concept in PERMISSION_MODE_CONCEPTS.get(child_harness, {}).items()
         if mode_concept == concept and mode != "default"
     ]
     return matches[0] if len(matches) == 1 else None

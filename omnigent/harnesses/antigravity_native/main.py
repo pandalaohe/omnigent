@@ -1072,7 +1072,6 @@ async def _launch_and_record(
     """
     from omnigent.harnesses.antigravity_native.bridge import (
         agy_supports_auto_mode,
-        agy_tier_launch_args,
         apply_agy_permission_tier,
         replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
@@ -1169,14 +1168,19 @@ async def _launch_and_record(
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
+    from omnigent.agent_controls import agy_launch_args_for_session
+
+    agy_tier_args = agy_launch_args_for_session(
+        labels if isinstance(labels, dict) else None,
+        launch_args,
+        supports_auto=supports_auto,
+    )
     launch = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=conversation_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=replace_agy_tier_launch_args(
-            antigravity_args, agy_tier_launch_args(tier, supports_auto=supports_auto)
-        ),
+        extra_args=replace_agy_tier_launch_args(antigravity_args, agy_tier_args),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         command=command,

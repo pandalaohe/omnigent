@@ -14,6 +14,7 @@ import {
   nativeAgentHasModelSettings,
   nativeCodingAgentForAvailableAgent,
 } from "@/lib/nativeCodingAgents";
+import { effectivePermissionOptions, useAgentControls } from "@/lib/agentControlsApi";
 import {
   AGY_NATIVE_FULL_PERMISSION_TIER,
   APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -149,7 +150,8 @@ export function useScheduledHarnessSettings(
     supportsHarnessPermissions && harness
       ? sessionModeHandler(harness, "permission", harnessCapabilities)
       : null;
-  const permissions =
+  const agentControlsQuery = useAgentControls();
+  const basePermissions =
     harness && permissionHandler
       ? sessionDefaultModeOptions(
           harness,
@@ -162,6 +164,9 @@ export function useScheduledHarnessSettings(
       : supportsHarnessPermissions
         ? nativePermissionOptions(harness)
         : [];
+  const permissions = harness
+    ? effectivePermissionOptions(harness, agentControlsQuery.data, basePermissions, "create")
+    : basePermissions;
   // The scheduler also accepts the native bypass mode, which is not a session preset.
   const scheduledPermissions =
     harness === "codex-native" &&

@@ -4360,6 +4360,45 @@ async def _post_native_launch_notice(
         )
 
 
+async def _post_agent_control_fallback(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    plan: Mapping[str, Any],
+    message: str,
+) -> None:
+    """Record a custom-control launch failure and notify the session transcript."""
+    if server_client is None:
+        return
+    import socket as _socket
+
+    host_name = (
+        os.environ.get("OMNIGENT_HOST_NAME")
+        or os.environ.get("HOSTNAME")
+        or _socket.gethostname()
+        or "unknown"
+    )
+    try:
+        resp = await server_client.post(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/hooks/agent-control-fallback",
+            json={
+                "harness": plan.get("harness"),
+                "entry": plan.get("entry"),
+                "host": host_name,
+                "message": message[:512],
+                "strategy": plan.get("strategy", "default_stance"),
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+    except (httpx.HTTPError, RuntimeError):
+        _logger.warning(
+            "agent-control fallback hook failed for session %s",
+            session_id,
+            exc_info=True,
+        )
+
+
 _CODEX_THREAD_RESET_NOTICE = (
     "Codex could not load this session's saved transcript, so Omnigent started a fresh "
     "Codex thread instead of failing the turn. The chat history here is intact, but "
@@ -8613,7 +8652,6 @@ async def _auto_create_antigravity_terminal(
         agy_gemini_dir,
         agy_home_dir,
         agy_supports_auto_mode,
-        agy_tier_launch_args,
         apply_agy_permission_tier,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
@@ -8755,14 +8793,19 @@ async def _auto_create_antigravity_terminal(
     launch_kwargs: dict[str, Any] = {}
     if agy_cmd is not None:
         launch_kwargs["command"] = agy_cmd
+    from omnigent.agent_controls import agy_launch_args_for_session
+
+    agy_tier_args = agy_launch_args_for_session(
+        labels if isinstance(labels, dict) else None,
+        terminal_launch_args,
+        supports_auto=supports_auto,
+    )
     launch = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=replace_agy_tier_launch_args(
-            terminal_launch_args, agy_tier_launch_args(tier, supports_auto=supports_auto)
-        ),
+        extra_args=replace_agy_tier_launch_args(terminal_launch_args, agy_tier_args),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         catalog_models=catalog_models,
@@ -8846,46 +8889,94 @@ async def _auto_create_antigravity_terminal(
         ),
     )
 
-    terminal_view = await resource_registry.launch_required_terminal(
-        session_id=session_id,
-        terminal_name="antigravity",
-        session_key="main",
-        resource_role=ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
-        spec=TerminalEnvSpec(
-            # caller_process + sandbox:none mirrors the antigravity-native agent
-            # spec (_materialize_antigravity_agent_spec). The terminal IS the
-            # agent, so this is a REQUIRED terminal (its death ends the session),
-            # like claude/codex/pi native. An explicit sandbox is mandatory:
-            # without it launch_required_terminal falls back to
-            # _default_sandbox_for_platform (linux_bwrap), which fails in the
-            # unprivileged uid-1000 host pods (bwrap needs userns) — agy needs
-            # no OS sandbox here (its own --sandbox flag governs tool access).
-            os_env=OSEnvSpec(
-                type="caller_process",
-                cwd=str(workspace),
-                sandbox=OSEnvSandboxSpec(type="none"),
-            ),
-            command=argv[0],
-            args=list(argv[1:]),
-            env=env_overrides,
-            # Match the local ``omnigent antigravity`` terminal scrollback.
-            scrollback=100_000,
-            # Let agy's full-screen TUI escape sequences reach the web xterm.
-            tmux_allow_passthrough=True,
-            # Start agy immediately (NOT on first client attach), matching the
-            # claude/codex auto-create paths. This host-spawned web flow has no
-            # human TTY, and agy must be live before any client attaches: the
-            # cold-start below mints agy's cascade over connect-RPC, the RPC reader
-            # mirrors its conversation, and the executor delivers web turns over
-            # ``SendUserCascadeMessage`` — all of which need agy running whether or
-            # not the user has opened the Terminal panel. agy runs headlessly in
-            # the tmux pane (the pty is enough; verified against agy 1.0.10), and a
-            # later web attach simply views the already-running pane. (The CLI
-            # ``omnigent antigravity`` path keeps start-on-attach: there a human
-            # TTY is the driver.)
-            tmux_start_on_attach=False,
+    from omnigent.agent_controls import decode_launch_fallback_plan
+
+    fallback_plan = decode_launch_fallback_plan(labels if isinstance(labels, dict) else None)
+    agy_terminal_spec = TerminalEnvSpec(
+        # caller_process + sandbox:none mirrors the antigravity-native agent
+        # spec (_materialize_antigravity_agent_spec). The terminal IS the
+        # agent, so this is a REQUIRED terminal (its death ends the session),
+        # like claude/codex/pi native. An explicit sandbox is mandatory:
+        # without it launch_required_terminal falls back to
+        # _default_sandbox_for_platform (linux_bwrap), which fails in the
+        # unprivileged uid-1000 host pods (bwrap needs userns) — agy needs
+        # no OS sandbox here (its own --sandbox flag governs tool access).
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=str(workspace),
+            sandbox=OSEnvSandboxSpec(type="none"),
         ),
+        command=argv[0],
+        args=list(argv[1:]),
+        env=env_overrides,
+        # Match the local ``omnigent antigravity`` terminal scrollback.
+        scrollback=100_000,
+        # Let agy's full-screen TUI escape sequences reach the web xterm.
+        tmux_allow_passthrough=True,
+        # Start agy immediately (NOT on first client attach), matching the
+        # claude/codex auto-create paths. This host-spawned web flow has no
+        # human TTY, and agy must be live before any client attaches: the
+        # cold-start below mints agy's cascade over connect-RPC, the RPC reader
+        # mirrors its conversation, and the executor delivers web turns over
+        # ``SendUserCascadeMessage`` — all of which need agy running whether or
+        # not the user has opened the Terminal panel. agy runs headlessly in
+        # the tmux pane (the pty is enough; verified against agy 1.0.10), and a
+        # later web attach simply views the already-running pane. (The CLI
+        # ``omnigent antigravity`` path keeps start-on-attach: there a human
+        # TTY is the driver.)
+        tmux_start_on_attach=False,
     )
+    try:
+        terminal_view = await resource_registry.launch_required_terminal(
+            session_id=session_id,
+            terminal_name="antigravity",
+            session_key="main",
+            resource_role=ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
+            spec=agy_terminal_spec,
+        )
+    except Exception as launch_error:
+        if fallback_plan is None:
+            raise
+        fallback_tier = str(fallback_plan.get("fallback_tier") or "ask")
+        fallback_args = tuple(
+            str(arg) for arg in (fallback_plan.get("fallback_args") or ()) if isinstance(arg, str)
+        )
+        await asyncio.to_thread(
+            apply_agy_permission_tier, bridge_dir, fallback_tier, supports_auto=supports_auto
+        )
+        fallback_launch = await asyncio.to_thread(
+            build_agy_launch,
+            conversation_id=external_session_id if resume else None,
+            model=model,
+            resume=resume,
+            extra_args=replace_agy_tier_launch_args(terminal_launch_args, fallback_args),
+            effort=effort if isinstance(effort, str) and effort else None,
+            log_dir=bridge_dir,
+            catalog_models=catalog_models,
+            **launch_kwargs,
+        )
+        fallback_argv = wrap_agy_gateway_launch(
+            [*cmd_argv, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *fallback_launch.argv[1:]],
+            env_overrides,
+        )
+        terminal_view = await resource_registry.launch_required_terminal(
+            session_id=session_id,
+            terminal_name="antigravity",
+            session_key="main",
+            resource_role=ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
+            spec=dataclasses.replace(
+                agy_terminal_spec,
+                command=fallback_argv[0],
+                args=list(fallback_argv[1:]),
+            ),
+        )
+        tier = fallback_tier
+        await _post_agent_control_fallback(
+            session_id=session_id,
+            server_client=server_client,
+            plan=fallback_plan,
+            message=str(launch_error),
+        )
 
     _AGY_CONFIRMED_PERMISSION_TIERS[bridge_dir.resolve()] = tier
 
@@ -12079,17 +12170,50 @@ async def _auto_create_claude_terminal(
         extra={"session_id": session_id},
     )
     timings.mark("prepare_terminal")
+    from omnigent.agent_controls import (
+        decode_launch_fallback_plan,
+        replace_claude_permission_args,
+    )
+
+    claude_fallback_plan = decode_launch_fallback_plan(launch_metadata.labels)
     try:
-        terminal_view = await resource_registry.launch_required_terminal(
-            session_id=session_id,
-            terminal_name="claude",
-            session_key="main",
-            spec=env_spec,
-            parent_os_env=agent_os_env,
-            # Mark this as the claude-native agent terminal so its pane
-            # activity drives the session's PTY-derived working status.
-            resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
-        )
+        try:
+            terminal_view = await resource_registry.launch_required_terminal(
+                session_id=session_id,
+                terminal_name="claude",
+                session_key="main",
+                spec=env_spec,
+                parent_os_env=agent_os_env,
+                # Mark this as the claude-native agent terminal so its pane
+                # activity drives the session's PTY-derived working status.
+                resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            )
+        except Exception as first_launch_error:
+            if not claude_fallback_plan:
+                raise
+            fallback_args = [
+                str(arg)
+                for arg in (claude_fallback_plan.get("fallback_args") or ())
+                if isinstance(arg, str)
+            ]
+            fallback_spec = dataclasses.replace(
+                env_spec,
+                args=replace_claude_permission_args(env_spec.args, fallback_args),
+            )
+            terminal_view = await resource_registry.launch_required_terminal(
+                session_id=session_id,
+                terminal_name="claude",
+                session_key="main",
+                spec=fallback_spec,
+                parent_os_env=agent_os_env,
+                resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            )
+            await _post_agent_control_fallback(
+                session_id=session_id,
+                server_client=server_client,
+                plan=claude_fallback_plan,
+                message=str(first_launch_error),
+            )
     except (Exception, asyncio.CancelledError) as launch_error:
         release_offer()
         # Preserve the original failure even if diagnostic cleanup is cancelled.

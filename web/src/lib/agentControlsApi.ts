@@ -1,0 +1,292 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { authenticatedFetch } from "@/lib/identity";
+import {
+  AGY_NATIVE_PERMISSION_TIERS,
+  PI_PERMISSION_TIERS,
+  canonicalNativeHarness,
+  permissionModeConcept,
+} from "@/lib/nativeHarnessModes";
+
+export const AGENT_CONTROLS_QUERY_KEY = ["agent-controls"] as const;
+
+export interface EffectivePermissionEntry {
+  id: string;
+  label: string;
+  description: string;
+  concept: string;
+  contexts: ("create" | "default")[];
+  mode: string | null;
+  launch_args: string[] | null;
+  base: string | null;
+  answerer: "user" | "rules";
+  live_switch: boolean;
+  source: "builtin" | "custom" | "composite";
+  hidden: boolean;
+  stance: string;
+  marks: string[];
+  default_mode: string | null;
+  default_launch_args: string[] | null;
+  recipe_digest: string | null;
+  failure: { host: string; date: string; message: string } | null;
+}
+
+export interface CompositeTierSpec {
+  id: string;
+  label: string;
+  answerer: "rules";
+  agents: "all" | string[];
+  builtin: boolean;
+  supported_agents: string[];
+}
+
+export interface AgentControlsAgent {
+  harness: string;
+  customized: boolean;
+  supports_composite: boolean;
+  composite_relabel_only: boolean;
+  known_modes: { value: string; label: string }[];
+  entries: EffectivePermissionEntry[];
+}
+
+export interface AgentControlsDocument {
+  version: 1;
+  tiers?: Record<
+    string,
+    {
+      label?: string;
+      answerer?: "rules";
+      agents?: "all" | string[];
+    }
+  >;
+  agents?: Record<
+    string,
+    {
+      permission?: {
+        entries?: Record<
+          string,
+          {
+            native?: { mode?: string; launch_args?: string[] };
+            base?: string;
+          }
+        >;
+        hidden?: string[];
+      };
+    }
+  >;
+  failures?: Record<string, Record<string, { host: string; date: string; message: string }>>;
+}
+
+export interface AgentControlsSnapshot {
+  version: 1;
+  unreadable: boolean;
+  warnings: string[];
+  document: AgentControlsDocument;
+  tiers: Record<string, CompositeTierSpec>;
+  agents: Record<string, AgentControlsAgent>;
+}
+
+export interface EffectivePermissionOption {
+  value: string;
+  label: string;
+  description?: string;
+  concept?: string;
+  liveSwitch?: boolean;
+  marks?: readonly string[];
+  source?: "builtin" | "custom" | "composite";
+}
+
+export const AGY_FALLBACK_OMNI_AUTO_OPTION: EffectivePermissionOption = {
+  value: "omni-auto",
+  label: "Omni auto",
+  description: "Uses Accept edits with Omnigent severe-risk rules answering prompts",
+  concept: "omni-automatic",
+  liveSwitch: true,
+  marks: [],
+  source: "composite",
+};
+
+export async function fetchAgentControls(): Promise<AgentControlsSnapshot | null> {
+  try {
+    const response = await authenticatedFetch("/v1/agent-controls", { method: "GET" });
+    if (response.status === 404 || response.status === 405) return null;
+    if (!response.ok) return null;
+    const data: unknown = await response.json();
+    if (!data || typeof data !== "object" || !("agents" in data)) return null;
+    return data as AgentControlsSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export function useAgentControls() {
+  return useQuery({
+    queryKey: AGENT_CONTROLS_QUERY_KEY,
+    queryFn: fetchAgentControls,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+async function parseErrorDetail(response: Response): Promise<string> {
+  try {
+    const payload = (await response.json()) as { detail?: unknown; message?: unknown };
+    if (typeof payload.detail === "string" && payload.detail) return payload.detail;
+    if (typeof payload.message === "string" && payload.message) return payload.message;
+  } catch {
+    // Fall back to status text.
+  }
+  return `Save failed (HTTP ${response.status})`;
+}
+
+export async function saveAgentControls(document: AgentControlsDocument): Promise<void> {
+  const response = await authenticatedFetch("/v1/me/preferences/agent_controls", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: document }),
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response));
+  }
+}
+
+export async function resetAgentControls(): Promise<void> {
+  const response = await authenticatedFetch("/v1/me/preferences/agent_controls", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value: null }),
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response));
+  }
+}
+
+export function useAgentControlsMutations() {
+  const queryClient = useQueryClient();
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: AGENT_CONTROLS_QUERY_KEY });
+  return {
+    save: async (document: AgentControlsDocument) => {
+      await saveAgentControls(document);
+      await invalidate();
+    },
+    reset: async () => {
+      await resetAgentControls();
+      await invalidate();
+    },
+  };
+}
+
+export function effectivePermissionOptions(
+  harness: string | null | undefined,
+  snapshot: AgentControlsSnapshot | null | undefined,
+  fallbackOptions: readonly EffectivePermissionOption[],
+  context: "create" | "default" = "create",
+): EffectivePermissionOption[] {
+  if (!harness) return [...fallbackOptions];
+  const canonical = canonicalNativeHarness(harness);
+  const agent = snapshot?.agents?.[canonical] ?? snapshot?.agents?.[harness];
+  if (agent && agent.entries.length > 0) {
+    return agent.entries
+      .filter((entry) => !entry.hidden && entry.contexts.includes(context))
+      .map((entry) => ({
+        value: entry.id,
+        label: entry.label,
+        description: entry.description,
+        concept: entry.concept,
+        liveSwitch: entry.live_switch,
+        marks: entry.marks,
+        source: entry.source,
+      }));
+  }
+  if (canonical === "pi" || canonical === "pi-native") {
+    return PI_PERMISSION_TIERS.map((option) => ({
+      value: option.value,
+      label: option.label,
+      description: option.description,
+      concept:
+        option.value === "auto" ? "omni-automatic" : permissionModeConcept(canonical, option.value),
+      liveSwitch: true,
+    }));
+  }
+  if (canonical === "antigravity-native") {
+    const base =
+      fallbackOptions.length > 0
+        ? fallbackOptions.map((option) => ({
+            ...option,
+            concept: option.concept ?? permissionModeConcept(canonical, option.value),
+          }))
+        : AGY_NATIVE_PERMISSION_TIERS.map((option) => ({
+            value: option.value,
+            label: option.label,
+            description: option.description,
+            concept: permissionModeConcept(canonical, option.value),
+            liveSwitch: true,
+          }));
+    if (base.some((option) => option.value === "omni-auto")) return base;
+    return [...base, AGY_FALLBACK_OMNI_AUTO_OPTION];
+  }
+  return [...fallbackOptions];
+}
+
+export function sessionActivePermissionEntry(
+  session:
+    | {
+        permissionEntry?: string | null;
+        labels?: Record<string, string | null> | null;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!session) return null;
+  if (typeof session.permissionEntry === "string" && session.permissionEntry) {
+    return session.permissionEntry;
+  }
+  const raw = session.labels?.["omnigent.permission.entry"];
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "tier" in parsed &&
+      typeof (parsed as { tier?: unknown }).tier === "string" &&
+      (parsed as { tier: string }).tier
+    ) {
+      return (parsed as { tier: string }).tier;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentControlsDocument {
+  const next: AgentControlsDocument = { version: 1 };
+  if (doc.tiers && Object.keys(doc.tiers).length > 0) {
+    next.tiers = { ...doc.tiers };
+  }
+  if (doc.agents) {
+    const cleanedAgents: NonNullable<AgentControlsDocument["agents"]> = {};
+    for (const [harness, cfg] of Object.entries(doc.agents)) {
+      const perm = cfg?.permission;
+      if (!perm) continue;
+      const entries = perm.entries ? { ...perm.entries } : undefined;
+      const hidden = perm.hidden?.length ? [...perm.hidden] : undefined;
+      if ((entries && Object.keys(entries).length > 0) || hidden) {
+        cleanedAgents[harness] = {
+          permission: {
+            ...(entries && Object.keys(entries).length > 0 ? { entries } : {}),
+            ...(hidden ? { hidden } : {}),
+          },
+        };
+      }
+    }
+    if (Object.keys(cleanedAgents).length > 0) {
+      next.agents = cleanedAgents;
+    }
+  }
+  if (doc.failures && Object.keys(doc.failures).length > 0) {
+    next.failures = { ...doc.failures };
+  }
+  return next;
+}

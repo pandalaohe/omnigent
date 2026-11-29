@@ -3373,7 +3373,31 @@ def register_hooks_routes(
                 f"Invalid 'params' in antigravity elicitation hook body: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        from omnigent.agent_controls import answer_native_permission
+        from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.routes import sessions as _sf
+        from omnigent.server.session_collab import collab_owner_for
+
+        conv_for_answerer = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id
+        )
+        if conv_for_answerer is not None:
+            prefs_store = getattr(request.app.state, "user_preferences_store", None)
+            owner_doc: dict[str, Any] | None = None
+            if prefs_store is not None:
+                owner_id = await asyncio.to_thread(
+                    collab_owner_for, conv_for_answerer, conversation_store, permission_store
+                )
+                owner_doc, _ = await asyncio.to_thread(
+                    prefs_store.read_agent_controls, owner_id or user_id or RESERVED_USER_LOCAL
+                )
+            decision, _reason = answer_native_permission(conv_for_answerer, owner_doc, params)
+            if decision == "allow_once":
+                auto_result = ElicitationResult(action="accept")
+                return Response(
+                    content=auto_result.model_dump_json(),
+                    media_type="application/json",
+                )
 
         result = await _publish_and_wait_for_harness_elicitation(
             request,
@@ -3395,6 +3419,103 @@ def register_hooks_routes(
             )
         return Response(
             content=result.model_dump_json(),
+            media_type="application/json",
+        )
+
+    @router.post(
+        "/sessions/{session_id}/hooks/agent-control-fallback",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def agent_control_fallback_hook(
+        request: Request,
+        session_id: str,
+    ) -> Response:
+        """Record a customised permission launch/switch failure and notify the session."""
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                f"Invalid JSON in agent-control fallback hook body: {exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise OmnigentError(
+                "agent-control fallback hook body must be a JSON object.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        harness = payload.get("harness")
+        entry_id = payload.get("entry")
+        host = payload.get("host") or "host"
+        message = payload.get("message") or "Agent rejected the customised permission setting."
+        strategy = payload.get("strategy") or "default_stance"
+        if (
+            not isinstance(harness, str)
+            or not harness
+            or not isinstance(entry_id, str)
+            or not entry_id
+        ):
+            raise OmnigentError(
+                "agent-control fallback requires 'harness' and 'entry'.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.routes._errors import session_not_found as _session_not_found
+        from omnigent.server.routes._sessions.orchestration import (
+            _persist_external_conversation_item,
+        )
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.session_collab import collab_owner_for
+
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_store is not None:
+            owner_id = await asyncio.to_thread(
+                collab_owner_for, conv, conversation_store, permission_store
+            )
+            await asyncio.to_thread(
+                prefs_store.record_agent_control_failure,
+                owner_id or user_id or RESERVED_USER_LOCAL,
+                harness=harness,
+                entry_id=entry_id,
+                host=str(host),
+                message=str(message),
+            )
+        fallback_note = (
+            "restarted with the built-in setting"
+            if strategy == "builtin"
+            else "restarted with the agent's default stance (asks for approval)"
+        )
+        notice_text = (
+            f"Custom permission setting {entry_id!r} failed on {host}: {message} "
+            f"Omnigent {fallback_note}."
+        )
+        await _persist_external_conversation_item(
+            session_id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "error",
+                    "item_data": {
+                        "source": "execution",
+                        "code": "agent_control_fallback",
+                        "message": notice_text,
+                        "level": "warning",
+                    },
+                },
+            ),
+            conversation_store,
+        )
+        return Response(
+            content=json.dumps({"recorded": True, "notice": notice_text}),
             media_type="application/json",
         )
 
