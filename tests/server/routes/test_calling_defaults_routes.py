@@ -1029,13 +1029,16 @@ async def test_acp_host_tier_defaults_on_delegated_create(client, app, stores):
 
 @pytest.mark.parametrize("bundled", [True, False], ids=["upload", "registered"])
 async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
-    client, app, stores, bundled
+    client, app, stores, bundled, monkeypatch
 ):
-    """ACP sessions remain unmanaged by Omnigent permission tiers."""
+    """ag-acp create persists tiers; live tier PATCH requires revision + runner confirmation."""
     from omnigent.server.permission_tiers import (
         ACP_PERMISSION_TIER_LABEL_KEY,
+        PERMISSION_CAPABILITY_VALUE,
         PERMISSION_STATE_LABEL_KEY,
     )
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.routes.sessions.routes_core import _RunnerForwardResult
 
     stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
     stores.host_store.update_harness_readiness(HOST_A, {"acp": True, "ag-acp": True})
@@ -1087,7 +1090,31 @@ async def test_ag_acp_create_persists_saved_full_default_and_explicit_auto(
     assert explicit_snap.status_code == 200, explicit_snap.text
     assert explicit_snap.json()["permission_tier"] == "auto"
 
-    patched = await client.patch(f"/v1/sessions/{explicit_id}", json={"permission_mode": "full"})
+    async def _confirm_tier_switch(session_id, runner_router, event, *, timeout_s, conversation):
+        phase = "prepared" if event["type"] == "permission_tier_prepare" else "committed"
+        rev = event["expected_revision"] if phase == "prepared" else event["revision"]
+        return _RunnerForwardResult(
+            200,
+            json.dumps(
+                {
+                    phase: True,
+                    "transaction_id": event["transaction_id"],
+                    "permission_tier": event["permission_tier"],
+                    "tier_revision": rev,
+                    "permission_tiers_capability": PERMISSION_CAPABILITY_VALUE,
+                }
+            ),
+        )
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", _confirm_tier_switch)
+    patched = await client.patch(
+        f"/v1/sessions/{explicit_id}",
+        json={
+            "permission_mode": "full",
+            "expected_permission_tier_revision": explicit_snap.json()["permission_tier_revision"],
+        },
+        headers=PERMISSION_TIERS_HEADERS,
+    )
     assert patched.status_code == 200, patched.text
     assert patched.json()["permission_tier"] == "full"
 

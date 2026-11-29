@@ -2374,11 +2374,11 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
             },
             "legacy": {
                 "$schema": "http://json-schema.org/draft-07/schema#",
-                "description": "Preserve other schema dialects. " * 15,
+                "description": "Preserve other schema dialects. " * 4,
             },
         },
-        "default": {"description": "An input value, not schema text. " * 50},
-        "additionalItems": {"description": "An unknown keyword's annotation value. " * 12},
+        "default": {"description": "An input value, not schema text. " * 10},
+        "additionalItems": {"description": "An unknown keyword's annotation value. " * 4},
     }
     image_tools = [
         {"name": f"imagegen__{name}", "description": "Check an image."}
