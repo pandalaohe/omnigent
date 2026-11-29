@@ -233,7 +233,8 @@ def test_relaunch_refuses_modified_owned_guard(sources, change):
     hooks_path = agy_gemini_dir(bridge) / "config/hooks.json"
     assert not hooks_path.exists()
     settings = json.loads((agy_gemini_dir(bridge) / "antigravity-cli/settings.json").read_text())
-    assert settings["toolPermission"] == "request-review"
+    assert "toolPermission" not in settings
+    assert settings["agentMode"] == "auto"
     seed_isolated_agy_home(bridge, trusted_workspace=workspace, permission_tier="auto")
 
 

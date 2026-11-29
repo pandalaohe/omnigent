@@ -800,7 +800,7 @@ async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
     assert len(launch_calls) == 1
     extra_args = launch_calls[0]["extra_args"]
     assert "--dangerously-skip-permissions" not in extra_args
-    assert list(extra_args) == ["--mode", "accept-edits"]
+    assert list(extra_args) == ["--mode", "auto"]
 
 
 # ---------------------------------------------------------------------------
@@ -881,7 +881,7 @@ async def test_launch_and_record_uses_server_tier_for_headless_launch(
         )
 
     assert "--dangerously-skip-permissions" not in captured_args
-    assert captured_args[captured_args.index("--mode") + 1] == "accept-edits"
+    assert captured_args[captured_args.index("--mode") + 1] == "auto"
     assert captured_args[captured_args.index("--effort") + 1] == "high"
     bridge_dir = bridge_mod.bridge_dir_for_bridge_id("bridge_headless_test")
     assert not (bridge_dir / "permission_tier").exists()

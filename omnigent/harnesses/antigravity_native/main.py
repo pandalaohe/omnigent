@@ -1065,6 +1065,7 @@ async def _launch_and_record(
     :raises click.ClickException: If the terminal launch fails.
     """
     from omnigent.harnesses.antigravity_native.bridge import (
+        agy_supports_auto_mode,
         agy_tier_launch_args,
         apply_agy_permission_tier,
         resolve_agy_permission_tier,
@@ -1156,7 +1157,12 @@ async def _launch_and_record(
     # marker, so a web turn injected into this CLI-launched session while the survey
     # is up would be silently lost (#1494). Disable it in the isolated dir agy reads
     # under --gemini_dir, never the user's real ~/.gemini.
-    await asyncio.to_thread(apply_agy_permission_tier, bridge_dir, tier)
+    supports_auto = (
+        await asyncio.to_thread(agy_supports_auto_mode, command) if tier == "auto" else None
+    )
+    await asyncio.to_thread(
+        apply_agy_permission_tier, bridge_dir, tier, supports_auto=supports_auto
+    )
     effort = snapshot.get("reasoning_effort")
     raw_model_options = snapshot.get("model_options")
     catalog_models = raw_model_options if isinstance(raw_model_options, list) else None
@@ -1165,7 +1171,8 @@ async def _launch_and_record(
         conversation_id=conversation_id if resume else None,
         model=model,
         resume=resume,
-        extra_args=passthrough_args + tuple(agy_tier_launch_args(tier)),
+        extra_args=passthrough_args
+        + tuple(agy_tier_launch_args(tier, supports_auto=supports_auto)),
         effort=effort if isinstance(effort, str) and effort else None,
         log_dir=bridge_dir,
         command=command,
