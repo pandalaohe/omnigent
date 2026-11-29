@@ -739,8 +739,21 @@ describe("Composer status line (branch + context ring)", () => {
       llmModel: "route-b/model-x",
     });
 
-    // Even before the pool query settles, an official-pool cached entry must never flash.
-    const officialKey = JSON.stringify(["host_a1b2", "codex", "codex-native", "route-b/model-x"]);
+    // Pre-upgrade tagged entry on the legacy source key stays hidden before pool resolution,
+    // then becomes usable once its exact pool resolves, and mounted live transitions switch
+    // pools cleanly while retaining pool-b's cache on return.
+    const rerenderComposer = (
+      rerender: ReturnType<typeof render>["rerender"],
+      overrides: Partial<Parameters<typeof Composer>[0]>,
+    ) =>
+      rerender(
+        <MemoryRouter initialEntries={["/c/session-line"]}>
+          <TooltipProvider>
+            <Composer {...composerProps(overrides)} />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+
     localStorage.setItem(
       USAGE_CONTEXT_STORAGE_KEY,
       JSON.stringify({
@@ -748,7 +761,7 @@ describe("Composer status line (branch + context ring)", () => {
         showProviderUsageLimits: true,
         overrides: {},
         lastProviderUsageLimits: {
-          [officialKey]: {
+          [sourceKey]: {
             provider: "Codex",
             scope: "Codex",
             pool: "pool-a",
@@ -758,15 +771,16 @@ describe("Composer status line (branch + context ring)", () => {
         },
       }),
     );
-    const pendingRender = renderComposer({
+
+    // 1. Pending (pool unresolved): official pool-a cache must not flash.
+    const { rerender } = renderComposer({
       modelPickerKind: "codex",
       codexRateLimits: null,
     });
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
-    pendingRender.unmount();
 
-    // When the routed pool has no reading, the stale official cache must not appear.
-    const { unmount } = renderComposer({
+    // 2. Resolved pool-b with no reading: stale pool-a cache must not appear.
+    rerenderComposer(rerender, {
       modelPickerKind: "codex",
       codexRateLimits: {
         captured_at: 0,
@@ -776,11 +790,9 @@ describe("Composer status line (branch + context ring)", () => {
       },
     });
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
-    unmount();
 
-    // When pool-b reports its own windows, those numbers appear with the pool scope
-    // and switching to an unmapped pool immediately drops them.
-    const routedRender = renderComposer({
+    // 3. Resolved pool-b with fresh reading: displays pool-b and persists under pool-b key.
+    rerenderComposer(rerender, {
       modelPickerKind: "codex",
       codexRateLimits: {
         captured_at: Math.floor(Date.now() / 1000),
@@ -804,9 +816,9 @@ describe("Composer status line (branch + context ring)", () => {
       "aria-label",
       "Codex Pool B usage: 5 hour 14% used, weekly 27% used",
     );
-    routedRender.unmount();
 
-    renderComposer({
+    // 4. Live transition to unmapped pool drops pool-b immediately.
+    rerenderComposer(rerender, {
       modelPickerKind: "codex",
       codexRateLimits: {
         captured_at: 0,
@@ -816,6 +828,30 @@ describe("Composer status line (branch + context ring)", () => {
       },
     });
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+
+    // 5. Returning to pool-b without a fresh reading reuses pool-b's cache (never pool-a).
+    rerenderComposer(rerender, {
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        captured_at: 0,
+        limits: [],
+        pool: "pool-b",
+        provider_usage_limits: null,
+      },
+    });
+    expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:14% w:27%");
+
+    // 6. Switching to pool-a without a fresh reading reuses the pre-upgrade pool-a entry.
+    rerenderComposer(rerender, {
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        captured_at: 0,
+        limits: [],
+        pool: "pool-a",
+        provider_usage_limits: null,
+      },
+    });
+    expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("w:98%");
   });
 
   it("keeps a bound host visible in the shared toolbar without an empty footer", () => {

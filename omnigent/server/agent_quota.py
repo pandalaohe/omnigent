@@ -1829,23 +1829,28 @@ class AgentQuotaService:
             route, sep, name = pin.strip().partition("/")
             return bool(sep and route and name)
 
-        active_pins = (context.model_override, context.model, context.reported_model)
+        active_routed = next(
+            (
+                pin.strip()
+                for pin in (context.model_override, context.model, context.reported_model)
+                if isinstance(pin, str) and _is_routed(pin)
+            ),
+            None,
+        )
         if (
             isinstance(context.saved_pool, str)
             and context.slot_active
             and (context.model_override is None or context.model_override == context.saved_model)
-            and not (_is_routed(context.model) and context.model != context.saved_model)
+            and (active_routed is None or active_routed == context.saved_model)
         ):
             return canonical_pool(context.saved_pool, model_groups)
-        for pinned in active_pins:
-            mapped = codex_route_pool(choice, pinned, "codex", model_groups)
+        if active_routed is not None:
+            mapped = codex_route_pool(choice, active_routed, "codex", model_groups)
             if mapped is not None:
                 return mapped
-        for pinned in active_pins:
-            if _is_routed(pinned) and (
-                not isinstance(context.saved_pool, str) or pinned != context.saved_model
-            ):
-                return None
+            if isinstance(context.saved_pool, str) and active_routed == context.saved_model:
+                return canonical_pool(context.saved_pool, model_groups)
+            return None
         mapped_saved = codex_route_pool(choice, context.saved_model, "codex", model_groups)
         if mapped_saved is not None:
             return mapped_saved
@@ -2153,6 +2158,8 @@ class AgentQuotaService:
             context = self.context(conversation, owner_hint=owner_id)
             if context.product != "codex":
                 return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+            if context.host_id is not None and context.host_id != host_id:
+                return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
             if context.host_id is None:
                 context = replace(context, host_id=host_id)
             if clean_model is not None and (
@@ -2160,7 +2167,11 @@ class AgentQuotaService:
                 or "/" in clean_model
                 or (context.model_override is None and context.reported_model is None)
             ):
-                context = replace(context, model=clean_model)
+                context = replace(
+                    context,
+                    model=clean_model,
+                    model_override=clean_model if "/" in clean_model else context.model_override,
+                )
         else:
             context = QuotaContext(owner_id, host_id, model=clean_model, product="codex")
 

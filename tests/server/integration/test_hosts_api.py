@@ -480,11 +480,25 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
         model_override="other-route/model-x",
         labels={CHOICE_LABEL: '{"pool":"pool-a","model":"model-x"}'},
     )
+    conflicting_report_conv = conv_store.create_conversation(
+        title="unmapped-override-over-official-report",
+        harness_override="codex-native",
+        host_id=_HOST_ID,
+        workspace="/opt/work/project",
+        model_override="other-route/model-x",
+    )
+    conv_store.update_conversation(conflicting_report_conv.id, reported_model="official/model-x")
     other_host_conv = conv_store.create_conversation(
         title="other-host",
         harness_override="codex-native",
         host_id="3" * 32,
         workspace="/opt/work/project",
+        model_override="model-x",
+    )
+    inherited_other_host_child = conv_store.create_conversation(
+        title="inherited-other-host-child",
+        harness_override="codex-native",
+        parent_conversation_id=other_host_conv.id,
         model_override="model-x",
     )
     ag_conv = conv_store.create_conversation(
@@ -597,12 +611,16 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
             "pool": "pool-a",
         }
 
-        # Unmapped external route, stale official pin on unmapped route, other-host
+        # Unmapped external route, stale official pin on unmapped route, conflicting
+        # override/report or query model, other-host (direct + inherited child)
         # sessions, and non-Codex sessions stay isolated from official.
         for sid, query_model in (
             (unmapped_conv.id, "other-route/model-x"),
             (stale_pin_unmapped_conv.id, "other-route/model-x"),
+            (conflicting_report_conv.id, "other-route/model-x"),
+            (routed_conv.id, "other-route/model-x"),
             (other_host_conv.id, "model-x"),
+            (inherited_other_host_child.id, "model-x"),
             (ag_conv.id, None),
         ):
             params = {"session_id": sid}
@@ -622,6 +640,22 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
                 params={"session_id": missing_id, "model": "model-x"},
             )
             assert missing_res.status_code == 404
+
+        # Non-UUID database failures must propagate rather than turn into 404.
+        from unittest.mock import patch
+
+        from sqlalchemy.exc import OperationalError
+
+        with patch.object(
+            conv_store,
+            "get_conversation",
+            side_effect=OperationalError("SELECT 1", {}, Exception("db down")),
+        ):
+            with pytest.raises(OperationalError):
+                await client.get(
+                    f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+                    params={"session_id": official_conv.id, "model": "model-x"},
+                )
 
 
 async def test_codex_rate_limits_denies_missing_and_private_sessions_identically(

@@ -1762,14 +1762,21 @@ def create_hosts_router(
 
             from omnigent.server.auth import LEVEL_READ
             from omnigent.server.routes._auth_helpers import require_access
+            from omnigent.util.uuid import InvalidUuidError
 
             try:
                 await require_access(
                     user_id, session_id, LEVEL_READ, permission_store, conversation_store
                 )
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            except (StatementError, ValueError):
+            except InvalidUuidError:
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND) from None
+            except StatementError as exc:
+                if isinstance(exc.orig, InvalidUuidError):
+                    raise OmnigentError(
+                        "Conversation not found", code=ErrorCode.NOT_FOUND
+                    ) from None
+                raise
             if conv is None:
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
             if conv.host_id is not None and conv.host_id != host.host_id:

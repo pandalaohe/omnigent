@@ -35,7 +35,9 @@ export function useStableProviderUsageLimits({
   const source = { agentName, harness, pool, model };
   const storageKey = usageContextProviderUsageKey(sourceKey, pool);
   const matchingFresh = providerUsageLimitsMatchesSource(fresh, source) ? fresh : null;
-  const cached = providerUsageLimitsForSource(preferences, storageKey);
+  const cached =
+    providerUsageLimitsForSource(preferences, storageKey) ??
+    (storageKey !== sourceKey ? providerUsageLimitsForSource(preferences, sourceKey) : null);
   const matchingCached = providerUsageLimitsMatchesSource(cached, source) ? cached : null;
 
   useEffect(() => {
