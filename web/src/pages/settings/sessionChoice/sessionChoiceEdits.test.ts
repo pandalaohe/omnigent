@@ -7,6 +7,7 @@ import {
   applyPreset,
   copyStrategy,
   choiceDocumentLinks,
+  guessMeter,
   referencedChoicePools,
   removePreset,
   removeWorkType,
@@ -198,5 +199,55 @@ describe("policy edits preserve working copies", () => {
     expect(next.workTypes.filter((w) => w.definition)).toHaveLength(2);
     expect(next.enabled).toBe(false);
     expect(starter(target, agents, [], true).workTypes).toEqual([{ id: "work", label: "Work" }]);
+  });
+
+  it("maps routed Codex links through codexRoutePools and matches AG ACP product meters", () => {
+    const policy: SessionChoiceDocument = {
+      ...structuredClone(EMPTY_CHOICE),
+      codexRoutePools: { official: "pool-a", "route-b": "pool-b" },
+      presets: [
+        {
+          id: "code",
+          name: "Code",
+          links: [
+            { agent: "native", model: "route-b/model-x" },
+            { agent: "sdk", model: "model-x" },
+          ],
+        },
+      ],
+    };
+    const refs = referencedChoicePools(policy, agents, {
+      "codex-native": "codex",
+      codex: "codex",
+    });
+    expect([...refs.pools]).toEqual(["pool-b", "codex:model-x"]);
+    expect(refs.complete).toBe(true);
+
+    const agAgents: ChoiceAgent[] = [
+      ...agents,
+      {
+        id: "ag-acp-id",
+        name: "ag-acp",
+        display_name: "AG ACP",
+        harness: "ag-acp",
+        product: "antigravity",
+      },
+    ];
+    const meters = [
+      { id: "pool-a", product: "codex" },
+      { id: "pool-b", product: null },
+      { id: "ag-meter", product: "antigravity" },
+    ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
+    expect(
+      guessMeter(
+        { agent: "native", model: "route-b/model-x" },
+        agAgents,
+        meters,
+        policy.codexRoutePools,
+      ),
+    ).toBe("pool-b");
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, policy.codexRoutePools)).toBe(
+      "ag-meter",
+    );
   });
 });

@@ -228,3 +228,35 @@ def test_invalid_acp_config_keeps_existing_native_layers(monkeypatch):
 
     monkeypatch.setattr("omnigent.onboarding.acp_auth.acp_agents", invalid)
     assert agent_key_for_harness("codex-native") == "codex"
+
+
+def test_quota_product_maps_antigravity_acp_without_changing_instruction_keys(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.acp_auth.acp_agents",
+        lambda: [
+            SimpleNamespace(slug="ag", name="Antigravity ACP", command="agy acp --stdio"),
+            SimpleNamespace(slug="other", name="Other ACP", command="other-cli --acp"),
+        ],
+    )
+    assert agent_key_for_harness("ag-acp") == "ag-acp"
+    assert agent_key_for_harness("acp:ag") == "acp:ag"
+    assert quota_product_for_harness("ag-acp") == "antigravity"
+    assert quota_product_for_harness("ag_acp") == "antigravity"
+    assert quota_product_for_harness("acp:ag") == "antigravity"
+    assert (
+        quota_product_for_harness(
+            "acp:custom-ag", host_capabilities=("agy_acp_permissions:acp:custom-ag",)
+        )
+        == "antigravity"
+    )
+    assert (
+        quota_product_for_harness("acp:custom-ag", acp_command="agy acp --stdio") == "antigravity"
+    )
+    assert quota_product_for_harness("acp:ag", acp_command="other-cli --acp") == "acp:ag"
+    assert quota_product_for_harness("acp:other") == "acp:other"
+    assert quota_product_for_harness("codex-native") == "codex"
+    assert quota_product_for_harness(None) is None

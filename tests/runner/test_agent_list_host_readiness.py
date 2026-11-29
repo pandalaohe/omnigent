@@ -260,3 +260,103 @@ async def test_agent_list_preserves_unknown_quota_reason(reason):
             )
         )
     assert result["builtins"][0]["quota"] == quota
+
+
+@pytest.mark.asyncio
+async def test_agent_list_attaches_ag_acp_and_codex_route_pool_quotas():
+    ag_quota = {
+        "state": "ok",
+        "reason": None,
+        "pace_pct": 110.0,
+        "deciding_window": "5h",
+        "windows": [],
+    }
+    five_windows = [{"label": f"w{i}", "state": "ok", "pace_pct": 100.0 + i} for i in range(5)]
+    pool_a = {
+        "state": "low",
+        "reason": None,
+        "pace_pct": 8.0,
+        "deciding_window": "7d",
+        "windows": five_windows,
+        "routes": ["official"],
+    }
+    pool_b = {
+        "state": "ok",
+        "reason": None,
+        "pace_pct": 120.0,
+        "deciding_window": "7d",
+        "windows": [],
+        "routes": ["route-b"],
+    }
+
+    def handle(request):
+        if request.url.path == "/v1/agents":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "ag-native", "name": "AG", "harness": "antigravity-native"},
+                        {"id": "ag-acp", "name": "AG ACP", "harness": "ag-acp"},
+                        {"id": "acp-ag", "name": "ACP AG", "harness": "acp:ag"},
+                        {"id": "acp-custom", "name": "Custom AG", "harness": "acp:custom-ag"},
+                        {"id": "acp-other", "name": "Other ACP", "harness": "acp:other"},
+                        {"id": "cx-native", "name": "Codex Native", "harness": "codex-native"},
+                        {"id": "cx-sdk", "name": "Codex SDK", "harness": "codex"},
+                    ]
+                },
+            )
+        if request.url.path.endswith("/agent-quota"):
+            return httpx.Response(
+                200,
+                json={
+                    "agents": {"antigravity": ag_quota, "codex": pool_a},
+                    "harness_products": {"acp:custom-ag": "antigravity"},
+                    "harnesses": {
+                        "codex-native": {
+                            "state": "ok",
+                            "reason": None,
+                            "pace_pct": 120.0,
+                            "deciding_window": "7d",
+                            "windows": five_windows,
+                            "pool": "pool-b",
+                            "pools": {"pool-a": pool_a, "pool-b": pool_b},
+                        },
+                        "codex": {
+                            "state": "low",
+                            "reason": None,
+                            "pace_pct": 8.0,
+                            "deciding_window": "7d",
+                            "windows": [],
+                            "pool": "pool-a",
+                            "pools": {"pool-a": pool_a, "pool-b": pool_b},
+                        },
+                    },
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_agent_list",
+                arguments="{}",
+                server_client=client,
+                conversation_id="child",
+            )
+        )
+    by_id = {row["agent_id"]: row["quota"] for row in result["builtins"]}
+    assert by_id["ag-native"] == ag_quota
+    assert by_id["ag-acp"] == ag_quota
+    assert by_id["acp-ag"] == ag_quota
+    assert by_id["acp-custom"] == ag_quota
+    assert by_id["acp-other"] is None
+    assert by_id["cx-native"]["pool"] == "pool-b"
+    assert by_id["cx-native"]["state"] == "ok"
+    assert len(by_id["cx-native"]["windows"]) == 4
+    assert by_id["cx-native"]["total_windows"] == 5
+    assert len(by_id["cx-native"]["pools"]["pool-a"]["windows"]) == 4
+    assert by_id["cx-native"]["pools"]["pool-a"]["total_windows"] == 5
+    assert by_id["cx-sdk"]["pool"] == "pool-a"
+    assert by_id["cx-sdk"]["state"] == "low"

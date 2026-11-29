@@ -600,6 +600,7 @@ export function ChoicePolicyEditor({
                                       host={targetHost}
                                       meters={meters}
                                       limits={document.limits}
+                                      codexRoutePools={document.codexRoutePools}
                                       onChange={(links) =>
                                         updateRow(tierIndex, index, { links, adjusted: true })
                                       }
@@ -782,6 +783,7 @@ export function ChoicePolicyEditor({
                 host={targetHost}
                 meters={meters}
                 limits={document.limits}
+                codexRoutePools={document.codexRoutePools}
                 onChange={(links) =>
                   change({
                     ...document,

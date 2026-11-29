@@ -2209,3 +2209,246 @@ def test_partial_refresh_across_sources_upgrade_bounds_and_weekly_model_mapping(
     assert claude_line["state"] == "stop"
     assert claude_line["remaining_pct"] == pytest.approx(2.0)
     assert claude_line["read_at"] == NOW + 50
+
+
+def test_ag_acp_and_acp_ag_share_host_antigravity_quota(db_uri):
+    from omnigent.stores.conversation_store import Conversation
+
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_a_conn = SimpleNamespace(
+        owner=owner,
+        hello=SimpleNamespace(
+            codex_rate_limits=None,
+            capabilities=("agy_acp_permissions:acp:custom-ag",),
+        ),
+    )
+    host_b_conn = SimpleNamespace(
+        owner=owner,
+        hello=SimpleNamespace(codex_rate_limits=None, capabilities=()),
+    )
+    registry = SimpleNamespace(
+        get=lambda hid, workspace_id=0: {"host-a": host_a_conn, "host-b": host_b_conn}.get(hid),
+        online_host_ids=lambda workspace_id=0: ["host-a", "host-b"],
+    )
+    service = AgentQuotaService(conversations, None, None, registry, None)
+    now = time.time()
+    reset_at = now + 7200
+    service.report(
+        owner,
+        "host-a",
+        "antigravity",
+        {
+            "captured_at": now,
+            "windows": [
+                {"label": "5h", "used_percent": 98.0, "duration_mins": 300, "resets_at": reset_at}
+            ],
+        },
+        now=now,
+    )
+    service.report(
+        owner,
+        "host-b",
+        "antigravity",
+        {
+            "captured_at": now,
+            "windows": [
+                {"label": "5h", "used_percent": 10.0, "duration_mins": 300, "resets_at": reset_at}
+            ],
+        },
+        now=now,
+    )
+    for harness in ("ag-acp", "acp:ag", "acp:custom-ag"):
+        conv_a = Conversation(
+            id=f"conv-{harness}",
+            created_at=int(now),
+            updated_at=int(now),
+            root_conversation_id=f"conv-{harness}",
+            host_id="host-a",
+            harness_override=harness,
+        )
+        ctx = service.context(conv_a, owner_hint=owner)
+        assert ctx.product == "antigravity", harness
+        payload_a = service.payload(conv_a)
+        assert payload_a["agents"]["antigravity"]["state"] == "low"
+        assert payload_a["harness_products"] == {"acp:custom-ag": "antigravity"}
+
+    conv_b = Conversation(
+        id="conv-b",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-b",
+        host_id="host-b",
+        harness_override="ag-acp",
+    )
+    payload_b = service.payload(conv_b)
+    assert payload_b["agents"]["antigravity"]["state"] == "ok"
+    assert "harness_products" not in payload_b
+
+
+def test_codex_route_pools_display_selected_pool_and_labelled_pools(db_uri):
+    from omnigent.stores.conversation_store import Conversation
+
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    now = time.time()
+    reset_at = now + 7 * 86400 - 3600
+
+    # Without codexRoutePools, payload keeps its existing shape.
+    plain_service = AgentQuotaService(conversations, None, preferences, None, None)
+    plain_service.report_account(
+        owner,
+        "pool-a",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 98.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    conv_plain = Conversation(
+        id="conv-plain",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-plain",
+        host_id=HOST,
+        harness_override="claude-native",
+    )
+    plain_payload = plain_service.payload(conv_plain)
+    assert "harnesses" not in plain_payload
+    assert "pool" not in plain_payload["agents"]["codex"]
+    assert "pools" not in plain_payload["agents"]["codex"]
+
+    # Configure codexRoutePools and calling_defaults for host harnesses.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {
+                "official": "pool-a",
+                "route-b": "pool-b",
+                "route-c": "pool-c",
+            }
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    preferences.patch_namespace(
+        owner,
+        "calling_defaults",
+        {
+            HOST: {
+                "codex-native": {"model": "route-b/model-x"},
+                "codex": {"model": "model-x"},
+            }
+        },
+    )
+    service = AgentQuotaService(conversations, None, preferences, None, None)
+    service.report_account(
+        owner,
+        "pool-a",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 98.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+
+    # Routed Codex session sees pool-b, never pool-a.
+    _, routed_quotas = service.quotas(
+        QuotaContext(owner, HOST, model="route-b/model-x", product="codex"), now=now
+    )
+    assert routed_quotas["codex"].state == "ok"
+
+    # Unreported mapped route pool returns unknown/no_report, never falls back to pool-a.
+    _, missing_quotas = service.quotas(
+        QuotaContext(owner, HOST, model="route-c/model-x", product="codex"), now=now
+    )
+    assert missing_quotas["codex"].state == "unknown"
+    assert missing_quotas["codex"].reason == "no_report"
+
+    # context_line labels the active route pool for a Codex session and all pools for host preview.
+    routed_line = service.context_line(
+        QuotaContext(owner, HOST, model="route-b/model-x", product="codex")
+    )
+    assert "codex (pool-b): ok" in routed_line
+    assert "pool-a" not in routed_line
+
+    host_preview_line = service.context_line(QuotaContext(owner, HOST))
+    assert "codex (pool-a): low" in host_preview_line
+    assert "codex (pool-b): ok" in host_preview_line
+    assert "codex (pool-c): unknown" in host_preview_line
+
+    # Payload exposes per-harness route pool selection + labelled pools map.
+    conv = Conversation(
+        id="conv-routed",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-routed",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+    )
+    payload = service.payload(conv)
+    assert payload["agents"]["codex"]["pool"] == "pool-b"
+    assert payload["agents"]["codex"]["state"] == "ok"
+    assert payload["harnesses"]["codex-native"]["pool"] == "pool-b"
+    assert payload["harnesses"]["codex-native"]["state"] == "ok"
+    assert payload["harnesses"]["codex"]["pool"] == "pool-a"
+    assert payload["harnesses"]["codex"]["state"] == "low"
+    pools = payload["harnesses"]["codex-native"]["pools"]
+    assert pools["pool-a"]["state"] == "low"
+    assert pools["pool-a"]["routes"] == ["official"]
+    assert pools["pool-b"]["state"] == "ok"
+    assert pools["pool-b"]["routes"] == ["route-b"]
+    assert pools["pool-c"]["state"] == "unknown"
+    assert pools["pool-c"]["reason"] == "no_report"
+    assert pools["pool-c"]["routes"] == ["route-c"]

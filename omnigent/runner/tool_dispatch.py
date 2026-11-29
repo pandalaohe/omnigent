@@ -11642,7 +11642,37 @@ async def _agent_list_via_rest(
         _agent_quotas_via_rest(server_client, conversation_id),
     )
     from omnigent.harness_availability import harness_launch_availability
-    from omnigent.runtime.instruction_layers import agent_key_for_harness
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
+
+    def _summarize_quota_windows(quota: _JsonObject) -> _JsonObject:
+        summarized = dict(quota)
+        windows = summarized.get("windows")
+        if isinstance(windows, list):
+            severity = {"exhausted": 0, "low": 1, "tight": 2, "ok": 3, "unknown": 4}
+            evidence = [w for w in windows if isinstance(w, dict)]
+            evidence.sort(
+                key=lambda w: (
+                    severity.get(str(w.get("state")), 4),
+                    w.get("pace_pct") or 0,
+                )
+            )
+            summarized["windows"] = evidence[:4]
+            if len(evidence) > 4:
+                summarized["total_windows"] = len(evidence)
+                summarized["omitted_windows"] = len(evidence) - 4
+                summarized["full_evidence"] = {
+                    "method": "GET",
+                    "path": f"/v1/sessions/{conversation_id}/agent-quota",
+                }
+        pools = _string_object_dict(summarized.get("pools"))
+        if pools is not None:
+            summarized["pools"] = {
+                pool_id: _summarize_quota_windows(pool_entry)
+                if isinstance(pool_entry, dict)
+                else pool_entry
+                for pool_id, pool_entry in pools.items()
+            }
+        return summarized
 
     async def _fetch(
         source_limit: int | None,
@@ -11681,34 +11711,21 @@ async def _agent_list_via_rest(
         )
         listing["builtins"] = _in_spawn_family(listing["builtins"], family)
         quota_map = _string_object_dict(quotas.get("agents")) or {}
+        harness_quotas = _string_object_dict(quotas.get("harnesses")) or {}
+        harness_products = _string_object_dict(quotas.get("harness_products")) or {}
         for row in listing["builtins"]:
-            available, reason = harness_launch_availability(
-                _optional_string(row.get("harness")), readiness
-            )
+            harness = _optional_string(row.get("harness"))
+            available, reason = harness_launch_availability(harness, readiness)
             row["available_on_host"] = available
             row["unavailable_reason"] = reason
-            product = agent_key_for_harness(_optional_string(row.get("harness")))
-            quota = _string_object_dict(quota_map.get(product)) if product else None
+            quota = _string_object_dict(harness_quotas.get(harness)) if harness else None
+            if quota is None:
+                product = (
+                    _optional_string(harness_products.get(harness)) if harness else None
+                ) or quota_product_for_harness(harness)
+                quota = _string_object_dict(quota_map.get(product)) if product else None
             if quota is not None:
-                quota = dict(quota)
-                windows = quota.get("windows")
-                if isinstance(windows, list):
-                    severity = {"exhausted": 0, "low": 1, "tight": 2, "ok": 3, "unknown": 4}
-                    evidence = [w for w in windows if isinstance(w, dict)]
-                    evidence.sort(
-                        key=lambda w: (
-                            severity.get(str(w.get("state")), 4),
-                            w.get("pace_pct") or 0,
-                        )
-                    )
-                    quota["windows"] = evidence[:4]
-                    if len(evidence) > 4:
-                        quota["total_windows"] = len(evidence)
-                        quota["omitted_windows"] = len(evidence) - 4
-                        quota["full_evidence"] = {
-                            "method": "GET",
-                            "path": f"/v1/sessions/{conversation_id}/agent-quota",
-                        }
+                quota = _summarize_quota_windows(quota)
             row["quota"] = quota
         return listing, {
             "builtins": builtins_page,

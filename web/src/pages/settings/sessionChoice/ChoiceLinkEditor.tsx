@@ -29,6 +29,7 @@ export function ChoiceLinkEditor({
   host,
   meters,
   limits,
+  codexRoutePools,
   onChange,
   onRemove,
   removable,
@@ -40,6 +41,7 @@ export function ChoiceLinkEditor({
   host: Host | undefined;
   meters: UsageAccountView[];
   limits?: Record<string, ChoiceLimit>;
+  codexRoutePools?: Record<string, string>;
   onChange: (link: ChoiceLink) => void;
   onRemove: () => void;
   removable: boolean;
@@ -81,7 +83,7 @@ export function ChoiceLinkEditor({
     model?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? model?.efforts ?? [];
   function changeIdentity(patch: Partial<ChoiceLink>) {
     const next = { ...link, ...patch };
-    if (!meterPicked) next.meter = guessMeter(next, agents, meters);
+    if (!meterPicked) next.meter = guessMeter(next, agents, meters, codexRoutePools);
     if (next.meter) delete next.maxRunning;
     onChange(next);
   }

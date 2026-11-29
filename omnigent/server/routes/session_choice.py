@@ -122,7 +122,11 @@ def create_session_choice_router(
     async def meters(request: Request, host_id: str) -> dict[str, Any]:
         from dataclasses import asdict
 
-        from omnigent.runtime.instruction_layers import instruction_agents
+        from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
+        from omnigent.runtime.instruction_layers import (
+            instruction_agents,
+            quota_product_for_harness,
+        )
         from omnigent.server.session_choice_runtime import choice_settings, context_request, inputs
 
         owner = await owned_host(request, host_id)
@@ -131,10 +135,36 @@ def create_session_choice_router(
         readings, running, floors = await asyncio.to_thread(
             inputs, request.app, settings, context, time.time()
         )
+        registry = getattr(request.app.state, "host_registry", None)
+        conn = registry.get(host_id) if registry is not None else None
+        if conn is not None and auth_provider is not None and conn.owner != owner:
+            conn = None
+        host_caps = (
+            tuple(getattr(conn.hello, "capabilities", ()) or ()) if conn is not None else ()
+        )
+        configured = (
+            getattr(conn.hello, "configured_harnesses", None) if conn is not None else None
+        ) or {}
+        products: dict[str, str | None] = {
+            harness: quota_product_for_harness(harness, host_capabilities=host_caps)
+            for agent in instruction_agents()
+            for harness in agent.harnesses
+        }
+        extra_harnesses: set[str] = set()
+        for cap in host_caps:
+            if cap.startswith(CAP_AGY_ACP_PERMISSIONS_PREFIX):
+                extra_harnesses.add(cap.removeprefix(CAP_AGY_ACP_PERMISSIONS_PREFIX))
+        if isinstance(configured, dict):
+            extra_harnesses.update(
+                harness
+                for harness in configured
+                if isinstance(harness, str) and harness.startswith("acp:")
+            )
+        for harness in sorted(extra_harnesses):
+            if harness.startswith("acp:"):
+                products[harness] = quota_product_for_harness(harness, host_capabilities=host_caps)
         return {
-            "products": {
-                harness: agent.key for agent in instruction_agents() for harness in agent.harnesses
-            },
+            "products": products,
             "meters": [reading.model_dump(mode="json") for reading in readings.values()],
             "running": dict(running),
             "floors": {

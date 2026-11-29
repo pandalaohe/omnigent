@@ -136,9 +136,17 @@ export function guessMeter(
   link: ChoiceLink,
   agents: ChoiceAgent[],
   meters: UsageAccountView[],
+  codexRoutePools?: Record<string, string>,
 ): string | null {
-  if (link.model?.includes("/") || link.model?.includes(":")) return null;
   const product = agents.find((a) => a.id === link.agent)?.product;
+  if (product === "codex" && link.model?.includes("/")) {
+    const slash = link.model.indexOf("/");
+    const route = link.model.slice(0, slash);
+    const rest = link.model.slice(slash + 1);
+    const mapped = route && rest ? codexRoutePools?.[route] : undefined;
+    return mapped ?? null;
+  }
+  if (link.model?.includes("/") || link.model?.includes(":")) return null;
   return meters.find((m) => m.product === product && product != null)?.id ?? null;
 }
 
@@ -171,7 +179,18 @@ export function referencedChoicePools(
       complete = false;
       continue;
     }
-    pools.add(`${products[key] ?? link.agent}:${link.model ?? ""}`);
+    const product = products[key];
+    if (product === "codex" && link.model?.includes("/")) {
+      const slash = link.model.indexOf("/");
+      const route = link.model.slice(0, slash);
+      const rest = link.model.slice(slash + 1);
+      const mapped = route && rest ? document.codexRoutePools?.[route] : undefined;
+      if (mapped) {
+        pools.add(mapped);
+        continue;
+      }
+    }
+    pools.add(`${product ?? link.agent}:${link.model ?? ""}`);
   }
   return { pools, complete };
 }
