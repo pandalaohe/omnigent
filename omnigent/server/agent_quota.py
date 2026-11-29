@@ -1798,7 +1798,15 @@ class AgentQuotaService:
             return unmapped_codex[0], unmapped_codex[0]
         if not unmapped_codex and "codex" not in external_pools:
             return "codex", "codex"
-        return "native:codex", "native:codex"
+        taken = external_pools | {
+            canonical_pool(account_id, model_groups) for account_id, _ in accounts
+        }
+        candidate = "native:codex"
+        suffix = 2
+        while candidate in taken:
+            candidate = f"native:codex:{suffix}"
+            suffix += 1
+        return candidate, candidate
 
     def _resolve_session_codex_pool(
         self,
@@ -1810,7 +1818,7 @@ class AgentQuotaService:
         from omnigent.models.model_reference import canonical_model, canonical_pool
         from omnigent.runtime.instruction_layers import quota_product_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
-        from omnigent.server.session_choice import codex_route_pool, ordered_links
+        from omnigent.server.session_choice import codex_route_pool
 
         if context.pool is not None:
             return canonical_pool(context.pool, model_groups)
@@ -1846,9 +1854,18 @@ class AgentQuotaService:
             if context.model is not None
             else context.reported_model or context.model_override
         )
+        scoped_links = []
+        if context.host_id and context.host_id in choice.hosts:
+            host_map = choice.hosts[context.host_id]
+            for work_type in choice.work_types:
+                for tier in host_map.get(work_type.id, ()):
+                    for row in tier:
+                        scoped_links.extend(row.links)
+        for preset in choice.presets:
+            scoped_links.extend(preset.links)
         matches = []
         link_products: dict[str, str | None] = {}
-        for link in ordered_links(choice):
+        for link in scoped_links:
             if link.agent_id not in link_products:
                 probe = Conversation(
                     id="",
@@ -2139,9 +2156,20 @@ class AgentQuotaService:
         else:
             default_pool, native_codex_pool = self._codex_official_pool(choice, groups, accounts)
             session_isolated = False
+            active_codex_pool: str | None = None
+            session_is_routed = False
             if context.product == "codex":
                 active_codex_pool = self._resolve_session_codex_pool(
                     context, choice, groups, default_pool
+                )
+                session_is_routed = any(
+                    isinstance(pin, str) and "/" in pin
+                    for pin in (
+                        context.model_override,
+                        context.saved_model,
+                        context.model,
+                        context.reported_model,
+                    )
                 )
                 session_isolated = (
                     active_codex_pool is None
@@ -2159,6 +2187,11 @@ class AgentQuotaService:
                 isinstance(dm, str) and "/" in dm for dm in harness_defaults.values()
             )
             if session_isolated or any_routed_default:
+                routed_collides_default = (
+                    session_is_routed
+                    and active_codex_pool is not None
+                    and active_codex_pool == default_pool
+                )
                 harnesses_payload = {}
                 for codex_harness, default_model in harness_defaults.items():
                     if not storage_available:
@@ -2167,6 +2200,10 @@ class AgentQuotaService:
                         )
                     elif isinstance(default_model, str) and "/" in default_model:
                         harness_quota = missing
+                    elif routed_collides_default:
+                        harness_quota = (
+                            raw_native_codex if raw_native_codex is not None else missing
+                        )
                     else:
                         harness_quota, _ = self._pool_agent_quota(
                             context.host_id,
@@ -2250,7 +2287,7 @@ class AgentQuotaService:
             records = [item for item in display_records if item[1] == product]
             native_id = (
                 codex_native_pool
-                if product == "codex" and codex_native_pool == "native:codex"
+                if product == "codex" and codex_native_pool.startswith("native:")
                 else None
             )
             accounts.append(

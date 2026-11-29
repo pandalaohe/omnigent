@@ -2753,8 +2753,34 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     assert "codex: ok" in line
     assert "codex: low" not in line
 
-    # 6. Empty-map admitted external session does not leak pool-b onto harnesses.
+    # 6. Empty-map admitted external session keeps native harness row even if pool-b is newer.
     assert saved_after_clear["harnesses"]["codex-native"]["state"] == "low"
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 2,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now + 2,
+    )
+    saved_newer_external = service.payload(conv_saved)
+    assert saved_newer_external["agents"]["codex"]["state"] == "ok"
+    assert saved_newer_external["harnesses"]["codex-native"]["state"] == "low"
 
     # 7. Empty-map plain model_override does not mask a route-qualified reported_model.
     conv_masked = Conversation(
@@ -2843,3 +2869,81 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     collision_routed = service.payload(conv_ext)
     assert collision_routed["agents"]["codex"]["pool"] == "codex"
     assert collision_routed["agents"]["codex"]["state"] == "ok"
+
+    # 10. Synthetic native ID stays disjoint even if another route maps to "native:codex".
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex", "route-c": "native:codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_route_c = Conversation(
+        id="conv-route-c",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-route-c",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-c/model-x",
+    )
+    route_c_payload = service.payload(conv_route_c)
+    assert route_c_payload["agents"]["codex"]["pool"] == "native:codex"
+    assert route_c_payload["agents"]["codex"]["state"] == "unknown"
+    assert route_c_payload["agents"]["codex"]["reason"] == "no_report"
+    disjoint_native = service.payload(conv_official)
+    assert disjoint_native["agents"]["codex"]["pool"] == "native:codex:2"
+    assert disjoint_native["agents"]["codex"]["state"] == "low"
+
+    # 11. Host-specific link lookup never borrows another host's meter.
+    host_b = "b" * 32
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "pool-b"},
+            "workTypes": [{"id": "w", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "w": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": "codex-native",
+                                        "model": "model-x",
+                                        "meter": "pool-b",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                },
+                host_b: {
+                    "w": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": "codex-native",
+                                        "model": "model-x",
+                                        "meter": "pool-a",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                },
+            },
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_host_b = Conversation(
+        id="conv-host-b",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-host-b",
+        host_id=host_b,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    host_b_payload = service.payload(conv_host_b)
+    assert host_b_payload["agents"]["codex"]["pool"] == "pool-a"
