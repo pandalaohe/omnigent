@@ -108,6 +108,18 @@ vi.mock("./ModelViewer", () => ({
     />
   ),
 }));
+// Stub the lazy OfficeViewer so `@silurus/ooxml` WASM parsers / workers never
+// load in jsdom; its testid presence verifies Office routing in CodeViewer.
+vi.mock("./OfficeViewer", () => ({
+  OfficeViewer: ({ path, blob, data }: { path: string; blob?: Blob; data?: { path: string } }) => (
+    <div
+      data-testid="office-viewer-stub"
+      data-path={path}
+      data-has-blob={String(blob instanceof Blob)}
+      data-has-data={String(Boolean(data))}
+    />
+  ),
+}));
 
 import * as permissions from "@/hooks/usePermissions";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -1899,5 +1911,83 @@ describe("CodeViewer refresh failures", () => {
       error: new Error("404 Not Found"),
     } as unknown as ReturnType<typeof useFileContent>);
     expect(container.textContent).toContain("Error loading file: 404 Not Found");
+  });
+});
+
+describe("CodeViewer Office preview routing", () => {
+  it.each([
+    ["docs/report.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    ["sheets/budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    [
+      "slides/deck.pptx",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ],
+  ])("routes raw binary preview for %s into lazy OfficeViewer", async (filePath, contentType) => {
+    const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], { type: contentType });
+    render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path={filePath}
+        fileQuery={
+          { data: undefined, isLoading: false, isLoadingError: false } as unknown as ReturnType<
+            typeof useFileContent
+          >
+        }
+        binaryQuery={
+          {
+            data: { blob, contentType, bytes: 4, fingerprint: "4:office:1", pollable: false },
+            isLoading: false,
+            isLoadingError: false,
+          } as unknown as ReturnType<typeof useBinaryFilePreview>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="preview"
+      />,
+    );
+    const stub = await screen.findByTestId("office-viewer-stub");
+    expect(stub).toHaveAttribute("data-path", filePath);
+    expect(stub).toHaveAttribute("data-has-blob", "true");
+  });
+
+  it("renders a reason and clickable Download button when an Office file exceeds the size cap", () => {
+    render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path="slides/huge.pptx"
+        fileQuery={
+          { data: undefined, isLoading: false, isLoadingError: false } as unknown as ReturnType<
+            typeof useFileContent
+          >
+        }
+        binaryQuery={
+          {
+            data: undefined,
+            isLoading: false,
+            isLoadingError: true,
+            error: new FilePreviewTooLargeError(25 * 1024 * 1024, 42 * 1024 * 1024),
+          } as unknown as ReturnType<typeof useBinaryFilePreview>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="preview"
+      />,
+    );
+    const alert = screen.getByTestId("binary-preview-too-large");
+    expect(alert).toHaveTextContent("Office document is too large to preview");
+    expect(alert).toHaveTextContent("42 MiB exceeds 25 MiB limit");
+    expect(screen.getByRole("button", { name: "Download file" })).toBeInTheDocument();
   });
 });

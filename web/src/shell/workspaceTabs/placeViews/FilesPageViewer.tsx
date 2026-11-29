@@ -33,6 +33,7 @@ import {
   isBinaryPath,
   isImageFile,
   isModelFile,
+  isOfficeFile,
   isPdfFile,
 } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
@@ -74,6 +75,7 @@ export function showsInFileViewer(path: string, contentType: string | null | und
     isImageFile(path, contentType) ||
     isPdfFile(path, contentType) ||
     isModelFile(path, contentType) ||
+    isOfficeFile(path, contentType) ||
     isBinaryPath(path)
   );
 }
@@ -104,11 +106,13 @@ export function FilesPageViewer({
       />
     </TooltipProvider>
   );
-  const file = useFileContent(conversationId, path, { visible: active });
+  const isOffice = isOfficeFile(path);
+  const file = useFileContent(conversationId, isOffice ? null : path, { visible: active });
   const contentType = file.data?.content_type;
-  // Markdown, media and binaries show in the app's viewer, under the same toolbar as text.
+  // Markdown, media, Office documents and binaries show in the app's viewer, under the same toolbar as text.
   const rich =
-    file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType));
+    isOffice ||
+    (file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType)));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     conversationId,
@@ -123,7 +127,7 @@ export function FilesPageViewer({
   };
   // Another linked comment opens its thread afresh.
   const appViewer = <ComparisonFileViewer key={commentId} {...viewerProps} />;
-  const text = file.data && !rich ? fileContentText(file.data) : null;
+  const text = !isOffice && file.data && !rich ? fileContentText(file.data) : null;
   return (
     <div className={cn("flex min-h-0 flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
       <div className={cn(WORKSPACE_TOOLBAR_CLASS, WORKSPACE_SIDEBAR_LAYOUT.toolbar)}>
@@ -148,7 +152,9 @@ export function FilesPageViewer({
       </div>
       <div className={cn("flex min-h-0 flex-1 flex-col", WORKSPACE_SIDEBAR_LAYOUT.content)}>
         {/* A failed refresh keeps the last content, so an open editor and its edits stay. */}
-        {file.isError && !file.data ? (
+        {isOffice ? (
+          appViewer
+        ) : file.isError && !file.data ? (
           <UnreadableFile viewer={viewerProps} message={file.error.message} />
         ) : !file.data ? (
           <div className="flex flex-1 items-center justify-center">

@@ -107,6 +107,20 @@ export function workspaceFileMediaUrl(conversationId: string, path: string): str
  */
 export const BINARY_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Maximum compressed archive size previewed in the client-side Office viewer
+ * (25 MiB). OOXML files are ZIP-compressed XML + media and expand significantly
+ * in browser WASM memory; larger files degrade cleanly to a download link.
+ */
+export const OFFICE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024;
+
+/** Resolve the default inline binary preview ceiling for `path`. */
+export function previewMaxBytesForPath(path: string): number {
+  return resolveBinaryPreviewKind(path) === "office"
+    ? OFFICE_PREVIEW_MAX_BYTES
+    : BINARY_PREVIEW_MAX_BYTES;
+}
+
 // Server `_MAX_READ_BYTES` cap applied when falling back to the JSON endpoint
 // for a sleeping runner (host-tunnel read).
 const JSON_FALLBACK_MAX_BYTES = 10 * 1024 * 1024;
@@ -114,12 +128,14 @@ const JSON_FALLBACK_MAX_BYTES = 10 * 1024 * 1024;
 /** Thrown when a binary preview exceeds its inline preview byte ceiling. */
 export class FilePreviewTooLargeError extends Error {
   readonly limitBytes: number;
+  readonly actualBytes?: number;
 
-  constructor(limitBytes: number) {
+  constructor(limitBytes: number, actualBytes?: number) {
     const limitMiB = Math.round(limitBytes / (1024 * 1024));
     super(`File is too large to preview (${limitMiB} MiB limit).`);
     this.name = "FilePreviewTooLargeError";
     this.limitBytes = limitBytes;
+    this.actualBytes = actualBytes;
   }
 }
 
@@ -229,7 +245,7 @@ export async function readBoundedBinaryPreviewResponse(
     const declared = Number(declaredRaw);
     if (Number.isFinite(declared) && declared > maxBytes) {
       cancelResponseBody(res);
-      throw new FilePreviewTooLargeError(maxBytes);
+      throw new FilePreviewTooLargeError(maxBytes, declared);
     }
   }
   if (signal?.aborted) {
@@ -242,7 +258,7 @@ export async function readBoundedBinaryPreviewResponse(
     const rawBlob = await res.blob();
     if (signal?.aborted) throw previewAbortError();
     if (rawBlob.size > maxBytes) {
-      throw new FilePreviewTooLargeError(maxBytes);
+      throw new FilePreviewTooLargeError(maxBytes, rawBlob.size);
     }
     const blob =
       rawBlob.type === contentType ? rawBlob : rawBlob.slice(0, rawBlob.size, contentType);
@@ -345,7 +361,7 @@ export async function fetchWorkspaceBinaryPreview(
   path: string,
   {
     signal,
-    maxBytes = BINARY_PREVIEW_MAX_BYTES,
+    maxBytes = previewMaxBytesForPath(path),
     cached,
   }: { signal?: AbortSignal; maxBytes?: number; cached?: BinaryPreviewResponse } = {},
 ): Promise<BinaryPreviewResponse> {
@@ -932,7 +948,8 @@ export function useBinaryFilePreview(
   options: { retry?: boolean; visible?: boolean; maxBytes?: number } = {},
 ) {
   const visible = options.visible ?? false;
-  const maxBytes = options.maxBytes ?? BINARY_PREVIEW_MAX_BYTES;
+  const maxBytes =
+    options.maxBytes ?? (path ? previewMaxBytesForPath(path) : BINARY_PREVIEW_MAX_BYTES);
   const serverId = isTempConvId(conversationId) ? undefined : conversationId;
   const focusedId = useChatStore((s) => s.conversationId);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -988,7 +1005,13 @@ export function useBinaryFilePreview(
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = (await res.json()) as FileContentResponse;
     if (data.truncated) {
-      throw new FilePreviewTooLargeError(JSON_FALLBACK_MAX_BYTES);
+      throw new FilePreviewTooLargeError(
+        JSON_FALLBACK_MAX_BYTES,
+        data.bytes > 0 ? data.bytes : undefined,
+      );
+    }
+    if (data.bytes > maxBytes) {
+      throw new FilePreviewTooLargeError(maxBytes, data.bytes);
     }
     const blob = fileContentToBlob(data);
     const contentType = previewMimeTypeForPath(path!, data.content_type);

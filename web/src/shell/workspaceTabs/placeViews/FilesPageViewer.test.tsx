@@ -75,13 +75,26 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("showsInFileViewer", () => {
-  it("sends Markdown, images, PDFs, 3D models and binary files to the app's viewer, and other text to the editor", () => {
+  it("sends Markdown, images, PDFs, 3D models, Office documents and binary files to the app's viewer, and other text to the editor", () => {
     expect(showsInFileViewer("logo.png", null)).toBe(true);
     expect(showsInFileViewer("guide.pdf", null)).toBe(true);
     expect(showsInFileViewer("part.stl", null)).toBe(true);
+    expect(showsInFileViewer("report.docx", null)).toBe(true);
+    expect(showsInFileViewer("budget.xlsx", null)).toBe(true);
+    expect(showsInFileViewer("slides.pptx", null)).toBe(true);
     expect(showsInFileViewer("README.md", null)).toBe(true);
     expect(showsInFileViewer("src/a.ts", null)).toBe(false);
   });
+
+  it.each(["docs/report.docx", "sheets/budget.xlsx", "slides/deck.pptx"])(
+    "opens Office document %s directly in FileViewer without fetching JSON content",
+    (path) => {
+      renderViewer(path, { data: undefined });
+      expect(useFileContent).toHaveBeenCalledWith("conv_1", null, { visible: true });
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+    },
+  );
 });
 
 describe("FilesPageViewer", () => {

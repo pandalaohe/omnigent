@@ -28,6 +28,7 @@ import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { useChatStore } from "@/store/chatStore";
 import {
   BINARY_PREVIEW_MAX_BYTES,
+  OFFICE_PREVIEW_MAX_BYTES,
   canDownloadImage,
   downloadImage,
   downloadWorkspaceFile,
@@ -1893,5 +1894,31 @@ describe("weak ETag / 304 conditional polling", () => {
     );
     expect(requestHeader(3, "if-none-match")).toBe('W/"4-200-7"');
     expect(result.current.data?.blob).toBe(firstBlob);
+  });
+
+  it("enforces the 25 MiB Office preview ceiling and attaches actualBytes on FilePreviewTooLargeError", async () => {
+    const cancel = vi.fn();
+    const oversizedBytes = OFFICE_PREVIEW_MAX_BYTES + 1024;
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    fetchMock.mockResolvedValueOnce(
+      new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "content-length": String(oversizedBytes),
+        },
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await fetchWorkspaceBinaryPreview("conv_office_big", "docs/huge.docx");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(FilePreviewTooLargeError);
+    expect((caught as FilePreviewTooLargeError).limitBytes).toBe(OFFICE_PREVIEW_MAX_BYTES);
+    expect((caught as FilePreviewTooLargeError).actualBytes).toBe(oversizedBytes);
+    await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
   });
 });
