@@ -3133,6 +3133,8 @@ def _switch_agy_permission_tier(
     observed_mode = parse_agy_agent_mode(idle_pane)
     settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     prior_settings_bytes = _read_agy_permission_bytes(settings_path)
+    if prior_settings_bytes is not None:
+        prior_settings_bytes.decode("utf-8")
     snapshot_path = bridge_dir / "agy_user_settings.json"
     user_on = False
     if snapshot_path.exists():
@@ -3193,35 +3195,43 @@ def _switch_agy_permission_tier(
             min(rollback_deadline, time.monotonic() + timeout_s)
         )
         try:
+            undo_errors: list[str] = []
             for component, _, old in reversed(attempted):
-                apply(component, old, allow_auto_fallback=False)
-            if prior_settings_bytes is not None:
-                _write_agy_permission_bytes(settings_path, prior_settings_bytes)
-            else:
-                rollback_supports_auto = (
-                    False
-                    if (
-                        auto_unavailable
-                        or (
-                            previous == "auto"
-                            and observed_mode is not None
-                            and observed_mode != "auto"
-                        )
-                    )
-                    else supports_auto
-                )
-                apply_agy_permission_tier(
-                    bridge_dir, previous, supports_auto=rollback_supports_auto
-                )
-        except (OSError, RuntimeError, ValueError) as undo:
-            detail = str(undo)
+                try:
+                    apply(component, old, allow_auto_fallback=False)
+                except (OSError, RuntimeError, ValueError) as undo:
+                    undo_errors.append(str(undo))
             try:
-                pane = _agy_control_pane(bridge_dir)
-            except (RuntimeError, OSError, ValueError) as capture:
-                pane = f"unavailable: {capture}"
-            raise AgyPermissionRollbackError(
-                f"Antigravity rollback unverified: {detail}; pane: {_format_pane_debug_tail(pane)}"
-            ) from exc
+                if prior_settings_bytes is not None:
+                    _write_agy_permission_bytes(settings_path, prior_settings_bytes)
+                else:
+                    rollback_supports_auto = (
+                        False
+                        if (
+                            auto_unavailable
+                            or (
+                                previous == "auto"
+                                and observed_mode is not None
+                                and observed_mode != "auto"
+                            )
+                        )
+                        else supports_auto
+                    )
+                    apply_agy_permission_tier(
+                        bridge_dir, previous, supports_auto=rollback_supports_auto
+                    )
+            except (OSError, RuntimeError, ValueError) as undo:
+                undo_errors.append(str(undo))
+            if undo_errors:
+                detail = "; ".join(undo_errors)
+                try:
+                    pane = _agy_control_pane(bridge_dir)
+                except (RuntimeError, OSError, ValueError) as capture:
+                    pane = f"unavailable: {capture}"
+                raise AgyPermissionRollbackError(
+                    f"Antigravity rollback unverified: {detail}; "
+                    f"pane: {_format_pane_debug_tail(pane)}"
+                ) from exc
         finally:
             _CONTROL_DEADLINE.reset(rollback_token)
         raise RuntimeError(

@@ -4468,11 +4468,18 @@ def test_agy_supports_auto_mode_handles_non_utf8_help_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_agy = tmp_path / "agy-non-utf8"
-    fake_agy.write_text("#!/bin/sh\nprintf '\\377\\376'\n", encoding="utf-8")
-    fake_agy.chmod(0o755)
+    fake_agy.write_text("placeholder\n", encoding="utf-8")
     monkeypatch.setattr(_mod, "_platform_supports_agy_auto_mode", lambda: True)
     monkeypatch.setattr(_mod, "_AGY_AUTO_MODE_CLI_CACHE", {})
-    assert _mod.agy_supports_auto_mode(str(fake_agy)) is False
+    payload = (
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe  --mode (accept-edits, auto, plan)\\n')"
+    )
+    monkeypatch.setattr(
+        _mod,
+        "windows_launch_spec",
+        lambda command, **kw: ([_mod.sys.executable, "-c", payload], None),
+    )
+    assert _mod.agy_supports_auto_mode(str(fake_agy)) is True
 
 
 def test_replace_agy_tier_launch_args_respect_option_boundaries() -> None:
@@ -4993,6 +5000,71 @@ def test_agy_live_switch_refuses_symlink_settings_and_absent_settings_rollback_n
     with pytest.raises(RuntimeError, match="restored auto"):
         _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
     assert applied == [("plan", True), ("auto", False)]
+
+
+def test_agy_live_switch_rollback_completes_remaining_steps_when_mode_undo_fails(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable mode during rollback still undoes config rows and restores settings bytes."""
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    prior_bytes = b'{"agentMode": "auto"}\r\n'
+    settings_path.write_bytes(prior_bytes)
+    (bridge_dir / "agy_user_settings.json").write_text(
+        '{"allowNonWorkspaceAccess": {"present": false, "value": null}}', encoding="utf-8"
+    )
+    calls: list[tuple[str, str]] = []
+
+    def set_mode(_, target: str, **kw: object) -> None:
+        calls.append(("mode", target))
+        if target == "auto":
+            raise _mod._AgyAgentModeUnavailableError("auto absent")
+
+    def mutate_then_fail(*a: object, **kw: object) -> None:
+        settings_path.write_bytes(b'{"toolPermission": "always-proceed"}\n')
+        raise OSError("settings write failed")
+
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(
+        _mod, "_agy_control_pane", lambda _: "? for shortcuts    auto · Gemini 4 Neon · high"
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(_mod, "_set_agy_agent_mode", set_mode)
+    monkeypatch.setattr(_mod, "apply_agy_permission_tier", mutate_then_fail)
+
+    with pytest.raises(_mod.AgyPermissionRollbackError, match="auto absent"):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="full", previous="auto", timeout_s=0.5)
+
+    assert calls == [
+        ("Tool Permission", "always-proceed"),
+        ("Non-Workspace Access", "on"),
+        ("mode", "accept-edits"),
+        ("mode", "auto"),
+        ("Non-Workspace Access", "off"),
+        ("Tool Permission", "request-review"),
+    ]
+    assert settings_path.read_bytes() == prior_bytes
+
+
+def test_agy_live_switch_refuses_invalid_utf8_settings_before_pane_mutation(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_bytes(b"\xff\xfe")
+    key_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(_mod, "agy_supports_auto_mode", lambda command=None: True)
+    monkeypatch.setattr(
+        _mod, "_agy_control_pane", lambda _: "? for shortcuts    auto · Gemini 4 Neon · high"
+    )
+    monkeypatch.setattr(
+        _mod, "send_interaction_keys_via_tui", lambda _, *sent: key_calls.append(sent)
+    )
+    with pytest.raises(UnicodeDecodeError):
+        _mod.switch_agy_permission_tier(bridge_dir, tier="plan", previous="auto", timeout_s=0.5)
+    assert key_calls == []
 
 
 def test_agy_config_driver_verifies_reopen(tmp_path, monkeypatch, agy_controls_captures):
