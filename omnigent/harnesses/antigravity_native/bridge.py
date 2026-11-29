@@ -505,6 +505,7 @@ def _agy_cli_supports_auto_mode(command: str) -> bool | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5.0,
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -536,11 +537,6 @@ def agy_supports_auto_mode(command: str | None = None) -> bool:
     if command is not None:
         return _agy_cli_supports_auto_mode(command) is True
     return True
-
-
-def strip_agy_tier_launch_args(args: Sequence[str]) -> tuple[str, ...]:
-    """Remove tier-owned flags (``--dangerously-skip-permissions``, ``--mode``) before ``--``."""
-    return replace_agy_tier_launch_args(args, ())
 
 
 def replace_agy_tier_launch_args(args: Sequence[str], tier_args: Sequence[str]) -> tuple[str, ...]:
@@ -589,26 +585,33 @@ def agy_tier_launch_args(tier: str, *, supports_auto: bool | None = None) -> lis
     return []
 
 
-def _read_agy_permission_json(path: Path) -> dict[str, object]:
+def _read_agy_permission_bytes(path: Path) -> bytes | None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink permission file: {path}")
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return path.read_bytes()
     except FileNotFoundError:
+        return None
+
+
+def _read_agy_permission_json(path: Path) -> dict[str, object]:
+    raw = _read_agy_permission_bytes(path)
+    if raw is None:
         return {}
+    loaded = json.loads(raw.decode("utf-8"))
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected JSON object in permission file: {path}")
     return loaded
 
 
-def _write_agy_permission_file(path: Path, content: str) -> None:
+def _write_agy_permission_bytes(path: Path, data: bytes) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing symlink permission file: {path}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         if path.is_symlink():
@@ -616,6 +619,10 @@ def _write_agy_permission_file(path: Path, content: str) -> None:
         os.replace(tmp_name, path)
     finally:
         Path(tmp_name).unlink(missing_ok=True)
+
+
+def _write_agy_permission_file(path: Path, content: str) -> None:
+    _write_agy_permission_bytes(path, content.encode("utf-8"))
 
 
 def reassert_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
@@ -3125,9 +3132,7 @@ def _switch_agy_permission_tier(
     idle_pane = _require_agy_idle(bridge_dir)
     observed_mode = parse_agy_agent_mode(idle_pane)
     settings_path = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
-    prior_settings_text = (
-        settings_path.read_text(encoding="utf-8") if settings_path.exists() else None
-    )
+    prior_settings_bytes = _read_agy_permission_bytes(settings_path)
     snapshot_path = bridge_dir / "agy_user_settings.json"
     user_on = False
     if snapshot_path.exists():
@@ -3160,14 +3165,14 @@ def _switch_agy_permission_tier(
 
     auto_unavailable = False
 
-    def apply(component: str, value: str) -> None:
+    def apply(component: str, value: str, *, allow_auto_fallback: bool = True) -> None:
         nonlocal auto_unavailable
         remaining = _control_remaining(timeout_s)
         if component == "mode":
             try:
                 _set_agy_agent_mode(bridge_dir, value, timeout_s=remaining)
             except _AgyAgentModeUnavailableError:
-                if value != "auto":
+                if not allow_auto_fallback or value != "auto":
                     raise
                 auto_unavailable = True
                 _set_agy_agent_mode(
@@ -3189,13 +3194,24 @@ def _switch_agy_permission_tier(
         )
         try:
             for component, _, old in reversed(attempted):
-                apply(component, old)
-            if prior_settings_text is not None:
-                _write_agy_permission_file(settings_path, prior_settings_text)
+                apply(component, old, allow_auto_fallback=False)
+            if prior_settings_bytes is not None:
+                _write_agy_permission_bytes(settings_path, prior_settings_bytes)
             else:
-                effective_supports_auto = False if auto_unavailable else supports_auto
+                rollback_supports_auto = (
+                    False
+                    if (
+                        auto_unavailable
+                        or (
+                            previous == "auto"
+                            and observed_mode is not None
+                            and observed_mode != "auto"
+                        )
+                    )
+                    else supports_auto
+                )
                 apply_agy_permission_tier(
-                    bridge_dir, previous, supports_auto=effective_supports_auto
+                    bridge_dir, previous, supports_auto=rollback_supports_auto
                 )
         except (OSError, RuntimeError, ValueError) as undo:
             detail = str(undo)
