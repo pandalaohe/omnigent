@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   agentInstall: false,
   enabledConnections: [] as string[],
   nestedAgents: false,
+  advisor: false,
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -41,6 +42,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
     agent_install: mocks.agentInstall,
     enabled_connections: mocks.enabledConnections,
     sibling_sessions: mocks.nestedAgents,
+    proactive_agent_available: mocks.advisor,
   }),
 }));
 // Admin gating is now mode-agnostic, sourced from `/v1/me` via useIsAdmin
@@ -58,12 +60,12 @@ import {
   useTrackSettingsReturn,
 } from "./settingsNav";
 
-function renderBody(opts: { onNavClick?: () => void } = {}) {
+function renderBody(opts: { onNavClick?: () => void; harnessesOffered?: boolean } = {}) {
   const onNavClick = opts.onNavClick ?? vi.fn();
   render(
     <TooltipProvider>
       <MemoryRouter initialEntries={["/settings/appearance"]}>
-        <SettingsSidebarBody onNavClick={onNavClick} />
+        <SettingsSidebarBody onNavClick={onNavClick} harnessesOffered={opts.harnessesOffered} />
       </MemoryRouter>
     </TooltipProvider>,
   );
@@ -80,6 +82,7 @@ beforeEach(() => {
   mocks.agentInstall = false;
   mocks.enabledConnections = [];
   mocks.nestedAgents = false;
+  mocks.advisor = false;
 });
 afterEach(cleanup);
 
@@ -221,6 +224,21 @@ describe("settingsNavGroups", () => {
 
 describe("SettingsSidebarBody", () => {
   it.each([
+    { customAgents: false, harnessesOffered: true },
+    { customAgents: false, harnessesOffered: false },
+    { customAgents: true, harnessesOffered: true },
+    { customAgents: true, harnessesOffered: false },
+  ])(
+    "lists the combined Agents page while the deployment offers a harness: %o",
+    ({ customAgents, harnessesOffered }) => {
+      mocks.agentInstall = customAgents;
+      renderBody({ harnessesOffered });
+      expect(!!screen.queryByTestId("settings-nav-agents")).toBe(harnessesOffered);
+      expect(screen.queryByTestId("settings-nav-custom-agents")).toBeNull();
+    },
+  );
+
+  it.each([
     [true, true, false, true],
     [true, false, false, false],
     [false, true, false, false],
@@ -236,6 +254,22 @@ describe("SettingsSidebarBody", () => {
       const entry = screen.queryByTestId("settings-nav-admin");
       expect(entry !== null).toBe(visible);
       if (entry) expect(entry).toHaveAttribute("href", "/settings/admin");
+    },
+  );
+
+  it.each([
+    [true, false, true],
+    [false, false, false],
+    [false, true, true],
+  ])(
+    "shows Admin General when only Omni Advisor is offered, for admin=%s, single user=%s",
+    (isAdmin, singleUser, visible) => {
+      mocks.isAdmin = isAdmin;
+      mocks.singleUser = singleUser;
+      mocks.nestedAgents = false;
+      mocks.advisor = true;
+      renderBody();
+      expect(screen.queryByTestId("settings-nav-admin") !== null).toBe(visible);
     },
   );
 
@@ -455,6 +489,29 @@ describe("useSettingsRoute", () => {
     });
   });
 
+  it("accepts the admin general route on an Omni Advisor-only deploy", () => {
+    mocks.advisor = true;
+    expect(routeHook("/settings/admin")).toEqual({ inSettings: true, section: "admin" });
+  });
+
+  it("accepts the admin general route only when the server advertises editable attachment limits", async () => {
+    const { adminGeneralSettingsAvailable, FALLBACK_SERVER_INFO } =
+      await import("@/lib/capabilities");
+    expect(
+      adminGeneralSettingsAvailable({
+        ...FALLBACK_SERVER_INFO,
+        attachment_limits: { file_bytes: 500 * 1024 * 1024 },
+      }),
+    ).toBe(false);
+    expect(
+      adminGeneralSettingsAvailable({
+        ...FALLBACK_SERVER_INFO,
+        attachment_oversize_to_filesystem: true,
+        attachment_limits: { file_bytes: 500 * 1024 * 1024, oversize_to_filesystem: true },
+      }),
+    ).toBe(true);
+  });
+
   it("treats /settings/members and /settings/policies as in-settings sections on an accounts deploy", () => {
     // The core of the fix: Members / Policies now live UNDER /settings, so the
     // sidebar's `inSettings` gate stays true and the settings nav stays put —
@@ -646,7 +703,6 @@ describe("custom agent settings availability", () => {
   it.each(["agent/space %2F?#é", "a%percent", "simple-id"])(
     "decodes the agent ID once: %s",
     (agentId) => {
-      mocks.customAgentsEnabled = true;
       mocks.agentInstall = true;
       expect(
         routeHook(`/ml/omnigent-embed/settings/custom-agents/${encodeURIComponent(agentId)}`),
@@ -659,7 +715,6 @@ describe("custom agent settings availability", () => {
   );
 
   it("falls back to the agent list for malformed URL escapes", () => {
-    mocks.customAgentsEnabled = true;
     mocks.agentInstall = true;
     expect(routeHook("/settings/custom-agents/%E0%A4%A")).toEqual({
       inSettings: true,
@@ -687,7 +742,6 @@ describe("custom agent settings availability", () => {
   });
 
   it("groups Harnesses and Custom agents under Customize and parses embedded detail routes", () => {
-    mocks.customAgentsEnabled = true;
     mocks.agentInstall = true;
     const groups = settingsNavGroups(false, true, false, false, false, true);
     expect(groups.map((group) => group.title)).toEqual([

@@ -72,9 +72,9 @@ from omnigent.cli_invocation import cli_invocation
 from omnigent.inner import _proc
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
-from omnigent.inner.os_env_serialization import decode_sandbox_spec
+from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.onboarding.acp_auth import (
     AcpAgentEntry,
     classify_permission_options,
@@ -160,7 +160,7 @@ class _CatalogProbeExecutor(AcpExecutor):
 
 
 async def probe_acp_model_options(
-    entry: AcpAgentEntry, *, timeout_s: float = 60.0
+    entry: AcpAgentEntry, *, timeout_s: float | None = None
 ) -> AcpProbeResult:
     """Ask only initialize/session-new in a disposable cwd, then stop the process."""
     models: list[dict[str, Any]] = []
@@ -170,10 +170,11 @@ async def probe_acp_model_options(
     started = time.monotonic()
     timed_out_at: float | None = None
     cleanup_budget = 0.0
+    effective_timeout_s = max(60.0, entry.init_timeout_s) if timeout_s is None else timeout_s
     try:
-        timeout_s = parse_init_timeout_s(timeout_s)
+        effective_timeout_s = parse_init_timeout_s(effective_timeout_s)
         # The default leaves 55s active: 32.3s observed plus 22.7s margin, and 5s cleanup.
-        cleanup_budget = min(5.0, timeout_s / 5)
+        cleanup_budget = min(5.0, effective_timeout_s / 5)
         with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
             executor = _CatalogProbeExecutor(
                 config=AcpAgentConfig(
@@ -186,7 +187,7 @@ async def probe_acp_model_options(
                 cwd=cwd,
             )
             try:
-                async with asyncio.timeout(timeout_s - cleanup_budget):
+                async with asyncio.timeout(effective_timeout_s - cleanup_budget):
                     await executor._start_process()
                     if executor._proc is not None:
                         _proc.remember_process_group(executor._proc)
@@ -356,11 +357,11 @@ async def probe_acp_model_options(
                 pass
         error = "ACP probe failed"
         if timed_out_at is not None:
-            budget = cleanup_budget if stage == "cleanup" else timeout_s - cleanup_budget
+            budget = cleanup_budget if stage == "cleanup" else effective_timeout_s - cleanup_budget
             error = (
                 f"ACP probe timed out during {stage}: elapsed {timed_out_at - started:.2f}s, "
                 f"budget {budget:.2f}s {'cleanup' if stage == 'cleanup' else 'active'} "
-                f"/ {timeout_s:.2f}s total"
+                f"/ {effective_timeout_s:.2f}s total"
             )
         if diagnostic is not None:
             error += f"; diagnostic: {diagnostic}"
@@ -405,37 +406,8 @@ def _csv_names(env_name: str) -> tuple[str, ...]:
 
 
 def _resolve_os_env() -> OSEnvSpec:
-    """Resolve the inner-executor :class:`OSEnvSpec` from env config.
-
-    Decodes the JSON-encoded :data:`_ENV_OS_ENV`; falls back to
-    ``caller_process`` + ``sandbox=none`` when the var is missing or malformed.
-    """
-    raw = os.environ.get(_ENV_OS_ENV, "").strip()
-    if raw:
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _logger.warning(
-                "%s is not valid JSON (%s); falling back to default os_env", _ENV_OS_ENV, exc
-            )
-            payload = None
-        if isinstance(payload, dict):
-            sandbox_payload = payload.get("sandbox")
-            sandbox = (
-                decode_sandbox_spec(sandbox_payload) if isinstance(sandbox_payload, dict) else None
-            )
-            return OSEnvSpec(
-                type=str(payload.get("type", "caller_process")),
-                cwd=payload.get("cwd"),
-                sandbox=sandbox,
-                fork=bool(payload.get("fork", False)),
-            )
-    return OSEnvSpec(
-        type="caller_process",
-        cwd=None,
-        sandbox=OSEnvSandboxSpec(type="none"),
-        fork=False,
-    )
+    """Decode the supplied policy without downgrading malformed configuration."""
+    return resolve_harness_os_env(_ENV_OS_ENV)
 
 
 def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> AcpExecutor:
@@ -471,7 +443,7 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> AcpExecut
         available_models=_csv_names(_ENV_MODEL_LIST),
         env_unset=_csv_names(_ENV_ENV_UNSET),
         permission_mode=permission_mode,
-        host_permission_tier=_env_enabled("HARNESS_ACP_HOST_PERMISSION_TIER", default=False),
+        host_permission_tier=False,
         inject_system_prompt=inject_system_prompt,
         init_timeout_s=parse_init_timeout_s(
             float(os.environ.get("HARNESS_ACP_INIT_TIMEOUT_S", "180"))

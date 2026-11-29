@@ -35,7 +35,7 @@ import { ImageLightboxProvider } from "./components/ImageLightbox";
 import { RunnerHealthProvider } from "./hooks/RunnerHealthProvider";
 import { CapabilitiesContext } from "./lib/CapabilitiesContext";
 import { createBootServerInfo } from "./lib/bootCapabilities";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { resolveServerInfo, subscribeServerInfo, type ServerInfo } from "./lib/capabilities";
 import { EmbeddedProvider } from "./lib/embedded";
 import {
   type OmnigentHostConfig,
@@ -46,6 +46,7 @@ import {
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { installKeepWarmSessionRefresh } from "./lib/keepWarmSessionRefresh";
+import { keepsDesktopLayout } from "./lib/desktopAppLayout";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -147,8 +148,12 @@ function EmbedCapabilitiesProvider({ children }: { children: ReactNode }) {
     void boot.settled.then((resolved) => {
       if (alive) setInfo(resolved);
     });
+    const unsubscribe = subscribeServerInfo((next) => {
+      if (alive) setInfo(next);
+    });
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, []);
   return <CapabilitiesContext.Provider value={info}>{children}</CapabilitiesContext.Provider>;
@@ -225,6 +230,7 @@ function OmnigentProviders({
       ref={scopeRootRef}
       className="omnigent-app"
       data-electron-mac={isMacElectronShell() ? "true" : undefined}
+      data-desktop-app={keepsDesktopLayout() ? "true" : undefined}
       style={{ height: "100%", width: "100%" }}
     >
       <div

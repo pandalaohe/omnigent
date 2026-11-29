@@ -164,11 +164,12 @@ export function TerminalPasteBox({
           className="min-h-24 font-mono"
         />
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={onClose}>
+          <Button type="button" variant="outline" className="max-md:min-h-11" onClick={onClose}>
             Cancel
           </Button>
           <Button
             type="button"
+            className="max-md:min-h-11"
             disabled={!enabled || !text}
             onClick={onSend}
             componentId="terminal.touch_clipboard.paste_box"

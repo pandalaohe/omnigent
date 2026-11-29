@@ -19,6 +19,8 @@ import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSession
 import { useSession } from "@/hooks/useSession";
 import { shortenPath } from "./subagentRailGroups";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
+import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
+import type { AgentCosts } from "@/hooks/useAgentCosts";
 import { SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { iconForAgentType, SubagentsPanel } from "./SubagentsPanel";
 
@@ -56,6 +58,12 @@ vi.mock("@/hooks/useHosts", () => ({
   useHosts: () => ({ data: hostsState.hosts }),
 }));
 
+// The panel reads costs through this hook; tests set what it returns.
+const agentCosts = vi.hoisted(() => ({ current: undefined as AgentCosts | undefined }));
+vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseAgentCostsModule>()),
+  useAgentCosts: () => ({ data: agentCosts.current }),
+}));
 vi.mock("@/hooks/useSession", () => ({
   useSession: vi.fn(),
 }));
@@ -187,6 +195,7 @@ const ICON_CASES: [string | null, ReturnType<typeof iconForAgentType>][] = [
 ];
 
 beforeEach(() => {
+  agentCosts.current = undefined;
   useChildSessionsMock.mockReset();
   useSessionMock.mockReset();
   stopSessionMutate.mockReset();
@@ -259,6 +268,28 @@ describe("SubagentsPanel", () => {
     const row = childRow(container, "conv_child");
     fireEvent.click(row.closest("li")!.querySelector('[data-testid="subagent-row-actions"]')!);
     expect(useSessionMock).toHaveBeenCalledWith("conv_child");
+  });
+
+  it("shows each agent's cost, marking estimates, and omits unknown costs", () => {
+    mockChildTree({
+      conv_parent: [childInfo({ id: "conv_a" }), childInfo({ id: "conv_b" })],
+      conv_a: [childInfo({ id: "conv_c" })],
+    });
+    agentCosts.current = new Map([
+      ["conv_parent", { costUsd: 1.5, estimated: false }],
+      ["conv_a", { costUsd: 0.4, estimated: false }],
+      ["conv_b", { costUsd: null, estimated: false }],
+      ["conv_c", { costUsd: 0.25, estimated: true }],
+    ]);
+    const { container } = renderPanel();
+
+    const costOf = (element: Element | null) =>
+      element?.querySelector('[data-testid="subagent-cost"]')?.textContent ?? null;
+    expect(costOf(screen.getByTestId("subagent-main-row"))).toBe("$1.50");
+    expect(costOf(childRow(container, "conv_a"))).toBe("$0.40");
+    expect(costOf(childRow(container, "conv_b"))).toBeNull();
+    fireEvent.click(collapseToggleFor(container, "conv_a"));
+    expect(costOf(childRow(container, "conv_c"))).toBe("~$0.25");
   });
 
   it("always renders a 'main' row linking to the root session", () => {
@@ -428,18 +459,6 @@ describe("SubagentsPanel", () => {
     // Default useSession mock (beforeEach) returns items: [] — nothing to preview.
     renderPanel({ rootSessionId: "conv_root" });
     expect(screen.queryByTestId("subagent-main-preview")).toBeNull();
-  });
-
-  it("renders an 'Add agent' button, with the dialog mounted only after a click", () => {
-    useChildSessionsMock.mockReturnValue({ children: [], isLoading: false, error: null });
-
-    renderPanel({ rootSessionId: "conv_root" });
-
-    expect(screen.getByTestId("add-agent-button")).toHaveTextContent(/add agent/i);
-    // The dialog is mounted lazily (on click) so the closed rail carries
-    // none of the dialog's query dependencies — assert it's absent here.
-    // (The dialog's own behavior is covered by AddAgentDialog.test.tsx.)
-    expect(screen.queryByTestId("add-agent-dialog")).toBeNull();
   });
 
   const AGENT_KIND_CASES: {

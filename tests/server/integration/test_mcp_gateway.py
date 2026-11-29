@@ -223,7 +223,6 @@ async def test_gateway_uses_bound_runner_for_remote_tier(
         assert events == [
             "permission_tier_inspect",
             "permission_tier_inspect",
-            "permission_tier_authorize",
             "permission_tier_finish",
         ]
         assert [context.phase for context in seen] == [Phase.TOOL_CALL, Phase.TOOL_RESULT]

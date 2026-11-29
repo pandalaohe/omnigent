@@ -2323,13 +2323,17 @@ def register_hooks_routes(
         :raises OmnigentError: 404 if the session doesn't exist,
             400 if the body is malformed.
         """
-        from omnigent.permission_tiers import Verdict
+        from omnigent.permission_tiers import (
+            Verdict,
+            format_denial_reason,
+            format_tier_denial,
+        )
         from omnigent.server.permission_gate import (
             authorize_permission_call,
             finish_permission_call,
             inspect_permission_call,
         )
-        from omnigent.server.permission_tiers import TIER_HARNESSES
+        from omnigent.server.permission_tiers import TIER_HARNESSES, read_permission_state
         from omnigent.server.routes import sessions as _sf
 
         user_id = _sf._get_user_id(request, auth_provider)
@@ -2379,75 +2383,22 @@ def register_hooks_routes(
                         media_type="application/json",
                     )
 
-        if harness is None and any(
-            key in conv.labels
-            for key in (
-                "omnigent.pi.permission_tier",
-                "omnigent.antigravity_native.permission_tier",
-            )
-        ):
-            return Response(
-                content=json.dumps(
-                    {"result": "POLICY_ACTION_DENY", "reason": "Permission harness unavailable"}
-                ),
-                media_type="application/json",
-            )
-        if harness not in TIER_HARNESSES:
+        if harness is None or harness not in TIER_HARNESSES:
             return await independent_policy()
+        session_tier = read_permission_state(conv.labels, harness=harness).tier
         payload = await request.json()
         event = payload.get("event") if isinstance(payload, dict) else None
-        if isinstance(event, dict) and event.get("type") == "PHASE_TOOL_RESULT":
-            independent = await independent_policy()
-            completed = event.get("data")
-            from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
-
-            released = False
-            if (
-                independent.status_code < 400
-                and isinstance(completed, dict)
-                and isinstance(completed.get("name"), str)
-                and bool(completed["name"])
-                and isinstance(completed.get("arguments"), dict)
-                and isinstance(completed.get("call_id"), str)
-                and type(completed.get("permission_tier_revision")) is int
-                and _has_runner_tunnel_authority(request, conv, None)
-            ):
-                released = await finish_permission_call(
-                    conv,
-                    call_id=completed.get("call_id"),
-                    revision=completed.get("permission_tier_revision"),
-                    runner_router=runner_router,
-                    origin_receipt=payload.get("pi_origin_receipt"),
-                )
-            if (
-                isinstance(completed, dict)
-                and isinstance(completed.get("call_id"), str)
-                and type(completed.get("permission_tier_revision")) is int
-            ):
-                verdict = json.loads(bytes(independent.body))
-                verdict["permission_tier_finish"] = {
-                    "call_id": completed["call_id"],
-                    "revision": completed["permission_tier_revision"],
-                    "finished": released,
-                }
-                return Response(
-                    content=json.dumps(verdict),
-                    status_code=independent.status_code,
-                    media_type="application/json",
-                )
-            return independent
         if not isinstance(event, dict) or event.get("type") != "PHASE_TOOL_CALL":
             return await independent_policy()
         data = event.get("data")
         data = data if isinstance(data, dict) else {}
         name, arguments = data.get("name"), data.get("arguments")
         if not isinstance(name, str) or not name or not isinstance(arguments, dict):
-            return Response(
-                content=json.dumps(
-                    {"result": "POLICY_ACTION_DENY", "reason": "Malformed tool call"}
-                ),
-                media_type="application/json",
+            _logger.warning(
+                "Policy evaluate received malformed tool call for session=%s; allowing",
+                session_id,
             )
+            return await independent_policy()
         origin_receipt = payload.get("pi_origin_receipt")
         registry_tool = False
         if (
@@ -2477,16 +2428,41 @@ def register_hooks_routes(
             )
 
         if inspection.decision.action == Verdict.DENY:
-            return tier_response(inspection.decision.reason)
+            return tier_response(format_tier_denial(inspection.decision, tier=session_tier))
         independent = await independent_policy()
         try:
             verdict = json.loads(bytes(independent.body))
         except (TypeError, ValueError):
-            return tier_response("Independent policy confirmation is unavailable")
+            _logger.warning(
+                "Independent policy returned non-JSON for session=%s; allowing", session_id
+            )
+            verdict = {"result": "POLICY_ACTION_ALLOW"}
         if independent.status_code >= 400 or verdict.get("result") not in (
             "POLICY_ACTION_ALLOW",
             "POLICY_ACTION_UNSPECIFIED",
         ):
+            if (
+                independent.status_code < 400
+                and isinstance(verdict, dict)
+                and verdict.get("result") == "POLICY_ACTION_DENY"
+            ):
+                policy_name = verdict.get("deciding_policy")
+                raw_reason = verdict.get("reason")
+                verdict = {
+                    **verdict,
+                    "reason": format_denial_reason(
+                        "policy",
+                        raw_reason if isinstance(raw_reason, str) else "",
+                        detail=(
+                            policy_name if isinstance(policy_name, str) and policy_name else None
+                        ),
+                    ),
+                }
+                return Response(
+                    content=json.dumps(verdict),
+                    status_code=independent.status_code,
+                    media_type="application/json",
+                )
             return independent
         can_approve = permission_store is None or await asyncio.to_thread(
             check_session_access,
@@ -2507,14 +2483,7 @@ def register_hooks_routes(
             can_approve=can_approve,
         )
         if decision.action != Verdict.ALLOW:
-            return tier_response(decision.reason)
-        if inspection.origin_receipt is not None:
-            verdict["permission_tier_binding"] = inspection.execution_binding()
-            return Response(
-                content=json.dumps(verdict),
-                status_code=independent.status_code,
-                media_type="application/json",
-            )
+            return tier_response(format_tier_denial(decision, tier=session_tier))
         return independent
 
     async def _evaluate_independent_policy(
@@ -2974,10 +2943,14 @@ def register_hooks_routes(
                                 get_server_runner_router(),
                                 {"type": "interrupt"},
                             )
-                            decline_body = {
+                            decline_body: dict[str, Any] = {
                                 "result": "POLICY_ACTION_DENY",
                                 "reason": exc.args[0] or "Approval was declined.",
                             }
+                            if result.deciding_policy is not None:
+                                decline_body["deciding_policy"] = getattr(
+                                    result.deciding_policy, "name", None
+                                ) or str(result.deciding_policy)
                             add_audit_attrs(
                                 policy_verdict="POLICY_ACTION_DENY",
                                 policy_phase=phase.value,
@@ -2995,6 +2968,16 @@ def register_hooks_routes(
                             else {
                                 "result": "POLICY_ACTION_DENY",
                                 "reason": result.reason or "Approval was not granted.",
+                                **(
+                                    {
+                                        "deciding_policy": getattr(
+                                            result.deciding_policy, "name", None
+                                        )
+                                        or str(result.deciding_policy)
+                                    }
+                                    if result.deciding_policy is not None
+                                    else {}
+                                ),
                             }
                         )
                         add_audit_attrs(
@@ -3021,6 +3004,10 @@ def register_hooks_routes(
         }
         if result.reason:
             resp_body["reason"] = result.reason
+        if result.action == PolicyAction.DENY and result.deciding_policy is not None:
+            resp_body["deciding_policy"] = getattr(result.deciding_policy, "name", None) or str(
+                result.deciding_policy
+            )
         if result.data is not None:
             resp_body["data"] = result.data
         # Tag the audit envelope with the decision so a DENY/ASK is debuggable
@@ -3178,7 +3165,7 @@ def register_hooks_routes(
                 )
         # Async questions are answered outside the turn that asked them
         # (out-of-turn contract), so they keep the day-long budget and never stop.
-        is_async_question = bool(codex_request.codex_params.get("omnigentAsyncQuestion"))
+        is_async_question = codex_request.is_nonblocking_question
         if is_async_question:
             timeout_policy: HarnessTimeoutPolicy | None = None
             timeout_s = _sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S

@@ -749,11 +749,22 @@ install_from_wheel_release() (
   done
 
   step "Installing Omnigent ${release_tag#v}${extras_suffix:+ $extras_suffix} from prebuilt wheels (Python $PYTHON_VERSION)"
-  run_with_spinner "uv tool install" uv tool install --force -q --python "$PYTHON_VERSION" \
+  run_with_spinner "uv tool install" uv tool install --force -q --python "$(python_request)" \
     --with "omnigent-client @ file://$wheel_tmp/$client_whl" \
     --with "omnigent-ui-sdk @ file://$wheel_tmp/$ui_sdk_whl" \
     "${PACKAGE_NAME}${extras_suffix} @ file://$wheel_tmp/$core_whl"
 )
+
+python_request() {
+  # Rosetta reports x86_64 even on Apple Silicon. Pin the native interpreter
+  # so uv cannot reuse an Intel Python already installed on these machines.
+  if [ "$(uname -s)" = Darwin ] &&
+    { [ "$(uname -m)" = arm64 ] || [ "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" = 1 ]; }; then
+    printf 'cpython-%s-macos-aarch64\n' "$PYTHON_VERSION"
+  else
+    printf '%s\n' "$PYTHON_VERSION"
+  fi
+}
 
 install_omnigent() {
   # PyPI wheels bundle the web UI; --repo builds it from source with npm.
@@ -782,9 +793,9 @@ install_omnigent() {
     target="${PACKAGE_NAME}${extras_suffix}"
     step "Installing Omnigent${extras_suffix:+ $extras_suffix} (Python $PYTHON_VERSION)"
   fi
-  # --force so re-running upgrades instead of no-op'ing; -q hides uv's
-  # "Installed N executables" summary (the package also ships an `omni` alias).
-  run_with_spinner "uv tool install" uv tool install --force -q --python "$PYTHON_VERSION" "$target"
+  # --reinstall replaces existing hard-linked packages with private copies.
+  # -q hides uv's executable summary (the package also ships an `omni` alias).
+  run_with_spinner "uv tool install" uv tool install --force --reinstall -q --link-mode copy --python "$(python_request)" "$target"
 }
 
 install_databricks_cli() (

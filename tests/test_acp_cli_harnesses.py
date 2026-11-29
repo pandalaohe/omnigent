@@ -110,8 +110,10 @@ def test_spawn_env_forwards_cwd_sandbox_and_quotes_command(
     assert "HARNESS_ACP_MODEL" not in env
 
 
+@pytest.mark.parametrize("row_passthrough", [(), ("TEST_ROW_AUTH",)])
 def test_jcode_connect_injects_gateway_env_and_passthrough(
     monkeypatch: pytest.MonkeyPatch,
+    row_passthrough: tuple[str, ...],
 ) -> None:
     """On a managed-connect host (and no explicit spec key), the jcode row's spawn env
     carries the broker bearer + JCODE_HOME + runtime dir and names ALL THREE in
@@ -128,12 +130,18 @@ def test_jcode_connect_injects_gateway_env_and_passthrough(
             "JCODE_RUNTIME_DIR": "/tmp/jc-home/run",
         },
     )
+    monkeypatch.setitem(
+        ACP_CLI_HARNESSES,
+        "jcode",
+        dataclasses.replace(ACP_CLI_HARNESSES["jcode"], env_passthrough=row_passthrough),
+    )
     env = _build_acp_cli_spawn_env(_spec("jcode"), harness="jcode", session_id="sess-1")
     assert env["JCODE_DBX_TOKEN"] == "fresh-bearer"
     assert env["JCODE_HOME"] == "/tmp/jc-home"
     assert env["JCODE_RUNTIME_DIR"] == "/tmp/jc-home/run"
     names = set(env["HARNESS_ACP_ENV_PASSTHROUGH"].split(","))
-    assert {"JCODE_DBX_TOKEN", "JCODE_HOME", "JCODE_RUNTIME_DIR"} <= names
+    assert {"JCODE_DBX_TOKEN", "JCODE_HOME", "JCODE_RUNTIME_DIR", *row_passthrough} <= names
+    assert ("TEST_ROW_AUTH" in names) == bool(row_passthrough)
 
 
 def test_jcode_no_connect_is_a_noop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,6 +228,52 @@ def test_spawn_env_mirrors_row_omnigent_mcp(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", _FAKE_ROW)
     env = _build_acp_cli_spawn_env(_spec("fakecli"), harness="fakecli")
     assert env["HARNESS_ACP_OMNIGENT_MCP"] == "1"
+
+
+def test_spawn_env_names_a_row_auth_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row's own auth variable must be named for the deny-by-default spawn env.
+
+    The wrap forwards only passthrough-named vars, so a vendor CLI that
+    authenticates from its own key starts unauthenticated when the row's
+    variable is left out, even though the setup hint told the user to set it.
+    """
+    keyed_row = dataclasses.replace(_FAKE_ROW, env_passthrough=("FAKE_API_KEY",))
+    monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", keyed_row)
+    env = _build_acp_cli_spawn_env(_spec("fakecli"), harness="fakecli")
+    assert env["HARNESS_ACP_ENV_PASSTHROUGH"] == "FAKE_API_KEY"
+
+    # A row declaring none leaves the var unset rather than naming an empty
+    # list, so the wrap keeps its own default.
+    monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", _FAKE_ROW)
+    env = _build_acp_cli_spawn_env(_spec("fakecli"), harness="fakecli")
+    assert "HARNESS_ACP_ENV_PASSTHROUGH" not in env
+
+
+def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real Grok row must forward the key its auth hint advertises.
+
+    ``XAI_API_KEY`` is the documented API-key path for Grok Build, and an
+    API-key-only user has no OAuth login to fall back on.
+    """
+    row = ACP_CLI_HARNESSES["grok"]
+    assert "XAI_API_KEY" in row.install.auth_hint
+    env = _build_acp_cli_spawn_env(_spec("grok"), harness="grok")
+    assert "XAI_API_KEY" in env["HARNESS_ACP_ENV_PASSTHROUGH"].split(",")
+
+    from omnigent.inner.acp_executor import AcpExecutor
+    from omnigent.inner.acp_harness import _build_acp_executor
+
+    for name in ("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "HARNESS_ACP_OS_ENV", "HARNESS_ACP_ENV_UNSET"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("XAI_API_KEY", "example-xai-value")
+    monkeypatch.setenv("UNRELATED_API_KEY", "example-unrelated-value")
+    executor = _build_acp_executor()
+    assert isinstance(executor, AcpExecutor)
+    child_env = executor._build_spawn_env()
+    assert child_env.get("XAI_API_KEY") == "example-xai-value"
+    assert "UNRELATED_API_KEY" not in child_env
 
 
 # ---------------------------------------------------------------------------
@@ -356,3 +410,64 @@ def test_spawn_env_forwards_permission_mode(monkeypatch: pytest.MonkeyPatch) -> 
 # ---------------------------------------------------------------------------
 # jcode managed-connect support
 # ---------------------------------------------------------------------------
+
+
+def test_ag_acp_row_config_spawn_env_and_managed_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ag-acp ships with spawn, 120s init timeout, permission concepts, and managed-agy match."""
+    from omnigent.acp_cli_harnesses import is_acp_harness, is_antigravity_acp_command
+    from omnigent.models.model_source import ModelSource, _source_catalog
+    from omnigent.permission_tiers import normalize_permission_tier
+    from omnigent.server.permission_tiers import is_acp_permission_harness
+
+    row = ACP_CLI_HARNESSES["ag-acp"]
+    assert row.binary == "agy"
+    assert row.args == ("acp", "--stdio")
+    assert row.spawn is True
+    assert row.init_timeout_s == 120.0
+    assert dict(row.permission_concepts) == {
+        "default": "manual",
+        "auto_edit": "edit-automatic",
+    }
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    monkeypatch.setattr(
+        "omnigent._platform.resolve_cli_binary",
+        lambda name, **k: r"C:\Tools\Antigravity\agy.cmd" if name == "agy" else None,
+    )
+    monkeypatch.delenv("OMNIGENT_AG_ACP_PATH", raising=False)
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", dict)
+    monkeypatch.setattr("omnigent.models.model_source.load_config", dict)
+
+    env = _build_acp_cli_spawn_env(_spec("ag-acp"), harness="ag-acp")
+    assert is_antigravity_acp_command(env["HARNESS_ACP_COMMAND"])
+    assert env["HARNESS_ACP_INIT_TIMEOUT_S"] == "120.0"
+    assert json.loads(env["HARNESS_ACP_PERMISSION_CONCEPTS"]) == {
+        "default": "manual",
+        "auto_edit": "edit-automatic",
+    }
+    assert "HARNESS_ACP_MODEL" not in env
+
+    spec_with_model = dataclasses.replace(
+        _spec("ag-acp"),
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "ag-acp"}, model="gemini-4-neon"
+        ),
+    )
+    env_with_model = _build_acp_cli_spawn_env(spec_with_model, harness="ag-acp")
+    assert env_with_model["HARNESS_ACP_MODEL"] == "gemini-4-neon"
+
+    _, _, probe_entry = _source_catalog("ag-acp", ModelSource("agent"))
+    assert probe_entry.init_timeout_s == 120.0
+    assert dict(probe_entry.permission_concepts) == {
+        "default": "manual",
+        "auto_edit": "edit-automatic",
+    }
+    assert is_acp_harness("ag-acp") is True
+    assert is_acp_permission_harness("ag-acp") is True
+    assert normalize_permission_tier("auto", harness="ag-acp", legacy=False) == "auto"
+    assert normalize_permission_tier("full", harness="ag-acp", legacy=False) == "full"
+    assert normalize_permission_tier("full", harness="acp:example", legacy=False) == "full"
+    with pytest.raises(ValueError, match="Unknown harness"):
+        normalize_permission_tier("full", harness="unknown-harness", legacy=False)

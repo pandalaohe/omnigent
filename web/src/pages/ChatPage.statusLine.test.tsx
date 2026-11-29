@@ -11,6 +11,7 @@ import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
+import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -57,6 +58,11 @@ vi.mock("@/components/StandingApprovalChip", () => ({
 vi.mock("@/components/AutoRotationChip", () => ({
   AutoRotationChip: () => <span data-testid="auto-rotation-chip-stub" />,
 }));
+
+// Run a workflow lists saved workflows from a TanStack query; none here.
+vi.mock("@/hooks/useSavedWorkflows", () => ({
+  useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
+}));
 vi.mock("@/hooks/usePullRequests", () => ({
   usePullRequestInfo: () => usePullRequestInfoMock(),
 }));
@@ -102,6 +108,16 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 vi.mock("@/hooks/useHarnessInventory", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHarnessInventoryModule>()),
   useHostMcpServers: () => ({ data: [], isLoading: false, isError: false }),
+}));
+vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseSessionLiveMcpServersModule>()),
+  useSessionLiveMcpServers: () => ({ data: undefined, isError: false }),
+  useReconnectLiveMcpServer: () => ({
+    reconnect: () => {},
+    reconnectingName: null,
+    error: null,
+    clearError: () => {},
+  }),
 }));
 // /mcp reads the session's agent via a TanStack query; stub it (no agent loaded)
 // so these renders don't need a QueryClientProvider either.
@@ -154,6 +170,7 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
     antigravity: "Antigravity",
     copilot: "Copilot",
   }),
+  useFileMentionHarnesses: () => new Set<string>(),
 }));
 
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
@@ -275,15 +292,12 @@ describe("Composer status line (branch + context ring)", () => {
     ["accept-edits", "Accept edits"],
     ["auto", "Auto"],
     ["full", "Full access"],
-  ])("allows switching from Antigravity tier %s", (tier, label) => {
+  ])("allows switching from Antigravity tier %s without managed-tier state", (tier, label) => {
     useSessionMock.mockReturnValue({
       session: {
         id: "conv_test",
         status: "idle",
-        permissionTier: tier,
-        permissionTierRevision: 1,
-        permissionTierState: "ready",
-        permissionTiersCapability: true,
+        permissionTierState: null,
         labels: {
           "omnigent.wrapper": "antigravity-native-ui",
           "omnigent.antigravity_native.permission_tier": tier,
@@ -297,13 +311,11 @@ describe("Composer status line (branch + context ring)", () => {
     const picker = screen.getByRole("button", { name: `Permission mode: ${label}` });
     expect(picker).toBeEnabled();
     fireEvent.pointerDown(picker, { button: 0 });
-    expect(screen.getByTestId("composer-permission-option-full")).toBeVisible();
-    expect(screen.getByTestId("composer-permission-option-ask")).toBeVisible();
-    const unavailable = screen.getByTestId(
-      `composer-permission-option-${tier === "full" ? "ask" : "full"}`,
-    );
-    expect(unavailable).toHaveAttribute("data-disabled");
-    expect(unavailable).toHaveTextContent("Needs a new session");
+    for (const option of ["ask", "plan", "accept-edits", "auto", "full"]) {
+      const item = screen.getByTestId(`composer-permission-option-${option}`);
+      expect(item).toBeVisible();
+      expect(item).not.toHaveAttribute("data-disabled");
+    }
   });
 
   it("shows a refused Antigravity permission change and keeps the confirmed tier", async () => {
@@ -311,10 +323,7 @@ describe("Composer status line (branch + context ring)", () => {
       session: {
         id: "conv_test",
         status: "idle",
-        permissionTier: "ask",
-        permissionTierRevision: 2,
-        permissionTierState: "ready",
-        permissionTiersCapability: true,
+        permissionTierState: null,
         labels: {
           "omnigent.wrapper": "antigravity-native-ui",
           "omnigent.antigravity_native.permission_tier": "ask",
@@ -332,8 +341,7 @@ describe("Composer status line (branch + context ring)", () => {
     fireEvent.click(screen.getByTestId("composer-permission-option-auto"));
     await waitFor(() =>
       expect(patch).toHaveBeenCalledWith("conv_test", {
-        permissionTier: "auto",
-        expectedPermissionTierRevision: 2,
+        claudePermissionMode: "auto",
       }),
     );
     expect(await screen.findByText("Runner is busy")).toBeVisible();
@@ -760,11 +768,11 @@ describe("Composer status line (branch + context ring)", () => {
   it.each([true, false])(
     "places host and model controls beside overflow only on mobile (%s)",
     (mobile) => {
-      const mediaQuery = window.matchMedia("(max-width: 767.98px)");
+      const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
       vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
         ...mediaQuery,
         media: query,
-        matches: mobile && query === "(max-width: 767.98px)",
+        matches: mobile && query === "(max-width: 1180.98px)",
       }));
       bindHost("mac-laptop");
       useSessionHostOnlineMock.mockReturnValue(false);

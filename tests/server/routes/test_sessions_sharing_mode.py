@@ -22,6 +22,7 @@ lifespan) since none of these paths need the runtime.
 from __future__ import annotations
 
 import errno
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -542,6 +543,66 @@ async def test_revoke_is_unaffected_by_read_only(db_uri: str, tmp_path: Path) ->
         assert revoke.status_code == 204, revoke.text
 
 
+# ── Gate order: the sharing mode is checked before the public checks ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,public_sharing,level,expected_message",
+    [
+        # Read-only cap (403) wins over the public ceiling (400) for an edit grant.
+        (
+            SharingMode.READ_ONLY,
+            True,
+            LEVEL_EDIT,
+            "Sharing is limited to read-only access on this Omnigent server.",
+        ),
+        # The OFF refusal (403) wins over the public kill switch (403).
+        (
+            SharingMode.OFF,
+            False,
+            LEVEL_READ,
+            "Sharing has been disabled for this Omnigent server.",
+        ),
+    ],
+)
+async def test_sharing_mode_refusal_precedes_public_checks(
+    db_uri: str,
+    tmp_path: Path,
+    mode: SharingMode,
+    public_sharing: bool,
+    level: int,
+    expected_message: str,
+) -> None:
+    """A public grant refused by the sharing mode reports the mode's message and status."""
+    app, sid = _seed_owned_session(
+        db_uri,
+        tmp_path,
+        sharing_mode=mode,
+        public_sharing=public_sharing,
+        public_sharing_max_level="read",
+    )
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": RESERVED_USER_PUBLIC, "level": level},
+        )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["message"] == expected_message
+
+
+async def test_access_check_precedes_sharing_gate(db_uri: str, tmp_path: Path) -> None:
+    """A caller with no access to a missing session gets 404 even when sharing is OFF."""
+    app, _ = _seed_owned_session(db_uri, tmp_path, sharing_mode=SharingMode.OFF)
+    async with _client(app, _GRANTEE) as c:
+        resp = await c.put(
+            f"/v1/sessions/{uuid.uuid4().hex}/permissions",
+            json={"user_id": "carol@sharing.test", "level": LEVEL_READ},
+        )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"]["message"] == "Conversation not found"
+
+
 # ── workspace_sharing_blocked — the home/root cwd predicate ──────────
 
 
@@ -1043,6 +1104,82 @@ async def test_admin_put_disables_public_and_gate_follows(db_uri: str, tmp_path:
         assert blocked.status_code == 403, blocked.text
 
 
+async def test_admin_put_attachment_limit_persists_and_updates_info_live(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Admin PUT updates attachment_max_file_bytes in <data_dir> and /v1/info without restart."""
+    from omnigent.server.sharing_settings import read_attachment_max_file_bytes_override
+
+    config = tmp_path / "config.yaml"
+    config.write_text("filesystem_attachment_max_bytes: 524288000\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user(_ADMIN, is_admin=True)
+    permission_store.ensure_user(_GRANTEE, is_admin=False)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permission_store,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    async with _client(app, _ADMIN) as admin_client:
+        initial = await admin_client.get("/v1/sharing")
+        assert initial.status_code == 200
+        assert initial.json()["attachment_max_file_bytes"] == 500 * 1024**2
+        assert initial.json()["attachment_max_upload_bytes"] == 2 * 1024**3
+        assert initial.json()["attachment_max_file_bytes_editable"] is True
+        info_initial = (await admin_client.get("/v1/info")).json()
+        assert info_initial["attachment_oversize_to_filesystem"] is True
+
+        updated = await admin_client.put(
+            "/v1/sharing", json={"attachment_max_file_bytes": 250 * 1024**2}
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["attachment_max_file_bytes"] == 250 * 1024**2
+        assert updated.json()["attachment_max_upload_bytes"] == 2 * 1024**3
+        assert read_attachment_max_file_bytes_override() == 250 * 1024**2
+        assert (await admin_client.get("/v1/info")).json()["attachment_limits"]["file_bytes"] == (
+            250 * 1024**2
+        )
+
+        # Raising above the 2 GiB request ceiling returns the expanded ceiling with 1 MiB headroom.
+        three_gb = 3 * 1024**3
+        expanded = await admin_client.put(
+            "/v1/sharing", json={"attachment_max_file_bytes": three_gb}
+        )
+        assert expanded.status_code == 200, expanded.text
+        assert expanded.json()["attachment_max_file_bytes"] == three_gb
+        assert expanded.json()["attachment_max_upload_bytes"] == three_gb + 1024**2
+
+        # Config rewrite (simulated release cutover) does not reset the admin override.
+        config.write_text("filesystem_attachment_max_bytes: 524288000\n")
+        assert (await admin_client.get("/v1/info")).json()["attachment_limits"]["file_bytes"] == (
+            three_gb
+        )
+
+        # 0 sets unlimited (None); negative is rejected 400.
+        unlimited = await admin_client.put("/v1/sharing", json={"attachment_max_file_bytes": 0})
+        assert unlimited.status_code == 200, unlimited.text
+        assert unlimited.json()["attachment_max_file_bytes"] is None
+        info_after = await admin_client.get("/v1/info")
+        assert info_after.json()["attachment_limits"]["file_bytes"] is None
+
+        negative = await admin_client.put("/v1/sharing", json={"attachment_max_file_bytes": -1})
+        assert negative.status_code == 400
+
+        too_large = await admin_client.put(
+            "/v1/sharing", json={"attachment_max_file_bytes": 101 * 1024**3}
+        )
+        assert too_large.status_code == 400
+
+    async with _client(app, _GRANTEE) as member_client:
+        forbidden = await member_client.put(
+            "/v1/sharing", json={"attachment_max_file_bytes": 100 * 1024**2}
+        )
+        assert forbidden.status_code == 403
+
+
 async def test_admin_put_public_rejected_when_not_writable(db_uri: str, tmp_path: Path) -> None:
     """A deployment-managed public setting reports not-editable and rejects writes."""
     app = _admin_app(db_uri, tmp_path, public_sharing=True)
@@ -1068,26 +1205,30 @@ async def test_admin_put_is_atomic_across_mixed_writability(db_uri: str, tmp_pat
         assert read_sharing_mode_override() is None
 
 
-# ── Read-only collaborators may pin a shared session ─────────────────
+# ── Read-only collaborators may set personal preferences ─────────────
 
 
-async def test_read_only_grantee_can_pin_shared_session(db_uri: str, tmp_path: Path) -> None:
-    """Pinning is a personal, per-viewer preference, not an edit to the session.
-    A ``LEVEL_READ`` collaborator on a session shared with them must be able to
-    pin it — a pin-only PATCH needs only read access, and the pin is stored under
-    the caller's own per-user key (not visible to other viewers)."""
+@pytest.mark.parametrize(
+    ("label_key", "value"),
+    [("omnigent.pinned", "1721760000000"), ("omnigent.muted", "1")],
+    ids=["pin", "mute"],
+)
+async def test_read_only_grantee_sets_preference_only_for_themselves(
+    db_uri: str, tmp_path: Path, label_key: str, value: str
+) -> None:
+    """READ collaborators can set and clear preferences without affecting the owner."""
     from omnigent.db.utils import generate_agent_id
-    from omnigent.stores.conversation_store import pinned_label_key
+    from omnigent.stores.conversation_store import muted_label_key, pinned_label_key
 
+    scoped_key = pinned_label_key if label_key == "omnigent.pinned" else muted_label_key
     permission_store = SqlAlchemyPermissionStore(db_uri)
     conversation_store = SqlAlchemyConversationStore(db_uri)
     agent_store = SqlAlchemyAgentStore(db_uri)
     agent_id = generate_agent_id()
-    agent_store.create(agent_id, name="pin-agent", bundle_location="test:///bundle")
+    agent_store.create(agent_id, name="preference-agent", bundle_location="test:///bundle")
     conv = conversation_store.create_conversation(agent_id=agent_id)
     permission_store.ensure_user(_OWNER)
     permission_store.grant(_OWNER, conv.id, LEVEL_OWNER)
-    # Share it read-only with the grantee.
     permission_store.ensure_user(_GRANTEE)
     permission_store.grant(_GRANTEE, conv.id, LEVEL_READ)
     app = _build_app(
@@ -1098,36 +1239,28 @@ async def test_read_only_grantee_can_pin_shared_session(db_uri: str, tmp_path: P
     )
 
     async with _client(app, _GRANTEE) as c:
-        resp = await c.patch(
-            f"/v1/sessions/{conv.id}",
-            json={"labels": {"omnigent.pinned": "1721760000000"}},
-        )
+        resp = await c.patch(f"/v1/sessions/{conv.id}", json={"labels": {label_key: value}})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["labels"].get("omnigent.pinned") == "1721760000000"
+        assert resp.json()["labels"].get(label_key) == value
+        if label_key == "omnigent.pinned":
+            listed = await c.get("/v1/sessions?pinned=true")
+            assert listed.status_code == 200, listed.text
+            assert conv.id in [row["id"] for row in listed.json()["data"]]
+    stored = conversation_store.get_conversation(conv.id)
+    assert stored is not None
+    assert stored.labels.get(scoped_key(_GRANTEE)) == value
 
-    # Stored under the grantee's per-user key, and it surfaces on their
-    # ``?pinned=true`` list.
-    conv = conversation_store.get_conversation(conv.id)
-    assert conv is not None
-    assert conv.labels.get(pinned_label_key(_GRANTEE)) == "1721760000000"
+    async with _client(app, _OWNER) as c:
+        owner_view = await c.get(f"/v1/sessions/{conv.id}")
+        assert owner_view.status_code == 200, owner_view.text
+        assert label_key not in owner_view.json()["labels"]
 
     async with _client(app, _GRANTEE) as c:
-        listed = await c.get("/v1/sessions?pinned=true")
-        assert listed.status_code == 200, listed.text
-        assert conv.id in [s["id"] for s in listed.json()["data"]]
-
-        # Unpin takes the other branch (the ``delete_label`` clear loop) but is
-        # still pin-only, so it also needs just read access: an empty value
-        # clears the grantee's own per-user key.
-        resp = await c.patch(
-            f"/v1/sessions/{conv.id}",
-            json={"labels": {"omnigent.pinned": ""}},
-        )
+        resp = await c.patch(f"/v1/sessions/{conv.id}", json={"labels": {label_key: ""}})
         assert resp.status_code == 200, resp.text
-
-    conv = conversation_store.get_conversation(conv.id)
-    assert conv is not None
-    assert pinned_label_key(_GRANTEE) not in conv.labels
+    stored = conversation_store.get_conversation(conv.id)
+    assert stored is not None
+    assert scoped_key(_GRANTEE) not in stored.labels
 
 
 async def test_read_only_grantee_cannot_edit_other_labels(db_uri: str, tmp_path: Path) -> None:
@@ -1165,6 +1298,13 @@ async def test_read_only_grantee_cannot_edit_other_labels(db_uri: str, tmp_path:
             json={"labels": {"omnigent.pinned": "1721760000000", "omni_project": "Moonshot"}},
         )
         assert resp.status_code == 403, resp.text
+        # Same for a mute bundled with another label.
+        resp = await c.patch(
+            f"/v1/sessions/{conv.id}",
+            json={"labels": {"omnigent.muted": "1", "omni_project": "Moonshot"}},
+        )
+        assert resp.status_code == 403, resp.text
+    assert conversation_store.get_conversation(conv.id).labels == {}
 
 
 async def test_worktree_status_hides_paths_and_files_until_workspace_sharing(

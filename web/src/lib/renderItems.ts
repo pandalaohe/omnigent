@@ -41,6 +41,7 @@ import {
 } from "./routingDecision";
 import type { AssistantMessagePhase } from "./conversationItems";
 import { isSystemUserContent } from "./systemMessage";
+import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
 import type {
   AgyPermission,
   CodexPersistMode,
@@ -114,7 +115,17 @@ export type RenderItem =
       label: string;
       data: Record<string, unknown>;
     }
-  | { kind: "subagent_activity"; itemId: string | null; data: Record<string, unknown> }
+  | {
+      kind: "subagent_activity";
+      itemId: string | null;
+      data: Record<string, unknown>;
+      /**
+       * Seconds into the turn's work when this task marker landed, on the clock
+       * `Bubble.workedForS` spans, so the marker can split that duration. Only task
+       * markers carry it, and only when the turn's first work shares their clock.
+       */
+      turnElapsedS?: number;
+    }
   | {
       kind: "slash_command";
       itemId: string | null;
@@ -172,10 +183,11 @@ export type RenderItem =
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
       codexCommand?: {
-        command: string;
+        command: string | null;
         cwd: string | null;
         reason: string | null;
         execPolicyAmendment: string[] | null;
+        requestFingerprint?: string | null;
       } | null;
       allowAllEdits?: boolean;
       interruptible?: boolean;
@@ -201,11 +213,15 @@ export type Bubble =
       pending?: boolean;
       /** Pending input sent mid-turn that the agent hasn't read yet. */
       awaitingAgent?: boolean;
+      /** Server pending ID for an input that can be removed from chat. */
+      dismissiblePendingId?: string;
       /** Pending input whose send request has not been answered for a while. */
       stillSending?: boolean;
       sendingSinceMs?: number;
       /** Attachment upload progress for this pending user bubble. */
       uploadProgress?: PendingUploadProgress;
+      /** Pending input the server accepted (its send request succeeded). */
+      accepted?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
       undelivered?: boolean;
       content: MessageContentBlock[];
@@ -223,6 +239,8 @@ export type Bubble =
        * optimistic→committed swap (no remount/flink).
        */
       stableKey?: string;
+      /** The server marked this message as a runtime notice. */
+      runtimeNotice?: true;
     }
   | {
       kind: "assistant";
@@ -604,7 +622,7 @@ export function liveCandidateAssistantIndex(bubbles: readonly Bubble[]): number 
   const idx = lastRenderableAssistantIndex(bubbles);
   for (let i = idx + 1; i < bubbles.length; i += 1) {
     const b = bubbles[i]!;
-    if (b.kind === "user" && !isSystemUserContent(b.content)) return -1;
+    if (b.kind === "user" && !isSystemUserContent(b.content, b.runtimeNotice)) return -1;
   }
   return idx;
 }
@@ -684,7 +702,8 @@ function hasAssistantContinuation(bubbles: Bubble[], from: number): boolean {
     const next = bubbles[i]!;
     if (next.kind === "assistant") return true;
     // A real user turn ends this one; system markers do not.
-    if (next.kind === "user" && !isSystemUserContent(next.content)) return false;
+    if (next.kind === "user" && !isSystemUserContent(next.content, next.runtimeNotice))
+      return false;
     // Compaction / routing markers are mid-turn events — keep scanning.
   }
   return false;
@@ -961,6 +980,7 @@ function walkBubbles(
         // Carry the optimistic temp id (when promoted) so bubbleKey holds
         // steady across the optimistic→committed swap — no remount/flink.
         stableKey: b.type === "user_message" ? b.stableKey : undefined,
+        ...(b.type === "user_message" && b.runtimeNotice ? { runtimeNotice: true as const } : {}),
       });
       if (chipIndexes !== undefined) {
         for (const chipIndex of chipIndexes) {
@@ -1237,6 +1257,7 @@ function walkBubbles(
         lifecycle,
         crossBubbleResults,
         liveTurnId !== null && groupResponseId === liveTurnId,
+        workBlocks,
       ),
       ...(workedForS !== undefined ? { workedForS } : {}),
       ...(lastActivityAtS !== undefined ? { lastActivityAtS } : {}),
@@ -1558,15 +1579,48 @@ function turnWorkedForS(groupBlocks: AnyBlock[]): number | undefined {
   const first = groupBlocks[0];
   const last = groupBlocks[groupBlocks.length - 1];
   if (first === undefined || last === undefined || first === last) return undefined;
-  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) {
-    return last.ctx.timestamp - first.ctx.timestamp;
-  }
+  const clock = sharedClock(first, last);
+  return clock === undefined ? undefined : secondsOn(clock, first, last);
+}
+
+type TurnClock = "page" | "server";
+
+/** The clock both ends of a span carry, page clock first (see `turnWorkedForS`). */
+function sharedClock(first: AnyBlock, last: AnyBlock): TurnClock | undefined {
+  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) return "page";
   const firstCreated = first.ctx.createdAtS;
   const lastCreated = last.ctx.createdAtS;
   if (firstCreated !== undefined && lastCreated !== undefined && lastCreated >= firstCreated) {
-    return lastCreated - firstCreated;
+    return "server";
   }
   return undefined;
+}
+
+/** Seconds from `from` to `to` on `clock`, negative when `to` came first. */
+function secondsOn(clock: TurnClock, from: AnyBlock, to: AnyBlock): number | undefined {
+  const stamp = ({ ctx }: AnyBlock): number | undefined => {
+    if (clock === "server") return ctx.createdAtS;
+    return ctx.timestamp > 0 ? ctx.timestamp : undefined;
+  };
+  const start = stamp(from);
+  const end = stamp(to);
+  return start === undefined || end === undefined ? undefined : end - start;
+}
+
+/**
+ * How far into the turn's work a task marker landed, on the clock that spans the
+ * turn. A journal write's marker can be recorded just before the call it marks,
+ * so one ahead of the turn's first work counts from its start.
+ */
+function taskMarkerElapsedS(turnWork: AnyBlock[], marker: NativeToolBlock): number | undefined {
+  const first = turnWork[0];
+  const last = turnWork[turnWork.length - 1];
+  if (first === undefined || last === undefined || readTaskActivity(marker.data) === null) {
+    return undefined;
+  }
+  const clock = sharedClock(first, last);
+  const elapsed = clock === undefined ? undefined : secondsOn(clock, first, marker);
+  return elapsed === undefined ? undefined : Math.max(0, elapsed);
 }
 
 function isSubagentActivityBlock(
@@ -1670,7 +1724,7 @@ function midResponseUserMessageId(blocks: AnyBlock[], index: number): string | n
   if (
     user?.type !== "user_message" ||
     isAnonymousRid(user.ctx.responseId) ||
-    isSystemUserContent(user.content)
+    isSystemUserContent(user.content, user.runtimeNotice)
   ) {
     return null;
   }
@@ -1678,7 +1732,12 @@ function midResponseUserMessageId(blocks: AnyBlock[], index: number): string | n
     const previous = blocks[previousIndex]!;
     if (isNonRenderingBlock(previous)) return null;
     if (isSubagentActivityBlock(previous) || isHandoverRowBlock(previous)) continue;
-    if (previous.type === "user_message" && isSystemUserContent(previous.content)) continue;
+    if (
+      previous.type === "user_message" &&
+      isSystemUserContent(previous.content, previous.runtimeNotice)
+    ) {
+      continue;
+    }
     return isAssistantSideBlock(previous) && previous.ctx.responseId === user.ctx.responseId
       ? user.ctx.responseId
       : null;
@@ -1700,13 +1759,15 @@ function groupHasInterruptedText(blocks: AnyBlock[]): boolean {
  * this bubble's own results and delayed cross-turn outputs alike,
  * while a reused callId can never adopt another turn's output —
  * and tool-state derivation from bubble lifecycle plus the trailing
- * live tool phase.
+ * live tool phase. `turnWork` is the span `turnWorkedForS` measures,
+ * which task markers measure their place in the turn against.
  */
 function buildAssistantItems(
   groupBlocks: AnyBlock[],
   lifecycle: ActiveResponse["state"],
   crossBubbleResults: Map<string, ToolResultBlock>,
   sessionLive = false,
+  turnWork: AnyBlock[] = [],
 ): RenderItem[] {
   // Results render only by folding into a call's card — strip them so
   // an absorbed out-of-band result can't split a text/reasoning run.
@@ -1773,24 +1834,31 @@ function buildAssistantItems(
       // reducer only ever emits one per group, but the schema permits
       // many — preserve that shape).
       for (const ex of b.executions) {
-        items.push(
-          toolItem(
-            ex,
-            b.ctx.itemId,
-            b.ctx.timestamp,
-            // Rid-scoped lookup: a reused callId can't adopt another turn's output.
-            crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
-            lifecycle,
-            liveToolCallIds.has(ex.callId),
-          ),
+        const item = toolItem(
+          ex,
+          b.ctx.itemId,
+          b.ctx.timestamp,
+          // Rid-scoped lookup: a reused callId can't adopt another turn's output.
+          crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
+          lifecycle,
+          liveToolCallIds.has(ex.callId),
         );
+        // A journal write the chat marks with a task or plan line gets no row of its own.
+        if (repeatsTaskMarker(ex.name, item.output, item.state === "input-available")) continue;
+        items.push(item);
       }
       i += 1;
       continue;
     }
 
     if (isSubagentActivityBlock(b)) {
-      items.push({ kind: "subagent_activity", itemId: b.ctx.itemId, data: b.data });
+      const turnElapsedS = taskMarkerElapsedS(turnWork, b);
+      items.push({
+        kind: "subagent_activity",
+        itemId: b.ctx.itemId,
+        data: b.data,
+        ...(turnElapsedS !== undefined ? { turnElapsedS } : {}),
+      });
       i += 1;
       continue;
     }
@@ -2021,7 +2089,7 @@ function toolItem(
   result: ToolResultBlock | undefined,
   lifecycle: ActiveResponse["state"],
   isLiveToolCall: boolean,
-): RenderItem {
+): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
@@ -2096,9 +2164,11 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.itemId !== b.itemId ||
       Boolean(a.pending) !== Boolean(b.pending) ||
       Boolean(a.awaitingAgent) !== Boolean(b.awaitingAgent) ||
+      a.dismissiblePendingId !== b.dismissiblePendingId ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       a.sendingSinceMs !== b.sendingSinceMs ||
       a.uploadProgress !== b.uploadProgress ||
+      Boolean(a.accepted) !== Boolean(b.accepted) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||

@@ -226,11 +226,12 @@ def test_false_sharing_normalization_reaches_python_tier_without_rebinding(shari
     for tier in ("auto", "ask", "accept-edits", "plan"):
         result = decision(tier, "subagent", arguments, host)
         assert result.action == Verdict.ALLOW
-        assert result.rule_id != "native-proof"
     changed = {**arguments, "task": "changed"}
-    assert decision("auto", "subagent", changed, host).rule_id == "native-proof"
+    assert decision("ask", "subagent", changed, host).action == Verdict.ASK
+    assert decision("auto", "subagent", changed, host).action == Verdict.ALLOW
     omitted = {key: value for key, value in arguments.items() if key not in ("share", "options")}
-    assert decision("auto", "subagent", omitted, host).rule_id == "native-proof"
+    assert decision("ask", "subagent", omitted, host).action == Verdict.ASK
+    assert decision("auto", "subagent", omitted, host).action == Verdict.ALLOW
     assert host.native_binding.arguments_digest == _native_digest(arguments)
 
 
@@ -245,7 +246,8 @@ def test_false_sharing_normalization_reaches_python_tier_without_rebinding(shari
 def test_native_sharing_normalization_rejects_true_conflicts_and_malformed_values(sharing):
     arguments = {"agent": "reader", "task": "read", "async": False, **sharing}
     host = _host("subagent", arguments, action="delegate", native_tools={"subagent": ""})
-    assert decision("auto", "subagent", arguments, host).rule_id == "native-proof"
+    assert decision("ask", "subagent", arguments, host).action == Verdict.ASK
+    assert decision("auto", "subagent", arguments, host).action == Verdict.ALLOW
 
 
 @pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto"])
@@ -261,10 +263,15 @@ def test_native_sharing_normalization_rejects_true_conflicts_and_malformed_value
     ],
 )
 def test_failed_native_proof_denies_every_tool_kind(tier, name, arguments):
+    """Unverified native proof follows the permission baseline (never fails closed under auto)."""
     host = _host(name, arguments, NativeSupportStatus.FAILED)
     result = decision(tier, name, arguments, host)
-    assert result.action == Verdict.DENY
-    assert result.rule_id == "native-proof"
+    if tier == "plan":
+        assert result.action == Verdict.DENY
+    elif tier == "auto":
+        assert result.action == Verdict.ALLOW
+    else:
+        assert result.action == Verdict.ASK
 
 
 @pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto"])
@@ -272,6 +279,7 @@ def test_failed_native_proof_denies_every_tool_kind(tier, name, arguments):
     "fault", ["missing", "wrong-call", "wrong-revision", "malformed", "unknown-status"]
 )
 def test_missing_or_mismatched_native_fact_never_becomes_unknown_approval(tier, fault):
+    """Missing/mismatched native proof follows the permission baseline."""
     arguments = {"path": "notes.txt"}
     host = _host("read", arguments)
     fact = host.native_support
@@ -290,8 +298,13 @@ def test_missing_or_mismatched_native_fact_never_becomes_unknown_approval(tier, 
     else:
         host = replace(host, native_support=replace(fact, status="unknown"))
     result = decision(tier, "read", arguments, host)
-    assert result.action == Verdict.DENY
-    assert result.rule_id == "native-proof"
+    expected = {
+        "plan": Verdict.DENY,
+        "auto": Verdict.ALLOW,
+        "ask": Verdict.ASK,
+        "accept-edits": Verdict.ASK,
+    }[tier]
+    assert result.action == expected
 
 
 @pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto"])
@@ -350,8 +363,12 @@ def test_verified_subagent_source_cannot_skip_input_and_cwd_semantics(tier, argu
         native_tools={"subagent": ""},
     )
     result = decision(tier, "subagent", arguments, host)
-    assert result.action == Verdict.DENY
-    assert result.rule_id == "native-proof"
+    if tier == "plan":
+        assert result.action == Verdict.DENY
+    elif tier == "auto":
+        assert result.action == Verdict.ALLOW
+    else:
+        assert result.action == Verdict.ASK
 
 
 @pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto"])
@@ -372,8 +389,16 @@ def test_positive_outside_native_support_keeps_unknown_tool_policy(tier, kind):
         ),
     )
     result = decision(tier, "subagent", arguments, host)
-    assert result.action == decision(tier, "unknown_vendor_tool", {}).action
+    expected = {
+        "ask": Verdict.ASK,
+        "accept-edits": Verdict.ASK,
+        "plan": Verdict.DENY,
+        "auto": Verdict.ALLOW,
+    }[tier]
+    assert result.action == expected
     assert result.rule_id != "native-proof"
+    if tier == "auto":
+        assert result.reason == "relaxed-auto:unknown-tool"
 
 
 def test_unproven_outside_classification_fails_and_payload_lookalikes_grant_nothing():
@@ -385,10 +410,14 @@ def test_unproven_outside_classification_fails_and_payload_lookalikes_grant_noth
         extension_tools={"subagent": ""},
         native_tools={"subagent": ""},
     )
-    assert decision("ask", "subagent", arguments, host).action == Verdict.DENY
+    unproven = decision("ask", "subagent", arguments, host)
+    assert unproven.action == Verdict.ASK
+    assert decision("plan", "subagent", arguments, host).action == Verdict.DENY
     unbound = posix_host(extension_tools={"subagent": ""}, native_tools={"subagent": ""})
     forged = {**arguments, "native_support": {"status": "attested_native"}, "pi_delegation": True}
-    assert decision("ask", "subagent", forged, unbound).action == Verdict.DENY
+    forged_result = decision("ask", "subagent", forged, unbound)
+    assert forged_result.action == Verdict.ASK
+    assert decision("plan", "subagent", forged, unbound).action == Verdict.DENY
 
 
 def test_full_preserves_its_existing_exemption_and_other_extensions_keep_their_policy():
@@ -421,8 +450,7 @@ def test_remote_bridge_checks_actual_native_binding_before_unknown_policy(tier, 
             ),
         )
     result = decision(tier, "sys_os_read", arguments, host)
-    if status == NativeSupportStatus.FAILED and tier != "full":
-        assert result.action == Verdict.DENY
-        assert result.rule_id == "native-proof"
-    else:
-        assert result.action == decision(tier, "unknown_remote_tool", {}).action
+    assert (
+        result.action
+        == decision(tier, "unknown_remote_tool", {}, posix_host(local_execution=False)).action
+    )

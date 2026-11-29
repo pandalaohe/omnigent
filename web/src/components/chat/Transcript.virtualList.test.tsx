@@ -97,6 +97,27 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
   expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].count).toBe(3);
 });
 
+it("drops messages from other sessions only when they are hidden", () => {
+  const peer: Bubble = {
+    kind: "user",
+    itemId: "peer",
+    content: [{ type: "input_text", text: "[Message from session s_src]\nreport" }],
+  };
+  const persistedPeer: Bubble = {
+    kind: "user",
+    itemId: "persisted-peer",
+    content: [
+      {
+        type: "input_text",
+        text: `[Peer message from session ${"a".repeat(32)} msg=${"b".repeat(32)} "Reviewer" (Codex) ref=review 2]\n\nreport`,
+      },
+    ],
+  };
+  const bubbles = [bubble, peer, persistedPeer, assistantBubble];
+  expect(visibleTranscriptBubbles(bubbles)).toBe(bubbles);
+  expect(visibleTranscriptBubbles(bubbles, true)).toEqual([bubble, assistantBubble]);
+});
+
 function list(
   hasTasks: boolean,
   scrollEl: HTMLElement,
@@ -303,13 +324,31 @@ it("recognizes unhandled native find keyboard shortcuts", () => {
   ).toBe(false);
 });
 
-it("renders every bubble in normal flow after native find is detected", () => {
+it("renders every bubble in normal flow after native find, keeping the selected row", () => {
   const scrollEl = document.createElement("div");
+  const bubbles = [bubble, assistantBubble];
+  // Mount only the reply, so turning virtualization off inserts a row before it.
+  const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
+  vi.mocked(useVirtualizer).mockImplementation((options) => {
+    const row = { index: 1, key: options.getItemKey!(1), start: 0, size: 200, end: 200, lane: 0 };
+    return { ...passThrough(options), getVirtualItems: () => [row] } as never;
+  });
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, bubbles));
+    expect(view.container.querySelectorAll('[data-testid="message-bubble"]')).toHaveLength(1);
+    const selected = within(view.container).getByText("hello back").firstChild!;
+    const selection = window.getSelection()!;
+    selection.setBaseAndExtent(selected, 0, selected, 5);
 
-  const view = render(list(false, scrollEl, vi.fn(), true));
+    view.rerender(list(false, scrollEl, vi.fn(), true, bubbles));
 
-  expect(view.container.querySelector('[data-index="0"]')).toBeNull();
-  expect(view.container.querySelectorAll('[data-testid="message-bubble"]')).toHaveLength(1);
+    expect(view.container.querySelector("[data-index]")).toBeNull();
+    expect(view.container.querySelectorAll('[data-testid="message-bubble"]')).toHaveLength(2);
+    expect(within(view.container).getByText("hello back").firstChild).toBe(selected);
+    expect(selection.toString()).toBe("hello");
+  } finally {
+    vi.mocked(useVirtualizer).mockImplementation(passThrough);
+  }
 });
 
 it("keeps actions visible only on a final assistant message while idle", () => {
@@ -733,11 +772,11 @@ it("shows the working indicator when no elicitation is pending", () => {
 
 it("toggles mobile message actions on tap and shows the latest assistant's actions by default", async () => {
   const user = userEvent.setup();
-  const mediaQuery = window.matchMedia("(max-width: 767.98px)");
+  const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
   const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
     ...mediaQuery,
     media: query,
-    matches: query === "(max-width: 767.98px)",
+    matches: query === "(max-width: 1180.98px)",
   }));
   try {
     const olderReply = {

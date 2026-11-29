@@ -149,9 +149,9 @@ describe("ChildSessionsPanel", () => {
     const editor = screen.getByRole("textbox", { name: "Check-in instructions" });
     await waitFor(() => expect(editor).toHaveValue("Collect results first."));
     expect(fetchMock).toHaveBeenCalledWith("/v1/child-checkin/defaults", expect.any(Object));
-    expect(screen.getByText("22 / 4000 characters")).toBeInTheDocument();
+    expect(screen.getByText("22 / 16000 characters")).toBeInTheDocument();
     fireEvent.change(editor, { target: { value: "Custom 😀" } });
-    expect(screen.getByText("8 / 4000 characters")).toBeInTheDocument();
+    expect(screen.getByText("8 / 16000 characters")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save check-in instructions" }));
     expect(readChildIdlePreferences()).toMatchObject({
       checkinInstructions: "Custom 😀",
@@ -177,7 +177,7 @@ describe("ChildSessionsPanel", () => {
     renderChildPanel();
     const editor = screen.getByRole("textbox", { name: "Check-in instructions" });
     await waitFor(() => expect(editor).toBeEnabled());
-    for (const value of ["   ", "x".repeat(4001)]) {
+    for (const value of ["   ", "x".repeat(16001)]) {
       fireEvent.change(editor, { target: { value } });
       fireEvent.click(screen.getByRole("button", { name: "Save check-in instructions" }));
       expect(screen.getByRole("alert")).toBeInTheDocument();

@@ -63,8 +63,10 @@ from omnigent.harnesses.antigravity_native import bridge as agy_bridge
 from omnigent.harnesses.antigravity_native import reader
 from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
+    agy_gemini_dir,
     read_bridge_state,
     write_bridge_state,
+    write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction
@@ -3704,42 +3706,115 @@ def test_turn_close_true_for_error_planner() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("continuation_retry", [False, True], ids=["normal", "continuation-retry"])
 async def test_a_streamed_tool_turn_stays_running_until_the_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
+    continuation_retry: bool,
 ) -> None:
-    """
-    REGRESSION: the spinner must not clear when agy dispatches a tool.
-
-    The whole streamed turn, in the live order: the user's prompt, the planner
-    that dispatches a tool, the tool's result, then the answering planner. IDLE
-    belongs at the END of that sequence — one edge, after the answer.
-
-    The predicate test below pins the cause; this pins the symptom the user
-    actually saw, which is what the suite was missing: the dispatching planner
-    fired IDLE, so the session showed idle while its tools kept running, and
-    RUNNING could not re-open (it is gated on USER_INPUT).
-    """
+    """A tool turn stays running through a transient retry until its final answer."""
+    frames = [_frame([_load("user_input")])]
+    if continuation_retry:
+        frames.append(
+            _frame(
+                [
+                    {
+                        "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "metadata": {
+                            "sourceTrajectoryStepInfo": {
+                                "trajectoryId": _CASCADE_ID,
+                                "stepIndex": 5,
+                            }
+                        },
+                        "errorMessage": {
+                            "error": {
+                                "modelErrorMessage": (
+                                    "model output error: model output must contain either "
+                                    "output text or tool calls, these cannot both be empty, "
+                                    "please try again"
+                                ),
+                                "fullError": (
+                                    "google3/third_party/jetski/cortex/executors/posthooks/"
+                                    "posthooks.NewEmptyOutputContinuationCheckHookWithMaxRetries.func1"
+                                ),
+                            }
+                        },
+                    }
+                ]
+            )
+        )
+    frames.extend(
+        [
+            _frame([_load("stream_planner_tool_call")]),
+            _frame([_load("stream_run_command_done")]),
+            _frame([_load("stream_planner_text_done")]),
+        ]
+    )
     sink = _PostSink()
-    await _run_stream(
-        bridge_dir=_bridge_dir(tmp_path),
-        sink=sink,
-        stream=_FrameScript(
-            [
-                _frame([_load("user_input")]),
-                _frame([_load("stream_planner_tool_call")]),
-                _frame([_load("stream_run_command_done")]),
-                _frame([_load("stream_planner_text_done")]),
-            ]
+    answered = False
+
+    def summaries(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        status = "CASCADE_RUN_STATUS_IDLE" if answered else "CASCADE_RUN_STATUS_RUNNING"
+        return {"trajectorySummaries": {_CASCADE_ID: {"status": status}}}
+
+    async def stream(_port: int, _cascade_id: str) -> AsyncIterator[dict[str, Any]]:
+        nonlocal answered
+        for frame in frames:
+            yield frame
+        answered = True
+        # An open native stream gives the independent completion detector time
+        # to read the settled cascade and its final snapshot.
+        while "idle" not in sink.statuses():
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summaries)
+    await asyncio.wait_for(
+        _run_stream(
+            bridge_dir=_bridge_dir(tmp_path),
+            sink=sink,
+            stream=stream,
+            poll_steps=_StepScript([[_load("stream_planner_text_done")]]),
+            monkeypatch=monkeypatch,
+            iterations=1,
         ),
-        poll_steps=_StepScript([[]]),
-        monkeypatch=monkeypatch,
-        iterations=1,
+        timeout=5,
     )
 
-    assert sink.statuses() == ["running"]
-    assert "function_call_output" in sink.item_types()
+    assert sink.statuses() == ["running", "idle"], (
+        f"the turn must open once and close once; got {sink.statuses()}"
+    )
+    # WHERE the idle edge lands is the whole point — the count alone is
+    # identical whether it fires at dispatch or after the answer, because the
+    # second close is deduped by ``turn_active``. Assert its position.
+    timeline = [
+        f"status:{data['status']}"
+        if event_type == "external_session_status"
+        else f"item:{data.get('item_type')}"
+        for event_type, data in sink.posts
+        if event_type in ("external_session_status", "external_conversation_item")
+    ]
+    assert timeline.index("status:idle") > timeline.index("item:function_call_output"), (
+        f"IDLE fired before the tool finished — the spinner cleared mid-turn: {timeline}"
+    )
+    messages = [
+        data
+        for kind, data in sink.posts
+        if kind == "external_conversation_item"
+        and data.get("item_type") == "message"
+        and data["item_data"].get("role") == "assistant"
+    ]
+    assert len(messages) == 1
+    assert "error" not in str(messages[0]).lower()
+    assert "error" not in sink.item_types()
+    answer_index = sink.posts.index(("external_conversation_item", messages[0]))
+    idle_index = next(
+        index
+        for index, (kind, data) in enumerate(sink.posts)
+        if kind == "external_session_status" and data.get("status") == "idle"
+    )
+    assert answer_index < idle_index
 
 
 def test_turn_close_false_for_streamed_planner_that_dispatched_a_tool() -> None:
@@ -4167,6 +4242,467 @@ def test_detect_rotation_real_capture_shape() -> None:
         ),
     }
     assert reader._detect_rotated_cascade(summaries, _BOUND_CASCADE) == _OTHER_CASCADE
+
+
+# ---------------------------------------------------------------------------
+# Placeholder recovery: discovery adopts the TUI-minted cascade in place
+# ---------------------------------------------------------------------------
+
+
+def test_typed_root_cascade_picks_newest_user_input_root() -> None:
+    """The most recently typed-into root cascade is the recovery candidate."""
+    summaries = {
+        _BOUND_CASCADE: _summary(last_user_input_time="2026-06-23T17:34:54.152668Z"),
+        _OTHER_CASCADE: _summary(last_user_input_time="2026-06-23T17:50:29.232919Z"),
+    }
+    assert reader._typed_root_cascade(summaries) == _OTHER_CASCADE
+
+
+def test_typed_root_cascade_ignores_never_typed_cascades() -> None:
+    """A cascade without ``lastUserInputTime`` (the cold-start phantom or a bare
+    /clear mint) is never adopted: it is a conversation the TUI never shows."""
+    summaries = {
+        _BOUND_CASCADE: _summary(last_modified_time="2026-06-23T17:50:32.565300Z"),
+        _OTHER_CASCADE: _summary(),
+    }
+    assert reader._typed_root_cascade(summaries) is None
+
+
+def test_typed_root_cascade_ignores_subagent_children() -> None:
+    """A typed-into SUBAGENT conversation is not a recovery target."""
+    summaries = {
+        _OTHER_CASCADE: _child_summary(
+            parent_cascade_id=_BOUND_CASCADE,
+            last_user_input_time="2026-08-01T10:50:00.000000Z",
+        ),
+    }
+    assert reader._typed_root_cascade(summaries) is None
+
+
+def test_typed_root_cascade_ignores_non_cascade_trajectories() -> None:
+    """A non-cascade trajectory never qualifies, typed or not."""
+    summaries = {
+        _OTHER_CASCADE: _summary(
+            last_user_input_time="2026-06-23T17:50:29.232919Z",
+            trajectory_type="CORTEX_TRAJECTORY_TYPE_UNKNOWN",
+        ),
+    }
+    assert reader._typed_root_cascade(summaries) is None
+
+
+def test_typed_root_cascade_ignores_non_uuid_ids() -> None:
+    """A key that is not a UUID is never a candidate, however recently it was
+    typed into: the id becomes a file name and a ``--conversation`` argument."""
+    summaries = {
+        "../../outside-the-conversations-dir": _summary(
+            last_user_input_time="2026-06-23T17:50:29.232919Z"
+        ),
+        _OTHER_CASCADE: _summary(last_user_input_time="2026-06-23T17:34:54.152668Z"),
+    }
+    assert reader._typed_root_cascade(summaries) == _OTHER_CASCADE
+
+
+def _placeholder_bridge_dir(tmp_path: Path, *, with_pane: bool = True) -> Path:
+    """A bridge dir stuck on the launcher placeholder (cold-start gave up)."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(exist_ok=True)
+    (bridge_dir / "state.json").write_text(
+        json.dumps({"session_id": _SESSION_ID, "conversation_id": "agy_conv_placeholder"}),
+        encoding="utf-8",
+    )
+    if with_pane:
+        socket = tmp_path / "tmux.sock"
+        socket.touch()
+        write_tmux_target(bridge_dir, socket_path=socket, tmux_target="main")
+    return bridge_dir
+
+
+def _own_conversation_db(bridge_dir: Path, cascade_id: str) -> None:
+    """Drop the ownership proof: the cascade's db in THIS session's Gemini dir."""
+    convs = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations"
+    convs.mkdir(parents=True, exist_ok=True)
+    (convs / f"{cascade_id}.db").write_bytes(b"")
+
+
+def _typed_body(cascade_id: str) -> dict[str, Any]:
+    """A ``GetAllCascadeTrajectories`` body where ``cascade_id`` was typed into."""
+    return {
+        "trajectorySummaries": {
+            cascade_id: _summary(last_user_input_time="2026-06-23T17:50:29.232919Z"),
+        }
+    }
+
+
+def test_placeholder_recovery_adopts_typed_tui_cascade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A typed-into, locally-owned root cascade replaces the stale placeholder."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda _p: _typed_body(_CASCADE_ID)
+    )
+
+    assert reader._recover_placeholder_cascade(bridge_dir) == _CASCADE_ID
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _CASCADE_ID
+    assert state.session_id == _SESSION_ID
+
+
+def test_placeholder_recovery_requires_an_advertised_local_pane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No advertised local pane means no scan: turns are typed through that
+    pane, and a blind port scan on a multi-agy host could reach a foreign agy."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path, with_pane=False)
+
+    def _no_scan(_s: object, _t: object, **_kwargs: object) -> int | None:
+        raise AssertionError("recovery must not resolve a port without a local pane")
+
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", _no_scan)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "agy_conv_placeholder"
+
+
+def test_placeholder_recovery_requires_the_advertised_socket_on_this_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An advertised pane whose socket is not on this host (a remote runner) is
+    not scanned either: nothing typed through it could have come from here."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    (tmp_path / "tmux.sock").unlink()
+
+    def _no_scan(_s: object, _t: object, **_kwargs: object) -> int | None:
+        raise AssertionError("recovery must not resolve a port for a socket that is not local")
+
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", _no_scan)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "agy_conv_placeholder"
+
+
+def test_placeholder_recovery_refuses_a_foreign_cascade_and_reports_it_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A typed cascade whose db is not in this session's Gemini dir is refused on
+    every scan (adopting a foreign agy's cascade would durably cross-bind the
+    session). The first miss is logged at DEBUG (usually agy's write lag), the
+    second at WARNING (a foreign agy), and later repeats at DEBUG again."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    # No conversation db is written: the scan answer came from a foreign agy.
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda _p: _typed_body(_CASCADE_ID)
+    )
+    scan_log = reader._RecoveryScanLog()
+
+    with caplog.at_level(logging.DEBUG, logger=reader.__name__):
+        for _ in range(3):
+            assert reader._recover_placeholder_cascade(bridge_dir, scan_log=scan_log) is None
+
+    levels = [
+        record.levelname
+        for record in caplog.records
+        if "in this session's Gemini dir" in record.getMessage()
+    ]
+    assert levels == ["DEBUG", "WARNING", "DEBUG"]
+    assert scan_log.foreign_misses == {_CASCADE_ID: 3}
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "agy_conv_placeholder"
+
+
+def test_placeholder_recovery_retries_after_a_failed_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed ``GetAllCascadeTrajectories`` leaves the placeholder untouched and
+    the next round adopts the typed cascade."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    scans = 0
+
+    def _flaky_scan(_port: int) -> dict[str, Any]:
+        nonlocal scans
+        scans += 1
+        if scans == 1:
+            raise httpx.ConnectError("agy not answering yet")
+        return _typed_body(_CASCADE_ID)
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _flaky_scan)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "agy_conv_placeholder"
+
+    assert reader._recover_placeholder_cascade(bridge_dir) == _CASCADE_ID
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _CASCADE_ID
+
+
+def test_placeholder_recovery_noop_when_id_is_already_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-placeholder id in bridge state ends recovery before any probing."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "state.json").write_text(
+        json.dumps({"session_id": _SESSION_ID, "conversation_id": _CASCADE_ID}),
+        encoding="utf-8",
+    )
+
+    def _no_tmux(_bd: Path) -> dict[str, str] | None:
+        raise AssertionError("recovery must not probe once the id is real")
+
+    monkeypatch.setattr(reader, "read_tmux_info", _no_tmux)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+
+
+def test_placeholder_recovery_keeps_waiting_without_a_typed_cascade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With only never-typed cascades on the port there is nothing to adopt yet."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    body = {
+        "trajectorySummaries": {
+            _CASCADE_ID: _summary(last_modified_time="2026-06-23T17:50:32.565300Z"),
+        }
+    }
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda _p: body)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "agy_conv_placeholder"
+
+
+@pytest.mark.parametrize(
+    ("session_id", "conversation_id"),
+    [
+        pytest.param(_SESSION_ID, _OTHER_CASCADE, id="cold-start-bound-a-real-id"),
+        pytest.param(
+            _SESSION_ID, "agy_conv_relaunch", id="recreated-terminal-reseeded-the-placeholder"
+        ),
+        pytest.param("conv_other_session", "agy_conv_placeholder", id="session-changed"),
+    ],
+)
+def test_placeholder_recovery_keeps_state_written_during_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str, conversation_id: str
+) -> None:
+    """State that changed while the scan ran is kept: a racing cold-start's real
+    id, a recreated terminal's new placeholder, or another session. Nothing is adopted."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+
+    def _scan_while_state_changes(_port: int) -> dict[str, Any]:
+        (bridge_dir / "state.json").write_text(
+            json.dumps({"session_id": session_id, "conversation_id": conversation_id}),
+            encoding="utf-8",
+        )
+        return _typed_body(_CASCADE_ID)
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _scan_while_state_changes)
+
+    assert reader._recover_placeholder_cascade(bridge_dir) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert (state.session_id, state.conversation_id) == (session_id, conversation_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_writes", [0, 1], ids=["first-write-ok", "first-write-fails"])
+async def test_discover_records_an_adoption_before_the_port_resolves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_writes: int
+) -> None:
+    """The adopted cascade reaches ``on_adopted`` once, right after it is persisted
+    and before port resolution; a failed state write is retried, not fatal."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda _p: _typed_body(_CASCADE_ID)
+    )
+    # No port ever confirms the cascade, so this discovery run cannot bind.
+    monkeypatch.setattr(reader, "_candidate_agy_rpc_ports", lambda: [_PORT])
+    monkeypatch.setattr(reader, "_conversation_matches", lambda _port, _cid: False)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_PLACEHOLDER_RECOVERY_INTERVAL_S", 0.0)
+    real_write = agy_bridge.write_bridge_state
+    write_failures = [OSError("Too many open files")] * failed_writes
+
+    def _write(bridge_path: Path, state: agy_bridge.AntigravityNativeBridgeState) -> None:
+        if write_failures:
+            raise write_failures.pop()
+        real_write(bridge_path, state)
+
+    monkeypatch.setattr(agy_bridge, "write_bridge_state", _write)
+    adopted: list[tuple[str, str | None]] = []
+
+    async def _on_adopted(cascade_id: str) -> None:
+        persisted = read_bridge_state(bridge_dir)
+        adopted.append((cascade_id, persisted.conversation_id if persisted else None))
+
+    result = await reader._discover(
+        bridge_dir, poll_interval_s=0.0, stop=_stop_after(2), on_adopted=_on_adopted
+    )
+
+    assert result is None
+    assert adopted == [(_CASCADE_ID, _CASCADE_ID)]
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _CASCADE_ID
+
+
+@pytest.mark.asyncio
+async def test_discover_fallback_warning_waits_for_a_round_that_reaches_the_resolver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One ``ColdStartPortLog`` spans a discovery run: rounds that bail out before
+    the port resolver (no pane advertised yet) do not use up the WARNING, the
+    first round that resolves warns, and later rounds are demoted."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path, with_pane=False)
+    warn_flags: list[bool] = []
+
+    def _resolver(
+        _s: object, _t: object, *, log: reader.ColdStartPortLog | None = None
+    ) -> int | None:
+        # Stand in for the resolver taking its fallback branch.
+        assert log is not None
+        warn_flags.append(not log.fallback_reported)
+        log.fallback_reported = True
+        return None
+
+    sleeps = 0
+
+    async def _advertise_pane_on_second_sleep(_seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps == 2:
+            socket = tmp_path / "tmux.sock"
+            socket.touch()
+            write_tmux_target(bridge_dir, socket_path=socket, tmux_target="main")
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", _resolver)
+    monkeypatch.setattr(reader, "_PLACEHOLDER_RECOVERY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(reader, "_sleep", _advertise_pane_on_second_sleep)
+
+    assert await reader._discover(bridge_dir, poll_interval_s=0.0, stop=_stop_after(3)) is None
+    assert warn_flags == [True, False]
+
+
+def _recovering_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, _PostSink]:
+    """A placeholder bridge dir whose scan adopts the typed cascade and whose poll
+    mirrors one committed reply; returns the bridge dir and the event sink."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda _p, **_kwargs: _typed_body(_CASCADE_ID)
+    )
+    monkeypatch.setattr(reader, "get_available_models", lambda *_args, **_kwargs: {})
+    text = _load("planner_response_text")
+    sink = _PostSink()
+    monkeypatch.setattr(
+        reader,
+        "stream_agent_state_updates",
+        _RaisingStream(httpx.ConnectError("stream disabled for poll test")),
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[text], [text]]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    return bridge_dir, sink
+
+
+@pytest.mark.asyncio
+async def test_supervise_reader_recovers_placeholder_and_mirrors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """The reader escapes the placeholder deadlock: it adopts the TUI-minted
+    cascade, mirrors the typed turn, and records the adopted cascade for
+    ``--resume`` (no rotation-based first adoption will ever run for it)."""
+    bridge_dir, sink = _recovering_reader(tmp_path, monkeypatch)
+
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.patches: list[tuple[str, dict[str, object] | None]] = []
+
+        async def patch(self, url: str, json: dict[str, object] | None = None) -> httpx.Response:
+            self.patches.append((url, json))
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
+
+    client = _RecordingClient()
+
+    async def _on_pending(_cascade_id: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    await reader.supervise_reader(
+        bridge_dir,
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, client),
+        on_pending_interaction=cast(Any, _on_pending),
+        poll_interval_s=0.0,
+        stop=_stop_after(4),
+    )
+
+    # The adopted TUI cascade replaced the placeholder under the SAME session.
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _CASCADE_ID
+    assert state.session_id == _SESSION_ID
+    # The reply was mirrored — the deadlock (nothing ever posted) is gone.
+    assert sink.item_types() == ["message"]
+    # The adopted cascade is recorded for --resume, like first-cascade adoption.
+    assert client.patches == [
+        (f"/v1/sessions/{_SESSION_ID}", {"external_session_id": _CASCADE_ID})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_supervise_reader_recovery_survives_a_failed_resume_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Recording the adopted cascade for --resume is best-effort: a failing PATCH
+    is logged and the reader still binds the cascade and mirrors the turn."""
+    bridge_dir, sink = _recovering_reader(tmp_path, monkeypatch)
+
+    class _UnreachableClient:
+        async def patch(self, url: str, json: dict[str, object] | None = None) -> httpx.Response:
+            raise httpx.ConnectError("server unreachable")
+
+    async def _on_pending(_cascade_id: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    await reader.supervise_reader(
+        bridge_dir,
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, _UnreachableClient()),
+        on_pending_interaction=cast(Any, _on_pending),
+        poll_interval_s=0.0,
+        stop=_stop_after(4),
+    )
+
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _CASCADE_ID
+    assert sink.item_types() == ["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -5628,8 +6164,10 @@ async def test_registration_carries_the_role_type_and_spawning_tool_call(
         await _cancel_mirrors(state)
 
 
+@pytest.mark.parametrize("status", [500, 409])
 async def test_a_rejected_registration_starts_no_mirror(
     monkeypatch: pytest.MonkeyPatch,
+    status: int,
 ) -> None:
     """
     A server that will not mint a child leaves nothing polling for it.
@@ -5637,22 +6175,86 @@ async def test_a_rejected_registration_starts_no_mirror(
     Without this the mirror would poll a cascade forever with nowhere to post.
     """
     monkeypatch.setattr(reader, "_mirror_subagent_cascade", _never_returns)
+    posts = 0
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, json={"error": "nope"})
+        nonlocal posts
+        posts += 1
+        return httpx.Response(status, json={"error": {"code": "conflict"}})
 
     client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(_handler))
     state = reader._ReaderState(seen=set(), interacted=set(), port=4242)
 
     async with client:
-        await reader._maybe_mirror_subagents(
-            _invoke_subagent_step(),
-            client=client,
-            session_id=_SESSION_ID,
-            cascade_id=_CASCADE_ID,
-            state=state,
-        )
+        for _ in range(3):
+            await reader._maybe_mirror_subagents(
+                _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+            )
+    assert posts == 3
     assert state.subagent_mirrors == {}
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "The Antigravity sub-agent session is archived.",
+        "The conflicting Antigravity sub-agent title has no exact cascade match.",
+    ],
+)
+async def test_subagent_title_conflict_stops_mirroring_for_reader_lifetime(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reason: str,
+) -> None:
+    """A title conflict is terminal for its cascade and leaves siblings working."""
+    mirrors: asyncio.Queue[str] = asyncio.Queue()
+    registrations: list[str] = []
+    conflict = True
+
+    async def mirror(*, child_cascade_id: str, **_kwargs) -> None:
+        mirrors.put_nowait(child_cascade_id)
+        await _never_returns()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        child_cascade_id = json.loads(request.content)["data"]["cascade_id"]
+        registrations.append(child_cascade_id)
+        if conflict and child_cascade_id == "child-aaa":
+            return httpx.Response(
+                409,
+                json={"detail": {"code": "already_exists", "message": reason}},
+            )
+        return httpx.Response(202, json={"child_session_id": f"session-{child_cascade_id}"})
+
+    monkeypatch.setattr(reader, "_mirror_subagent_cascade", mirror)
+    state = reader._ReaderState(seen=set(), interacted=set(), port=4242)
+    client = httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handler))
+    async with client:
+        try:
+            with caplog.at_level(logging.INFO, logger=reader.__name__):
+                for _ in range(3):
+                    await reader._maybe_mirror_subagents(
+                        _invoke_subagent_step(),
+                        client=client,
+                        session_id=_SESSION_ID,
+                        cascade_id=_CASCADE_ID,
+                        state=state,
+                    )
+                    conflict = False
+            assert registrations == ["child-aaa", "child-bbb"]
+            assert set(state.subagent_mirrors) == {"child-bbb"}
+            assert await asyncio.wait_for(mirrors.get(), 2) == "child-bbb"
+            assert mirrors.empty()
+        finally:
+            await _cancel_mirrors(state)
+    conflict_logs = [record for record in caplog.records if "child-aaa" in record.getMessage()]
+    (record,) = conflict_logs
+    assert record.levelno == logging.INFO
+    assert reason in record.getMessage()
 
 
 async def test_a_settled_invoke_step_does_not_stop_its_children(
@@ -6257,63 +6859,7 @@ async def test_slow_completion_reads_are_sequential_with_transport_timeouts(
     assert peak == 1
 
 
-async def test_child_coverage_failure_is_detected_without_an_omnigent_child_row(
-    tmp_path, monkeypatch
-):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = tmp_path / "bridge"
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            "parent",
-            "host",
-            "/opt/work/project",
-            "auto",
-            3,
-            "ready",
-        ),
-    )
-    proof.prepare_launch(directory)
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [_load("run_command_done")])
-    stopped = []
-
-    def stop(_port, cid):
-        stopped.append(cid)
-        return frozenset({cid})
-
-    monkeypatch.setattr(reader, "force_stop_cascade_tree", stop)
-    posts = []
-
-    def handler(request):
-        body = json.loads(request.content)
-        posts.append(body)
-        return httpx.Response(
-            503 if body["type"] == "external_antigravity_subagent_start" else 200, json={}
-        )
-
-    async with httpx.AsyncClient(
-        base_url="http://server.test", transport=httpx.MockTransport(handler)
-    ) as client:
-        state = reader._ReaderState(seen=set(), interacted=set(), port=4242, bridge_dir=directory)
-        try:
-            await reader._maybe_mirror_subagents(
-                _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
-                client=client,
-                session_id="parent",
-                cascade_id="parent-cascade",
-                state=state,
-            )
-            await asyncio.wait_for(asyncio.gather(*state.governance_watchers.values()), 5)
-        finally:
-            await reader._cancel_subagent_mirrors(state)
-    assert state.subagent_mirrors == {}
-    assert stopped == ["child-aaa"]
-    assert proof.delegation_status(directory) == "failed"
-    messages = [post for post in posts if post["type"] == "external_conversation_item"]
-    assert "delegation is disabled" in messages[0]["data"]["item_data"]["content"][0]["text"]
+# Delegation-proof governance watcher tests removed: AG uses its own settings without re-gating.
 
 
 async def test_full_child_observation_does_not_read_steps_or_revoke_proof(tmp_path, monkeypatch):
@@ -6493,113 +7039,7 @@ async def test_failed_step_does_not_cancel_a_later_pending_call(tmp_path, monkey
     assert proof.hook_receipts(directory, "child-aaa")[1]["finished"] is False
 
 
-@pytest.mark.parametrize("exit_kind", ["cancel", "rotate"])
-async def test_root_exit_drains_child_observation_after_row_registration_fails(
-    tmp_path,
-    monkeypatch,
-    patched_discovery,
-    exit_kind,
-):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.harnesses.antigravity_native import rpc
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = _bridge_dir(tmp_path)
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            _SESSION_ID,
-            "host",
-            "/opt/work/project",
-            "ask",
-            3,
-            "ready",
-        ),
-    )
-    proof.prepare_launch(directory)
-    monkeypatch.setattr(rpc, "running_agy_executables", lambda *_: ())
-    monkeypatch.setattr(
-        reader,
-        "stream_agent_state_updates",
-        _FrameScript(
-            [
-                _frame([_invoke_subagent_step(results=[{"conversationId": "child-aaa"}])]),
-            ]
-        ),
-    )
-    child_waiting, child_ended, rotate = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    child_polls = []
-
-    def snapshot(_port, cid, **_kwargs):
-        if cid == "child-aaa":
-            child_polls.append(cid)
-        return []
-
-    monkeypatch.setattr(reader, "get_trajectory_steps", snapshot)
-
-    def summaries(*_args, **_kwargs):
-        if rotate.is_set():
-            return _rotation_body("next-cascade")
-        return {
-            "trajectorySummaries": {
-                _CASCADE_ID: {"status": "CASCADE_RUN_STATUS_RUNNING"},
-                "child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"},
-            }
-        }
-
-    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summaries)
-
-    async def pause(seconds):
-        if seconds == reader._SUBAGENT_POLL_INTERVAL_S:
-            child_waiting.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                child_ended.set()
-        else:
-            await asyncio.sleep(0)
-
-    monkeypatch.setattr(reader, "_sleep", pause)
-    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
-    registered = []
-
-    def refuse_row(request):
-        registered.append(json.loads(request.content))
-        return httpx.Response(503, json={})
-
-    before = set(asyncio.all_tasks())
-    async with httpx.AsyncClient(
-        base_url="http://server.test", transport=httpx.MockTransport(refuse_row)
-    ) as client:
-        task = asyncio.create_task(
-            reader.supervise_reader(
-                directory,
-                _SESSION_ID,
-                client=client,
-                on_pending_interaction=cast(Any, object()),
-                detect_rotation_interval_s=0.0,
-            )
-        )
-        try:
-            await asyncio.wait_for(child_waiting.wait(), 5)
-            if exit_kind == "cancel":
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task, 5)
-            else:
-                rotate.set()
-                assert await asyncio.wait_for(task, 5) == "next-cascade"
-            assert child_ended.is_set()
-            assert child_polls
-            assert registered[0]["type"] == "external_antigravity_subagent_start"
-            assert not proof.proof_path().exists()
-            assert not (directory / proof.DISABLED_FILE).exists()
-        finally:
-            leftovers = set(asyncio.all_tasks()) - before
-            for pending_task in leftovers:
-                pending_task.cancel()
-            await asyncio.gather(*leftovers, return_exceptions=True)
+# Root-exit governance-watcher drain test removed with AG delegation proof watcher.
 
 
 @pytest.mark.asyncio

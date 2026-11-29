@@ -1,22 +1,56 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useSharing, useSetSharing } from "@/hooks/useSharing";
 import { AdminGeneralPage } from "./AdminGeneralPage";
 
-const mocks = vi.hoisted(() => ({ isAdmin: true, singleUser: false, nestedAgents: true }));
+/** Settings rows read shell support through queries, as under the app. */
+const queryClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+const mocks = vi.hoisted(() => ({
+  isAdmin: true,
+  singleUser: false,
+  nestedAgents: true,
+  advisorAvailable: false,
+  advisor: undefined as { can_manage_workspace: boolean } | undefined,
+  attachmentLimits: undefined as { file_bytes?: number | null } | undefined,
+  attachmentOversizeToFilesystem: false,
+}));
 vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => mocks.isAdmin }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ single_user: mocks.singleUser, sibling_sessions: mocks.nestedAgents }),
+  useServerInfo: () => ({
+    single_user: mocks.singleUser,
+    sibling_sessions: mocks.nestedAgents,
+    attachment_limits: mocks.attachmentLimits,
+    attachment_oversize_to_filesystem: mocks.attachmentOversizeToFilesystem,
+  }),
 }));
 vi.mock("@/hooks/useSharing", () => ({ useSharing: vi.fn(), useSetSharing: vi.fn() }));
+vi.mock("@/hooks/useProactiveAgentSettings", () => ({
+  useProactiveAgentSettings: () => ({
+    available: mocks.advisorAvailable || mocks.advisor !== undefined,
+    settings: mocks.advisor,
+  }),
+}));
+vi.mock("@/components/ProactiveAgentAdminControls", () => ({
+  ProactiveAgentAdminControls: () => <div data-testid="advisor-admin-controls" />,
+}));
+vi.mock("@/components/ProactiveAgentSettingControl", () => ({
+  ProactiveAgentSettingControl: ({ scope, children }: { scope: string; children?: ReactNode }) => (
+    <div data-testid={`advisor-control-${scope}`}>{children}</div>
+  ),
+}));
 const mutate = vi.fn();
 
 function renderPage() {
   return render(
-    <MemoryRouter>
-      <AdminGeneralPage />
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient()}>
+      <MemoryRouter>
+        <AdminGeneralPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -25,6 +59,10 @@ beforeEach(() => {
   mocks.isAdmin = true;
   mocks.singleUser = false;
   mocks.nestedAgents = true;
+  mocks.advisorAvailable = false;
+  mocks.advisor = undefined;
+  mocks.attachmentLimits = undefined;
+  mocks.attachmentOversizeToFilesystem = false;
   vi.mocked(useSharing).mockReturnValue({
     data: {
       sibling_session_destinations: "any_host",
@@ -34,6 +72,8 @@ beforeEach(() => {
         "current_host_or_new_sandbox",
         "any_host",
       ],
+      attachment_max_file_bytes: 500 * 1024 * 1024,
+      attachment_max_file_bytes_editable: true,
     },
   } as never);
   vi.mocked(useSetSharing).mockReturnValue({ mutate, isPending: false } as never);
@@ -41,6 +81,33 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("AdminGeneralPage", () => {
+  it("shows the workspace Omni Advisor switch when the server offers it", () => {
+    mocks.nestedAgents = false;
+    mocks.advisor = { can_manage_workspace: true };
+    renderPage();
+    expect(screen.getByTestId("advisor-control-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("advisor-admin-controls")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Nested agent destinations" })).toBeNull();
+  });
+
+  it("hides the Omni Advisor switch from callers who cannot manage it", () => {
+    mocks.advisor = { can_manage_workspace: false };
+    renderPage();
+    expect(screen.queryByTestId("advisor-control-workspace")).toBeNull();
+    expect(screen.queryByTestId("advisor-admin-controls")).toBeNull();
+    expect(screen.queryByTestId("settings-group-admin-proactive-agent")).toBeNull();
+  });
+
+  it("keeps the Omni Advisor group while its settings are loading or failed to load", () => {
+    // The control itself shows the loading or failure state; the page must not
+    // drop the group just because the settings are not in hand yet.
+    mocks.nestedAgents = false;
+    mocks.advisorAvailable = true;
+    renderPage();
+    expect(screen.getByTestId("settings-group-admin-proactive-agent")).toBeInTheDocument();
+    expect(screen.getByTestId("advisor-control-workspace")).toBeInTheDocument();
+  });
+
   it.each(["disabled", "non-admin"])("does not expose destinations when %s", (mode) => {
     mocks.nestedAgents = mode !== "disabled";
     mocks.isAdmin = mode !== "non-admin";
@@ -97,5 +164,74 @@ describe("AdminGeneralPage", () => {
     expect(screen.queryByRole("option", { name: /Current host or new sandbox/ })).toBeNull();
     fireEvent.click(await screen.findByRole("option", { name: /Current host only/ }));
     expect(screen.getByRole("alert")).toHaveTextContent("Save failed");
+  });
+
+  it("shows and saves the attachment size limit even when nested agents and advisor are off", () => {
+    mocks.nestedAgents = false;
+    mocks.attachmentLimits = { file_bytes: 500 * 1024 * 1024 };
+    mocks.attachmentOversizeToFilesystem = true;
+    mutate.mockImplementationOnce((_value, { onSuccess }) => onSuccess());
+    renderPage();
+
+    const input = screen.getByRole("spinbutton", { name: "Attachment size limit" });
+    expect(input).toHaveValue(500);
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "250" } });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(mutate).toHaveBeenCalledWith(
+      { attachment_max_file_bytes: 250 * 1024 * 1024 },
+      expect.anything(),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Saved");
+  });
+
+  it("accepts 0 for unlimited and rejects invalid attachment limit values", () => {
+    mocks.attachmentLimits = { file_bytes: 500 * 1024 * 1024 };
+    mocks.attachmentOversizeToFilesystem = true;
+    renderPage();
+
+    const input = screen.getByRole("spinbutton", { name: "Attachment size limit" });
+    const save = screen.getByRole("button", { name: "Save" });
+
+    fireEvent.change(input, { target: { value: "-5" } });
+    fireEvent.click(save);
+    expect(mutate).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("whole number of MB");
+
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(save);
+    expect(mutate).toHaveBeenCalledWith({ attachment_max_file_bytes: 0 }, expect.anything());
+  });
+
+  it("hides attachment limit when the server omits editability and guards unmodified Enter on sub-MB caps", () => {
+    mocks.attachmentLimits = { file_bytes: 256 * 1024 };
+    mocks.attachmentOversizeToFilesystem = true;
+    const state = vi.mocked(useSharing)().data!;
+    vi.mocked(useSharing).mockReturnValueOnce({
+      data: {
+        ...state,
+        attachment_max_file_bytes: undefined,
+        attachment_max_file_bytes_editable: undefined,
+      },
+    } as never);
+    renderPage();
+    expect(screen.queryByRole("spinbutton", { name: "Attachment size limit" })).toBeNull();
+    cleanup();
+
+    vi.mocked(useSharing).mockReturnValue({
+      data: {
+        ...state,
+        attachment_max_file_bytes: 256 * 1024,
+        attachment_max_file_bytes_editable: true,
+      },
+    } as never);
+    renderPage();
+    const input = screen.getByRole("spinbutton", { name: "Attachment size limit" });
+    expect(input).toHaveValue(1);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(mutate).not.toHaveBeenCalled();
   });
 });

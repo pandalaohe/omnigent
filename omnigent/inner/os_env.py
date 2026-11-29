@@ -8,6 +8,7 @@ import base64
 import codecs
 import contextlib
 import errno
+import functools
 import json
 import logging
 import os
@@ -19,11 +20,11 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
 
 from omnigent._platform import (
@@ -34,6 +35,7 @@ from omnigent._platform import (
     windows_os_env_shell_path,
 )
 from omnigent.git_commands import run_git
+from omnigent.permission_tiers import PERMISSION_TIERS, PermissionTier
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     strip_runner_auth_secrets,
@@ -67,8 +69,10 @@ from .sandbox import (
     with_additional_read_roots,
     with_additional_write_roots,
 )
+from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
 
 if TYPE_CHECKING:
+    from .claude_model_access import ClaudeModelAccess
     from .egress import EgressProxyHandle
     from .egress.proxy import EgressProxy
 from .sandbox import (
@@ -346,6 +350,8 @@ class OSEnvironment(ABC):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        include_etag: bool = False,
+        if_none_match: str | None = None,
     ) -> OpResult:
         raise NotImplementedError
 
@@ -396,6 +402,11 @@ class OSEnvironment(ABC):
         if policy.copy_on_write_roots:
             raise RuntimeError("This environment cannot own copy-on-write mounts")
 
+    def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
+        """Apply the owning session's credential boundary before executing tools."""
+        del access
+        raise NotImplementedError("This OS environment cannot isolate model credentials")
+
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
         return None
@@ -422,11 +433,15 @@ class _HelperProcessClient:
         egress_rules: list[str] | None = None,
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
+        relaunch_when_stale: bool = False,
+        permission_tier: PermissionTier | None = None,
     ) -> None:
         self._copy_on_write_environment = copy_on_write_environment
+        self._relaunch_when_stale = relaunch_when_stale
         self.cwd = cwd
         self.shell_path = shell_path
         self.sandbox = sandbox
+        self.permission_tier = permission_tier
         self.start_in_scratch = start_in_scratch
         self._egress_rules = egress_rules
         self._egress_allow_private_destinations = egress_allow_private_destinations
@@ -444,6 +459,9 @@ class _HelperProcessClient:
         # helper itself. Cleared in :meth:`_stop_egress_proxy_locked`.
         self._egress_relay_port: int | None = None
         self._proc: subprocess.Popen[str] | None = None
+        # Recompute callable and value of the running helper's launch fingerprint.
+        self._launch: tuple[Callable[[], object], object] | None = None
+        self._launch_env: dict[str, str] | None = None
         # Parent-held containment handle from the sandbox backend's
         # post_spawn hook (e.g. a Windows Job Object). Closed in
         # ``_stop_locked`` to tear down the helper's process tree.
@@ -459,6 +477,7 @@ class _HelperProcessClient:
         # the handle when present.
         self._egress_handle: EgressProxyHandle | None = None
         self._git_ssh_broker: GitSshBroker | None = None
+        self._tcp_egress_broker: TcpEgressBroker | None = None
         self._lock = threading.Lock()
         self._cancel_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
@@ -466,7 +485,20 @@ class _HelperProcessClient:
         # exits, and each request runs on its own short-lived thread.
         self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="os-env-helper")
         self._closed = False
+        self._model_access: ClaudeModelAccess | None = None
         atexit.register(self.close)
+
+    def isolate_model_credentials(self, access: ClaudeModelAccess) -> SandboxPolicy:
+        with self._lock:
+            protected = access.protect_sources(self.sandbox, self.cwd)
+            # Callbacks re-derive equal access; keep the running relay's placeholder.
+            if self._model_access != access:
+                self._stop_locked()
+                self._model_access = access
+            elif self._model_access is not None:
+                self._model_access._adopt_credential(access)
+            self.sandbox = protected
+            return protected
 
     def request(
         self, payload: OpRequest, *, cancel_event: threading.Event | None = None
@@ -574,9 +606,29 @@ class _HelperProcessClient:
         return {"error": f"os_env helper failed: {exc}"}
 
     def _ensure_started_locked(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
+        if (
+            self._proc is not None
+            and self._proc.poll() is None
+            and not self._launch_is_stale_locked()
+        ):
             return
+        if self._proc is not None:
+            self._stop_locked()
         self._start_locked()
+
+    def _launch_is_stale_locked(self) -> bool:
+        """Whether a fresh launch would have different mounts or inherited values."""
+        # Proxy sources resolve at startup, including values filtered from the helper.
+        if self._relaunch_when_stale and self.sandbox.credential_proxy is not None:
+            return True
+        if self._launch_env is not None and (
+            build_helper_env(os.environ, self.sandbox) != self._launch_env
+        ):
+            return True
+        if self._launch is None:
+            return False
+        recompute, fingerprint = self._launch
+        return fingerprint is None or recompute() != fingerprint
 
     def _start_locked(self) -> None:
         try:
@@ -587,9 +639,15 @@ class _HelperProcessClient:
 
     def _start_unchecked_locked(self) -> None:
         sandbox = self.sandbox
+        if sandbox.active:
+            # Editable installs need the framework inside the helper's mount namespace.
+            sandbox = with_additional_read_roots(sandbox, [Path(__file__).resolve().parents[1]])
+            if self._model_access is not None:
+                sandbox = self._model_access.protect_sources(sandbox, self.cwd)
         if self._copy_on_write_environment is not None:
             self._copy_on_write_environment.prepare(sandbox)
         env = build_helper_env(os.environ, sandbox)
+        self._launch_env = env.copy() if self._relaunch_when_stale else None
         project_root = str(_project_root())
         existing_pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
@@ -625,6 +683,12 @@ class _HelperProcessClient:
                     sandbox=sandbox,
                     cwd=self.cwd,
                 )
+            if self._model_access is not None:
+                home = self._tmpdir / "home"
+                (home / ".claude").mkdir(parents=True)
+                self._model_access.worker_environment(env, home)
+            if credential_runtime is not None:
+                # Restore only the validated placeholders and config after scrubbing.
                 env.update(credential_runtime.helper_env_updates)
                 # Materialize placeholder-only config files (e.g. a
                 # ``.databrickscfg`` listing proxied profiles with
@@ -632,11 +696,9 @@ class _HelperProcessClient:
                 # tool at them. No real secret is written to the sandbox.
                 _write_credential_proxy_files(env, credential_runtime.sandbox_files, self._tmpdir)
 
-        # Start L7 egress proxy if rules are configured. The proxy
-        # listens on a Unix socket in the scratch tmpdir; the helper
-        # starts a relay inside the network namespace that bridges
-        # loopback TCP to this socket.
-        if self._egress_rules and self._tmpdir is not None:
+        # Model inference always uses the relay; ordinary HTTP access needs rules.
+        # The helper bridges private loopback to the parent's Unix socket.
+        if (self._egress_rules or self._model_access is not None) and self._tmpdir is not None:
             sandbox = self._start_egress_proxy_locked(
                 sandbox,
                 env,
@@ -649,8 +711,14 @@ class _HelperProcessClient:
             self._git_ssh_broker = start_git_ssh_broker(sandbox.git_ssh, self._tmpdir)
             apply_git_ssh_env(env, self._git_ssh_broker)
             sandbox = replace(sandbox, git_ssh_socket_path=str(self._git_ssh_broker.socket_path))
+        if sandbox.tcp_egress and self._tmpdir is not None:
+            self._tcp_egress_broker = start_tcp_egress_broker(sandbox.tcp_egress, self._tmpdir)
+            apply_tcp_egress_env(env, self._tcp_egress_broker)
+            sandbox = replace(
+                sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path)
+            )
 
-        if self._tmpdir is not None:
+        if sandbox.active and self._tmpdir is not None:
             set_sandbox_env(env, self._tmpdir)
 
         config: dict[str, JsonValue] = {
@@ -658,6 +726,8 @@ class _HelperProcessClient:
             "shell_path": self.shell_path,
             "sandbox": sandbox.to_jsonable(),
         }
+        if self.permission_tier is not None:
+            config["permission_tier"] = self.permission_tier
         # S4 (security): include the per-helper Proxy-Authorization
         # token IF egress is active. Delivered ONLY via the pipe FD,
         # not via the policy (which serialises to logs/dumps) and not
@@ -731,12 +801,16 @@ class _HelperProcessClient:
         # in resolve_sandbox without going through the registry).
         if sandbox.active:
             backend = get_backend(sandbox.backend_type)
-            spawn_argv = backend.wrap_launcher_argv(
-                helper_argv,
-                sandbox,
-                self.cwd,
-                chdir=helper_cwd if helper_cwd != self.cwd else None,
-            )
+            chdir = helper_cwd if helper_cwd != self.cwd else None
+            if self._relaunch_when_stale:
+                backend.prepare_launcher_filesystem(sandbox, self.cwd)
+                fingerprint = functools.partial(
+                    backend.launch_fingerprint, helper_argv, sandbox, self.cwd, chdir=chdir
+                )
+                # Taken before the wrap so a racing change errs toward a relaunch.
+                launched = fingerprint()
+                self._launch = (fingerprint, launched)
+            spawn_argv = backend.wrap_launcher_argv(helper_argv, sandbox, self.cwd, chdir=chdir)
         else:
             spawn_argv = helper_argv
         # ``pass_fds`` (POSIX only) unsets ``FD_CLOEXEC`` on ``r_fd`` so the
@@ -796,7 +870,16 @@ class _HelperProcessClient:
         stderr = ""
         if self._proc.stderr is not None:
             try:
-                stderr = self._proc.stderr.read().strip()
+                # Descendants can keep stderr open after the launcher exits.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=1)
+                stderr_fd = self._proc.stderr.fileno()
+                os.set_blocking(stderr_fd, False)
+                stderr = (
+                    os.read(stderr_fd, 64 * 1024)
+                    .decode(cast(TextIO, self._proc.stderr).encoding, errors="replace")
+                    .strip()
+                )
             except Exception:  # noqa: BLE001 — stderr read is best-effort for error detail
                 stderr = ""
         returncode = self._proc.poll()
@@ -807,6 +890,8 @@ class _HelperProcessClient:
     def _stop_locked(self) -> None:
         proc = self._proc
         self._proc = None
+        self._launch = None
+        self._launch_env = None
         try:
             if proc is None:
                 return
@@ -846,6 +931,12 @@ class _HelperProcessClient:
                 except Exception:
                     logger.exception("Git SSH broker stop failed")
                 self._git_ssh_broker = None
+            if self._tcp_egress_broker is not None:
+                try:
+                    self._tcp_egress_broker.stop()
+                except Exception:
+                    logger.exception("TCP egress broker stop failed")
+                self._tcp_egress_broker = None
             cleanup_private_tmpdir(self._tmpdir)
             self._tmpdir = None
 
@@ -919,6 +1010,7 @@ class _HelperProcessClient:
             config FD to pick up.
         """
 
+        from .claude_gateway_shim import gateway_body_transform
         from .egress import apply_egress_env, start_egress_proxy
 
         assert self._tmpdir is not None
@@ -935,6 +1027,10 @@ class _HelperProcessClient:
             allow_private_destinations=self._egress_allow_private_destinations,
             require_auth=True,
             credential_rewrites=credential_rewrites,
+            model_access=self._model_access,
+            request_body_transform=gateway_body_transform(self._model_access.base_url)
+            if self._model_access is not None
+            else None,
         )
 
         # S4 (security): hold the controller refs on the client so
@@ -966,6 +1062,7 @@ class _HelperProcessClient:
 
         return replace(
             sandbox,
+            allow_network=False if self._model_access is not None else sandbox.allow_network,
             egress_relay_port=handle.relay_port,
             egress_socket_path=str(handle.socket_path),
         )
@@ -1005,6 +1102,11 @@ class CallerProcessOSEnvironment(OSEnvironment):
 
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
     _owns_copy_on_write: bool = False
+    _relaunch_when_stale: bool = False
+    _permission_tier: PermissionTier | None = None
+
+    def isolate_model_credentials(self, access: ClaudeModelAccess) -> None:
+        self.sandbox = self._helper.isolate_model_credentials(access)
 
     @property
     def copy_on_write_environment(self) -> CopyOnWriteEnvironment | None:
@@ -1038,6 +1140,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
             egress_rules=self._egress_rules,
             egress_allow_private_destinations=self._egress_allow_private_destinations,
             copy_on_write_environment=self._copy_on_write_environment,
+            relaunch_when_stale=self._relaunch_when_stale,
+            permission_tier=self._permission_tier,
         )
 
     async def read(
@@ -1048,22 +1152,26 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        include_etag: bool = False,
+        if_none_match: str | None = None,
     ) -> OpResult:
         if offset < 1:
             return {"error": "offset must be >= 1"}
         if limit is not None and limit < 1:
             return {"error": "limit must be >= 1"}
-        result = await run_sync_on_thread(
-            self._helper.request,
-            {
-                "op": "read",
-                "path": path,
-                "offset": offset,
-                "limit": limit,
-                "max_bytes": max_bytes,
-                "regular_only": regular_only,
-            },
-        )
+        req: dict[str, JsonValue] = {
+            "op": "read",
+            "path": path,
+            "offset": offset,
+            "limit": limit,
+            "max_bytes": max_bytes,
+            "regular_only": regular_only,
+        }
+        if include_etag:
+            req["include_etag"] = True
+        if if_none_match is not None:
+            req["if_none_match"] = if_none_match
+        result = await run_sync_on_thread(self._helper.request, req)
         return cast(OpResult, result)
 
     async def write(self, path: str, content: str) -> OpResult:
@@ -1177,16 +1285,34 @@ def create_os_environment(
     copy_on_write_environment: CopyOnWriteEnvironment | None = None,
     sandbox_policy: SandboxPolicy | None = None,
     additional_read_roots: Sequence[Path] = (),
+    relaunch_when_stale: bool = False,
+    model_access: ClaudeModelAccess | None = None,
+    permission_tier: PermissionTier | None = None,
 ) -> OSEnvironment | None:
-    """Instantiate the configured OS environment."""
+    """Instantiate the configured OS environment.
+
+    :param relaunch_when_stale: Relaunch the helper before a request once a
+        fresh launch would have different mounts or inherited environment
+        values. Credential-proxy helpers relaunch for every request to resolve
+        their sources again. A relaunch discards the helper's scratch dir.
+    :param permission_tier: Resolved session permission tier when known by the
+        caller. Tier ``"full"`` skips the cwd/grant reach check in the helper
+        while keeping any active OS sandbox boundary intact.
+    """
     if spec is None:
         return None
+    if permission_tier is not None and permission_tier not in PERMISSION_TIERS:
+        raise ValueError(f"Unsupported permission_tier: {permission_tier!r}")
     if spec.type != "caller_process":
         raise NotImplementedError(f"os_env type '{spec.type}' is not implemented")
 
     cwd = Path(spec.cwd or os.getcwd()).resolve(strict=False)
     fork_dir: Path | None = None
     if spec.fork:
+        if model_access is not None:
+            original_policy = sandbox_policy or resolve_sandbox(spec, cwd)
+            if original_policy.active:
+                model_access.protect_sources(original_policy, cwd)
         fork_dir = Path(tempfile.mkdtemp(prefix="omnigent-fork-"))
         effective_cwd = fork_dir / "root"
         _copy_tree(cwd, effective_cwd)
@@ -1204,7 +1330,7 @@ def create_os_environment(
     egress_allow_private = (
         spec.sandbox.egress_allow_private_destinations if spec.sandbox else False
     )
-    return CallerProcessOSEnvironment(
+    environment = CallerProcessOSEnvironment(
         spec=spec,
         cwd=cwd,
         sandbox=sandbox,
@@ -1214,7 +1340,12 @@ def create_os_environment(
         _start_in_scratch=spec.start_in_scratch,
         _egress_rules=egress_rules,
         _egress_allow_private_destinations=egress_allow_private,
+        _relaunch_when_stale=relaunch_when_stale,
+        _permission_tier=permission_tier,
     )
+    if model_access is not None:
+        environment.isolate_model_credentials(model_access)
+    return environment
 
 
 def default_os_env_spec_for_type(env_type: str) -> OSEnvSpec:
@@ -1236,6 +1367,7 @@ def _handle_helper_request(
     cwd: Path,
     shell_path: str,
     sandbox: SandboxPolicy,
+    permission_tier: PermissionTier | None = None,
 ) -> OpResult:
     op = request.get("op")
     if op == "git":
@@ -1261,7 +1393,9 @@ def _handle_helper_request(
             return {"error": "Invalid Git read request"}
         try:
             git_cwd = _resolve_path(cwd, target)
-            _assert_within_reach(cwd, sandbox, git_cwd, need_write=False)
+            _assert_within_reach(
+                cwd, sandbox, git_cwd, need_write=False, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, git_cwd, cwd)
             options = ["--no-ext-diff", "--no-textconv"] if args[0] == "diff" else []
             argv = [
@@ -1310,7 +1444,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=False)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=False, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, path, cwd)
         except PermissionError as exc:
             return {"error": str(exc)}
@@ -1332,6 +1468,16 @@ def _handle_helper_request(
                 return {"content": content.decode("utf-8"), "encoding": "utf-8"}
             except (OSError, UnicodeError) as exc:
                 return {"error": str(exc)}
+        include_etag = bool(request.get("include_etag"))
+        if_none_match_raw = request.get("if_none_match")
+        if_none_match = if_none_match_raw if isinstance(if_none_match_raw, str) else None
+        if (
+            (include_etag or if_none_match is not None)
+            and offset == 1
+            and request.get("limit") is None
+            and max_bytes is not None
+        ):
+            return _read_conditional_impl(path, max_bytes, if_none_match)
         return _read_impl(
             path,
             offset,
@@ -1345,7 +1491,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=True)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=True, permission_tier=permission_tier
+            )
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
             return {"error": str(exc)}
@@ -1366,7 +1514,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string"}
         path = _resolve_path(cwd, raw_path)
         try:
-            _assert_within_reach(cwd, sandbox, path, need_write=True)
+            _assert_within_reach(
+                cwd, sandbox, path, need_write=True, permission_tier=permission_tier
+            )
             _assert_read_allowed(sandbox, path, cwd)
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
@@ -1385,7 +1535,9 @@ def _handle_helper_request(
             return {"error": "path must be a non-empty string", "code": "invalid_path"}
         if not isinstance(recursive, bool):
             return {"error": "recursive must be a boolean", "code": "invalid_path"}
-        return _delete_impl(cwd, sandbox, raw_path, recursive=recursive)
+        return _delete_impl(
+            cwd, sandbox, raw_path, recursive=recursive, permission_tier=permission_tier
+        )
 
     if op == "shell":
         command = request.get("command")
@@ -1465,6 +1617,7 @@ def _assert_within_reach(
     resolved: Path,
     *,
     need_write: bool,
+    permission_tier: PermissionTier | None = None,
 ) -> None:
     """Confine a file-tool op to *cwd*, extended by declared sandbox grants.
 
@@ -1480,6 +1633,9 @@ def _assert_within_reach(
 
     Precedence and grant semantics:
 
+    - When *permission_tier* is ``"full"``, this reach check is skipped for
+      the session; active OS sandboxes keep their own allow-list checks and
+      backend masks unchanged.
     - A path inside *cwd* is always permitted here (the active-sandbox
       allow-list narrowing in :func:`_assert_read_allowed` /
       :func:`_assert_write_allowed` still runs afterwards, unchanged).
@@ -1515,9 +1671,13 @@ def _assert_within_reach(
     :param need_write: ``True`` for write / edit ops (only write grants admit
         an out-of-cwd path); ``False`` for read ops (read OR write grants
         admit).
+    :param permission_tier: Resolved session permission tier when known; only
+        ``"full"`` bypasses this reach check.
     :raises PermissionError: If *resolved* is outside *cwd* and no grant of
         the required kind covers it.
     """
+    if permission_tier is not None and not policy.active:
+        return
     for root in reachable_roots(cwd, policy):
         # Read grants admit reads only; write grants admit both.
         if need_write and root.access != "write":
@@ -1570,7 +1730,14 @@ _DIR_TRAVERSE_FLAGS = (
 )
 
 
-def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive: bool) -> OpResult:
+def _delete_impl(
+    cwd: Path,
+    sandbox: SandboxPolicy,
+    raw_path: str,
+    *,
+    recursive: bool,
+    permission_tier: PermissionTier | None = None,
+) -> OpResult:
     """Remove the entry *raw_path* names, confined like a write and never followed.
 
     The parent is resolved and the entry must be within write reach, exactly as
@@ -1602,7 +1769,7 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
     parent = _resolve_path(cwd, parent_raw or ".")
     entry = parent / name
     try:
-        _assert_within_reach(cwd, sandbox, entry, need_write=True)
+        _assert_within_reach(cwd, sandbox, entry, need_write=True, permission_tier=permission_tier)
     except PermissionError:
         # Not str(exc): that names where an outward symlink points.
         return {"error": f"Path {raw_path!r} escapes the environment root", "code": "invalid_path"}
@@ -1619,7 +1786,7 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
             "error": f"Write access to {raw_path!r} is blocked by sandbox",
             "code": "permission_denied",
         }
-    anchor = _delete_anchor(cwd, sandbox, parent, entry)
+    anchor = _delete_anchor(cwd, sandbox, parent, entry, permission_tier=permission_tier)
     if anchor is None:
         return {"error": f"Cannot delete the reachable root {raw_path!r}", "code": "invalid_path"}
     try:
@@ -1637,7 +1804,12 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
 
 
 def _delete_anchor(
-    cwd: Path, sandbox: SandboxPolicy, parent: Path, entry: Path
+    cwd: Path,
+    sandbox: SandboxPolicy,
+    parent: Path,
+    entry: Path,
+    *,
+    permission_tier: PermissionTier | None = None,
 ) -> tuple[Path, tuple[str, ...]] | None:
     """Pick the trusted directory a delete walks from.
 
@@ -1645,17 +1817,23 @@ def _delete_anchor(
     :param sandbox: Resolved sandbox policy carrying the declared grants.
     :param parent: Resolved parent of the entry.
     :param entry: The entry, parent resolved and leaf not.
+    :param permission_tier: Resolved session permission tier when known.
     :returns: ``(base, parts)``: a write grant to open by path and the
         components from it down to *parent*, or ``None`` when *entry* is a
         grant root whose parent no grant covers.
     """
-    for root in reachable_roots(cwd, sandbox):
+    roots = reachable_roots(cwd, sandbox)
+    for root in roots:
         if root.access != "write":
             continue
         if root.kind == "tree" and root.contains(parent):
             return root.path, parent.relative_to(root.path).parts
         if root.kind == "file" and root.path == entry:
             return parent, ()
+    if any(root.kind == "tree" and root.path.is_relative_to(entry) for root in roots):
+        return None
+    if permission_tier is not None and not sandbox.active and parent.anchor:
+        return Path(parent.anchor), parent.parts[1:]
     return None
 
 
@@ -1803,6 +1981,78 @@ def _read_binary_impl(path: Path, max_bytes: int | None) -> OpResult:
         "returned_bytes": len(payload),
         "truncated": len(payload) < total,
     }
+
+
+def _read_conditional_impl(
+    path: Path,
+    max_bytes: int,
+    if_none_match: str | None = None,
+) -> OpResult:
+    """Single-descriptor conditional read: fstat, ETag match, and bounded read on one fd.
+
+    Derives the weak ETag and reads bytes from the same open descriptor so a
+    concurrent path replacement cannot pair one inode's validator with another
+    file's bytes.
+    """
+    from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
+
+    if max_bytes < 1:
+        return {"error": "max_bytes must be >= 1"}
+    try:
+        with path.open("rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return {"error": f"Path {path} is not a regular file"}
+            etag = workspace_file_etag(fst)
+            if if_none_match_matches(if_none_match, etag):
+                return {"path": str(path), "not_modified": True, "etag": etag}
+            raw = fh.read(max(max_bytes + 1, _BINARY_SNIFF_BYTES))
+    except OSError as exc:
+        return {"error": str(exc)}
+
+    truncated = len(raw) > max_bytes
+    capped = raw[:max_bytes]
+    prefix = raw[:_BINARY_SNIFF_BYTES]
+    is_binary = b"\x00" in prefix
+    if not is_binary:
+        try:
+            codecs.getincrementaldecoder("utf-8")("strict").decode(prefix, final=False)
+        except UnicodeDecodeError:
+            is_binary = True
+    text: str | None = None
+    if not is_binary:
+        try:
+            text = codecs.getincrementaldecoder("utf-8")("strict").decode(
+                capped, final=not truncated
+            )
+        except UnicodeDecodeError:
+            is_binary = True
+
+    if is_binary:
+        result: OpResult = {
+            "path": str(path),
+            "content": base64.b64encode(capped).decode("ascii"),
+            "encoding": "base64",
+            "total_bytes": fst.st_size,
+            "returned_bytes": len(capped),
+            "truncated": truncated,
+        }
+    else:
+        assert text is not None
+        lines = text.splitlines(keepends=True)
+        result = {
+            "path": str(path),
+            "content": text,
+            "encoding": "utf-8",
+            "offset": 1,
+            "limit": len(lines),
+            "returned_lines": len(lines),
+            "total_lines": None if truncated else len(lines),
+            "truncated": truncated,
+        }
+    if etag is not None:
+        result["etag"] = etag
+    return result
 
 
 def _read_impl(
@@ -2002,24 +2252,15 @@ def _shell_impl(
             else:
                 env[key] = value
     try:
-        with subprocess.Popen(
+        completed = _proc.run_isolated(
             argv,
             cwd=str(cwd),
             env=env,
             text=True,
             errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **_proc.spawn_kwargs(),
-        ) as process:
-            try:
-                _proc.remember_process_group(process)
-                stdout, stderr = process.communicate(timeout=timeout)
-            except BaseException:
-                # The shell can exit before children release its output pipes.
-                _proc.kill_tree(process)
-                raise
-            returncode = process.wait()
+            capture_output=True,
+            timeout=timeout,
+        )
     except subprocess.TimeoutExpired as exc:
         # ``subprocess.TimeoutExpired.stdout``/``stderr`` are ``str | bytes
         # | None`` from the stdlib; widening the op result at this boundary
@@ -2040,8 +2281,9 @@ def _shell_impl(
         return {"error": f"Failed to run shell command: {exc}"}
 
     # Windows reader threads can leave a stream unset when reading fails.
-    stdout = stdout or ""
-    stderr = stderr or ""
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    returncode = completed.returncode
     detail = stderr.strip() or stdout.strip()
     stdout = _truncate_output(stdout, "stdout", max_output)
     stderr = _truncate_output(stderr, "stderr", max_output)
@@ -2210,10 +2452,16 @@ def _run_helper(config: JsonValue) -> int:
     cwd_value = config.get("cwd")
     shell_path_value = config.get("shell_path")
     sandbox_value = config.get("sandbox")
+    raw_permission_tier = config.get("permission_tier")
     if not isinstance(cwd_value, str) or not isinstance(shell_path_value, str):
         raise ValueError("Invalid os_env helper config payload")
     if not isinstance(sandbox_value, dict):
         raise ValueError("Invalid os_env helper sandbox payload")
+    permission_tier: PermissionTier | None = None
+    if raw_permission_tier is not None:
+        if not isinstance(raw_permission_tier, str) or raw_permission_tier not in PERMISSION_TIERS:
+            raise ValueError("Invalid os_env helper permission_tier payload")
+        permission_tier = cast(PermissionTier, raw_permission_tier)
 
     # S4 (security): if the parent shipped a Proxy-Authorization
     # token via the config FD, splice it into HTTP_PROXY / HTTPS_PROXY
@@ -2261,6 +2509,7 @@ def _run_helper(config: JsonValue) -> int:
                 cwd=cwd,
                 shell_path=shell_path_value,
                 sandbox=sandbox,
+                permission_tier=permission_tier,
             )
         except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
             response = {"error": f"os_env helper exception: {exc}"}

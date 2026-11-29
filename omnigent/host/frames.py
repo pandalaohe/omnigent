@@ -19,6 +19,8 @@ see.
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import math
 from collections.abc import Iterator
@@ -90,6 +92,7 @@ RUNNER_LOG_TAIL_HEADING = "--- runner log tail ---"
 # feature simply omits the token (older hosts send no ``capabilities`` at all).
 # The runner intercepts codex ``/side`` and forks an ephemeral side-chat thread:
 CAP_CODEX_SIDE_CHAT = "codex_side_chat"
+CAP_CODEX_SIDE_CHAT_RESUME = "codex_side_chat_resume"
 # The runner starts a codex-native session whose collaboration-mode label is
 # ``plan`` (armed on the New Session screen) in Codex Plan mode:
 CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
@@ -99,16 +102,28 @@ CAP_AGENT_SETTINGS = "agent_settings"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
+CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
+CAP_TCP_EGRESS = "tcp_egress"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
 CAP_HOST_TERMINALS = "host_terminals_v1"
 CAP_HOST_TERMINAL_LINKS = "host_terminal_links_v1"
+# The host clones a git repository into a new directory (``host.clone_repository``):
+CAP_CLONE_REPOSITORY = "clone_repository"
+# The host answers ``host.workspace_call`` (the workspace API through the server).
+CAP_WORKSPACE_API = "workspace_api"
+# The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
+# (32,000) instead of 8,000, so automations can send long instructions:
+CAP_LONG_SESSION_MESSAGES = "long_session_messages"
+# The host's runners ship the ``import-memory`` framework skill, so the server may
+# list it; an older runner cannot load its content:
+CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 
 # The server gates ``raw``/``within`` reads on this: an old host ignores unknown params silently.
 CAP_FS_READ_RAW = "fs_read_raw"
@@ -134,6 +149,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CACHED_MODEL_OPTIONS,
     "startup_queue_v1",
     CAP_CODEX_SIDE_CHAT,
+    CAP_CODEX_SIDE_CHAT_RESUME,
     CAP_CODEX_PLAN_AT_LAUNCH,
     CAP_FILESYSTEM_ATTACHMENTS,
     CAP_PATH_ATTACHMENTS,
@@ -145,9 +161,11 @@ HOST_CAPABILITIES: list[str] = [
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
     CAP_SKILL_CONTENT,
+    CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
     CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
+    CAP_TCP_EGRESS,
     CAP_MCP_INVENTORY,
     CAP_AGENT_SETTINGS,
     CAP_RESOURCE_SNAPSHOT,
@@ -158,7 +176,13 @@ HOST_CAPABILITIES: list[str] = [
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_CLONE_REPOSITORY,
+    CAP_LONG_SESSION_MESSAGES,
+    CAP_MEMORY_IMPORT_SKILL,
 ]
+# The workspace API needs the optional `omnigent[workspace-api]` extra.
+if importlib.util.find_spec("connectrpc") is not None:
+    HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
 
 # Server capabilities, advertised on the tunnel's WebSocket upgrade response (the
 # server sends no frame before the host's hello). Older servers send no header.
@@ -265,6 +289,7 @@ def classify_launch_refusal(
 class HostFrameKind(str, Enum):
     """All host frame kinds; the value is the JSON wire string."""
 
+    RECOVER_SESSIONS = "host.recover_sessions"
     HELLO = "host.hello"
     HOST_RESTART = "host_restart"
     HOST_RESTART_RESULT = "host_restart_result"
@@ -296,6 +321,8 @@ class HostFrameKind(str, Enum):
     FOLDER_FACTS_RESULT = "host.folder_facts_result"
     CREATE_DIR = "host.create_dir"
     CREATE_DIR_RESULT = "host.create_dir_result"
+    CLONE_REPOSITORY = "host.clone_repository"
+    CLONE_REPOSITORY_RESULT = "host.clone_repository_result"
     INSTALL_HARNESS = "host.install_harness"
     INSTALL_HARNESS_RESULT = "host.install_harness_result"
     REFRESH_HARNESSES = "host.refresh_harnesses"
@@ -315,6 +342,8 @@ class HostFrameKind(str, Enum):
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
+    WORKSPACE_CALL = "host.workspace_call"
+    WORKSPACE_REPLY = "host.workspace_reply"
     FS_WRITE_REQUEST = "host.fs_write_request"
     MODEL_OPTIONS = "host.model_options"
     MODEL_OPTIONS_RESULT = "host.model_options_result"
@@ -400,6 +429,12 @@ class HostHelloFrame:
         supported" without a version check.
     :param connection_id: Host-minted identifier for this socket, shared with
         server diagnostics. Absent from older hosts.
+    :param workspace_socket: Path of the host's workspace API socket, e.g.
+        ``"/tmp/omnigent-workspace-ab12/workspace.sock"``. ``None`` when the host
+        serves no direct workspace access.
+    :param workspace_token_key: Key the server signs direct-access tokens with
+        (see :mod:`omnigent.host.workspace_tokens`). Sent with
+        ``workspace_socket``; never logged.
     """
 
     version: str
@@ -423,6 +458,16 @@ class HostHelloFrame:
     supervised: str | None = None
     started_at: int | None = None
     acp_permission_tiers: dict[str, str] = field(default_factory=dict)
+    workspace_socket: str | None = None
+    workspace_token_key: str | None = field(default=None, repr=False)
+    recover_interrupted_sessions: bool = False
+
+
+@dataclass
+class HostRecoverSessionsFrame:
+    """Host requests reconciliation after its provider has restored local state."""
+
+    runners: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -545,6 +590,7 @@ class HostLaunchRunnerFrame:
     scheduled_run: ScheduledRunLogContext | None = None
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
+    recovery: bool = False
     purpose: Literal["host_terminals"] | None = None
 
 
@@ -1280,6 +1326,46 @@ class HostCreateDirResultFrame:
 
 
 @dataclass
+class HostCloneRepositoryFrame:
+    """Server → host: clone a git repository into a new directory.
+
+    Backs ``POST /v1/hosts/{id}/repositories/clone``. The host refuses any
+    existing path at ``path`` so a clone never overwrites user files.
+
+    :param request_id: Correlates the result, e.g. ``"req_clone_1"``.
+    :param url: Clone URL, e.g. ``"https://git.example.com/team/app.git"``.
+    :param path: Absolute or tilde-prefixed destination, e.g.
+        ``"~/code/app"``. Its parent must already exist.
+    :param branch: Branch to check out, or ``None`` for the remote default.
+    """
+
+    request_id: str
+    url: str
+    path: str
+    branch: str | None = None
+
+
+@dataclass
+class HostCloneRepositoryResultFrame:
+    """Host → server: outcome of a clone-repository request.
+
+    :param request_id: Correlates to the :class:`HostCloneRepositoryFrame`.
+    :param status: ``"ok"`` or ``"failed"``.
+    :param path: Absolute path of the new checkout on success.
+    :param error: Human-readable failure message, ``None`` on success.
+    :param error_code: Stable failure class: ``"invalid_input"``,
+        ``"clone_destination_conflict"``, ``"clone_timeout"``, or
+        ``"clone_failed"`` for any other git failure.
+    """
+
+    request_id: str
+    status: str
+    path: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass
 class HostInstallHarnessFrame:
     """Server → host: install a harness CLI on the host.
 
@@ -1598,7 +1684,8 @@ class HostFsWriteFrame:
     (``op="github_details_update"``), comments (``op="github_comment_create"``),
     review replies (``op="github_review_thread_reply"``), description attachment uploads
     (``op="github_attachment_upload"``, the file base64-encoded in
-    ``content_base64``), merges (``op="github_merge"``),
+    ``content_base64``), merges (``op="github_merge"``, or ``op="github_merge_as"``
+    with ``account``),
     and disabling auto-merge (``op="github_disable_auto_merge"``), for every git
     provider; the op names are
     stable wire ids. The host runs the mutation against
@@ -1610,7 +1697,8 @@ class HostFsWriteFrame:
         ``"github_prs_update"``, ``"github_labels_update"``,
         ``"github_reviewers_update"``, ``"github_details_update"``, ``"github_comment_create"``,
         ``"github_review_thread_reply"``, ``"github_review_thread_create"``,
-        ``"github_attachment_upload"``, ``"github_merge"``, or ``"github_disable_auto_merge"``.
+        ``"github_attachment_upload"``, ``"github_merge"``, ``"github_merge_as"``, or
+        ``"github_disable_auto_merge"``.
     :param workspace: Absolute path to the session's workspace on the host.
     :param session_id: Session id, for parity with the read frame.
     :param params: Operation-specific arguments, e.g.
@@ -1622,6 +1710,60 @@ class HostFsWriteFrame:
     workspace: str
     session_id: str
     params: _JsonObject = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PullRequestVouch:
+    """The server's word for the pull request a call reads, from the PRs it stores.
+
+    :param server_tracked: The server stores the session's PRs and the call's PR is one of
+        them, so the host serves it even if it never recorded it.
+    :param default_pr_url: The PR a call that names none reads, e.g.
+        ``"https://github.com/example/app/pull/7"``.
+    """
+
+    server_tracked: bool = False
+    default_pr_url: str | None = None
+
+
+@dataclass
+class HostWorkspaceCallFrame:
+    """Server → host: one workspace API call (``omnigent.api.workspace.v1alpha1``).
+
+    :param request_id: Correlates the call's replies.
+    :param workspace: The session's workspace on the host, chosen by the server.
+    :param method: Method name, e.g. ``"ReadFile"``.
+    :param request: The serialized request message.
+    :param session_id: The session the caller was authorized for, on pull request calls.
+        Only the server sets it; a host serves no pull request call without it.
+    :param vouch: The server's vouch for a pull request call's PR, or ``None`` when the
+        server stores none of the session's PRs yet, so the host's own record decides.
+    """
+
+    request_id: str
+    workspace: str
+    method: str
+    request: bytes = b""
+    session_id: str | None = None
+    vouch: PullRequestVouch | None = None
+
+
+@dataclass
+class HostWorkspaceReplyFrame:
+    """Host → server: one response message of a workspace call, or its end.
+
+    :param request_id: The call this answers.
+    :param message: A serialized response message, or ``None``.
+    :param done: Whether this is the call's last frame.
+    :param error_code: On a failed call's last frame, its Connect code, e.g. ``"not_found"``.
+    :param error_message: The failure's message.
+    """
+
+    request_id: str
+    message: bytes | None = None
+    done: bool = False
+    error_code: str | None = None
+    error_message: str | None = None
 
 
 @dataclass
@@ -1692,6 +1834,7 @@ class HostSkillsFrame:
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
     allow_pending: bool = False
+    workflows_enabled: bool = False
 
 
 @dataclass
@@ -2099,7 +2242,8 @@ class HostPostBindHookResultFrame:
 
 
 HostFrame = (
-    HostHelloFrame
+    HostRecoverSessionsFrame
+    | HostHelloFrame
     | HostRestartFrame
     | HostRestartResultFrame
     | HostConnectionErrorFrame
@@ -2130,6 +2274,8 @@ HostFrame = (
     | HostFolderFactsResultFrame
     | HostCreateDirFrame
     | HostCreateDirResultFrame
+    | HostCloneRepositoryFrame
+    | HostCloneRepositoryResultFrame
     | HostInstallHarnessFrame
     | HostInstallHarnessResultFrame
     | HostRefreshHarnessesFrame
@@ -2149,6 +2295,8 @@ HostFrame = (
     | HostDetectCredentialsResultFrame
     | HostFsRequestFrame
     | HostFsResultFrame
+    | HostWorkspaceCallFrame
+    | HostWorkspaceReplyFrame
     | HostFsWriteFrame
     | HostModelOptionsFrame
     | HostModelOptionsResultFrame
@@ -2253,6 +2401,13 @@ def encode_host_frame(frame: HostFrame) -> str:
     :returns: JSON string for the WebSocket text message.
     :raises TypeError: If ``frame`` is not a known host frame type.
     """
+    if isinstance(frame, HostRecoverSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.RECOVER_SESSIONS.value,
+                "runners": list(frame.runners),
+            }
+        )
     if isinstance(frame, HostHelloFrame):
         return _encode_payload(
             {
@@ -2279,6 +2434,9 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "project_code": frame.project_code,
                 "capabilities": list(frame.capabilities),
                 "connection_id": frame.connection_id,
+                "workspace_socket": frame.workspace_socket,
+                "workspace_token_key": frame.workspace_token_key,
+                "recover_interrupted_sessions": frame.recover_interrupted_sessions,
                 **(
                     {"terminal_runner_id": frame.terminal_runner_id}
                     if frame.terminal_runner_id is not None
@@ -2351,6 +2509,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.recovery:
+            payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         return _encode_payload(payload)
@@ -2608,6 +2768,27 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
             }
         )
+    if isinstance(frame, HostCloneRepositoryFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY.value,
+                "request_id": frame.request_id,
+                "url": frame.url,
+                "path": frame.path,
+                "branch": frame.branch,
+            }
+        )
+    if isinstance(frame, HostCloneRepositoryResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "path": frame.path,
+                "error": frame.error,
+                "error_code": frame.error_code,
+            }
+        )
     if isinstance(frame, HostInstallHarnessFrame):
         return _encode_payload(
             {
@@ -2799,6 +2980,41 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "params": frame.params,
             }
         )
+    if isinstance(frame, HostWorkspaceCallFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_CALL.value,
+                "request_id": frame.request_id,
+                "workspace": frame.workspace,
+                "method": frame.method,
+                "request": base64.b64encode(frame.request).decode(),
+                # Older hosts ignore these keys, and serve no pull request call.
+                **({"session_id": frame.session_id} if frame.session_id is not None else {}),
+                **(
+                    {
+                        "vouch": {
+                            "server_tracked": frame.vouch.server_tracked,
+                            "default_pr_url": frame.vouch.default_pr_url,
+                        }
+                    }
+                    if frame.vouch is not None
+                    else {}
+                ),
+            }
+        )
+    if isinstance(frame, HostWorkspaceReplyFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_REPLY.value,
+                "request_id": frame.request_id,
+                "message": None
+                if frame.message is None
+                else base64.b64encode(frame.message).decode(),
+                "done": frame.done,
+                "error_code": frame.error_code,
+                "error_message": frame.error_message,
+            }
+        )
     if isinstance(frame, HostFsResultFrame):
         return _encode_payload(
             {
@@ -2846,6 +3062,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
                 "allow_pending": frame.allow_pending,
+                "workflows_enabled": frame.workflows_enabled,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -3542,6 +3759,10 @@ def _decode_known_host_frame(
     :raises ValueError: If the kind is unexpectedly unhandled.
     """
     match kind:
+        case HostFrameKind.RECOVER_SESSIONS:
+            return HostRecoverSessionsFrame(
+                runners=_optional_str_list(msg, "runners"),
+            )
         case HostFrameKind.HELLO:
             return _decode_host_hello(msg)
         case HostFrameKind.HOST_RESTART:
@@ -3642,6 +3863,10 @@ def _decode_known_host_frame(
             return _decode_create_dir(msg)
         case HostFrameKind.CREATE_DIR_RESULT:
             return _decode_create_dir_result(msg)
+        case HostFrameKind.CLONE_REPOSITORY:
+            return _decode_clone_repository(msg)
+        case HostFrameKind.CLONE_REPOSITORY_RESULT:
+            return _decode_clone_repository_result(msg)
         case HostFrameKind.INSTALL_HARNESS:
             return _decode_install_harness(msg)
         case HostFrameKind.INSTALL_HARNESS_RESULT:
@@ -3725,6 +3950,24 @@ def _decode_known_host_frame(
             return _decode_fs_request(msg)
         case HostFrameKind.FS_RESULT:
             return _decode_fs_result(msg)
+        case HostFrameKind.WORKSPACE_CALL:
+            return HostWorkspaceCallFrame(
+                request_id=_required_str(msg, "request_id"),
+                workspace=_required_str(msg, "workspace"),
+                method=_required_str(msg, "method"),
+                request=base64.b64decode(_optional_nullable_str(msg, "request") or ""),
+                session_id=_optional_nullable_str(msg, "session_id"),
+                vouch=_optional_pull_request_vouch(msg, "vouch"),
+            )
+        case HostFrameKind.WORKSPACE_REPLY:
+            message = _optional_nullable_str(msg, "message")
+            return HostWorkspaceReplyFrame(
+                request_id=_required_str(msg, "request_id"),
+                message=None if message is None else base64.b64decode(message),
+                done=_optional_bool(msg, "done"),
+                error_code=_optional_nullable_str(msg, "error_code"),
+                error_message=_optional_nullable_str(msg, "error_message"),
+            )
         case HostFrameKind.FS_WRITE_REQUEST:
             return _decode_fs_write_request(msg)
         case HostFrameKind.MODEL_OPTIONS:
@@ -3752,6 +3995,7 @@ def _decode_known_host_frame(
                 allow_pending=(
                     _required_bool(msg, "allow_pending") if "allow_pending" in msg else False
                 ),
+                workflows_enabled=msg.get("workflows_enabled") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -3891,7 +4135,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
     :param msg: Decoded frame object.
     :returns: Typed host hello frame.
     """
-    from omnigent.permission_tiers import NON_FULL_TIERS
+    from omnigent.permission_tiers import PERMISSION_TIERS
 
     raw_tiers = msg.get("acp_permission_tiers")
     acp_permission_tiers: dict[str, str] = (
@@ -3901,7 +4145,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if isinstance(key, str)
             and key.startswith("acp:")
             and isinstance(value, str)
-            and value in NON_FULL_TIERS
+            and value in PERMISSION_TIERS
         }
         if isinstance(raw_tiers, dict)
         else {}
@@ -3936,6 +4180,9 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         supervised=_optional_nullable_str(msg, "supervised"),
         started_at=_required_int(msg, "started_at") if msg.get("started_at") is not None else None,
         terminal_runner_id=_optional_nullable_str(msg, "terminal_runner_id"),
+        workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
+        workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
     )
 
 
@@ -3977,6 +4224,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         raise ValueError("inference_config must be an object or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
+        recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
@@ -4413,6 +4661,35 @@ def _decode_create_dir_result(msg: _JsonObject) -> HostCreateDirResultFrame:
         status=_required_str(msg, "status"),
         path=_optional_nullable_str(msg, "path"),
         error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_clone_repository(msg: _JsonObject) -> HostCloneRepositoryFrame:
+    """Decode a host.clone_repository request frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository frame.
+    """
+    return HostCloneRepositoryFrame(
+        request_id=_required_str(msg, "request_id"),
+        url=_required_str(msg, "url"),
+        path=_required_str(msg, "path"),
+        branch=_optional_nullable_str(msg, "branch"),
+    )
+
+
+def _decode_clone_repository_result(msg: _JsonObject) -> HostCloneRepositoryResultFrame:
+    """Decode a host.clone_repository_result frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository_result frame.
+    """
+    return HostCloneRepositoryResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        path=_optional_nullable_str(msg, "path"),
+        error=_optional_nullable_str(msg, "error"),
+        error_code=_optional_nullable_str(msg, "error_code"),
     )
 
 
@@ -5381,6 +5658,29 @@ def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     if not isinstance(val, dict):
         return None
     return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
+def _optional_pull_request_vouch(msg: _JsonObject, key: str) -> PullRequestVouch | None:
+    """Return a workspace call's vouch, typed strictly: it decides which PRs ``gh`` reads.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, ``"vouch"``.
+    :returns: The vouch, or ``None`` when absent or null. Unknown keys are ignored.
+    :raises ValueError: If it isn't an object, ``server_tracked`` isn't a boolean, or
+        ``default_pr_url`` isn't a string or null.
+    """
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, dict):
+        raise ValueError(f"frame field must be an object or null: {key!r}")
+    server_tracked = val.get("server_tracked", False)
+    if not isinstance(server_tracked, bool):
+        raise ValueError("frame field must be a boolean: 'vouch.server_tracked'")
+    default_pr_url = val.get("default_pr_url")
+    if default_pr_url is not None and not isinstance(default_pr_url, str):
+        raise ValueError("frame field must be a string or null: 'vouch.default_pr_url'")
+    return PullRequestVouch(server_tracked=server_tracked, default_pr_url=default_pr_url or None)
 
 
 def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:

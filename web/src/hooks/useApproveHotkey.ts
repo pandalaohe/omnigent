@@ -29,25 +29,34 @@ import {
   eventMatchesShortcutAction,
   hasCustomShortcutBindings,
 } from "@/lib/keyboardShortcutPreferences";
-import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useIsEmbedded } from "@/lib/embedded";
 import { getEmbedRoot } from "@/lib/host";
 import {
-  hasCommandModifier,
   isFocusInDialogOrMenu,
   isEscapeOwnerOpen,
   isKeyOwningOverlayOpen,
   isMacPlatform,
   isTextEntry,
 } from "@/lib/hotkeys";
+import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import type { AnyBlock, ElicitationBlock } from "@/lib/blocks";
+import { matchesShortcut, shortcutKeys } from "@/lib/shortcuts/registry";
 import { useChatStore } from "@/store/chatStore";
 import { isInsideQuestionCard } from "./useQuestionCardHotkeys";
 
 /** Glyphs for the chord this hook matches; shown on the Approve button it would press. */
-export const APPROVE_KEYS = [MOD_KEY, ENTER_KEY] as const;
+export const APPROVE_KEYS = shortcutKeys("approval.accept");
 /** Glyph for the key that declines; shown on the Reject button it would press. */
-export const DECLINE_KEYS = [ESC_KEY] as const;
+export const DECLINE_KEYS = shortcutKeys("approval.decline");
+
+/**
+ * Marks an element that binds ⌘↵ (Ctrl+↵ off macOS) itself, such as a row that opens
+ * in a new tab: with it focused, the chord is its own, never a prompt's accept.
+ */
+export const OWNS_COMMAND_ENTER_ATTRIBUTE = "data-owns-command-enter";
+
+/** Elements marked as owning ⌘↵, such as the file editor, which inserts a line below with it. */
+const COMMAND_ENTER_OWNERS = `[${OWNS_COMMAND_ENTER_ATTRIBUTE}]`;
 
 /**
  * Whether Esc belongs to something else: an open dialog or modal, menu, composer
@@ -73,16 +82,21 @@ const useApproveHotkeyBindings = create<{ count: number }>(() => ({ count: 0 }))
 const promptsOnScreen = new Map<string, number>();
 
 /** Marks a pending prompt's card as shown in the open chat while it is mounted. */
-export function useApprovalPromptOnScreen(elicitationId: string, pending: boolean): void {
+export function useApprovalPromptOnScreen(
+  elicitationId: string,
+  pending: boolean,
+  fingerprint?: string,
+): void {
   useEffect(() => {
     if (!pending) return;
-    promptsOnScreen.set(elicitationId, (promptsOnScreen.get(elicitationId) ?? 0) + 1);
+    const key = JSON.stringify([elicitationId, fingerprint]);
+    promptsOnScreen.set(key, (promptsOnScreen.get(key) ?? 0) + 1);
     return () => {
-      const count = (promptsOnScreen.get(elicitationId) ?? 1) - 1;
-      if (count > 0) promptsOnScreen.set(elicitationId, count);
-      else promptsOnScreen.delete(elicitationId);
+      const count = (promptsOnScreen.get(key) ?? 1) - 1;
+      if (count > 0) promptsOnScreen.set(key, count);
+      else promptsOnScreen.delete(key);
     };
-  }, [elicitationId, pending]);
+  }, [elicitationId, pending, fingerprint]);
 }
 
 /**
@@ -90,14 +104,14 @@ export function useApprovalPromptOnScreen(elicitationId: string, pending: boolea
  * in the open chat, when it takes a plain verdict and has been delivered. A
  * newer form or an unconfirmed delivery hides every older approval.
  */
-export function approveHotkeyTarget(blocks: readonly AnyBlock[]): string | null {
+function approveHotkeyTarget(blocks: readonly AnyBlock[]): ElicitationBlock | null {
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const block = blocks[index];
     if (!isPendingElicitation(block)) continue;
     if (block.nativeDelivery && block.nativeDelivery.state !== "ready") return null;
     const takesAPlainVerdict =
       !block.askUserQuestion && schemaFields(block.requestedSchema).length === 0;
-    return takesAPlainVerdict ? block.elicitationId : null;
+    return takesAPlainVerdict ? block : null;
   }
   return null;
 }
@@ -107,12 +121,37 @@ function isPendingElicitation(block: AnyBlock | undefined): block is Elicitation
 }
 
 /** Whether ⌘↵ and Esc act on this prompt, so its buttons can name them. */
-export function useApprovesOnHotkey(elicitationId: string, pending: boolean): boolean {
+export function useApprovesOnHotkey(
+  elicitationId: string,
+  pending: boolean,
+  fingerprint?: string,
+): boolean {
   const bound = useApproveHotkeyBindings((state) => state.count > 0);
-  const target = useChatStore(
-    (state) => pending && approveHotkeyTarget(state.blocks) === elicitationId,
-  );
+  const target = useChatStore((state) => {
+    if (!pending) return false;
+    const block = approveHotkeyTarget(state.blocks);
+    return (
+      block?.elicitationId === elicitationId &&
+      (block.codexCommand?.requestFingerprint ?? undefined) === fingerprint
+    );
+  });
   return bound && target;
+}
+
+function isPromptOnScreen(prompt: ElicitationBlock): boolean {
+  return promptsOnScreen.has(
+    JSON.stringify([prompt.elicitationId, prompt.codexCommand?.requestFingerprint]),
+  );
+}
+
+function submitHotkeyVerdict(prompt: ElicitationBlock, action: "accept" | "decline"): void {
+  const { submitApproval } = useChatStore.getState();
+  const fingerprint = prompt.codexCommand?.requestFingerprint;
+  if (fingerprint) {
+    void submitApproval(prompt.elicitationId, action, { request_fingerprint: fingerprint });
+  } else {
+    void submitApproval(prompt.elicitationId, action);
+  }
 }
 
 /**
@@ -130,6 +169,9 @@ export function isDraftingTarget(target: EventTarget | null): boolean {
   // Complete send intent (text OR attachments OR mentions), as declared by
   // the field itself — a bare value check can't see non-text drafts.
   if (target.dataset.hasDraft === "true") return true;
+  // A composer input of any engine, textarea included.
+  const composer = composerTargetOf(target);
+  if (composer) return composer.value.length > 0;
   if (target instanceof HTMLTextAreaElement) return target.value.length > 0;
   if (target instanceof HTMLInputElement) {
     // Only text-like inputs carry a typed draft; a checkbox/radio value is a
@@ -148,23 +190,22 @@ export function useApproveHotkey(isMac = isMacPlatform()): void {
       const embedRoot = getEmbedRoot();
       if (isEmbedded && (!embedRoot || !e.composedPath().includes(embedRoot))) return;
       if (e.key === "Escape") {
-        if (e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+        if (e.repeat || e.isComposing || !matchesShortcut(e, "approval.decline")) return;
         if (escapeBelongsElsewhere(e.target)) return;
-        const { blocks, submitApproval } = useChatStore.getState();
+        const { blocks } = useChatStore.getState();
         const target = approveHotkeyTarget(blocks);
-        if (target === null || !promptsOnScreen.has(target)) return;
+        if (target === null || !isPromptOnScreen(target)) return;
         // Ahead of the composer's Esc-to-stop: declining is what Esc means here.
         e.preventDefault();
         e.stopPropagation();
-        void submitApproval(target, "decline");
+        submitHotkeyVerdict(target, "decline");
         return;
       }
       if (hasCustomShortcutBindings("approvePrompt")) {
         if (!eventMatchesShortcutAction(e, "approvePrompt")) return;
       } else {
         // Only ⌘↵ on macOS and only Ctrl+↵ on Win/Linux.
-        if (!hasCommandModifier(e, isMac) || e.altKey || e.shiftKey) return;
-        if (e.key !== "Enter") return;
+        if (!matchesShortcut(e, "approval.accept", { mac: isMac })) return;
       }
 
       // A focused question card owns its keys: its binding decides whether
@@ -176,15 +217,19 @@ export function useApproveHotkey(isMac = isMacPlatform()): void {
       // verdict. Leave the event for the composer's own handler (whose
       // send path is separately gated while a prompt is pending).
       if (isDraftingTarget(e.target)) return;
+      // A marked owner of ⌘↵ keeps it. The chat composer is a CodeMirror editor too, but an
+      // empty one still answers the prompt, so being an editor alone isn't enough.
+      if (e.target instanceof Element && e.target.closest(COMMAND_ENTER_OWNERS)) return;
 
-      const { blocks, submitApproval } = useChatStore.getState();
+      const { blocks } = useChatStore.getState();
       const target = approveHotkeyTarget(blocks);
       if (target === null) return;
+      if (target.codexCommand?.requestFingerprint && !isPromptOnScreen(target)) return;
 
       // Intercept before the composer's Enter-to-send handler runs.
       e.preventDefault();
       e.stopPropagation();
-      void submitApproval(target, "accept");
+      submitHotkeyVerdict(target, "accept");
     };
 
     window.addEventListener("keydown", handler, true);

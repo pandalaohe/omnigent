@@ -157,6 +157,38 @@ def test_load_memory_cache_hit(
     assert first.workdir == second.workdir
 
 
+def test_spec_metadata_hit_does_not_resolve_workdir(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A metadata-only memory hit never accesses the filesystem."""
+    loc = "agent-2/abc123"
+    _store_bundle(artifact_store, loc)
+    first = agent_cache.load_spec("agent-2", loc)
+
+    def reject_path(*args):
+        pytest.fail("metadata memory hit resolved a working directory")
+
+    monkeypatch.setattr(agent_cache, "_cache_path", reject_path)
+    assert agent_cache.load_spec("agent-2", loc) is first
+
+
+def test_spec_metadata_refreshes_when_bundle_location_changes(
+    agent_cache: AgentCache, artifact_store: LocalArtifactStore
+) -> None:
+    _store_bundle(artifact_store, "agent-2/old")
+    first = agent_cache.load_spec("agent-2", "agent-2/old")
+    _store_bundle(
+        artifact_store,
+        "agent-2/new",
+        {"config.yaml": _MINIMAL_CONFIG.replace("test-agent", "updated-agent")},
+    )
+    second = agent_cache.load_spec("agent-2", "agent-2/new")
+    assert second is not first
+    assert second.name == "updated-agent"
+
+
 def test_load_disk_cache_hit(
     artifact_store: LocalArtifactStore,
     cache_dir: Path,
@@ -708,6 +740,41 @@ def test_replace_swaps_spec(
     assert loaded_again.spec is loaded_v2.spec
 
 
+def test_replace_cannot_republish_memory_after_eviction(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    bundle = _store_bundle(artifact_store, "agent/v1")
+    agent_cache.load("agent", "agent/v1")
+    real_lock = agent_cache._mutation_lock_for
+    unlocked, return_from_replace = threading.Event(), threading.Event()
+
+    @contextmanager
+    def pause_after_unlock(agent_id: str):
+        with real_lock(agent_id):
+            yield
+        if threading.current_thread() is not threading.main_thread():
+            unlocked.set()
+            assert return_from_replace.wait(5)
+
+    monkeypatch.setattr(agent_cache, "_mutation_lock_for", pause_after_unlock)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        replacing = pool.submit(agent_cache.replace, "agent", "agent/v2", bundle)
+        try:
+            assert unlocked.wait(5)
+            agent_cache.evict("agent")
+        finally:
+            return_from_replace.set()
+        replacing.result(timeout=5)
+
+    assert "agent" not in agent_cache._specs
+    assert not (cache_dir / "agent").exists()
+
+
 @pytest.mark.parametrize("separate_instances", [False, True])
 def test_concurrent_cold_loads_never_read_an_unpublished_directory(
     artifact_store: LocalArtifactStore,
@@ -1066,3 +1133,102 @@ def test_evict_leaves_cache_namespace_before_deleting(
 
     assert observed == [(False, True)]
     assert not workdir.exists()
+
+
+_UNREGISTERED_HANDLER_CONFIG = yaml.dump(
+    {
+        "spec_version": 1,
+        "name": "handler-agent",
+        "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+        "guardrails": {
+            "policies": {
+                "custom_gate": {
+                    "type": "function",
+                    "on": ["tool_call"],
+                    "function": {"path": "example_org.policies.custom_gate", "arguments": {}},
+                }
+            }
+        },
+    }
+)
+
+
+def test_load_rejects_unregistered_handler_in_tenant_bundle(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tenant bundle naming an unregistered policy handler fails to load."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    loc = "handler-tenant/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        agent_cache.load("handler-tenant", loc, expand_env=False)
+
+
+def test_memory_hit_revalidates_handler_for_tenant_load(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spec cached in memory is re-checked against the registry on each tenant load."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    loc = "handler-warm/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+    agent_cache.load("handler-warm", loc, expand_env=True)
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        agent_cache.load("handler-warm", loc, expand_env=False)
+
+
+def test_operator_bundle_keeps_custom_handler(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+) -> None:
+    """Operator-authored bundles (``expand_env=True``) may use custom handlers."""
+    loc = "handler-operator/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    loaded = agent_cache.load("handler-operator", loc, expand_env=True)
+
+    assert loaded.spec.name == "handler-agent"
+
+
+def test_local_single_user_keeps_custom_handler_for_tenant_load(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local single-user server keeps its operator's custom handlers."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: True)
+    loc = "handler-local/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    loaded = agent_cache.load("handler-local", loc, expand_env=False)
+
+    assert loaded.spec.name == "handler-agent"
+
+
+def test_disk_hit_rejects_unregistered_handler_without_repairing_entry(
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published disk entry that a tenant may not use is rejected, not rebuilt."""
+    loc = "handler-disk/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+    AgentCache(artifact_store=artifact_store, cache_dir=cache_dir).load(
+        "handler-disk", loc, expand_env=True
+    )
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    fresh_cache = AgentCache(artifact_store=artifact_store, cache_dir=cache_dir)
+
+    def fail_on_repair(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("policy rejection must not start cache repair")
+
+    monkeypatch.setattr(fresh_cache, "_recover_disk_entry", fail_on_repair)
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        fresh_cache.load("handler-disk", loc, expand_env=False)
+    assert (cache_dir / "handler-disk" / "config.yaml").is_file()

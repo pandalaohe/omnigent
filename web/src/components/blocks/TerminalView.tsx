@@ -9,6 +9,7 @@
 import { Loader2Icon } from "lucide-react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -40,6 +41,7 @@ import {
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
 import { canSignInForTerminal, signInForTerminal } from "@/lib/identity";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
   isTerminalLaunching,
   resolveInitialAttachUrl,
@@ -73,10 +75,13 @@ import {
 import { resolveTerminalKeys, type KeySurface } from "@/lib/terminalKeys";
 import {
   type ConnectionState,
+  type LivenessProbeResult,
   type TerminalActivityListener,
   type TerminalInputListener,
   applyTerminalCopy,
+  isTerminalProcessExitedClose,
   isUnexpectedTerminalClose,
+  LIVENESS_PROBE_TIMEOUT_MS,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
   terminalTheme,
@@ -131,6 +136,18 @@ const TERMINAL_REFUSAL_MESSAGES: Readonly<Record<string, string>> = {
   admin_not_allowed: "Administrator terminal access is not allowed.",
   access_denied: "Terminal access was denied.",
 };
+
+function withReconnectContext(state: ConnectionState, reconnecting: boolean): ConnectionState {
+  if (state.kind === "connecting") {
+    return reconnecting ? { kind: "connecting", reconnecting: true } : { kind: "connecting" };
+  }
+  if (state.kind === "closed") {
+    return reconnecting
+      ? { kind: "closed", reason: state.reason, code: state.code, reconnecting: true }
+      : { kind: "closed", reason: state.reason, code: state.code };
+  }
+  return state;
+}
 
 function isReconnectableTerminalClose(code: number): boolean {
   return (
@@ -247,6 +264,13 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const commandDrafts = useContext(ShellCommandDraftContext);
+  const draftKey = `${sessionId}:${terminalId}`;
+  const draft = commandDrafts?.drafts[draftKey];
+  const pastedCommandRef = useRef<string | null>(null);
+  const setDraft = commandDrafts?.setDraft;
   const [connectAttempt, setConnectAttempt] = useState(0);
   const [resumeError, setResumeError] = useState<string | null>(null);
   const clipboardServerIdentity = getOmnigentServerIdentity();
@@ -326,6 +350,7 @@ export function TerminalView({
   // the overlay reads "Reconnecting…" instead of the dead-end
   // "Bridge closed" message during automatic recovery.
   const [reconnectPending, setReconnectPending] = useState(false);
+  const reconnectPendingRef = useRef(false);
   // Consecutive re-dial attempts in the current outage. A ref, not
   // state: it only feeds the scheduling effect, never the render.
   const reconnectAttemptsRef = useRef(0);
@@ -336,6 +361,14 @@ export function TerminalView({
   // Lets the close handler tell "stable connection finally dropped"
   // (reset the budget) from "re-dial died straight away" (burn it).
   const connectedAtRef = useRef<number | null>(null);
+  // Monotonic dial sequence and hide-snapshot so foreground recovery can tell
+  // whether a connecting dial predates the hide without same-millisecond ties,
+  // plus a short wake-burst guard so one return never bypasses backoff twice.
+  const dialSeqRef = useRef(0);
+  const connectStartedAtRef = useRef(0);
+  const hiddenAtDialSeqRef = useRef<number | null>(null);
+  const wakeRecoveredAtRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
   // A Settings change re-themes a live terminal through the setTheme effect below.
   const isDark = useTerminalIsDark();
   const terminalBackground = terminalTheme(isDark).background;
@@ -345,6 +378,7 @@ export function TerminalView({
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
   const sessionRef = useRef<TerminalSession | null>(null);
+  const reconnectSessionRef = useRef<(() => boolean) | null>(null);
   const terminalPaste = useTerminalPaste(sessionRef, clipboardScope, active, readOnly);
   const cancelPaste = terminalPaste.cancel;
   const [copySheet, setCopySheet] = useState<string | null>(null);
@@ -426,7 +460,21 @@ export function TerminalView({
   activeRef.current = active;
   const focusOnConnectRef = useRef(focusOnConnect);
   focusOnConnectRef.current = focusOnConnect;
-
+  useEffect(() => {
+    if (draft === undefined || !setDraft || !active || readOnly) return;
+    if (state.kind === "closed" || state.kind === "error") {
+      setDraft(draftKey, null);
+      return;
+    }
+    const session = sessionRef.current;
+    if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
+    return session.pasteCommand(draft, (error) => {
+      pastedCommandRef.current = draftKey;
+      setDraft(draftKey, null);
+      if (error) toast.error(error);
+      else session.focus();
+    });
+  }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
   // Bumped by every attach so an in-flight attach can tell it has been
   // superseded — a ref callback can re-run for the *same* node, which
   // leaves no other way to retire the previous attempt's async work.
@@ -447,11 +495,22 @@ export function TerminalView({
   // Stable dispatcher: updates local state and notifies the parent.
   const notifyState = useCallback(
     (next: ConnectionState) => {
+      // Update stateRef synchronously so microtask continuations (e.g. an
+      // in-flight liveness probe) never act on a stale "connected" state.
+      stateRef.current = next;
       if (next.kind !== "connected") cancelPaste(next.kind === "closed" || next.kind === "error");
       setState(next);
-      onStateChangeRef.current?.(next);
+      const earlyLaunchRefusal =
+        terminalLaunchMode(terminalId) === "attach" &&
+        next.kind === "closed" &&
+        LAUNCH_REFUSAL_CODES.has(next.code);
+      onStateChangeRef.current?.(
+        earlyLaunchRefusal
+          ? { kind: "connecting" }
+          : withReconnectContext(next, reconnectPendingRef.current),
+      );
     },
-    [cancelPaste],
+    [cancelPaste, terminalId],
   );
 
   const notifyActivity = useCallback(() => {
@@ -698,6 +757,7 @@ export function TerminalView({
   const disposeActiveSession = useCallback(() => {
     cancelPaste();
     setCopySheet(null);
+    reconnectSessionRef.current = null;
     sessionRef.current?.dispose();
     sessionRef.current = null;
   }, [cancelPaste]);
@@ -760,6 +820,8 @@ export function TerminalView({
       // to ``connected``.
       notifyState({ kind: "connecting" });
       if (waitingForCreate) return;
+      dialSeqRef.current += 1;
+      connectStartedAtRef.current = Date.now();
 
       // Defer the actual session construction by one microtask so
       // React 19 StrictMode's synchronous attach → cleanup → attach
@@ -779,40 +841,53 @@ export function TerminalView({
       // only after the first await)? React 18 never calls the ref cleanup.
       const superseded = () =>
         cancelled || attachGenerationRef.current !== generation || !mountedRef.current;
-      void (async () => {
-        // The awaited microtask preserves the StrictMode-collapse
-        // behavior queueMicrotask provided; the URL resolution (when a
-        // direct URL exists) adds real async time, so re-check after
-        // every await.
-        await Promise.resolve();
-        if (superseded()) return;
+      const resolveAttach = async () => {
         // Browser WebSockets carry the host ID in the query string so they
-        // reach the replica holding the runner tunnel. Hostless sessions
-        // and direct connections need no routing key.
-        const computedHostId = (() => {
-          if (!isHostRoutingEnabled()) return undefined;
-          if (isDatabricksWorkspace() && keylessRef.current) return undefined;
+        // reach the replica holding the runner tunnel. A host proven keyless
+        // dials unkeyed; a hostless session carries the client's own key.
+        const routing = ((): { hostId?: string; unkeyed?: boolean } => {
+          if (!isHostRoutingEnabled()) return {};
+          if (isDatabricksWorkspace() && keylessRef.current) return { unkeyed: true };
           const h = hostId ?? getSessionHost(sessionId!);
-          return h && (!isDatabricksWorkspace() || !isHostKeyless(h)) ? h : undefined;
+          if (!h) return {};
+          return !isDatabricksWorkspace() || !isHostKeyless(h) ? { hostId: h } : { unkeyed: true };
         })();
         const awaitLaunch = !hostId && isTerminalLaunching(terminalId);
         dialedDuringLaunchRef.current = awaitLaunch;
         const relayUrl = hostId
           ? resolveWebSocketUrl(
               `${hostTerminalsPath(hostId)}/${encodeURIComponent(terminalId)}/attach` +
-                (computedHostId ? `?omnigent_slice_key=${encodeURIComponent(computedHostId)}` : ""),
+                (routing.hostId ? `?omnigent_slice_key=${encodeURIComponent(routing.hostId)}` : ""),
+              { unkeyed: routing.unkeyed },
             )
-          : buildAttachUrl(sessionId!, terminalId, readOnly, computedHostId, awaitLaunch);
+          : buildAttachUrl(
+              sessionId!,
+              terminalId,
+              readOnly,
+              routing.hostId,
+              awaitLaunch,
+              routing.unkeyed,
+            );
         const directUrl = directAttachUrl ? withAttachParams(directAttachUrl, readOnly) : undefined;
         // Never keep the user waiting on the direct path: this resolves
         // direct only when the loopback listener is already known
         // reachable; otherwise it returns the relay URL immediately.
         const url = await resolveInitialAttachUrl(directUrl, relayUrl);
+        return { url, isRelay: url === relayUrl, directUrl };
+      };
+      void (async () => {
+        // Collapse StrictMode's synchronous attach and cleanup into a single dial.
+        await Promise.resolve();
+        if (superseded()) return;
+        const { url, isRelay, directUrl } = await resolveAttach();
         if (superseded()) return;
         terminalSession = new TerminalSession(
           node,
           url,
-          notifyState,
+          // A session given up for a later attach, or this view unmounting, reports nothing more.
+          (next) => {
+            if (!superseded()) notifyState(next);
+          },
           isDarkRef.current,
           notifyActivity,
           notifyInput,
@@ -824,17 +899,30 @@ export function TerminalView({
           (...args) => {
             if (!superseded()) onClipboardActionRef.current(...args);
           },
+          isRelay,
         );
         sessionRef.current = terminalSession;
+        reconnectSessionRef.current = () => {
+          if (superseded() || !terminalSession?.reconnect?.(resolveAttach)) return false;
+          upgradeCtl.abort();
+          return true;
+        };
         // Relay-connected with a direct URL on offer: negotiate the
         // loopback upgrade in the background. In Chrome this is what
         // raises the Local Network Access prompt; the probe socket
         // waits out the user's decision behind the live relay session.
         // On success, re-dial — the known-good cache makes the remount
         // pick the direct URL.
-        if (directUrl !== undefined && url === relayUrl) {
+        if (directUrl !== undefined && isRelay) {
           const upgraded = await watchDirectUpgrade(directUrl, upgradeCtl.signal);
           if (superseded() || !upgraded) return;
+          if (reconnectSessionRef.current?.()) {
+            dialSeqRef.current += 1;
+            connectStartedAtRef.current = Date.now();
+            setCopySheet(null);
+            notifyState({ kind: "connecting" });
+            return;
+          }
           disposeActiveSession();
           setConnectAttempt((attempt) => attempt + 1);
         }
@@ -843,6 +931,7 @@ export function TerminalView({
         cancelled = true;
         upgradeCtl.abort();
         terminalSession?.dispose();
+        reconnectSessionRef.current = null;
         sessionRef.current = null;
         if (terminalNodeRef.current === node) terminalNodeRef.current = null;
         onStateChangeRef.current?.(null);
@@ -873,9 +962,6 @@ export function TerminalView({
     sessionRef.current?.setClipboardEnabled(!readOnly && active);
   }, [readOnly, active]);
 
-  const stateRef = useRef(state);
-  stateRef.current = state;
-
   // An early attach can be refused before its shell exists (4404 before
   // registration, 4500 while the runner is being rebound). After the create
   // succeeds, retry once without ``await_launch``. Deliberate closes (e.g.
@@ -902,6 +988,61 @@ export function TerminalView({
     setConnectAttempt((attempt) => attempt + 1);
   }, [resumeGeneration, disposeActiveSession]);
 
+  const setReconnectPendingState = useCallback((next: boolean) => {
+    const changed = reconnectPendingRef.current !== next;
+    reconnectPendingRef.current = next;
+    setReconnectPending(next);
+    if (changed && mountedRef.current) {
+      const current = stateRef.current;
+      if (current.kind === "closed" || current.kind === "connecting") {
+        onStateChangeRef.current?.(withReconnectContext(current, next));
+      }
+    }
+  }, []);
+
+  // Single redial owner shared by backoff timers, foreground recovery, and
+  // manual retry so concurrent wake events cannot stack duplicate dials.
+  const startRedial = useCallback(
+    (resetAttempts: boolean) => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (resetAttempts) reconnectAttemptsRef.current = 0;
+      reconnectPendingRef.current = true;
+      setReconnectPending(true);
+      dialSeqRef.current += 1;
+      connectStartedAtRef.current = Date.now();
+      if (reconnectSessionRef.current?.()) {
+        setCopySheet(null);
+        notifyState({ kind: "connecting" });
+        return;
+      }
+      stateRef.current = { kind: "connecting" };
+      disposeActiveSession();
+      setConnectAttempt((attempt) => attempt + 1);
+    },
+    [disposeActiveSession, notifyState],
+  );
+
+  const triggerReconnect = useCallback(() => startRedial(true), [startRedial]);
+
+  const probeActiveSession = useCallback(() => {
+    const session = sessionRef.current;
+    if (!session || typeof session.probeLiveness !== "function") return;
+    void session.probeLiveness(LIVENESS_PROBE_TIMEOUT_MS).then((result: LivenessProbeResult) => {
+      if (
+        result !== "dead" ||
+        !mountedRef.current ||
+        sessionRef.current !== session ||
+        stateRef.current.kind !== "connected"
+      ) {
+        return;
+      }
+      startRedial(true);
+    });
+  }, [startRedial]);
+
   // On the hidden→visible edge of a pre-warmed surface: focus the
   // terminal (the session's WS-open focus is a no-op while the element is
   // hidden — visibility:hidden elements aren't focusable), and if the
@@ -916,13 +1057,98 @@ export function TerminalView({
       if (!isPhoneRef.current) sessionRef.current?.focus();
       const current = stateRef.current;
       if (current.kind === "closed" && isReconnectableTerminalClose(current.code)) {
-        reconnectAttemptsRef.current = 0;
-        disposeActiveSession();
-        setConnectAttempt((attempt) => attempt + 1);
+        startRedial(true);
+      } else if (current.kind === "connected") {
+        probeActiveSession();
       }
     }
     wasActiveRef.current = active;
-  }, [active, disposeActiveSession]);
+  }, [active, startRedial, probeActiveSession]);
+
+  // Returning to foreground on mobile (lock/unlock, app switch, bfcache
+  // restore, or regaining network): probe a seemingly-connected socket for a
+  // half-open drop, redial a disconnected bridge immediately with a fresh
+  // budget, and restart a dial that stalled across sleep. Deliberate closes
+  // (process exited 4404, detached 4405, refused 4403) are never resurrected.
+  useEffect(() => {
+    if (waitingForCreate) return;
+    const recoverOnForeground = (
+      trigger: "visibility" | "pageshow" | "online",
+      hiddenAtDialSeq: number | null,
+    ) => {
+      if (!mountedRef.current) return;
+      const now = Date.now();
+      if (
+        wakeRecoveredAtRef.current !== null &&
+        now - wakeRecoveredAtRef.current < LIVENESS_PROBE_TIMEOUT_MS
+      ) {
+        return;
+      }
+      const current = stateRef.current;
+      if (current.kind === "closed") {
+        const canRedial =
+          isReconnectableTerminalClose(current.code) ||
+          (current.code === WS_CLOSE_WRONG_REPLICA &&
+            isDatabricksWorkspace() &&
+            !keylessRef.current);
+        if (canRedial) {
+          wakeRecoveredAtRef.current = now;
+          startRedial(true);
+        }
+        return;
+      }
+      if (!activeRef.current) return;
+      if (current.kind === "connected") {
+        probeActiveSession();
+        return;
+      }
+      const stalledAcrossHide = hiddenAtDialSeq !== null && dialSeqRef.current <= hiddenAtDialSeq;
+      const stalledAge =
+        (trigger === "pageshow" || trigger === "online") &&
+        now - connectStartedAtRef.current >= LIVENESS_PROBE_TIMEOUT_MS;
+      if (stalledAcrossHide || stalledAge) {
+        wakeRecoveredAtRef.current = now;
+        startRedial(true);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAtDialSeqRef.current = dialSeqRef.current;
+        wakeRecoveredAtRef.current = null;
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const hiddenAtDialSeq = hiddenAtDialSeqRef.current;
+        hiddenAtDialSeqRef.current = null;
+        recoverOnForeground("visibility", hiddenAtDialSeq);
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        const hiddenAtDialSeq = hiddenAtDialSeqRef.current;
+        hiddenAtDialSeqRef.current = null;
+        recoverOnForeground("pageshow", hiddenAtDialSeq);
+      }
+    };
+    const onOnline = () => {
+      if (document.visibilityState === "visible") {
+        recoverOnForeground("online", null);
+      }
+    };
+    const onOffline = () => {
+      wakeRecoveredAtRef.current = null;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [waitingForCreate, startRedial, probeActiveSession]);
 
   // Push code-font changes (Settings → Appearance) into the live session the
   // same way — xterm is a fixed-pixel widget, so it can't follow a CSS variable
@@ -938,15 +1164,13 @@ export function TerminalView({
 
   // Auto-reconnect on transport-level drops (background-tab freezes,
   // server restarts — see isUnexpectedTerminalClose). Deliberate
-  // closes keep the dead-end overlay so a terminal the server ended
-  // isn't resurrected in a loop. The re-dial reuses the resume path's
-  // remount: bumping connectAttempt swaps the keyed mount node, which
-  // disposes the dead session and attaches a fresh one — tmux
-  // re-renders the full screen on attach, so nothing visible is lost.
+  // closes keep the dead-end overlay. A negotiated ConPTY re-dial keeps
+  // xterm mounted to receive the missed bytes. Other attaches remount.
   useEffect(() => {
     if (state.kind === "connected") {
       connectedAtRef.current = Date.now();
-      setReconnectPending(false);
+      wakeRecoveredAtRef.current = null;
+      setReconnectPendingState(false);
       return;
     }
     // "connecting" (a re-dial in flight) keeps the pending flag;
@@ -959,19 +1183,17 @@ export function TerminalView({
     // genuinely unreachable from here — stop, don't loop.
     if (state.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
       if (keylessRef.current) {
-        setReconnectPending(false);
+        setReconnectPendingState(false);
         return;
       }
       keylessRef.current = true;
       const routingHostId = hostId ?? getSessionHost(sessionId!);
       if (routingHostId) markHostKeyless(routingHostId);
-      setReconnectPending(true);
-      disposeActiveSession();
-      setConnectAttempt((attempt) => attempt + 1);
+      startRedial(false);
       return;
     }
     if (!isReconnectableTerminalClose(state.code)) {
-      setReconnectPending(false);
+      setReconnectPendingState(false);
       return;
     }
     // A connection that survived RECONNECT_STABLE_MS before dropping
@@ -985,33 +1207,22 @@ export function TerminalView({
     }
     connectedAtRef.current = null;
     if (reconnectAttemptsRef.current >= RECONNECT_BACKOFF_MS.length) {
-      setReconnectPending(false);
+      setReconnectPendingState(false);
       return;
     }
     const delay = RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current];
     reconnectAttemptsRef.current += 1;
-    setReconnectPending(true);
-    // Re-dial on whichever fires first: the backoff timer (visible
-    // tabs), or the tab becoming visible again — frozen background
-    // tabs don't run timers, but they do deliver visibilitychange on
-    // thaw, which is exactly the moment the user is back and looking.
-    let redialed = false;
-    const redial = () => {
-      if (redialed) return;
-      redialed = true;
-      disposeActiveSession();
-      setConnectAttempt((attempt) => attempt + 1);
-    };
-    const timer = window.setTimeout(redial, delay);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") redial();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+    setReconnectPendingState(true);
+    const timer = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      startRedial(false);
+    }, delay);
+    reconnectTimerRef.current = timer;
     return () => {
       window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisible);
+      if (reconnectTimerRef.current === timer) reconnectTimerRef.current = null;
     };
-  }, [state, disposeActiveSession, sessionId, hostId]);
+  }, [state, startRedial, setReconnectPendingState, sessionId, hostId]);
 
   // `isolate` scopes the status overlay's z-index to this surface so it
   // can't paint over body-portaled UI such as the header's session menu.
@@ -1055,6 +1266,11 @@ export function TerminalView({
             state={refusedDuringLaunch ? { kind: "connecting" } : state}
             startingShell={waitingForCreate || refusedDuringLaunch}
             reconnectPending={reconnectPending}
+            onReconnect={
+              state.kind === "closed" && isReconnectableTerminalClose(state.code)
+                ? triggerReconnect
+                : undefined
+            }
             onResume={onResume ? handleResume : undefined}
             resumeTarget={resumeTarget}
             resumePending={resumePending}
@@ -1119,6 +1335,7 @@ function StatusOverlay({
   state,
   startingShell,
   reconnectPending,
+  onReconnect,
   onResume,
   resumeTarget,
   resumePending,
@@ -1130,6 +1347,8 @@ function StatusOverlay({
   startingShell: boolean;
   /** True while an automatic re-dial is scheduled for a closed bridge. */
   reconnectPending: boolean;
+  /** Manual retry action shown after a transport drop exhausts automatic retries. */
+  onReconnect?: () => void;
   onResume?: () => void | Promise<void>;
   resumeTarget: "session" | "sandbox";
   resumePending: boolean;
@@ -1151,6 +1370,15 @@ function StatusOverlay({
     browserSessionMissing && !needsSignIn
       ? "Sign in again through this server's sign-in page to use this terminal."
       : refusal;
+  const showReconnecting =
+    !startingShell && reconnectPending && (state.kind === "closed" || state.kind === "connecting");
+  const processExited =
+    state.kind === "closed" && refusal === undefined && isTerminalProcessExitedClose(state.code);
+  const disconnected =
+    state.kind === "closed" &&
+    refusal === undefined &&
+    !processExited &&
+    isReconnectableTerminalClose(state.code);
   const recoverSignIn = async () => {
     setSignInPending(true);
     setSignInError(null);
@@ -1168,24 +1396,38 @@ function StatusOverlay({
   // pollute the scrollback buffer the way ANSI-escape writes would.
   return (
     <div className="absolute inset-0 z-[10000] flex items-center justify-center bg-background/85 text-ui text-foreground backdrop-blur-[1px]">
-      {state.kind === "connecting" && (
+      {state.kind === "connecting" && !showReconnecting && (
         <span className="flex items-center gap-2">
           <Loader2Icon className="size-4 animate-spin" />
           {startingShell ? "Starting shell…" : "Connecting…"}
         </span>
       )}
-      {state.kind === "closed" && reconnectPending && (
-        // An automatic re-dial is scheduled — show recovery, not the
-        // dead-end message, so a transient drop never reads as fatal.
+      {showReconnecting && (
+        // An automatic re-dial is scheduled or in flight — show recovery, not
+        // the dead-end message, so a transient drop never reads as fatal.
         <span data-testid="terminal-reconnecting" className="flex items-center gap-2">
           <Loader2Icon className="size-4 animate-spin" />
-          Reconnecting…
+          Disconnected — reconnecting…
         </span>
       )}
       {state.kind === "closed" && !reconnectPending && (
         <div className="flex flex-wrap items-center justify-center gap-2 px-3">
-          <span role={refusal ? "status" : undefined}>
-            {refusalMessage ?? `Bridge closed: ${state.reason}`}
+          <span
+            role={refusal ? "status" : undefined}
+            data-testid={
+              processExited
+                ? "terminal-process-exited"
+                : disconnected
+                  ? "terminal-disconnected"
+                  : undefined
+            }
+          >
+            {refusalMessage ??
+              (processExited
+                ? "Process exited"
+                : disconnected
+                  ? `Disconnected: ${state.reason}`
+                  : `Bridge closed: ${state.reason}`)}
           </span>
           {needsSignIn && (
             <Button
@@ -1203,6 +1445,17 @@ function StatusOverlay({
             <span role="alert" className="basis-full text-center text-sm text-destructive">
               {signInError}
             </span>
+          )}
+          {disconnected && onReconnect && (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              onClick={onReconnect}
+              componentId="diagnostics.terminal.reconnect"
+            >
+              Reconnect
+            </Button>
           )}
           {onResume && !refusal && (
             <Button
@@ -1292,6 +1545,7 @@ export function buildAttachPath(
  * :param hostId: The session's host_id, forwarded as the routing key
  *     ``?omnigent_slice_key=``.
  * :param awaitLaunch: Wait for a terminal whose create is still in flight.
+ * :param unkeyed: Dial without a routing key (a host whose tunnels connected without one).
  * :returns: The fully-qualified ``ws(s)://`` URL.
  */
 function buildAttachUrl(
@@ -1300,8 +1554,14 @@ function buildAttachUrl(
   readOnly: boolean,
   hostId?: string,
   awaitLaunch = false,
+  unkeyed = false,
 ): string {
   // Delegates origin/prefix resolution to the embed host when present
   // (standalone falls back to the current page's origin).
-  return resolveWebSocketUrl(buildAttachPath(sessionId, terminalId, readOnly, hostId, awaitLaunch));
+  return resolveWebSocketUrl(
+    buildAttachPath(sessionId, terminalId, readOnly, hostId, awaitLaunch),
+    {
+      unkeyed,
+    },
+  );
 }

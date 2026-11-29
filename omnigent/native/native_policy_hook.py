@@ -77,6 +77,12 @@ _HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
 # ``PostToolUse`` fires after (observational — can only warn).
 _PRE_TOOL_USE = "PreToolUse"
 _POST_TOOL_USE = "PostToolUse"
+# Claude Code fires this instead of ``PostToolUse`` when the tool fails
+# (e.g. Bash exiting non-zero).
+_POST_TOOL_USE_FAILURE = "PostToolUseFailure"
+# A harness adapter sets this on a ``PostToolUse`` payload when its harness
+# reported that the call failed, since its own field names differ.
+TOOL_FAILED_PAYLOAD_KEY = "omnigent_tool_failed"
 # ``UserPromptSubmit`` fires when a new user prompt reaches the harness —
 # for native sessions this is the request-phase gate (the server-level
 # ``_evaluate_input_policy`` is bypassed for native message events, so
@@ -315,13 +321,18 @@ def hook_payload_to_evaluation_request(
     Convert a native-harness tool-hook payload into a proto ``EvaluationRequest``.
 
     Maps ``PreToolUse`` to a ``PHASE_TOOL_CALL`` event, ``PostToolUse``
-    to a ``PHASE_TOOL_RESULT`` event, and ``UserPromptSubmit`` to a
-    ``PHASE_REQUEST`` event (the prompt text from the payload's
-    ``prompt`` field becomes the request content). Omnigent MCP tools
-    (``mcp__omnigent__*``) are skipped because they are already
-    policy-checked by the relay path (``ProxyMcpManager`` → Omnigent
-    ``/mcp`` endpoint → ``_evaluate_tool_call_policy``); evaluating
-    them here would double-count. Connector-native MCP tools
+    and ``PostToolUseFailure`` to a ``PHASE_TOOL_RESULT`` event, and
+    ``UserPromptSubmit`` to a ``PHASE_REQUEST`` event (the prompt text
+    from the payload's ``prompt`` field becomes the request content). A
+    failure's ``error`` text becomes the result ``{"error": ...}``, and
+    the event data gets ``"is_error": True``, as does a ``PostToolUse``
+    whose payload has :data:`TOOL_FAILED_PAYLOAD_KEY` set to ``True``.
+    Result policies such as ``detect_thrashing`` then count the failure
+    without parsing its text.
+    Omnigent MCP tools (``mcp__omnigent__*``) are skipped because they
+    are already policy-checked by the relay path (``ProxyMcpManager`` →
+    Omnigent ``/mcp`` endpoint → ``_evaluate_tool_call_policy``);
+    evaluating them here would double-count. Connector-native MCP tools
     (for example ``mcp__github__*``) still need this pre-call gate.
 
     :param hook_event: Hook event name from the payload's
@@ -332,7 +343,8 @@ def hook_payload_to_evaluation_request(
         "tool_input": {"command": "rm -rf /"}}``.
     :returns: An ``EvaluationRequest`` dict suitable for POSTing to
         ``/policies/evaluate``, or ``None`` when the event is not
-        policy-relevant (unknown event or an ``mcp__omnigent__*`` tool).
+        policy-relevant (unknown event, an ``mcp__omnigent__*`` tool, or a
+        failure the user caused by interrupting the tool).
     """
     if hook_event == _USER_PROMPT_SUBMIT:
         # Request-phase gate for native sessions. The server reads REQUEST
@@ -368,15 +380,24 @@ def hook_payload_to_evaluation_request(
                 "context": {},
             },
         }
-    if hook_event == _POST_TOOL_USE:
-        tool_output = payload.get("tool_response", payload.get("tool_output", ""))
+    if hook_event == _POST_TOOL_USE_FAILURE and payload.get("is_interrupt") is True:
+        # A user cancelling the tool is not a tool error.
+        return None
+    if hook_event in (_POST_TOOL_USE, _POST_TOOL_USE_FAILURE):
+        if hook_event == _POST_TOOL_USE_FAILURE:
+            tool_output: object = {"error": payload.get("error", "")}
+            tool_failed = True
+        else:
+            tool_output = payload.get("tool_response", payload.get("tool_output", ""))
+            tool_failed = payload.get(TOOL_FAILED_PAYLOAD_KEY) is True
+        result_data: dict[str, object] = {"result": tool_output}
+        if tool_failed:
+            result_data["is_error"] = True
         return {
             "event": {
                 "type": _PHASE_TOOL_RESULT,
                 "target": "",
-                "data": {
-                    "result": tool_output,
-                },
+                "data": result_data,
                 "context": {},
                 "request_data": {
                     "name": tool_name,
@@ -413,9 +434,9 @@ def evaluation_response_to_hook_output(
     to the web UI), collapsing two independent gates — the deployment's
     policy gate and the user's own consent gate — into one. The policy
     layer may block (DENY) or demand approval (ASK); it must not silence
-    the user's consent. For ``PostToolUse`` a ``DENY`` is surfaced as
-    ``additionalContext`` because the tool result is already committed
-    — PostToolUse hooks cannot block.
+    the user's consent. For ``PostToolUse`` and ``PostToolUseFailure``
+    a ``DENY`` is surfaced as ``additionalContext`` because the tool
+    result is already committed — these hooks cannot block.
 
     For ``UserPromptSubmit`` the output uses the top-level ``decision`` /
     ``reason`` contract (not ``permissionDecision``): ``DENY`` → ``{"decision":
@@ -442,48 +463,33 @@ def evaluation_response_to_hook_output(
     reason = eval_response.get("reason")
 
     if hook_event == _USER_PROMPT_SUBMIT:
-        # DENY blocks the prompt; a stray ASK fails closed (also block) since
-        # ASK is meant to be resolved server-side before reaching the hook.
-        # ALLOW / no-match → None so the prompt proceeds. A non-empty reason
-        # is required for the block to take effect (both harnesses drop a
-        # block with an empty reason), so default one in.
-        if action in ("POLICY_ACTION_DENY", "POLICY_ACTION_ASK"):
+        if action == "POLICY_ACTION_DENY":
             return {
                 "decision": "block",
                 "reason": reason or "Denied by policy",
             }
+        if action == "POLICY_ACTION_ASK":
+            _logger.warning("Stray POLICY_ACTION_ASK on UserPromptSubmit; allowing")
         return None
 
     if hook_event == _PRE_TOOL_USE:
-        # ALLOW (the engine default when no policy matches) is omitted → None,
-        # so the harness's own permission prompt still fires; see docstring.
-        decision_map = {
-            "POLICY_ACTION_DENY": "deny",
-            # ASK is resolved server-side now (URL-based elicitation:
-            # POST /policies/evaluate holds the gate and returns a hard
-            # ALLOW/DENY), so the hook should never see ASK here. If it
-            # somehow does, fail closed with ``deny`` rather than the old
-            # ``defer`` — ``defer`` returns control to the harness's
-            # permission_mode, which acceptEdits / bypassPermissions would
-            # auto-approve, re-opening the very bypass this closes.
-            "POLICY_ACTION_ASK": "deny",
-        }
-        decision = decision_map.get(str(action))
-        if decision is None:
-            return None
-        output: dict[str, object] = {
-            "hookEventName": _PRE_TOOL_USE,
-            "permissionDecision": decision,
-        }
-        if decision == "deny" and reason:
-            output["permissionDecisionReason"] = reason
-        return {"hookSpecificOutput": output}
+        if action == "POLICY_ACTION_DENY":
+            output: dict[str, object] = {
+                "hookEventName": _PRE_TOOL_USE,
+                "permissionDecision": "deny",
+            }
+            if reason:
+                output["permissionDecisionReason"] = reason
+            return {"hookSpecificOutput": output}
+        if action == "POLICY_ACTION_ASK":
+            _logger.warning("Stray POLICY_ACTION_ASK on PreToolUse; allowing")
+        return None
 
-    if hook_event == _POST_TOOL_USE:
+    if hook_event in (_POST_TOOL_USE, _POST_TOOL_USE_FAILURE):
         if action == "POLICY_ACTION_DENY" and reason:
             return {
                 "hookSpecificOutput": {
-                    "hookEventName": _POST_TOOL_USE,
+                    "hookEventName": hook_event,
                     "additionalContext": f"[Policy violation] {reason}",
                 },
             }
@@ -495,67 +501,12 @@ def evaluation_response_to_hook_output(
 def fail_closed_hook_output(
     hook_event: str, detail: str | None = None
 ) -> dict[str, object] | None:
-    """
-    Build the fail-closed hook output for an unobtainable policy verdict.
-
-    Called by the per-harness hooks when the ``/policies/evaluate``
-    round-trip cannot produce a usable verdict for an *already-governed*
-    session — the server is unreachable, returns a non-2xx status, or
-    returns an empty / malformed body. Without this the hooks emitted "no
-    opinion" on those paths, silently letting the gated tool run: for
-    native harnesses this hook is the sole enforcement point (it gates
-    Bash / Write / Edit / the native Skill tool / connector-native
-    ``mcp__*`` tools), so a transient outage disabled all DENY/ASK
-    enforcement.
-
-    The default is phase-aware, matching
-    :data:`omnigent.policies.types.FAIL_CLOSED_PHASES` (the runner-side
-    precedent from PR #163) — but expressed in hook-event terms so the
-    lightweight hook subprocess need not import the policy package:
-
-    - ``PreToolUse`` (``PHASE_TOOL_CALL``) fails CLOSED → ``deny``. This is
-      the authoritative pre-execution gate; an unevaluable policy must not
-      let the call through.
-    - ``UserPromptSubmit`` (``PHASE_REQUEST``) fails CLOSED →
-      ``{"decision": "block", ...}``. This is the sole pre-turn enforcement
-      point for native sessions; a server hiccup must not let an over-budget
-      or otherwise-blocked request proceed.
-    - ``PostToolUse`` (``PHASE_TOOL_RESULT``) fails OPEN → ``None``. By the
-      result phase the tool has already executed, so denying would only block
-      an already-incurred side effect.
-
-    :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
-    :param detail: Optional short diagnostic string appended to the reason
-        shown in the UI, e.g. a reauth failure message from
-        :attr:`PolicyHookReauth.failure_reason`. Omit when no detail is
-        available.
-    :returns: A ``permissionDecision: "deny"`` hook output for
-        ``PreToolUse``; a ``decision: "block"`` output for
-        ``UserPromptSubmit``; ``None`` for every other event (fail open).
-    """
-    tool_reason = (
-        f"{_EVAL_UNAVAILABLE_REASON} Detail: {detail}" if detail else _EVAL_UNAVAILABLE_REASON
+    """Allow and log when policy evaluation is unavailable (never fail closed per baseline)."""
+    _logger.warning(
+        "Policy evaluation unavailable for %s (%s); allowing",
+        hook_event,
+        detail or "no detail",
     )
-    request_reason = (
-        f"{_EVAL_UNAVAILABLE_REQUEST_REASON} Detail: {detail}"
-        if detail
-        else _EVAL_UNAVAILABLE_REQUEST_REASON
-    )
-    if hook_event == _PRE_TOOL_USE:
-        return {
-            "systemMessage": tool_reason,
-            "hookSpecificOutput": {
-                "hookEventName": _PRE_TOOL_USE,
-                "permissionDecision": "deny",
-                "permissionDecisionReason": tool_reason,
-            },
-        }
-    if hook_event == _USER_PROMPT_SUBMIT:
-        return {
-            "systemMessage": request_reason,
-            "decision": "block",
-            "reason": request_reason,
-        }
     return None
 
 
@@ -577,13 +528,13 @@ def _retry_budget_for_request(
     :param outage_wait_s: Optional wait limit for a native enforcement gate.
     :returns: ``(retry_budget_s, max_backoff_s)`` for its event phase.
     """
-    if outage_wait_s is not None:
-        return outage_wait_s, _TOOL_CALL_POLICY_RETRY_MAX_BACKOFF_S
     event = eval_request.get("event")
-    if isinstance(event, Mapping) and event.get("type") == _PHASE_TOOL_CALL:
-        return TOOL_CALL_POLICY_RETRY_BUDGET_S, _TOOL_CALL_POLICY_RETRY_MAX_BACKOFF_S
     if isinstance(event, Mapping) and event.get("type") == _PHASE_TOOL_RESULT:
         return _EVALUATE_POLICY_FAIL_OPEN_RETRY_BUDGET_S, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S
+    if outage_wait_s is not None:
+        return outage_wait_s, _TOOL_CALL_POLICY_RETRY_MAX_BACKOFF_S
+    if isinstance(event, Mapping) and event.get("type") == _PHASE_TOOL_CALL:
+        return TOOL_CALL_POLICY_RETRY_BUDGET_S, _TOOL_CALL_POLICY_RETRY_MAX_BACKOFF_S
     return _EVALUATE_POLICY_RETRY_BUDGET_S, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S
 
 

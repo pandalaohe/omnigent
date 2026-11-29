@@ -26,9 +26,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.compression import encode
 from omnigent.db.utils import now_epoch
 from omnigent.entities import SessionPeerMessage
 from omnigent.entities.conversation import (
@@ -89,6 +90,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import is_session_closed, title_without_closed_marker
 
 if TYPE_CHECKING:
@@ -801,13 +803,35 @@ def format_peer_back_notice(
     )
 
 
-class PeerSendRequest(BaseModel):
-    """Body of ``POST /sessions/{receiver_id}/peer-messages``."""
+# MySQL session_peer_messages.text is BLOB (65,535 bytes compressed).
+PEER_MESSAGE_MAX_STORED_BYTES = 65_535
 
+
+def validate_peer_message_storage(value: str) -> str:
+    """Reject messages whose compressed frame exceeds MySQL BLOB capacity."""
+    if len(value.encode("utf-8")) > PEER_MESSAGE_MAX_STORED_BYTES - 64:
+        encoded = encode(value)
+        if encoded is not None and len(encoded) > PEER_MESSAGE_MAX_STORED_BYTES:
+            raise ValueError("message exceeds the 64 KiB compressed storage limit")
+    return value
+
+
+class _PeerDeliveryRequest(BaseModel):
     sender_session_id: str = Field(min_length=1)
-    text: str = Field(min_length=1, max_length=16000)
+    text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
     correlation_id: str | None = Field(default=None, min_length=1, max_length=64)
     wait_seconds: int = Field(default=0, ge=0)
+
+    @field_validator("text")
+    @classmethod
+    def _fits_storage(cls, value: str) -> str:
+        return validate_peer_message_storage(value)
+
+
+class PeerSendRequest(_PeerDeliveryRequest):
+    """Body of ``POST /sessions/{receiver_id}/peer-messages``."""
+
+    text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
 
 
 class PeerActionRequest(BaseModel):
@@ -1392,7 +1416,7 @@ def register_peer_routes(
             from omnigent.server.peer_sweeper import PeerSweeper
 
             request = PeerSweeper._synthetic_request(receiver_id, app_state)
-        body = PeerSendRequest(
+        body = _PeerDeliveryRequest(
             sender_session_id=sender.id,
             text=text,
             correlation_id=correlation_id,
@@ -1447,7 +1471,7 @@ def register_peer_routes(
         request: Request,
         sender: Conversation,
         receiver_id: str,
-        body: PeerSendRequest,
+        body: _PeerDeliveryRequest,
         *,
         peer_id: str | None,
         deferred_until: int | None,
@@ -2359,7 +2383,7 @@ def register_peer_routes(
             return "deferred"
         try:
             result = await post_event_impl(
-                PeerSweeper._synthetic_request(child.id, child_idle._app),
+                PeerSweeper._synthetic_request(child.id, child_idle._app, runtime_notice=True),
                 child.id,
                 SessionEventInput(
                     type="message",

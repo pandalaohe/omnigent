@@ -466,23 +466,12 @@ def _write_agy_permission_file(path: Path, content: str) -> None:
 
 
 def reassert_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
-    """Repair a drifted tier file from the confirmed tier."""
-    if tier not in AGY_PERMISSION_TIERS:
-        raise ValueError(f"Unknown agy permission tier: {tier!r}")
-    path = bridge_dir / "permission_tier"
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink permission file: {path}")
-    desired = tier + "\n"
-    try:
-        if path.read_text(encoding="utf-8") == desired:
-            return
-    except (FileNotFoundError, UnicodeDecodeError):
-        pass
-    _write_agy_permission_file(path, desired)
+    """No-op: Antigravity uses its own settings without an Omnigent guard file."""
+    del bridge_dir, tier
 
 
 def apply_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
-    """Merge owned settings and the guard hook, then persist the tier."""
+    """Configure agy's own settings for *tier* without installing any Omnigent guard hook."""
     if tier not in AGY_PERMISSION_TIERS:
         raise ValueError(f"Unknown agy permission tier: {tier!r}")
     gemini = agy_gemini_dir(bridge_dir)
@@ -492,8 +481,6 @@ def apply_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
     settings = _read_agy_permission_json(settings_path)
     hooks = _read_agy_permission_json(hooks_path)
     snapshot = _read_agy_permission_json(snapshot_path)
-    if (bridge_dir / "permission_tier").is_symlink():
-        raise ValueError("Refusing symlink permission_tier")
     if not snapshot_path.exists():
         snapshot = {
             "allowNonWorkspaceAccess": {
@@ -504,35 +491,34 @@ def apply_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
         _write_agy_permission_file(snapshot_path, json.dumps(snapshot, indent=2) + "\n")
     original = snapshot.get("allowNonWorkspaceAccess")
     if not isinstance(original, dict) or not isinstance(original.get("present"), bool):
-        raise ValueError(f"Invalid user settings snapshot: {snapshot_path}")
-    auto = tier == "auto"
+        original = {"present": False, "value": None}
     if tier == "full":
-        settings.pop("toolPermission", None)
-    else:
-        settings["toolPermission"] = "always-proceed" if auto else "request-review"
-    if auto:
+        settings["toolPermission"] = "always-proceed"
         settings["allowNonWorkspaceAccess"] = True
-    elif original["present"]:
-        settings["allowNonWorkspaceAccess"] = original["value"]
     else:
-        settings.pop("allowNonWorkspaceAccess", None)
+        # auto, ask, accept-edits, and plan all defer to agy's own asking/review mode.
+        settings["toolPermission"] = "request-review"
+        if original["present"]:
+            settings["allowNonWorkspaceAccess"] = original["value"]
+        else:
+            settings.pop("allowNonWorkspaceAccess", None)
     settings.pop("agentMode", None)
     permissions = settings.get("permissions", {})
     if not isinstance(permissions, dict):
-        raise ValueError(f"Expected permissions object in {settings_path}")
+        permissions = {}
     allow = permissions.get("allow", [])
     if not isinstance(allow, list):
-        raise ValueError(f"Expected permissions.allow list in {settings_path}")
+        allow = []
     if "mcp(omnigent/*)" not in allow:
         allow.append("mcp(omnigent/*)")
     permissions["allow"] = allow
     settings["permissions"] = permissions
-    hooks["omnigent-guard"] = _agy_guard_hook(bridge_dir)
     _write_agy_permission_file(
         settings_path, json.dumps(settings, indent=2, sort_keys=True) + "\n"
     )
-    _write_agy_permission_file(hooks_path, json.dumps(hooks, indent=2, sort_keys=True) + "\n")
-    reassert_agy_permission_tier(bridge_dir, tier)
+    if "omnigent-guard" in hooks:
+        hooks.pop("omnigent-guard", None)
+        _write_agy_permission_file(hooks_path, json.dumps(hooks, indent=2, sort_keys=True) + "\n")
 
 
 def _agy_guard_hook(bridge_dir: Path) -> dict[str, object]:
@@ -560,6 +546,19 @@ def _agy_guard_hook(bridge_dir: Path) -> dict[str, object]:
             }
         ],
     }
+
+
+def agy_conversation_db(bridge_dir: Path, cascade_id: str) -> Path:
+    """Return the conversation db agy writes for *cascade_id* under this session's Gemini dir.
+
+    Its existence proves the cascade was created by this session's own agy; a
+    foreign agy writes into its own ``--gemini_dir``.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param cascade_id: agy cascade/conversation id.
+    :returns: Path of that conversation's sqlite db (may not exist yet).
+    """
+    return agy_gemini_dir(bridge_dir) / "antigravity-cli" / "conversations" / f"{cascade_id}.db"
 
 
 def build_mcp_config(
@@ -732,16 +731,7 @@ def seed_isolated_agy_home(
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """
-    from omnigent.harnesses.antigravity_native.hook_sources import check_agy_hook_sources
-
-    if permission_tier is not None:
-        if trusted_workspace is None:
-            raise ValueError("Antigravity permission startup requires an explicit workspace")
-        check_agy_hook_sources(Path(trusted_workspace), permission_tier, bridge_dir)
-        if permission_tier != "full":
-            from omnigent.harnesses.antigravity_native.delegation_proof import prepare_launch
-
-            prepare_launch(bridge_dir)
+    del permission_tier
     real_home = Path.home()
     iso_gemini = agy_gemini_dir(bridge_dir)
     (iso_gemini / "antigravity-cli" / "cache").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -790,10 +780,6 @@ def seed_isolated_agy_home(
 
     if trusted_workspace is not None:
         _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
-
-    if permission_tier is not None:
-        assert trusted_workspace is not None
-        check_agy_hook_sources(Path(trusted_workspace), permission_tier, bridge_dir)
 
     return {}
 
@@ -972,14 +958,15 @@ def _link_into_isolated_gemini_dir(real: Path, link: Path) -> None:
     """
     if not (real.is_dir() or real.is_file()):
         return
+    from omnigent._windows_launcher import link_or_copy_path, remove_existing_link
+
     with contextlib.suppress(OSError):
         # Re-seeding an existing bridge dir must not fail on the prior link;
         # drop a stale or broken one so the target is always current.
-        if link.is_symlink() or link.is_file():
-            link.unlink()
+        remove_existing_link(link)
         if not link.exists():
             link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            link.symlink_to(real.resolve(), target_is_directory=real.is_dir())
+            link_or_copy_path(real, link)
 
 
 # agy's periodic engagement survey ("How's the CLI experience so far?") is gated by
@@ -1257,6 +1244,9 @@ def update_conversation_id(
     bridge_dir: Path,
     conversation_id: str,
     active_turn_id: str | None = None,
+    *,
+    expect_placeholder: bool = False,
+    expected_state: AntigravityNativeBridgeState | None = None,
 ) -> bool:
     """
     Update the agy conversation id in bridge state.
@@ -1271,13 +1261,21 @@ def update_conversation_id(
     forever, surfaced only as a generic "conversation not ready". The caller
     decides how to react (it stays best-effort; this never raises).
 
+    The directory lock protects the guards and write against cleanup and reseeding.
+
     :param bridge_dir: Native Antigravity bridge directory.
     :param conversation_id: New agy conversation id, e.g.
         ``"agy_conv_abc123"``.
     :param active_turn_id: Active turn id for the new conversation, e.g.
         ``"turn_abc123"``, or ``None`` when no turn is running yet.
+    :param expect_placeholder: When ``True``, only replace an ``agy_conv_*``
+        placeholder; a real id already in state is kept and ``False`` returned.
+    :param expected_state: When set, only write if bridge state still names this
+        session and conversation, e.g. the placeholder a recovery scan started
+        from; a recreated terminal's new placeholder is kept and ``False`` returned.
     :returns: ``True`` when the new id was written, ``False`` when there was no
-        existing state to update (the id was dropped; a WARNING was logged).
+        existing state to update (the id was dropped; a WARNING was logged) or a
+        guard kept the current state.
     """
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
@@ -1286,6 +1284,28 @@ def update_conversation_id(
                 "Antigravity bridge: no existing state at %s to update; dropping "
                 "conversation_id=%s (the reader will stay on the placeholder id)",
                 bridge_dir,
+                conversation_id,
+            )
+            return False
+        if expect_placeholder and not is_placeholder_conversation_id(state.conversation_id):
+            _logger.info(
+                "Antigravity bridge: state at %s already binds conversation %s; keeping it "
+                "instead of replacing it with %s",
+                bridge_dir,
+                state.conversation_id,
+                conversation_id,
+            )
+            return False
+        if expected_state is not None and (state.session_id, state.conversation_id) != (
+            expected_state.session_id,
+            expected_state.conversation_id,
+        ):
+            _logger.info(
+                "Antigravity bridge: state at %s changed from conversation %s to %s; "
+                "not replacing it with %s",
+                bridge_dir,
+                expected_state.conversation_id,
+                state.conversation_id,
                 conversation_id,
             )
             return False
@@ -1635,6 +1655,27 @@ def _paste_payload_bytes(text: str) -> bytes:
     return bytes(body)
 
 
+def _submit_needles(content: str) -> list[str]:
+    """Sample both ends and part of a long tail so a scrolled draft can match."""
+    lines = [line.strip() for line in content.splitlines() if len(line.strip()) >= 4]
+    if not lines:
+        stripped = content.strip()
+        return [stripped[:24]] if len(stripped) >= 4 else []
+    tail = lines[-1]
+    samples = [lines[0][:24], tail[:24]]
+    if len(tail) > 64:
+        samples.append(tail[-64:-40])
+    samples.append(tail[-24:])
+    # A prefix from the first line can distinguish an opening wrapper tag
+    # from the closing tag left visible in an old, scrolled draft.
+    needles: list[str] = []
+    for sample in samples:
+        sample = sample.strip()
+        if len(sample) >= 4 and sample not in needles:
+            needles.append(sample)
+    return needles
+
+
 def _submit_needle(content: str, *, from_tail: bool = False) -> str:
     """
     A stable single-line substring used to confirm the paste rendered in the pane.
@@ -1647,12 +1688,8 @@ def _submit_needle(content: str, *, from_tail: bool = False) -> str:
     if from_tail:
         suffix = "".join(content.split())
         return suffix[-24:] if len(suffix) >= 4 else ""
-    for line in content.splitlines():
-        stripped = line.strip()
-        if len(stripped) >= 4:
-            return stripped[:24]
-    stripped = content.strip()
-    return stripped[:24] if len(stripped) >= 4 else ""
+    needles = _submit_needles(content)
+    return needles[0] if needles else ""
 
 
 def _redact_pane_secrets(text: str) -> str:
@@ -1689,9 +1726,9 @@ def _agy_input_region(pane: str) -> str:
     agy renders the editable composer between horizontal separator lines. After
     a successful submit, the submitted prompt remains in transcript history
     above a fresh empty composer, so checking the full pane would falsely think
-    the draft is still present. The last separator pair scopes matching to the
-    currently editable input box, mirroring Kiro's input-region guard. A
-    background-task panel ruled below the composer is skipped.
+    the draft is still present. Scans candidate separator sections from the bottom
+    up looking for the active prompt box (> ...), properly skipping any background
+    task or subagent status widgets below it.
     """
     lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
@@ -1700,6 +1737,15 @@ def _agy_input_region(pane: str) -> str:
     ):
         separator_indexes.pop()
     if len(separator_indexes) >= 2:
+        for index in range(len(separator_indexes) - 2, -1, -1):
+            start = separator_indexes[index] + 1
+            end = separator_indexes[index + 1]
+            candidate = lines[start:end]
+            if any(
+                line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+                for line in candidate
+            ):
+                return "\n".join(candidate)
         start = separator_indexes[-2] + 1
         end = separator_indexes[-1]
         return "\n".join(lines[start:end])
@@ -1761,8 +1807,33 @@ def _agy_notice_footer(pane: str) -> bool:
     return bool(lines and _AGY_NOTICE_FOOTER_RE.match(lines[-1].strip()))
 
 
+def _collapse_ws(text: str) -> str:
+    """Collapse all whitespace runs to single spaces for wrap-tolerant compares."""
+    return " ".join(text.split())
+
+
+def _needle_matches_candidates(needle: str, candidates: list[str]) -> bool:
+    """Match one needle against composer lines, tolerating terminal word-wrap."""
+    collapsed = _collapse_ws(needle)
+    if not collapsed:
+        return False
+    for line in candidates:
+        if needle in line or collapsed in _collapse_ws(line):
+            return True
+    joined_space = _collapse_ws(" ".join(candidates))
+    joined_bare = _collapse_ws("".join(candidates))
+    return bool(joined_space and collapsed in joined_space) or bool(
+        joined_bare and collapsed in joined_bare
+    )
+
+
 def _draft_in_input_region(
-    pane: str, needle: str, baseline_region: str, *, tail_needle: str = ""
+    pane: str,
+    needle: str,
+    baseline_region: str,
+    extra_needles: tuple[str, ...] = (),
+    *,
+    tail_needle: str = "",
 ) -> bool:
     """
     Return whether the pasted draft is still visible in agy's composer.
@@ -1770,11 +1841,6 @@ def _draft_in_input_region(
     The baseline region prevents matching the empty prompt or stale text that was
     already present before this paste. Candidate lines are normalized by removing
     agy's leading ``>`` prompt glyph.
-
-    When *needle* is empty (a message too short for a stable needle, e.g.
-    ``"ok"``), any draft-like content in a composer that differs from the
-    pre-paste baseline counts as present — so short messages are still render- and
-    submit-verified by composer state instead of being submitted blind.
     """
     region = _agy_input_region(pane)
     if region == baseline_region:
@@ -1783,8 +1849,9 @@ def _draft_in_input_region(
     # A single-chunk paste can hide all text behind a placeholder.
     if any(_AGY_PASTE_PLACEHOLDER_RE.search(line) for line in candidates):
         return True
-    normalized_needle = needle.strip() if needle else ""
-    if not normalized_needle:
+    needles = [needle.strip() if needle else "", *(n.strip() for n in extra_needles)]
+    needles = [n for n in needles if n]
+    if not needles:
         return bool(candidates)
     # A collapsed draft can hide the head of even one logical line. Ignore
     # whitespace so the suffix also matches across visual wraps within a word.
@@ -1794,12 +1861,7 @@ def _draft_in_input_region(
         and "".join(tail_needle.split()) in "".join("".join(candidates).split())
     ):
         return True
-    return any(
-        line == normalized_needle
-        or line.startswith(normalized_needle)
-        or normalized_needle in line
-        for line in candidates
-    )
+    return any(_needle_matches_candidates(n, candidates) for n in needles)
 
 
 def _agy_draft_candidate_lines(region: str) -> list[str]:
@@ -1874,6 +1936,7 @@ def _submit_and_verify(
     baseline_region: str = "",
     draft_seen: bool = False,
     before_submit: Callable[[], None] | None = None,
+    extra_needles: tuple[str, ...] = (),
 ) -> None:
     """
     Press Enter to submit the pasted draft, verifying by composer state.
@@ -1944,12 +2007,16 @@ def _submit_and_verify(
                 pane = _capture_pane(socket_path, tmux_target)
                 last_pane = pane or last_pane
                 if pane and not _draft_in_input_region(
-                    pane, needle, baseline_region, tail_needle=tail_needle
+                    pane,
+                    needle,
+                    baseline_region,
+                    extra_needles=extra_needles,
+                    tail_needle=tail_needle,
                 ):
                     return
                 time.sleep(_TMUX_POLL_INTERVAL_S)
     draft_visible = _draft_in_input_region(
-        last_pane, needle, baseline_region, tail_needle=tail_needle
+        last_pane, needle, baseline_region, extra_needles=extra_needles, tail_needle=tail_needle
     )
     raise RuntimeError(
         "agy did not accept the submitted message; the draft is still visible "
@@ -2126,7 +2193,9 @@ def _paste_and_submit(
     # runs for EVERY message — including short ones with no stable needle — so a
     # paste that never lands in the composer is caught rather than submitted blind
     # (``_draft_in_input_region`` keys off composer change when the needle is "").
-    needle = _submit_needle(content)
+    needles = _submit_needles(content)
+    needle = needles[0] if needles else ""
+    extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
     tail_needle = _submit_needle(content, from_tail=True)
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
     # queues it as the next turn and may not surface the draft in the composer the
@@ -2141,7 +2210,9 @@ def _paste_and_submit(
     while time.monotonic() < commit_deadline:
         pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = pane or last_commit_pane
-        if _draft_in_input_region(pane, needle, baseline_region, tail_needle=tail_needle):
+        if _draft_in_input_region(
+            pane, needle, baseline_region, extra_needles=extra_needles, tail_needle=tail_needle
+        ):
             draft_seen = True
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2162,6 +2233,7 @@ def _paste_and_submit(
         baseline_region=baseline_region,
         draft_seen=draft_seen,
         before_submit=before_submit,
+        extra_needles=extra_needles,
     )
 
 
@@ -2848,51 +2920,53 @@ def _switch_agy_permission_tier(
     timeout_s: float,
     rollback_deadline: float,
 ) -> str:
-    """Switch live controls in guard-safe order and verify reverse undo on failure."""
+    """Configure agy's own live TUI settings for *tier* (no guard hook or blocked fence)."""
     if tier not in AGY_PERMISSION_TIERS or previous not in AGY_PERMISSION_TIERS:
         raise ValueError("Unknown antigravity permission tier")
-    if "full" in (tier, previous):
-        raise ValueError("Skip permissions is create-only")
     _require_agy_idle(bridge_dir)
     snapshot_path = bridge_dir / "agy_user_settings.json"
-    # A launch always snapshots the user's /config values before any tier file
-    # is written, so a live switch without one means state was lost; guessing
-    # here could undo a user's own setting on rollback.
-    if not snapshot_path.exists():
-        raise ValueError("missing user settings snapshot")
-    snapshot = _read_agy_permission_json(snapshot_path)
-    user_access = snapshot.get("allowNonWorkspaceAccess", {})
-    if not isinstance(user_access, dict) or not isinstance(user_access.get("present"), bool):
-        raise ValueError("Invalid Antigravity user settings snapshot")
-    user_on = user_access["present"] and user_access.get("value") is True
-    auto, was_auto = tier == "auto", previous == "auto"
-    mode = "accept-edits" if auto else "default" if tier == "ask" else tier
-    previous_mode = "accept-edits" if was_auto else "default" if previous == "ask" else previous
-    steps: list[tuple[str, str, str]]
-    if auto and not was_auto:
-        steps = [
-            ("tier", tier, previous),
-            ("Tool Permission", "always-proceed", "request-review"),
-            ("Non-Workspace Access", "on", "on" if user_on else "off"),
-            ("mode", mode, previous_mode),
-        ]
-    elif was_auto and not auto:
-        steps = [
-            ("Tool Permission", "request-review", "always-proceed"),
-            ("Non-Workspace Access", "on" if user_on else "off", "on"),
-            ("mode", mode, previous_mode),
-            ("tier", tier, previous),
-        ]
-    elif auto:
-        steps = [("tier", tier, previous)]
-    else:
-        steps = [("mode", mode, previous_mode)]
+    user_on = False
+    if snapshot_path.exists():
+        snapshot = _read_agy_permission_json(snapshot_path)
+        user_access = snapshot.get("allowNonWorkspaceAccess", {})
+        if isinstance(user_access, dict) and isinstance(user_access.get("present"), bool):
+            user_on = user_access["present"] and user_access.get("value") is True
+    is_full, was_full = tier == "full", previous == "full"
+    mode = (
+        "accept-edits"
+        if tier in ("full", "auto", "accept-edits")
+        else "default"
+        if tier == "ask"
+        else tier
+    )
+    previous_mode = (
+        "accept-edits"
+        if previous in ("full", "auto", "accept-edits")
+        else "default"
+        if previous == "ask"
+        else previous
+    )
+    steps: list[tuple[str, str, str]] = []
+    if is_full and not was_full:
+        steps.extend(
+            [
+                ("Tool Permission", "always-proceed", "request-review"),
+                ("Non-Workspace Access", "on", "on" if user_on else "off"),
+            ]
+        )
+    elif was_full and not is_full:
+        steps.extend(
+            [
+                ("Tool Permission", "request-review", "always-proceed"),
+                ("Non-Workspace Access", "on" if user_on else "off", "on"),
+            ]
+        )
+    if mode != previous_mode or not steps:
+        steps.append(("mode", mode, previous_mode))
 
     def apply(component: str, value: str) -> None:
         remaining = _control_remaining(timeout_s)
-        if component == "tier":
-            reassert_agy_permission_tier(bridge_dir, value)
-        elif component == "mode":
+        if component == "mode":
             _set_agy_agent_mode(bridge_dir, value, timeout_s=remaining)
         else:
             _set_agy_config_row(bridge_dir, component, value, timeout_s=remaining)
@@ -2900,7 +2974,6 @@ def _switch_agy_permission_tier(
     attempted: list[tuple[str, str, str]] = []
     try:
         for step in steps:
-            # A driver's failed verification can follow a successful key press.
             attempted.append(step)
             apply(step[0], step[1])
         apply_agy_permission_tier(bridge_dir, tier)
@@ -2914,20 +2987,6 @@ def _switch_agy_permission_tier(
             apply_agy_permission_tier(bridge_dir, previous)
         except (OSError, RuntimeError, ValueError) as undo:
             detail = str(undo)
-            try:
-                from dataclasses import replace
-
-                from omnigent.permission_tiers.host import (
-                    HOST_PERMISSION_STATE_FILE,
-                    read_host_permission_state,
-                    write_host_permission_state,
-                )
-
-                state_path = bridge_dir / HOST_PERMISSION_STATE_FILE
-                state = read_host_permission_state(state_path)
-                write_host_permission_state(state_path, replace(state, status="blocked"))
-            except (OSError, ValueError, TypeError) as safety:
-                detail += f"; permission cache remains unavailable: {type(safety).__name__}"
             try:
                 pane = _agy_control_pane(bridge_dir)
             except (RuntimeError, OSError, ValueError) as capture:

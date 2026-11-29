@@ -61,17 +61,29 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
-  | "arca_shutdown_warnings"
   | "project_assignments"
   | "session_peer_messaging"
   | "import_review"
-  | "custom_agents_settings_ui"
   | "sidebar_grouping_ui"
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
   | "splittable_terminal_view_ui"
-  | "session_orchestration";
+  | "sidebar_windowed_rows"
+  | "chat_composer_codemirror"
+  | "session_orchestration"
+  | "workflows"
+  | "session_overview"
+  | "project_kanban"
+  | "project_repository_creation"
+  | "workspace_direct_access"
+  | "workspace_api_server_access"
+  | "quick_pick_palette"
+  | "floating_composer"
+  | "workspace_sidebar_v2"
+  | "sidebar_saved_views"
+  | "floating_panes"
+  | "shared_session_updates_socket";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -87,7 +99,10 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
   telemetry?: TelemetryStatus;
+  /** The server enforces the browser's Admin view cookie; absent on older servers. */
+  admin_view?: boolean;
   sibling_sessions?: boolean;
+  session_nest_moves?: boolean;
   session_bundle_workspaces?: boolean;
   sibling_session_destinations?: SiblingSessionDestinations;
   accounts_enabled: boolean;
@@ -157,11 +172,19 @@ export interface ServerInfo {
     string,
     {
       multi_repo?: boolean;
+      /** Whether a session can move onto a new sandbox of this provider (Switch host). */
+      accepts_session_move?: boolean;
       inference_models?: boolean;
       default_models?: boolean;
       repo_catalog?: { name: string; url: string }[];
     }
   >;
+  /**
+   * What each launchable provider's unattended runs need from their owner, e.g.
+   * ``{ agent_sandbox: "Keep your laptop signed in." }``. The automation form
+   * shows the run target's notice; a provider absent from the map has none.
+   */
+  sandbox_provider_automation_notices?: Record<string, string>;
   /**
    * Connection providers this deploy has wired (config + store present),
    * e.g. ``["github"]`` or ``["github", "databricks"]``. Non-empty shows the
@@ -266,11 +289,42 @@ export interface ServerInfo {
    */
   session_search_scope?: boolean;
   /**
+   * True when the server keeps the ``omnigent.muted`` label per viewer. Older
+   * servers would store it as a label every collaborator sees, so the client
+   * offers Mute only when this is set. Fails to ``false``.
+   */
+  session_mute?: boolean;
+  /**
+   * True when ``GET /v1/sessions/projects`` reports each project's ``muted``.
+   * Older servers drop it, so a saved project mute would never read back and
+   * the client offers Mute project only when this is set. Fails to ``false``.
+   */
+  project_mute?: boolean;
+  /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
    * Session control there. Fails to ``false``.
    */
   scheduled_task_session_modes?: boolean;
+  /** Scheduled tasks accept `mcp_services`; older servers reject it. */
+  scheduled_task_mcp_services?: boolean;
+  /**
+   * Scheduled tasks accept `workflow_id` and `workflow_details`, and the server writes
+   * the prompt that runs the workflow; older servers reject them.
+   */
+  scheduled_task_workflow_id?: boolean;
+  /**
+   * True when a session create (and so ``sys_session_create``) accepts
+   * ``permission_mode``. Older servers ignore the field, so trigger templates
+   * write a worker mode only here. Fails to ``false``.
+   */
+  session_create_permission_modes?: boolean;
+  /**
+   * True when a session create (and so ``sys_session_create``) accepts
+   * ``workflow_id``. Runners refuse the field on older servers, so trigger
+   * templates start workers as workflow runs only here. Fails to ``false``.
+   */
+  session_create_workflow_id?: boolean;
   /**
    * True when a scheduled task can start every run from a copy of an existing
    * session (``source_session_id``). Gates the session menu's "Create
@@ -279,18 +333,32 @@ export interface ServerInfo {
   scheduled_task_source_sessions?: boolean;
   /** Connected hosts and continued sandboxes accept ten-minute schedules. */
   scheduled_task_subhour?: boolean;
+  /** Runs drop a trigger prompt's header line before dispatch, so the form can save one. */
+  scheduled_task_trigger_headers?: boolean;
   /** Server default for new trigger templates, from 10 to 240 minutes. */
   automation_trigger_poll_minutes?: number;
+  /**
+   * Longest session message the server delivers, e.g. 32000. Older servers
+   * omit it and deliver at most 8,000 characters.
+   */
+  session_message_max_chars?: number;
   /** Sandbox automations accept a repository URL as their workspace. */
   scheduled_task_sandbox_workspaces?: boolean;
   /**
-   * True when a managed create accepts ``host_id`` naming its new sandbox
-   * host. Older servers reject it, so the create omits it there. Fails to
-   * ``false``.
+   * True when a managed create, fork or move accepts ``host_id`` naming its
+   * new sandbox host. Web JSON sends a minted id only when this is true.
+   * Fails to ``false``.
    */
   request_managed_sandbox_host_id?: boolean;
   /** True when sandbox forks accept an explicit `workspaces` list; absent on older servers. */
   session_fork_workspaces?: boolean;
+  /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` can move a session onto
+   * a new sandbox. Gates Switch host's sandbox rows: an older server lacks the
+   * route, and the switch releases the runner before calling it. Fails to
+   * ``false``.
+   */
+  move_to_managed_sandbox?: boolean;
   /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
@@ -308,11 +376,31 @@ export interface ServerInfo {
    * list `clear` for native sessions only; absent there (off).
    */
   session_claude_sdk_clear?: boolean;
+  /** True when `POST /v1/sessions/{id}/rewind` exists; absent on older servers (off). */
+  session_rewind?: boolean;
   /**
    * True when the server stores session PRs (``/v1/sessions/{id}/pull-requests``
    * and ``Conversation.pull_request``); absent on older servers (off).
    */
   session_pull_requests?: boolean;
+  /** Session comments preserve PR revision and line anchors; absent on older servers. */
+  comment_anchor_metadata?: boolean;
+  /**
+   * True when the server keeps session journals (``/v1/sessions/{id}/journal`` and
+   * ``session.journal.appended``), which the Tasks tab shows; absent on older servers (off).
+   */
+  session_journal?: boolean;
+  /**
+   * True when the server keeps each user's saved workflows (``/v1/workflows``), which
+   * Run a workflow offers; absent on older servers (off).
+   */
+  workflows?: boolean;
+  /**
+   * Owners can share saved workflows (``/v1/workflows/{id}/permissions``), and
+   * ``/v1/workflows/shared`` lists those shared with the viewer; absent on older
+   * servers (off).
+   */
+  workflow_sharing?: boolean;
   /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
@@ -333,6 +421,33 @@ export interface ServerInfo {
   task_board_enabled?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
+  /**
+   * Owners can share automations (``/v1/scheduled-tasks/{id}/permissions``);
+   * absent on older servers (off).
+   */
+  scheduled_task_sharing?: boolean;
+  /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
+  inbox_items_available?: boolean;
+  /**
+   * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
+   * absent on older servers (off), including some that advertise sharing.
+   */
+  scheduled_task_shared_with_me?: boolean;
+  /**
+   * True when `GET /v1/scheduled-tasks/{id}/run-pull-requests` lists each run's PRs;
+   * absent on older servers (off), including ones that store session PRs.
+   */
+  scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
+   * absent on older servers (off).
+   */
+  scheduled_task_clone?: boolean;
+  /**
+   * The deployment offers the proactive agent (Omni Advisor) to this caller;
+   * whether it is on for them is at ``GET /v1/proactive-agent/settings``.
+   */
+  proactive_agent_available?: boolean;
   /** Scheduled permissions support native harnesses beyond Claude Code. */
   scheduled_task_harness_settings?: boolean;
   /** Automations accept modes that skip approval; older servers may reject them. */
@@ -346,6 +461,8 @@ export interface ServerInfo {
    * fixed client ceilings.
    */
   attachment_limits?: AttachmentLimits;
+  /** True when the server routes oversized inline uploads to workspace files and allows editing the limit. */
+  attachment_oversize_to_filesystem?: boolean;
   /**
    * How the deployment curates the New Chat picker. Display only: it narrows
    * what the picker offers, never what exists, so a session already bound to
@@ -390,7 +507,10 @@ const ATTACHMENT_LIMIT_KEYS = [
  * or ``null`` (unlimited). Any malformed entry invalidates the whole payload
  * — a partially understood limit set is not safe to enforce.
  */
-function parseAttachmentLimits(raw: unknown): AttachmentLimits | undefined {
+function parseAttachmentLimits(
+  raw: unknown,
+  oversizeToFilesystem = false,
+): AttachmentLimits | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
   const source = raw as Record<string, unknown>;
   const limits: Record<string, number | null> = {};
@@ -402,7 +522,10 @@ function parseAttachmentLimits(raw: unknown): AttachmentLimits | undefined {
     if (!valid) return undefined;
     limits[key] = value;
   }
-  return Object.keys(limits).length > 0 ? (limits as AttachmentLimits) : undefined;
+  if (Object.keys(limits).length === 0) return undefined;
+  const parsed: AttachmentLimits = limits;
+  if (oversizeToFilesystem) parsed.oversize_to_filesystem = true;
+  return parsed;
 }
 
 /** The deployment's New Chat picker curation, as reported by ``/v1/info``. */
@@ -518,6 +641,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sandbox_provider: null,
   sandbox_providers: [],
   sandbox_provider_capabilities: {},
+  sandbox_provider_automation_notices: {},
   enabled_connections: [],
   // Sharing fails OPEN (opposite of the other caps): a failed probe must
   // not silently disable sharing, so the sentinel is the permissive "on".
@@ -537,12 +661,21 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   worktree_status: false,
   automations_enabled: true,
   session_search_scope: false,
+  session_mute: false,
+  project_mute: false,
   scheduled_task_session_modes: false,
+  session_create_permission_modes: false,
+  session_create_workflow_id: false,
+  scheduled_task_mcp_services: false,
+  scheduled_task_workflow_id: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
+  scheduled_task_trigger_headers: false,
   scheduled_task_sandbox_workspaces: false,
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
+  move_to_managed_sandbox: false,
+  comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
 };
@@ -589,16 +722,51 @@ export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   );
 }
 
-export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boolean {
+/** Whether the Admin > General page has a setting to show. */
+export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boolean {
   return (
-    isFeatureEnabled(info, "custom_agents_settings_ui") &&
     info !== "loading" &&
-    info.agent_install === true
+    (info.sibling_sessions === true ||
+      info.proactive_agent_available === true ||
+      info.attachment_oversize_to_filesystem === true)
   );
+}
+
+export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.agent_install === true;
+}
+
+export function customAgentControlsAvailable(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.agent_detail === true && customAgentsSettingsEnabled(info);
 }
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let serverInfoGeneration = 0;
+const serverInfoListeners = new Set<(info: ServerInfo) => void>();
+
+/** Subscribe to live ``/v1/info`` refreshes (e.g. after an admin settings save). */
+export function subscribeServerInfo(listener: (info: ServerInfo) => void): () => void {
+  serverInfoListeners.add(listener);
+  return () => {
+    serverInfoListeners.delete(listener);
+  };
+}
+
+function notifyServerInfo(info: ServerInfo): void {
+  for (const listener of serverInfoListeners) {
+    listener(info);
+  }
+}
+
+/** Update the cached ServerInfo in place (e.g. from a PUT response) and notify subscribers. */
+export function patchCachedServerInfo(updater: (prev: ServerInfo) => ServerInfo): void {
+  if (cachedServerInfo === null) return;
+  serverInfoGeneration += 1;
+  const next = updater(cachedServerInfo);
+  cachedServerInfo = next;
+  notifyServerInfo(next);
+}
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -638,6 +806,156 @@ function parseSandboxProviderCapabilities(
   );
 }
 
+function parseProviderAutomationNotices(value: unknown): Record<string, string> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim() !== "",
+    ),
+  );
+}
+
+async function fetchServerInfo(): Promise<ServerInfo | null> {
+  try {
+    // Route through the host transport (`hostFetch`) so the embed hits the
+    // proxied omnigent API; standalone `hostFetch` falls back to plain
+    // `fetch("/v1/info")`, preserving the original behavior.
+    const res = await hostFetch("/v1/info", undefined, { hostless: true });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<ServerInfo>;
+    const smartRoutingEnabled = data.smart_routing_enabled === true;
+    const harnessInstallEnabled = data.harness_install_enabled === true;
+    return {
+      telemetry: parseTelemetryStatus(data.telemetry),
+      sibling_sessions: data.sibling_sessions === true,
+      session_nest_moves: data.session_nest_moves === true,
+      sibling_session_destinations: parseSiblingSessionDestinations(
+        data.sibling_session_destinations,
+      ),
+      session_bundle_workspaces: data.session_bundle_workspaces === true,
+      accounts_enabled: data.accounts_enabled === true,
+      browser_approval_available:
+        typeof data.browser_approval_available === "boolean"
+          ? data.browser_approval_available
+          : undefined,
+      push_credentials_required:
+        typeof data.push_credentials_required === "boolean"
+          ? data.push_credentials_required
+          : undefined,
+      browser_annotations_available: data.browser_annotations_available === true,
+      api_keys_available: data.api_keys_available === true,
+      connected_apps_available: data.connected_apps_available === true,
+      single_user: data.single_user === true,
+      login_url: typeof data.login_url === "string" ? data.login_url : null,
+      needs_setup: data.needs_setup === true,
+      databricks_features: data.databricks_features === true,
+      managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
+      durable_initial_input: data.durable_initial_input === true,
+      sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
+      sandbox_providers: Array.isArray(data.sandbox_providers)
+        ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
+        : [],
+      sandbox_provider_capabilities: parseSandboxProviderCapabilities(
+        data.sandbox_provider_capabilities,
+      ),
+      sandbox_provider_automation_notices: parseProviderAutomationNotices(
+        data.sandbox_provider_automation_notices,
+      ),
+      enabled_connections: Array.isArray(data.enabled_connections)
+        ? data.enabled_connections.filter((p): p is string => typeof p === "string")
+        : [],
+      sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
+        ? (data.sharing_mode as SharingMode)
+        : "on",
+      // Fail open: only an explicit false disables the public toggle.
+      public_sharing_enabled: data.public_sharing_enabled !== false,
+      public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+      server_version: typeof data.server_version === "string" ? data.server_version : null,
+      smart_routing_enabled: smartRoutingEnabled,
+      smart_routing_sources: parseSmartRoutingSources(
+        data.smart_routing_sources,
+        smartRoutingEnabled,
+      ),
+      features: parseFeatures(data.features, harnessInstallEnabled),
+      harness_install_enabled: harnessInstallEnabled,
+      installable_harnesses: Array.isArray(data.installable_harnesses)
+        ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
+        : [],
+      dictation_available: data.dictation_available === true,
+      dictation_punctuation_available: data.dictation_punctuation_available === true,
+      scheduled_task_worktrees: data.scheduled_task_worktrees === true,
+      archive_worktree_cleanup: data.archive_worktree_cleanup === true,
+      worktree_status: data.worktree_status === true,
+      automations_enabled: data.automations_enabled !== false,
+      session_search_scope: data.session_search_scope === true,
+      usage_board_enabled: data.usage_board_enabled === true,
+      task_board_enabled: data.task_board_enabled === true,
+      session_mute: data.session_mute === true,
+      project_mute: data.project_mute === true,
+      scheduled_task_session_modes: data.scheduled_task_session_modes === true,
+      session_create_permission_modes: data.session_create_permission_modes === true,
+      session_create_workflow_id: data.session_create_workflow_id === true,
+      scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
+      scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
+      scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
+      scheduled_task_subhour: data.scheduled_task_subhour === true,
+      scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
+      session_message_max_chars:
+        typeof data.session_message_max_chars === "number" &&
+        Number.isInteger(data.session_message_max_chars) &&
+        data.session_message_max_chars > 0
+          ? data.session_message_max_chars
+          : undefined,
+      automation_trigger_poll_minutes:
+        typeof data.automation_trigger_poll_minutes === "number" &&
+        Number.isInteger(data.automation_trigger_poll_minutes) &&
+        data.automation_trigger_poll_minutes >= 10 &&
+        data.automation_trigger_poll_minutes <= 240
+          ? data.automation_trigger_poll_minutes
+          : 10,
+      scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
+      request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
+      session_fork_workspaces: data.session_fork_workspaces === true,
+      move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+      agent_install: data.agent_install === true,
+      agent_detail: data.agent_detail === true,
+      agent_config_edit: data.agent_config_edit === true,
+      session_event_types: Array.isArray(data.session_event_types)
+        ? data.session_event_types.filter((t): t is string => typeof t === "string")
+        : [],
+      session_claude_sdk_clear: data.session_claude_sdk_clear === true,
+      session_rewind: data.session_rewind === true,
+      session_pull_requests: data.session_pull_requests === true,
+      session_journal: data.session_journal === true,
+      workflows: data.workflows === true,
+      workflow_sharing: data.workflow_sharing === true,
+      session_title_instructions: data.session_title_instructions === true,
+      admin_view: data.admin_view === true,
+      comment_anchor_metadata: data.comment_anchor_metadata === true,
+      filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
+      scheduled_task_projects: data.scheduled_task_projects === true,
+      scheduled_task_inbox: data.scheduled_task_inbox === true,
+      scheduled_task_sharing: data.scheduled_task_sharing === true,
+      inbox_items_available: data.inbox_items_available === true,
+      scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
+      scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+      scheduled_task_clone: data.scheduled_task_clone === true,
+      proactive_agent_available: data.proactive_agent_available === true,
+      scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
+      scheduled_task_approval_skipping_modes: data.scheduled_task_approval_skipping_modes === true,
+      branding: parseBranding(data.branding),
+      attachment_oversize_to_filesystem: data.attachment_oversize_to_filesystem === true,
+      attachment_limits: parseAttachmentLimits(
+        data.attachment_limits,
+        data.attachment_oversize_to_filesystem === true,
+      ),
+      picker: parsePicker(data.picker),
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Fetch ``/v1/info`` once and cache the result.
  *
@@ -649,119 +967,35 @@ function parseSandboxProviderCapabilities(
 export async function resolveServerInfo(): Promise<ServerInfo> {
   if (cachedServerInfo !== null) return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
+  const generation = serverInfoGeneration;
   pendingServerInfo = (async () => {
-    try {
-      // Route through the host transport (`hostFetch`) so the embed hits the
-      // proxied omnigent API; standalone `hostFetch` falls back to plain
-      // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info");
-      if (res.ok) {
-        const data = (await res.json()) as Partial<ServerInfo>;
-        const smartRoutingEnabled = data.smart_routing_enabled === true;
-        const harnessInstallEnabled = data.harness_install_enabled === true;
-        cachedServerInfo = {
-          telemetry: parseTelemetryStatus(data.telemetry),
-          sibling_sessions: data.sibling_sessions === true,
-          sibling_session_destinations: parseSiblingSessionDestinations(
-            data.sibling_session_destinations,
-          ),
-          session_bundle_workspaces: data.session_bundle_workspaces === true,
-          accounts_enabled: data.accounts_enabled === true,
-          browser_approval_available:
-            typeof data.browser_approval_available === "boolean"
-              ? data.browser_approval_available
-              : undefined,
-          push_credentials_required:
-            typeof data.push_credentials_required === "boolean"
-              ? data.push_credentials_required
-              : undefined,
-          browser_annotations_available: data.browser_annotations_available === true,
-          api_keys_available: data.api_keys_available === true,
-          connected_apps_available: data.connected_apps_available === true,
-          single_user: data.single_user === true,
-          login_url: typeof data.login_url === "string" ? data.login_url : null,
-          needs_setup: data.needs_setup === true,
-          databricks_features: data.databricks_features === true,
-          managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
-          durable_initial_input: data.durable_initial_input === true,
-          sandbox_provider:
-            typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
-          sandbox_providers: Array.isArray(data.sandbox_providers)
-            ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
-            : [],
-          sandbox_provider_capabilities: parseSandboxProviderCapabilities(
-            data.sandbox_provider_capabilities,
-          ),
-          enabled_connections: Array.isArray(data.enabled_connections)
-            ? data.enabled_connections.filter((p): p is string => typeof p === "string")
-            : [],
-          sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
-            ? (data.sharing_mode as SharingMode)
-            : "on",
-          // Fail open: only an explicit false disables the public toggle.
-          public_sharing_enabled: data.public_sharing_enabled !== false,
-          public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
-          server_version: typeof data.server_version === "string" ? data.server_version : null,
-          smart_routing_enabled: smartRoutingEnabled,
-          smart_routing_sources: parseSmartRoutingSources(
-            data.smart_routing_sources,
-            smartRoutingEnabled,
-          ),
-          features: parseFeatures(data.features, harnessInstallEnabled),
-          harness_install_enabled: harnessInstallEnabled,
-          installable_harnesses: Array.isArray(data.installable_harnesses)
-            ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
-            : [],
-          dictation_available: data.dictation_available === true,
-          dictation_punctuation_available: data.dictation_punctuation_available === true,
-          scheduled_task_worktrees: data.scheduled_task_worktrees === true,
-          archive_worktree_cleanup: data.archive_worktree_cleanup === true,
-          worktree_status: data.worktree_status === true,
-          automations_enabled: data.automations_enabled !== false,
-          session_search_scope: data.session_search_scope === true,
-          usage_board_enabled: data.usage_board_enabled === true,
-          task_board_enabled: data.task_board_enabled === true,
-          scheduled_task_session_modes: data.scheduled_task_session_modes === true,
-          scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
-          scheduled_task_subhour: data.scheduled_task_subhour === true,
-          automation_trigger_poll_minutes:
-            typeof data.automation_trigger_poll_minutes === "number" &&
-            Number.isInteger(data.automation_trigger_poll_minutes) &&
-            data.automation_trigger_poll_minutes >= 10 &&
-            data.automation_trigger_poll_minutes <= 240
-              ? data.automation_trigger_poll_minutes
-              : 10,
-          scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
-          request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
-          session_fork_workspaces: data.session_fork_workspaces === true,
-          agent_install: data.agent_install === true,
-          agent_detail: data.agent_detail === true,
-          agent_config_edit: data.agent_config_edit === true,
-          session_event_types: Array.isArray(data.session_event_types)
-            ? data.session_event_types.filter((t): t is string => typeof t === "string")
-            : [],
-          session_claude_sdk_clear: data.session_claude_sdk_clear === true,
-          session_pull_requests: data.session_pull_requests === true,
-          session_title_instructions: data.session_title_instructions === true,
-          filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
-          scheduled_task_projects: data.scheduled_task_projects === true,
-          scheduled_task_inbox: data.scheduled_task_inbox === true,
-          scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
-          scheduled_task_approval_skipping_modes:
-            data.scheduled_task_approval_skipping_modes === true,
-          branding: parseBranding(data.branding),
-          attachment_limits: parseAttachmentLimits(data.attachment_limits),
-          picker: parsePicker(data.picker),
-        };
-        return cachedServerInfo;
-      }
-    } catch {
-      // Network failure — fall through to the off sentinel.
+    const fresh = await fetchServerInfo();
+    if (generation !== serverInfoGeneration && cachedServerInfo !== null) {
+      return cachedServerInfo;
     }
-    cachedServerInfo = FALLBACK_SERVER_INFO;
+    cachedServerInfo = fresh ?? FALLBACK_SERVER_INFO;
     return cachedServerInfo;
   })();
   return pendingServerInfo;
+}
+
+/**
+ * Re-fetch ``/v1/info`` bypassing the startup memo and push the fresh payload
+ * to subscribers (e.g. ``CapabilitiesProvider``) so settings changes apply in
+ * the active tab without a reload or server restart. Concurrent refreshes are
+ * serialized by generation so an older slower response never overwrites a
+ * newer one, and a failed refresh keeps the last known cached info intact.
+ */
+export async function refreshServerInfo(): Promise<ServerInfo | null> {
+  const generation = ++serverInfoGeneration;
+  const fresh = await fetchServerInfo();
+  if (fresh === null || generation !== serverInfoGeneration) {
+    return null;
+  }
+  cachedServerInfo = fresh;
+  pendingServerInfo = Promise.resolve(fresh);
+  notifyServerInfo(fresh);
+  return fresh;
 }
 
 /**
@@ -814,6 +1048,14 @@ export function usageBoardAvailable(info: ServerInfo | "loading"): boolean {
 
 export function taskBoardAvailable(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.task_board_enabled === true;
+}
+
+/** Why Share controls are disabled while the server turns sharing off. */
+export const SHARING_OFF_REASON = "Sharing has been disabled for this Omnigent server.";
+
+/** Whether the server turns sharing off; `false` while the probe loads (fail open). */
+export function isSharingOff(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.sharing_mode === "off";
 }
 
 /**

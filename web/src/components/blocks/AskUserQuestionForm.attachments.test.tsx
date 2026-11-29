@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { castAskUserQuestionPayload } from "@/lib/askUserQuestion";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { AttachmentLimits } from "@/lib/attachments";
-import type { FilesystemAttachmentsInfo, ServerInfo } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  type FilesystemAttachmentsInfo,
+  type ServerInfo,
+} from "@/lib/capabilities";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useState } from "react";
 import * as filesApi from "@/lib/filesApi";
@@ -909,5 +913,68 @@ describe("async question answer attachments", () => {
     const uploadedNames = vi.mocked(filesApi.uploadFile).mock.calls.map(([, file]) => file.name);
     expect(uploadedNames.filter((name) => name === "repro.mp4")).toHaveLength(1);
     expect(uploadedNames.filter((name) => name === "spec.pdf")).toHaveLength(2);
+  });
+
+  it("keeps async custom-answer attachments and radio focus working when CodeMirror composer is enabled", async () => {
+    vi.mocked(filesApi.uploadFile).mockResolvedValue({
+      id: "pdf-cm-id",
+      filename: "notes.pdf",
+      bytes: 8,
+      created_at: 0,
+    } as Awaited<ReturnType<typeof filesApi.uploadFile>>);
+    const payload = castAskUserQuestionPayload({
+      questions: [
+        {
+          id: "q1",
+          header: "Artifact",
+          question: "Attach notes",
+          options: [{ label: "Skip" }],
+        },
+      ],
+    });
+    if (!payload) throw new Error("Expected valid question payload");
+    const onSubmit = vi.fn().mockResolvedValue(true);
+    const codeMirrorInfo: ServerInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { chat_composer_codemirror: true },
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={codeMirrorInfo}>
+          <FileViewerContext.Provider value={fileViewer}>
+            <AskUserQuestionForm
+              questions={payload.questions}
+              asyncTarget={{ sessionId: "session-a", cardId: "card-cm" }}
+              onSubmit={onSubmit}
+              onReject={vi.fn()}
+            />
+          </FileViewerContext.Provider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+
+    // Selecting the custom radio focuses the native textarea and keeps Submit
+    // disabled until text or a file is provided.
+    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
+    const input = screen.getByTestId("ask-user-question-custom-input");
+    expect(input.tagName).toBe("TEXTAREA");
+    expect(input).toHaveFocus();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "See attached " } });
+    const pdf = new File(["%PDF-1.7"], "notes.pdf", { type: "application/pdf" });
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", getAsFile: () => pdf }] },
+    });
+    expect(screen.getByText("notes.pdf")).toBeInTheDocument();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "See attached [file 1]" },
+        { omnigent_question_images: { q1: ["pdf-cm-id"] } },
+      ),
+    );
   });
 });
