@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from omnigent.harnesses.claude_native.bridge import _handle_mcp_request
 from omnigent.inner import _proc
 from omnigent.inner import acp_executor as acp_executor_module
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
@@ -57,6 +58,8 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.sandbox import HarnessSandboxValidationError
+from omnigent.spec.types import AgentSpec
+from omnigent.tools import ToolManager
 
 # ---------------------------------------------------------------------------
 # Construction / argv
@@ -2314,6 +2317,127 @@ async def test_mcp_relay_starts_and_builds_serve_mcp_entry() -> None:
         assert m.session_new_servers(tools=[], tool_executor=fake_exec, loop=loop) is servers
     finally:
         m.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "over_budget", "compact"),
+    [("agy acp", True, True), ("agy acp", False, False), ("another-agent acp", True, False)],
+)
+async def test_acp_relay_advertises_the_whole_tool_catalog(
+    command: str, over_budget: bool, compact: bool
+) -> None:
+    def validation_shape(value):
+        if isinstance(value, dict):
+            return {
+                key: child
+                if key in ("const", "default", "enum", "examples")
+                else validation_shape(child)
+                for key, child in value.items()
+                if key != "description" or not isinstance(child, str)
+            }
+        if isinstance(value, list):
+            return [validation_shape(item) for item in value]
+        return value
+
+    tools = []
+    if over_budget:
+        manager = ToolManager(
+            AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+            peer_messaging_enabled=True,
+            os_env_schema_only=True,
+            skill_registry=[],
+            terminal_access_requests_enabled=True,
+        )
+        try:
+            tools = [schema["function"] for schema in manager.get_tool_schemas()]
+        finally:
+            manager.shutdown()
+        assert {"sys_session_create", "sys_session_list", "sys_session_send", "sys_os_read"} <= {
+            tool["name"] for tool in tools
+        }
+
+    synthetic_schema = {
+        "type": "object",
+        "required": ["description"],
+        "properties": {
+            "description": {"$ref": "#/$defs/prompt"},
+            "legacy_link": {"$ref": "#/definitions/query"},
+            "literal": {"const": {"description": "Preserve this literal."}},
+        },
+        "definitions": {"query": {"type": "string", "description": "Describe the query. " * 180}},
+        "$defs": {
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Explain the input; it is not required for drafts. " * 90,
+            },
+            "legacy": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "description": "Preserve other schema dialects. " * 15,
+            },
+        },
+        "default": {"description": "An input value, not schema text. " * 50},
+        "additionalItems": {"description": "An unknown keyword's annotation value. " * 12},
+    }
+    image_tools = [
+        {"name": f"imagegen__{name}", "description": "Check an image."}
+        for name in ("check", "compare_image", "img2img")
+    ]
+    image_tools.append(
+        {
+            "name": "imagegen__generate_image",
+            "description": "Describe the scene. " * 250,
+            "parameters": synthetic_schema,
+        }
+    )
+    tools.extend(image_tools)
+    original = json.dumps(tools)
+    ex = AcpExecutor(AcpAgentConfig(command=command))
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._omnigent_tools = tools
+    try:
+        (server,) = ex._session_mcp_servers()
+        bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
+        result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        advertised = result["tools"]
+        assert [tool["name"] for tool in advertised] == [tool["name"] for tool in tools]
+        assert json.dumps(tools) == original
+        original_schemas = [
+            tool.get("parameters", {"type": "object", "properties": {}}) for tool in tools
+        ]
+        advertised_schemas = [tool["inputSchema"] for tool in advertised]
+        actual = advertised[-1]
+        if compact:
+            assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
+            assert validation_shape(advertised_schemas) == validation_shape(original_schemas)
+            assert len(actual["description"]) < len(image_tools[-1]["description"])
+            shortened = actual["inputSchema"]["$defs"]["prompt"].pop("description")
+            assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
+            assert shortened.startswith("Explain the input; it is not")
+            legacy = actual["inputSchema"]["definitions"]["query"]
+            legacy_description = synthetic_schema["definitions"]["query"]["description"]
+            assert len(legacy["description"]) < len(legacy_description)
+            legacy["description"] = legacy_description
+            assert advertised[-2]["description"] == image_tools[-2]["description"]
+            create = next(tool for tool in advertised if tool["name"] == "sys_session_create")
+            placement_inputs = create["inputSchema"]["properties"]
+            for name in ("host_id", "workspace"):
+                assert (
+                    "required for placement='host'."
+                    in placement_inputs[name]["description"].lower()
+                )
+            actual["inputSchema"]["$defs"]["prompt"]["description"] = synthetic_schema["$defs"][
+                "prompt"
+            ]["description"]
+        else:
+            assert advertised_schemas == original_schemas
+            assert [tool["description"] for tool in advertised] == [
+                tool["description"] for tool in tools
+            ]
+        assert actual["inputSchema"] == synthetic_schema
+    finally:
+        ex._mcp.close()
 
 
 @pytest.mark.asyncio
