@@ -12791,6 +12791,48 @@ async def test_codex_sdk_picker_reads_its_cached_host_catalog_during_probe_outag
     assert forced.status_code == 503, forced.text
 
 
+@pytest.mark.parametrize("host_rebound", [False, True])
+async def test_codex_sdk_snapshot_resolves_cached_models_after_other_snapshot_reads(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    host_rebound: bool,
+) -> None:
+    from omnigent.server.routes._sessions import common, orchestration
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    agent = await create_test_agent(
+        client,
+        name="codex-sdk",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        include_llm=False,
+    )
+    session_id = (await _create_session(client, agent["id"]))["id"]
+    host_id = "a" * 32
+    SqlAlchemyConversationStore(db_uri).set_host_id(session_id, host_id, "/workspace")
+    catalog = HostModelCatalogCacheStore(db_uri)
+    app.state.host_model_catalog_cache_store = catalog
+    catalog.upsert(host_id, "codex", [{"id": "synced-model"}], 10)
+
+    async def complete_probe(*_args: object) -> bool:
+        if host_rebound:
+            common._bind_model_catalog(session_id, ("b" * 32, "codex"))
+        common._model_options_cache[session_id] = [{"id": "live-model"}]
+        return False
+
+    monkeypatch.setattr(orchestration, "_runner_supports_side_chat_settings", complete_probe)
+    try:
+        response = await client.get(f"/v1/sessions/{session_id}")
+        assert response.status_code == 200, response.text
+        assert [row["id"] for row in response.json()["model_options"]] == (
+            [] if host_rebound else ["live-model"]
+        )
+    finally:
+        common._model_options_cache.pop(session_id, None)
+        common._model_catalog_scope.pop(session_id, None)
+
+
 async def test_post_external_model_options_populates_picker_and_publishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

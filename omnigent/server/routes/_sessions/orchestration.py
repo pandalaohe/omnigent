@@ -20991,6 +20991,8 @@ async def _get_session_snapshot(
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
     inference_error = None
+    catalog_host_id: str | None = None
+    sdk_catalog_scope: tuple[object, ...] | None = None
     # Resolved once, off the event loop: the model picker and the response
     # both need it, and resolving reads the agent row and its bundle.
     if isinstance(harness, _UnresolvedHarness):
@@ -21021,15 +21023,10 @@ async def _get_session_snapshot(
             allow_host_fill=allow_host_fill,
             host_id=catalog_host_id,
         )
-        if not model_options and allow_host_fill:
-            model_options = await _cached_codex_sdk_model_options(
-                request,
-                conv,
-                catalog_host_id,
-                canonicalize_harness(harness),
-                _model_catalog_scope.get(session_id),
-            )
-        if not conv.reported_model and canonicalize_harness(harness) == "acp":
+        catalog_harness = canonicalize_harness(harness)
+        if not model_options and allow_host_fill and catalog_harness == "codex":
+            sdk_catalog_scope = _model_catalog_scope.get(session_id)
+        if not conv.reported_model and catalog_harness == "acp":
             live_options = _acp_effort_options_cache.get(session_id) or model_options
             active = next((row.get("id") for row in live_options if row.get("isActive")), None)
             if active and active != "__default__":
@@ -21222,6 +21219,12 @@ async def _get_session_snapshot(
         response.failed_inputs.extend(
             item for item in failed if item["pending_id"] not in known_failed
         )
+    # Read last so a catalog published while building the snapshot wins.
+    if sdk_catalog_scope is not None:
+        options = await _cached_codex_sdk_model_options(
+            request, conv, catalog_host_id, "codex", sdk_catalog_scope
+        )
+        response.model_options = [NativeModelOption.model_validate(option) for option in options]
     return response
 
 
