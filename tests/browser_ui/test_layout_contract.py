@@ -313,15 +313,7 @@ def test_settings_layout(
     expect(main.get_by_text(marker, exact=True)).to_be_visible(timeout=5_000)
     if section == "agents":
         table = main.get_by_role("table", name="Model defaults")
-        # Both seeded agents use their defaults, so they start in the collapsed group.
-        fold = table.get_by_test_id("layered-fold-toggle")
-        expect(fold).to_have_text("Not configured (2)")
-        expect(fold).to_have_attribute("aria-expanded", "false")
-        expect(fold).to_be_in_viewport(ratio=1)
-        expect(table.get_by_text("Codex SDK", exact=True)).to_have_count(0)
-        assert_layout(main, "settings-agents-folded", Path(output_path))
-        fold.click()
-        expect(fold).to_have_attribute("aria-expanded", "true")
+        # Installed agents stay in the main table without a default; uninstalled ones fold.
         native = table.get_by_text("Codex", exact=True)
         sdk = table.get_by_text("Codex SDK", exact=True)
         sdk_row = table.get_by_role("row").filter(has=page.get_by_text("Codex SDK", exact=True))
@@ -336,6 +328,15 @@ def test_settings_layout(
         native_box, sdk_box = native.bounding_box(), sdk.bounding_box()
         assert native_box is not None and sdk_box is not None
         assert abs(native_box["x"] - sdk_box["x"]) < 1
+        fold = table.get_by_test_id("layered-fold-toggle")
+        expect(fold).to_have_text("Not installed (5)")
+        expect(fold).to_have_attribute("aria-expanded", "false")
+        expect(fold).to_be_in_viewport(ratio=1)
+        expect(table.get_by_text("Claude Code", exact=True)).to_have_count(0)
+        assert_layout(main, "settings-agents-folded", Path(output_path))
+        fold.click()
+        expect(fold).to_have_attribute("aria-expanded", "true")
+        expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "agents":
         main.get_by_role("link", name="Codex SDK details").click()

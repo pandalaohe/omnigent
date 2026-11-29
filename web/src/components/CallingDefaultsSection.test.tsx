@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
-import { MemoryRouter, Outlet } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Outlet } from "react-router-dom";
 import {
   cleanup,
   fireEvent,
@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   installedNext: [] as { id: string; name: string; harness: string }[],
   registryItems: [] as Record<string, unknown>[],
   legacyProducts: {} as Record<string, Record<string, unknown>>,
+  suppressedNames: new Set<string>(),
   agents: [
     {
       id: "agent-claude",
@@ -43,6 +44,11 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: () => ({ data: mocks.agents }),
+  useAgentCatalog: () => ({
+    harnessAgents: [],
+    suppressedNames: mocks.suppressedNames,
+    complete: mocks.suppressedNames.size > 0,
+  }),
 }));
 vi.mock("@/lib/customAgentsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof CustomAgentsApi>()),
@@ -55,6 +61,14 @@ vi.mock("@/hooks/useHosts", () => ({
 vi.mock("@/lib/callingDefaultsApi", () => ({
   listCallingDefaultCatalogs: () => mocks.listCatalogs(),
   syncCallingDefaults: (options: unknown) => mocks.sync(options),
+}));
+vi.mock("@/hooks/useInstructionLayers", () => ({
+  useInstructionLayers: () => ({
+    data: { data: [], agents: [], order: [], route_sizes: [], size_reminder_chars: 1000 },
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
 }));
 vi.mock("@/lib/userPreferencesSync", () => ({
   queueUserPreferencePatch: (...args: unknown[]) => mocks.queuePatch(...args),
@@ -173,11 +187,6 @@ function readMaster(): Record<string, Record<string, unknown>> {
   return JSON.parse(localStorage.getItem(DEFAULTS_KEY) ?? "{}");
 }
 
-function showUnconfigured() {
-  const toggle = screen.queryByTestId("layered-fold-toggle");
-  if (toggle?.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
-}
-
 async function pickOption(triggerTestId: string, optionName: string) {
   fireEvent.click(screen.getByTestId(triggerTestId));
   fireEvent.click(await screen.findByRole("option", { name: optionName }));
@@ -195,6 +204,7 @@ beforeEach(() => {
   mocks.installedNext = [];
   mocks.registryItems = [];
   mocks.legacyProducts = {};
+  mocks.suppressedNames = new Set();
   mocks.capabilities = {};
 });
 
@@ -236,7 +246,6 @@ describe("CallingDefaultsSection", () => {
     });
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
-    showUnconfigured();
     expect(screen.getByRole("link", { name: "Release assistant details" })).toHaveAttribute(
       "href",
       "/settings/agents/custom/agent-custom",
@@ -269,7 +278,6 @@ describe("CallingDefaultsSection", () => {
     ];
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
-    showUnconfigured();
     expect(screen.queryByRole("link", { name: "claude-native-ui details" })).toBeNull();
     expect(screen.queryByRole("link", { name: "claude-native-ui (fork a1b2) details" })).toBeNull();
     expect(screen.queryByRole("link", { name: "hermes-fn details" })).toBeNull();
@@ -335,7 +343,6 @@ describe("CallingDefaultsSection", () => {
     ]);
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
-    showUnconfigured();
     const detailLinks = screen
       .getAllByRole("link", { name: /details$/ })
       .map((link) => link.getAttribute("aria-label"));
@@ -361,12 +368,10 @@ describe("CallingDefaultsSection", () => {
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("radio", { name: "Thinking" }));
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    showUnconfigured();
     fireEvent.click(screen.getByRole("link", { name: "Release assistant details" }));
     expect(screen.queryByRole("radio", { name: "Thinking" })).toBeNull();
     fireEvent.click(await screen.findByRole("link", { name: "Return to table" }));
     expect(screen.getByRole("radio", { name: "Thinking" })).toBeChecked();
-    showUnconfigured();
     expect(screen.getByRole("link", { name: "Release assistant details" })).toBeVisible();
     expect(screen.getByText("Page 2")).toBeVisible();
   });
@@ -378,7 +383,6 @@ describe("CallingDefaultsSection", () => {
     ];
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
-    showUnconfigured();
     expect(screen.getAllByRole("link", { name: /Claude.*details/ })).toHaveLength(1);
     expect(screen.queryByRole("link", { name: /^claude details$/i })).toBeNull();
     expect(screen.getByRole("link", { name: "ACP · example details" })).toHaveAttribute(
@@ -402,7 +406,6 @@ describe("CallingDefaultsSection", () => {
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("radio", { name: "Thinking" }));
-    showUnconfigured();
     fireEvent.click(screen.getByTestId("layered-cell-acp:neutral-host-a"));
     fireEvent.click(screen.getByRole("combobox", { name: "Thinking" }));
     expect(await screen.findByRole("option", { name: /deliberate/i })).toBeInTheDocument();
@@ -499,7 +502,6 @@ describe("CallingDefaultsSection", () => {
     await screen.findByText(/^Last sync/);
     expect(screen.getByTestId("calling-defaults-host-host-a")).toHaveTextContent("offline");
     fireEvent.click(screen.getByRole("radio", { name: "Model" }));
-    showUnconfigured();
     fireEvent.click(screen.getByTestId("layered-cell-codex-native-host-a"));
     fireEvent.click(screen.getByRole("combobox", { name: "Model" }));
     fireEvent.click(await screen.findByRole("option", { name: "GPT-6-Astra" }));
@@ -524,7 +526,6 @@ describe("CallingDefaultsSection", () => {
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("radio", { name: "Permission" }));
-    showUnconfigured();
     expect(screen.getByTestId("layered-cell-pi-native-host-a")).toHaveTextContent("Full access");
     fireEvent.click(screen.getByTestId("layered-cell-codex-host-a"));
     fireEvent.click(screen.getByRole("button", { name: "Use inherited" }));
@@ -590,7 +591,6 @@ it("adds a plugin declared setting and saves its mode", async () => {
   };
   render(<CallingDefaultsSection />);
   fireEvent.click(screen.getByRole("radio", { name: "Permission" }));
-  showUnconfigured();
   fireEvent.click(screen.getByTestId("layered-cell-custom-host-a"));
   fireEvent.click(screen.getByRole("combobox", { name: "Permission" }));
   fireEvent.click(await screen.findByRole("option", { name: "Review" }));
@@ -598,4 +598,138 @@ it("adds a plugin declared setting and saves its mode", async () => {
   expect(readMaster()["host-a"].custom).toEqual({ permission: "review" });
   fireEvent.click(screen.getByRole("radio", { name: "Model" }));
   expect(screen.queryByTestId("layered-cell-custom-host-a")).not.toBeInTheDocument();
+});
+
+it("lists every installed agent without a default in the main table across tabs and folds only agents installed nowhere", async () => {
+  mocks.hosts = [
+    {
+      ...HOST,
+      host_id: "host-win",
+      name: "Workstation Win",
+      platform: "win32",
+      configured_harnesses: {
+        "claude-sdk": true,
+        codex: true,
+        copilot: false,
+        "ag-acp": false,
+        "devin-native": false,
+      },
+    },
+    {
+      ...HOST,
+      host_id: "host-mac",
+      name: "Workstation Mac",
+      platform: "darwin",
+      configured_harnesses: {
+        "claude-native": true,
+        "claude-sdk": true,
+        "codex-native": true,
+        codex: true,
+        "antigravity-native": true,
+        "ag-acp": true,
+        copilot: true,
+        "devin-native": "binary-missing",
+      },
+    },
+  ];
+  mocks.capabilities = {
+    "claude-native": {
+      label: "Claude Code",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "claude-sdk": {
+      label: "Claude SDK",
+      integration_mode: "sdk-in-process",
+      calling_defaults: { model_options: true, inherits_from: "claude-native" },
+    },
+    "codex-native": {
+      label: "Codex",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    codex: {
+      label: "Codex SDK",
+      integration_mode: "sdk-in-process",
+      calling_defaults: { model_options: true, inherits_from: "codex-native" },
+    },
+    "antigravity-native": {
+      label: "AG",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "ag-acp": {
+      label: "AG ACP",
+      integration_mode: "acp-subprocess",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    copilot: {
+      label: "Copilot",
+      integration_mode: "sdk-in-process",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "devin-native": {
+      label: "Devin",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+  };
+  localStorage.setItem(
+    DEFAULTS_KEY,
+    JSON.stringify({ "host-mac": { "claude-native": { model: "claude-opus" } } }),
+  );
+  render(<CallingDefaultsSection />);
+  await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
+
+  for (const tab of ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"]) {
+    fireEvent.click(screen.getByRole("radio", { name: tab }));
+    for (const installedLabel of ["Claude Code", "Claude SDK", "AG", "AG ACP", "Copilot"]) {
+      expect(screen.getByRole("link", { name: `${installedLabel} details` })).toBeVisible();
+    }
+    expect(screen.queryByRole("link", { name: "Devin details" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Not installed (1)" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  }
+});
+
+it("omits deployment-suppressed harnesses from Not installed and keeps folded row headers read-only", async () => {
+  mocks.suppressedNames = new Set(["devin-native-ui"]);
+  mocks.hosts = [
+    {
+      ...HOST,
+      configured_harnesses: {
+        "claude-native": true,
+        "codex-native": "binary-missing",
+        "devin-native": "binary-missing",
+      },
+    },
+  ];
+  mocks.capabilities = {
+    "claude-native": {
+      label: "Claude Code",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "codex-native": {
+      label: "Codex",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "devin-native": {
+      label: "Devin",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+  };
+  render(<CallingDefaultsSection />);
+  await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
+
+  const fold = screen.getByRole("button", { name: "Not installed (1)" });
+  fireEvent.click(fold);
+  expect(screen.getByRole("link", { name: "Codex details" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Edit Codex" })).toBeNull();
+  expect(screen.queryByText("Devin")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Devin details" })).toBeNull();
 });
