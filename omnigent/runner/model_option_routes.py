@@ -394,9 +394,9 @@ def register_model_option_routes(
         for older servers (deprecated; remove in 0.11.0).
         """
         harness = _session_harness_name(session_id)
-        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.acp_cli_harnesses import is_acp_harness
 
-        if canonicalize_harness(harness) == "acp" and _acp_model_options is not None:
+        if is_acp_harness(harness) and _acp_model_options is not None:
             try:
                 return JSONResponse(content={"models": await _acp_model_options(session_id)})
             except (httpx.HTTPError, RuntimeError):

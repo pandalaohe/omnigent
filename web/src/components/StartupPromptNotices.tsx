@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { PromptNotSent } from "@/components/PromptNotSent";
 import type { InstructionLayers } from "@/hooks/useInstructionLayers";
 import type { Host } from "@/hooks/useHosts";
@@ -12,7 +13,7 @@ export function StartupPromptNotices({
   hosts: readonly Host[];
 }) {
   const catalogs = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
   });
   const rows =

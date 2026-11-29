@@ -15,6 +15,7 @@ from omnigent.entities.agent import Agent
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.runner.app import _build_spawn_env_from_spec
+from omnigent.server.routes._sessions import common as catalog_state
 from omnigent.server.routes._sessions import orchestration as orch
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
 from tests._helpers.providers import isolate_provider_resolution
@@ -28,6 +29,9 @@ def _clear_model_options_caches() -> None:
     orch._model_options_stale.clear()
     orch._model_options_inflight.clear()
     orch._pushed_model_options_cache.clear()
+    catalog_state._model_catalog_scope.clear()
+    catalog_state._model_catalog_fetched_at.clear()
+    catalog_state._model_catalog_attempt_at.clear()
 
 
 def _conv(**overrides: object) -> Conversation:
@@ -114,6 +118,25 @@ async def test_uncurated_session_offers_agent_models():
 
 
 @pytest.mark.asyncio
+async def test_ag_acp_snapshot_filters_unadvertised_models_and_preserves_last_good_rows():
+    conv = _conv(harness_override="ag-acp", agent_id=None)
+    orch._model_options_cache[conv.id] = [{"id": "missing"}, {"id": "available"}]
+    rows = iter([[{"id": "available", "efforts": ["high"]}, {"id": "unconfigured"}]])
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"models": next(rows, [])})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        for _ in range(2):
+            await orch._fetch_model_options(client, conv.id, conv)
+            await asyncio.gather(*list(orch._model_options_inflight.values()))
+            visible = await orch._fetch_model_options(None, conv.id, conv)
+            assert [(row["id"], row["efforts"]) for row in visible] == [("available", ["high"])]
+
+
+@pytest.mark.asyncio
 async def test_live_acp_efforts_replace_snapshot_after_model_change():
     rows = [{"id": "model-a", "isDefault": True, "efforts": ["deliberate"]}]
 
@@ -161,7 +184,7 @@ def test_resolve_harness_is_acp_for_nested_subagent() -> None:
         sub_agents=[middle],
     )
     cache = MagicMock()
-    cache.load.return_value.spec = root
+    cache.load_spec.return_value = root
     with patch("omnigent.runtime.get_agent_cache", return_value=cache):
         assert orch._resolve_harness_impl_is_acp(_conv(sub_agent_name="worker"), MagicMock())
     from omnigent.server.routes._session_create_validation import session_acp_harness
@@ -205,8 +228,9 @@ async def test_load_acp_model_options_returns_empty_without_agent_store(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["acp", "ag-acp"])
 async def test_fetch_model_options_loads_acp_spec_from_the_resolving_cache(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
     """The ACP picker loads the spec through the cache its harness came from.
 
@@ -221,13 +245,15 @@ async def test_fetch_model_options_loads_acp_spec_from_the_resolving_cache(
     cache = MagicMock()
     cache.load.return_value.spec = AgentSpec(spec_version=1, name="test-acp")
     curated = ("gpt-5.4", "claude-fable-5")
+    if harness == "ag-acp":
+        orch._acp_effort_options_cache["conv_acp"] = [{"id": model} for model in curated]
     with (
         patch.object(orch, "_publish_model_options"),
         patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated),
         patch("omnigent.models.model_catalog._acp_launch_model", return_value=curated[0]),
     ):
         options = await orch._fetch_model_options(
-            None, "conv_acp", _conv(), store, harness="acp", agent_cache=cache
+            None, "conv_acp", _conv(), store, harness=harness, agent_cache=cache
         )
 
     assert [option["id"] for option in options] == list(curated)

@@ -1,4 +1,5 @@
 import { codexEffortLevelsForModel } from "@/lib/codexNativeModels";
+import { isAcpHarness } from "@/lib/agentLabels";
 import type { NativeModelOption } from "@/lib/types";
 
 /** Claude effort ladder (matches ANTHROPIC_EFFORTS in reasoning_effort.py). */
@@ -45,7 +46,7 @@ export function effortLevelsFor(
   rows: readonly NativeModelOption[],
   model: string | null | undefined,
 ): readonly string[] | null {
-  if (harness === "acp" || harness?.startsWith("acp:")) {
+  if (isAcpHarness(harness)) {
     const selected = model
       ? (rows.find((row) => row.id === model) ?? rows.find((row) => row.id === "__default__"))
       : rows.find((row) => row.isDefault || row.isActive);
@@ -90,7 +91,7 @@ export function startEffortLevelsFor(
   model: string | null | undefined,
 ): readonly string[] {
   const live = effortLevelsFor(harness, rows, model) ?? [];
-  if (live.length || !(harness === "acp" || harness?.startsWith("acp:"))) return live;
+  if (live.length || !isAcpHarness(harness)) return live;
   const selected = model
     ? (rows.find((row) => row.id === model) ?? rows.find((row) => row.id === "__default__"))
     : rows.find((row) => row.isDefault || row.isActive);
@@ -108,8 +109,7 @@ export function reconcileEffortOnModelChange(
     (harness === "codex-native" ||
       harness === "codex" ||
       harness === "antigravity-native" ||
-      harness === "acp" ||
-      harness?.startsWith("acp:")) &&
+      isAcpHarness(harness)) &&
     effort !== null
   ) {
     return effortLevelsFor(harness, rows, model)?.includes(effort) ? effort : null;
@@ -123,7 +123,7 @@ export function reconcileStartEffortOnModelChange(
   model: string | null | undefined,
   effort: string | null,
 ): string | null {
-  if (harness === "acp" || harness?.startsWith("acp:")) {
+  if (isAcpHarness(harness)) {
     return effort !== null && startEffortLevelsFor(harness, rows, model).includes(effort)
       ? effort
       : null;

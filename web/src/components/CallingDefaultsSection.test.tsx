@@ -1,5 +1,6 @@
 import type { ReactElement } from "react";
 import { MemoryRouter, Outlet } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
   fireEvent,
@@ -119,7 +120,12 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
 import { CallingDefaultsSection } from "./CallingDefaultsSection";
 
 function render(ui: ReactElement, path = "/") {
-  const result = renderComponent(<MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const result = renderComponent(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
   const options = screen.queryByText("New session options")?.closest("details");
   if (options) options.open = true;
   return result;
@@ -198,6 +204,22 @@ afterEach(() => {
 });
 
 describe("CallingDefaultsSection", () => {
+  it("re-reads the catalog when sync finishes during its first fetch", async () => {
+    let finishInitial!: (rows: Record<string, unknown>[]) => void;
+    mocks.listCatalogs.mockImplementationOnce(
+      () =>
+        new Promise<Record<string, unknown>[]>((resolve) => {
+          finishInitial = resolve;
+        }),
+    );
+    render(<CallingDefaultsSection />);
+    await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTestId("calling-defaults-sync"));
+    await screen.findByText(/^Last sync/);
+    expect(mocks.listCatalogs).toHaveBeenCalledTimes(2);
+    finishInitial([]);
+  });
+
   it("links separately installed agents to their own settings without adding harness defaults", async () => {
     mocks.installed = [
       {
@@ -474,7 +496,7 @@ describe("CallingDefaultsSection", () => {
     mocks.hosts = [{ ...HOST, status: "offline" }];
     localStorage.setItem(DEFAULTS_KEY, JSON.stringify({ "host-a": { "codex-native": {} } }));
     render(<CallingDefaultsSection />);
-    await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
+    await screen.findByText(/^Last sync/);
     expect(screen.getByTestId("calling-defaults-host-host-a")).toHaveTextContent("offline");
     fireEvent.click(screen.getByRole("radio", { name: "Model" }));
     showUnconfigured();

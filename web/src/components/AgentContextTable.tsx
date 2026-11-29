@@ -1,5 +1,6 @@
 import type { ReactElement, ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { BuiltinPromptEditor } from "@/components/BuiltinPromptEditor";
 import { PromptNotSent } from "@/components/PromptNotSent";
 import {
@@ -101,7 +102,7 @@ type ContextProps = Parameters<typeof AgentContextTable>[0];
 function PromptTable(props: Omit<ContextProps, "field">) {
   const layers = useInstructionLayers();
   const catalogs = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
   });
   return (
@@ -253,7 +254,7 @@ export function AgentPromptCard({
 }) {
   const layers = useInstructionLayers();
   const catalogs = useQuery({
-    queryKey: ["calling-default-catalogs"],
+    queryKey: callingDefaultCatalogQueryKey(),
     queryFn: listCallingDefaultCatalogs,
     enabled:
       harness.startsWith("acp:") || capabilities?.[harness]?.integration_mode === "acp-subprocess",

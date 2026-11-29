@@ -3,7 +3,8 @@
 // web-only carry-over switch. The resolution chain itself is server-side; this
 // surface edits only the master layer and the cached catalogs.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRightIcon } from "lucide-react";
 
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
@@ -51,6 +52,7 @@ import {
   syncCallingDefaults,
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
+import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { relativeTime } from "@/lib/relativeTime";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
@@ -64,9 +66,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function pairKey(hostId: string, harness: string): string {
-  return `${hostId}\u0000${harness}`;
-}
+const EMPTY_CATALOGS: CallingDefaultsCatalogRow[] = [];
 
 function catalogFor(
   catalogs: readonly CallingDefaultsCatalogRow[],
@@ -74,16 +74,6 @@ function catalogFor(
   harness: string,
 ): CallingDefaultsCatalogRow | undefined {
   return catalogs.find((row) => row.host_id === hostId && row.harness === harness);
-}
-
-/** Merge filtered-sync rows over the loaded list, replacing matching pairs. */
-function mergeCatalogRows(
-  previous: readonly CallingDefaultsCatalogRow[],
-  next: readonly CallingDefaultsCatalogRow[],
-): CallingDefaultsCatalogRow[] {
-  const byPair = new Map(previous.map((row) => [pairKey(row.host_id, row.harness), row]));
-  for (const row of next) byPair.set(pairKey(row.host_id, row.harness), row);
-  return [...byPair.values()];
 }
 
 function lastSyncLabel(fetchedAt: number | null): string {
@@ -111,7 +101,13 @@ export function CallingDefaultsSection() {
   const customCatalog = useCustomAgents();
   const templates = useProjectHostAgents();
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const [catalogs, setCatalogs] = useState<CallingDefaultsCatalogRow[]>([]);
+  const queryClient = useQueryClient();
+  const catalogKey = callingDefaultCatalogQueryKey();
+  const catalogQuery = useQuery({
+    queryKey: catalogKey,
+    queryFn: listCallingDefaultCatalogs,
+  });
+  const catalogs = catalogQuery.data ?? EMPTY_CATALOGS;
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestedPairs = useRef(new Set<string>());
@@ -124,24 +120,17 @@ export function CallingDefaultsSection() {
     };
   }, []);
 
-  useEffect(() => {
-    void listCallingDefaultCatalogs()
-      .then((rows) => {
-        if (alive.current) setCatalogs(rows);
-      })
-      .catch((err: unknown) => {
-        if (alive.current) setError(errorText(err));
-      });
-  }, []);
+  const reloadCatalogs = async () => {
+    await queryClient.cancelQueries({ queryKey: catalogKey, exact: true });
+    await queryClient.invalidateQueries({ queryKey: catalogKey, exact: true });
+  };
 
   const handleSync = async () => {
     setSyncing(true);
     setError(null);
     try {
-      const rows = await syncCallingDefaults();
-      if (!alive.current) return;
-      setCatalogs(rows);
-      requestedPairs.current.clear();
+      await syncCallingDefaults();
+      await reloadCatalogs();
     } catch (err: unknown) {
       if (alive.current) setError(errorText(err));
     } finally {
@@ -149,20 +138,18 @@ export function CallingDefaultsSection() {
     }
   };
 
-  // One filtered sync per pair until the next full sync, so opening a dropdown
-  // on a pair with no cached row fills it without retrying on every open.
   const loadCatalog = (hostId: string, harness: string) => {
-    if (catalogFor(catalogs, hostId, harness)) return;
-    const key = pairKey(hostId, harness);
+    const catalog = catalogFor(catalogs, hostId, harness);
+    if (catalog && !catalog.stale && !catalog.error) return;
+    const key = JSON.stringify([catalogKey, hostId, harness]);
     if (requestedPairs.current.has(key)) return;
     requestedPairs.current.add(key);
     void syncCallingDefaults({ hostId, harness })
-      .then((rows) => {
-        if (alive.current) setCatalogs((previous) => mergeCatalogRows(previous, rows));
-      })
+      .then(reloadCatalogs)
       .catch((err: unknown) => {
         if (alive.current) setError(errorText(err));
-      });
+      })
+      .finally(() => requestedPairs.current.delete(key));
   };
 
   const hostList = hosts ?? [];
@@ -262,14 +249,10 @@ export function CallingDefaultsSection() {
         )
       : harnessReadinessOnHost(agent.harness, host).selectable,
   );
-  const lastFetchedAt = useMemo(() => {
-    let newest: number | null = null;
-    for (const row of catalogs) {
-      if (row.fetched_at === null) continue;
-      if (newest === null || row.fetched_at > newest) newest = row.fetched_at;
-    }
-    return newest;
-  }, [catalogs]);
+  const lastFetchedAt = catalogs.reduce<number | null>((newest, row) => {
+    if (row.fetched_at === null) return newest;
+    return newest === null ? row.fetched_at : Math.max(newest, row.fetched_at);
+  }, null);
 
   return (
     <div className="flex min-w-0 flex-col gap-6" data-testid="calling-defaults-section">
@@ -301,9 +284,9 @@ export function CallingDefaultsSection() {
           {lastSyncLabel(lastFetchedAt)}
         </span>
       </div>
-      {error !== null && (
+      {(error !== null || catalogQuery.error) && (
         <p role="alert" className="text-sm text-destructive">
-          {error}
+          {error ?? errorText(catalogQuery.error)}
         </p>
       )}
       {(hostList.length > 0 || detailRows.length > 0) && (

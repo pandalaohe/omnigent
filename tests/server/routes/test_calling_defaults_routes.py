@@ -1588,6 +1588,26 @@ async def test_acp_running_model_refresh_keeps_catalog_sources_separate(
     assert orch._model_options_cache[conv.id] == curated
 
 
+async def test_ag_acp_offline_refresh_retains_live_advertisement(client, stores, monkeypatch):
+    from omnigent.server.routes._sessions import orchestration as orch
+
+    _seed_agent(stores, AGENT_ID, "ag-acp")
+    store = SqlAlchemyConversationStore(stores.agent_store.storage_location)
+    conv = store.create_conversation(agent_id=AGENT_ID, harness_override="ag-acp")
+    live = [{"id": "model-a", "isActive": True}]
+    orch._acp_effort_options_cache[conv.id] = live
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._get_runner_client",
+        AsyncMock(return_value=None),
+    )
+    response = await client.get(
+        f"/v1/sessions/{conv.id}/model-options", params={"refresh": "force"}
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == "AG ACP session runner unavailable"
+    assert orch._acp_effort_options_cache[conv.id] == live
+
+
 @pytest.mark.parametrize("protocol", ["mode-config", "mode-legacy"])
 @pytest.mark.parametrize(
     "failure", ["", "mode-notify-refusal", "mode-multiple-readbacks", "initial-plan"]
@@ -2066,7 +2086,7 @@ async def test_sdk_session_catalog_recovers_502_empty_cache_and_host_change(
 async def test_ag_acp_calling_default_permission_and_proxy_timeout(
     client, app, stores, monkeypatch
 ):
-    """Saved and explicit ag-acp permissions apply at create, and refresh honors 125s budget."""
+    """Saved and explicit ag-acp permissions apply at create; cold probes can finish."""
     from omnigent.db.utils import builtin_agent_id
     from omnigent.sdk_permission_modes import ACP_SESSION_MODE_LABEL_KEY
     from omnigent.server.routes.hosts import _proxy_model_options
@@ -2129,10 +2149,11 @@ async def test_ag_acp_calling_default_permission_and_proxy_timeout(
         "omnigent.server.routes._host_model_options.request_host_model_options",
         fake_request_host_model_options,
     )
-    await _proxy_model_options(
-        host_registry=app.state.host_registry,
-        host_conn=conn,
-        harness="ag-acp",
-        refresh="force",
-    )
-    assert seen_timeouts == [125.0]
+    for refresh in (None, "force", "cached"):
+        await _proxy_model_options(
+            host_registry=app.state.host_registry,
+            host_conn=conn,
+            harness="ag-acp",
+            refresh=refresh,
+        )
+    assert seen_timeouts == [140.0, 140.0, 35.0]

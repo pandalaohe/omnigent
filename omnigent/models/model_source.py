@@ -209,8 +209,13 @@ async def fetch_model_source(
 ) -> list[dict[str, Any]]:
     """Store first; keep a previous nonempty answer on failure or empty refresh."""
     namespace, key, entry = _source_catalog(harness, source)
+    agy_cli_namespace = "ag-acp-cli"
+    use_agy_preview = harness == "ag-acp" and source.lane == "agent"
 
     failure: Exception | None = None
+
+    def has_acp_models(rows: list[dict[str, Any]] | None) -> bool:
+        return bool(rows and any(row["id"] != "__default__" for row in rows))
 
     async def resolve() -> list[dict[str, Any]] | None:
         nonlocal failure
@@ -244,9 +249,11 @@ async def fetch_model_source(
                 if result["error"]:
                     raise AcpModelProbeError(result["error"])
                 rows = result["models"]
+                write_catalog("acp-modes", key, result["permission_options"])
+                if use_agy_preview and not has_acp_models(rows):
+                    raise AcpModelProbeError("AG ACP did not advertise models")
                 if not rows and read_catalog(namespace, key):
                     raise AcpModelProbeError("ACP probe returned an empty model catalog")
-                write_catalog("acp-modes", key, result["permission_options"])
             source_label = {
                 "url": "URL",
                 "command": "Command",
@@ -270,13 +277,33 @@ async def fetch_model_source(
             failure = RuntimeError(f"model source failed ({type(exc).__name__})")
             return None
 
+    previous = read_catalog(namespace, key) if use_agy_preview else None
+    if use_agy_preview and not has_acp_models(previous) and refresh != "force":
+        preview = read_catalog(agy_cli_namespace, key)
+        preview_age = catalog_age_s(agy_cli_namespace, key)
+        if preview and (refresh == "none" or (preview_age is not None and preview_age <= 300)):
+            return preview
+
     age = catalog_age_s(namespace, key)
-    if refresh == "force" or (refresh == "auto" and age is not None and age > 300):
-        rows = await reprobe_catalog(namespace, key, resolve)
-        if rows is None:
-            raise failure or RuntimeError("model source failed")
+    refresh_now = refresh == "force" or (refresh == "auto" and age is not None and age > 300)
+    if use_agy_preview and previous is not None and not has_acp_models(previous):
+        refresh_now = True
+    probe = reprobe_catalog if refresh_now else ensure_catalog
+    rows = await probe(namespace, key, resolve)
+    if rows is not None:
         return rows
-    rows = await ensure_catalog(namespace, key, resolve)
-    if rows is None:
-        raise failure or RuntimeError("model source failed")
-    return rows
+    if use_agy_preview and not has_acp_models(previous):
+        from omnigent.inner.acp_harness import probe_agy_startup_models
+
+        async def resolve_preview() -> list[dict[str, Any]] | None:
+            vendor_rows = await probe_agy_startup_models(entry)
+            source = {"kind": "agy-cli-preview", "label": "AG CLI (ACP unverified)"}
+            return [{**row, "source": source} for row in vendor_rows] or None
+
+        preview = await reprobe_catalog(agy_cli_namespace, key, resolve_preview)
+        latest_acp = read_catalog(namespace, key)
+        if latest_acp is not None and has_acp_models(latest_acp):
+            return latest_acp
+        if preview:
+            return preview
+    raise failure or RuntimeError("model source failed")

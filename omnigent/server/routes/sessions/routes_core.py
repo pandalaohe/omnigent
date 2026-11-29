@@ -1508,7 +1508,9 @@ def register_core_routes(
         )
         if acp_harness:
             cached = catalog_routes._acp_model_options_with_effort(
-                curated, catalog_routes._acp_effort_options_cache.get(session_id, [])
+                curated,
+                catalog_routes._acp_effort_options_cache.get(session_id, []),
+                advertised_only=acp_harness == "ag-acp",
             )
         if refresh is None or (
             refresh == "auto"
@@ -1520,6 +1522,8 @@ def register_core_routes(
         async def probe() -> list[dict[str, Any]]:
             wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
             client = await _get_runner_client(session_id, runner_router) if acp_harness else None
+            if acp_harness == "ag-acp" and client is None:
+                raise HTTPException(status_code=503, detail="AG ACP session runner unavailable")
             if wrapper is not None or client is not None:
                 from omnigent.server.routes._sessions.common import (
                     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
@@ -1585,7 +1589,9 @@ def register_core_routes(
                 )
             if acp_harness:
                 catalog_routes._acp_effort_options_cache[session_id] = options
-                options = catalog_routes._acp_model_options_with_effort(curated, options)
+                options = catalog_routes._acp_model_options_with_effort(
+                    curated, options, advertised_only=acp_harness == "ag-acp"
+                )
             else:
                 _model_options_cache[session_id] = options
             model_refresh_at[session_id] = time.monotonic()
