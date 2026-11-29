@@ -136,18 +136,28 @@ export function guessMeter(
   link: ChoiceLink,
   agents: ChoiceAgent[],
   meters: UsageAccountView[],
-  codexRoutePools?: Record<string, string>,
+  hostId?: string | null,
 ): string | null {
-  const product = agents.find((a) => a.id === link.agent)?.product;
-  if (product === "codex" && link.model?.includes("/")) {
-    const slash = link.model.indexOf("/");
-    const route = link.model.slice(0, slash);
-    const rest = link.model.slice(slash + 1);
-    const mapped = route && rest ? codexRoutePools?.[route] : undefined;
-    return mapped ?? null;
-  }
   if (link.model?.includes("/") || link.model?.includes(":")) return null;
-  return meters.find((m) => m.product === product && product != null)?.id ?? null;
+  const product = agents.find((a) => a.id === link.agent)?.product;
+  if (product == null) return null;
+  const matching = meters.filter((m) => m.product === product);
+  if (!matching.length) return null;
+  if (matching.length === 1) {
+    const sole = matching[0];
+    if (
+      !hostId ||
+      sole.kind === "native" ||
+      !sole.hosts?.length ||
+      sole.hosts.some((h) => h.host_id === hostId)
+    ) {
+      return sole.id;
+    }
+    return null;
+  }
+  if (!hostId) return null;
+  const hostMatches = matching.filter((m) => m.hosts?.some((h) => h.host_id === hostId));
+  return hostMatches.length === 1 ? hostMatches[0].id : null;
 }
 
 export function choiceDocumentLinks(document: SessionChoiceDocument): ChoiceLink[] {
@@ -169,17 +179,10 @@ export function referencedChoicePools(
   const pools = new Set<string>();
   let complete = true;
   for (const link of choiceDocumentLinks(document)) {
-    if (link.meter) {
-      pools.add(link.meter);
-      continue;
-    }
     const harness = agents.find((agent) => agent.id === link.agent)?.harness;
     const key = harness ? canonicalNativeHarness(harness.replaceAll("_", "-")) : null;
-    if (!key || !Object.hasOwn(products, key)) {
-      complete = false;
-      continue;
-    }
-    const product = products[key];
+    const hasProduct = Boolean(key && Object.hasOwn(products, key));
+    const product = hasProduct && key ? products[key] : null;
     if (product === "codex" && link.model?.includes("/")) {
       const slash = link.model.indexOf("/");
       const route = link.model.slice(0, slash);
@@ -189,6 +192,14 @@ export function referencedChoicePools(
         pools.add(mapped);
         continue;
       }
+    }
+    if (link.meter) {
+      pools.add(link.meter);
+      continue;
+    }
+    if (!hasProduct) {
+      complete = false;
+      continue;
     }
     pools.add(`${product ?? link.agent}:${link.model ?? ""}`);
   }
@@ -295,7 +306,7 @@ export function starter(
     .filter((agent) => agentReady(agent, host))
     .map((agent, index) => {
       const link: ChoiceLink = { agent: agent.id };
-      link.meter = guessMeter(link, agents, meters);
+      link.meter = guessMeter(link, agents, meters, host.host_id);
       return { id: `preset-${index + 1}`, name: agent.display_name, links: [link] };
     });
   next.hosts[host.host_id] = Object.fromEntries(

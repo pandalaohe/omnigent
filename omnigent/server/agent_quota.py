@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
@@ -100,6 +101,7 @@ class QuotaContext:
     agent_id: str | None = None
     model: str | None = None
     product: str | None = None
+    pool: str | None = None
 
 
 class UsageAccountLimitError(ValueError):
@@ -478,12 +480,35 @@ class AgentQuotaService:
                 conversation, agent_store=self.agent_store, agent_cache=self.agent_cache
             )
         )
+        if (
+            product == "codex"
+            and isinstance(conversation.model_override, str)
+            and "/" in conversation.model_override
+            and (not isinstance(model, str) or "/" not in model)
+        ):
+            model = conversation.model_override
+        session_pool: str | None = None
+        if product == "codex" and self.preferences is not None:
+            choice = read_collab_settings(self.preferences, effective_owner).session_choice
+            if choice.codex_route_pools:
+                from omnigent.server.model_resolution import read_provider_groups
+                from omnigent.server.session_choice import pool_of_session
+
+                groups = read_provider_groups(self.preferences, effective_owner)
+                session_pool = pool_of_session(
+                    conversation,
+                    choice,
+                    product="codex",
+                    model=model,
+                    groups=groups,
+                )
         return QuotaContext(
             effective_owner,
             host_id,
             conversation.agent_id,
             model,
             product,
+            session_pool,
         )
 
     def _host_capabilities(self, owner_id: str, host_id: str | None) -> tuple[str, ...]:
@@ -509,11 +534,11 @@ class AgentQuotaService:
     def _default_model_for_harness(
         self, owner_id: str, host_id: str | None, harness: str
     ) -> str | None:
-        if self.preferences is None or not host_id:
+        if self.preferences is None:
             return None
         from sqlalchemy.exc import SQLAlchemyError
 
-        from omnigent.calling_defaults import _master_entry, sdk_native_parent
+        from omnigent.calling_defaults import _master_value, sdk_native_parent
 
         try:
             envelope = self.preferences.get(owner_id)
@@ -529,8 +554,9 @@ class AgentQuotaService:
         if parent and parent not in candidates:
             candidates.append(parent)
         for candidate in candidates:
-            entry = _master_entry(master, host_id, candidate)
-            model = entry.get("model") if isinstance(entry, dict) else None
+            model, _ = _master_value(
+                master, host_id, candidate, "model", lambda _: True, lambda v: v
+            )
             if isinstance(model, str) and model.strip():
                 return model.strip()
         return None
@@ -1432,14 +1458,57 @@ class AgentQuotaService:
     ) -> tuple[QuotaTiers, dict[str, AgentQuota]]:
         return self._quotas(context, now=now)
 
-    def _quotas(
+    def _evaluate_product_snapshots(
+        self,
+        product: str,
+        snapshots: list[dict[str, Any]],
+        tiers: QuotaTiers,
+        settings: Any,
+        context: QuotaContext,
+        model_groups: Any,
+        now: float,
+    ) -> tuple[AgentQuota, float]:
+        fresh = [snapshot for snapshot in snapshots if _fresh(snapshot, now)]
+        newest = max(fresh or snapshots, key=lambda snapshot: snapshot["captured_at"])
+        captured_at = float(newest["captured_at"])
+        if product == "pi" and newest.get("scope") == "API rate limits":
+            return rate_limit_quota(newest, now=now), captured_at
+        windows = (
+            codex_windows(fresh_codex_rate_limits(newest, now=now), now=now)
+            if product == "codex" and "limits" in newest
+            else claude_windows(
+                newest,
+                now=now,
+                normalize_claude_labels=str(newest.get("provider", "")).lower() == "claude",
+            )
+        )
+        period = settings.quota_period(
+            product,
+            context.agent_id if context.product == product else None,
+            context.model,
+            groups=model_groups,
+        ) or newest.get("pinned_period")
+        quota = agent_quota(windows, tiers, now=now, deciding_period=period)
+        if not fresh:
+            quota = AgentQuota("unknown", None, None, (), reason="stale_report")
+        elif newest.get("windows") == []:
+            quota = replace(quota, reason="empty_report")
+        return quota, captured_at
+
+    def _snapshot_quota_inputs(
         self,
         context: QuotaContext,
         *,
-        now: float | None = None,
         all_hosts: bool = False,
-    ) -> tuple[QuotaTiers, dict[str, AgentQuota]]:
-        now = time.time() if now is None else now
+    ) -> tuple[
+        bool,
+        Any,
+        Any,
+        QuotaTiers,
+        dict[str, list[dict[str, Any]]],
+        list[tuple[str, dict[str, Any]]],
+        list[dict[str, Any]],
+    ]:
         storage_available = self._hydrate(context.owner_id)
         settings = read_collab_settings(self.preferences, context.owner_id)
         from omnigent.server.model_resolution import read_provider_groups
@@ -1450,21 +1519,20 @@ class AgentQuotaService:
             settings.quota_low_below_pct,
             settings.quota_floor_pct,
         )
+        if not storage_available:
+            return False, settings, model_groups, tiers, {}, [], []
+
         from omnigent.harness_plugins import native_agents
 
-        if not storage_available:
-            return tiers, {
-                agent.key: AgentQuota("unknown", None, None, (), reason="storage_unavailable")
-                for agent in native_agents()
-            }
-
         workspace = current_workspace_id()
+        candidates: dict[str, list[dict[str, Any]]] = {}
+        accounts: list[tuple[str, dict[str, Any]]] = []
+        native_codex_snapshots: list[dict[str, Any]] = []
         with self._lock:
-            candidates: dict[str, list[dict[str, Any]]] = {}
             if all_hosts:
                 for key, snapshot in self._snapshots.items():
                     if key[:2] == (workspace, context.owner_id):
-                        candidates.setdefault(key[3], []).append(snapshot)
+                        candidates.setdefault(key[3], []).append(deepcopy(snapshot))
             else:
                 for agent in native_agents():
                     for host in {None, context.host_id}:
@@ -1472,7 +1540,30 @@ class AgentQuotaService:
                             (workspace, context.owner_id, host, agent.key)
                         )
                         if snapshot is not None:
-                            candidates.setdefault(agent.key, []).append(snapshot)
+                            candidates.setdefault(agent.key, []).append(deepcopy(snapshot))
+            for key, record in self._accounts.items():
+                if key[:2] != (workspace, context.owner_id):
+                    continue
+                rec_host = record.get("host_id")
+                if (
+                    not all_hosts
+                    and context.host_id is not None
+                    and rec_host
+                    not in {
+                        None,
+                        context.host_id,
+                    }
+                ):
+                    continue
+                accounts.append((key[2], deepcopy(record)))
+            for key, record in self._display.items():
+                if key[:2] != (workspace, context.owner_id) or key[3] != "codex":
+                    continue
+                if not all_hosts and key[2] not in {None, context.host_id}:
+                    continue
+                snap = record.get("snapshot")
+                if isinstance(snap, dict) and isinstance(snap.get("captured_at"), (int, float)):
+                    native_codex_snapshots.append(deepcopy(snap))
         if self.host_registry is not None and all_hosts:
             for live_host in self.host_registry.online_host_ids(workspace_id=workspace):
                 conn = self.host_registry.get(live_host, workspace_id=workspace)
@@ -1482,6 +1573,7 @@ class AgentQuotaService:
                     native = conn.hello.codex_rate_limits
                     if native is not None:
                         candidates.setdefault("codex", []).append(native)
+                        native_codex_snapshots.append(native)
         elif context.host_id and self.host_registry is not None:
             conn = self.host_registry.get(context.host_id)
             # The live tunnel already records its authenticated owner.
@@ -1489,106 +1581,157 @@ class AgentQuotaService:
                 native = conn.hello.codex_rate_limits
                 if native is not None:
                     candidates.setdefault("codex", []).append(native)
+                    native_codex_snapshots.append(native)
+        return (
+            True,
+            settings,
+            model_groups,
+            tiers,
+            candidates,
+            accounts,
+            native_codex_snapshots,
+        )
+
+    def _quotas(
+        self,
+        context: QuotaContext,
+        *,
+        now: float | None = None,
+        all_hosts: bool = False,
+    ) -> tuple[QuotaTiers, dict[str, AgentQuota]]:
+        now = time.time() if now is None else now
+        tiers, result, _, _, _, _, _, _ = self._evaluate_scoped(
+            context, now=now, all_hosts=all_hosts
+        )
+        return tiers, result
+
+    def _evaluate_scoped(
+        self,
+        context: QuotaContext,
+        *,
+        now: float,
+        all_hosts: bool = False,
+    ) -> tuple[
+        QuotaTiers,
+        dict[str, AgentQuota],
+        bool,
+        Any,
+        Any,
+        list[tuple[str, dict[str, Any]]],
+        AgentQuota | None,
+        float | None,
+    ]:
+        from omnigent.harness_plugins import native_agents
+
+        (
+            storage_available,
+            settings,
+            model_groups,
+            tiers,
+            candidates,
+            accounts,
+            native_codex_snapshots,
+        ) = self._snapshot_quota_inputs(context, all_hosts=all_hosts)
+        if not storage_available:
+            return (
+                tiers,
+                {
+                    agent.key: AgentQuota("unknown", None, None, (), reason="storage_unavailable")
+                    for agent in native_agents()
+                },
+                False,
+                settings,
+                model_groups,
+                [],
+                None,
+                None,
+            )
+
         result: dict[str, AgentQuota] = {}
         for product, snapshots in candidates.items():
-            fresh = [snapshot for snapshot in snapshots if _fresh(snapshot, now)]
-            newest = max(fresh or snapshots, key=lambda snapshot: snapshot["captured_at"])
-            if product == "pi" and newest.get("scope") == "API rate limits":
-                result[product] = rate_limit_quota(newest, now=now)
-                continue
-            windows = (
-                codex_windows(fresh_codex_rate_limits(newest, now=now), now=now)
-                if product == "codex" and "limits" in newest
-                else claude_windows(
-                    newest,
-                    now=now,
-                    normalize_claude_labels=str(newest.get("provider", "")).lower() == "claude",
-                )
+            quota, _ = self._evaluate_product_snapshots(
+                product, snapshots, tiers, settings, context, model_groups, now
             )
-            period = settings.quota_period(
-                product,
-                context.agent_id if context.product == product else None,
-                context.model,
-                groups=model_groups,
-            ) or newest.get("pinned_period")
-            quota = agent_quota(windows, tiers, now=now, deciding_period=period)
-            if not fresh:
-                quota = AgentQuota("unknown", None, None, (), reason="stale_report")
-            elif newest.get("windows") == []:
-                quota = replace(quota, reason="empty_report")
             result[product] = quota
+        raw_native_codex: AgentQuota | None = None
+        raw_native_codex_ts: float | None = None
+        if native_codex_snapshots:
+            raw_native_codex, raw_native_codex_ts = self._evaluate_product_snapshots(
+                "codex", native_codex_snapshots, tiers, settings, context, model_groups, now
+            )
+
         if (
             not all_hosts
             and context.product == "codex"
             and settings.session_choice.codex_route_pools
         ):
-            from omnigent.server.session_choice import codex_route_pool
-
-            route_pool = codex_route_pool(
-                settings.session_choice, context.model, "codex", model_groups
+            default_pool, catalog = self._codex_route_pools_info(
+                context,
+                settings.session_choice,
+                tiers,
+                settings,
+                model_groups,
+                now,
+                accounts=accounts,
+                storage_available=True,
+                raw_native_codex=raw_native_codex,
+                raw_native_codex_ts=raw_native_codex_ts,
             )
-            if route_pool is not None:
+            active_pool = self._resolve_session_codex_pool(
+                context, settings.session_choice, model_groups, default_pool
+            )
+            if active_pool is None:
+                result["codex"] = AgentQuota("unknown", None, None, (), reason="no_report")
+            elif active_pool in catalog:
+                pool_quota, _, has_source = catalog[active_pool]
+                if active_pool != default_pool or has_source or "codex" in result:
+                    result["codex"] = pool_quota
+            else:
                 pool_quota, _ = self._pool_agent_quota(
-                    context.owner_id,
                     context.host_id,
-                    route_pool,
+                    active_pool,
                     tiers,
                     settings,
                     model_groups,
                     now,
-                    native_codex=result.get("codex"),
+                    accounts=accounts,
+                    raw_native_codex=raw_native_codex,
+                    raw_native_codex_ts=raw_native_codex_ts,
+                    allow_native_codex=False,
                     context=context,
                 )
                 result["codex"] = pool_quota
-            else:
-                default_pool, catalog = self._codex_route_pools_info(
-                    context,
-                    settings.session_choice,
-                    tiers,
-                    settings,
-                    model_groups,
-                    now,
-                    native_codex=result.get("codex"),
-                )
-                default_quota, _, has_source = catalog[default_pool]
-                if has_source or "codex" in result:
-                    result["codex"] = default_quota
-        return tiers, result
+        return (
+            tiers,
+            result,
+            True,
+            settings,
+            model_groups,
+            accounts,
+            raw_native_codex,
+            raw_native_codex_ts,
+        )
 
-    def _native_codex_captured_at(
-        self, owner_id: str, host_id: str | None, *, all_hosts: bool = False
-    ) -> float | None:
-        workspace = current_workspace_id()
-        timestamps: list[float] = []
-        with self._lock:
-            for key, record in self._display.items():
-                if key[:2] != (workspace, owner_id) or key[3] != "codex":
-                    continue
-                if not all_hosts and key[2] not in {None, host_id}:
-                    continue
-                read_at = record.get("read_at")
-                if isinstance(read_at, (int, float)):
-                    timestamps.append(float(read_at))
-        if self.host_registry is not None:
-            host_ids = (
-                list(self.host_registry.online_host_ids(workspace_id=workspace))
-                if all_hosts
-                else ([host_id] if host_id else [])
-            )
-            for hid in host_ids:
-                conn = self.host_registry.get(hid, workspace_id=workspace)
-                if conn is None or (self.permissions is not None and conn.owner != owner_id):
-                    continue
-                native = conn.hello.codex_rate_limits
-                if isinstance(native, dict) and isinstance(
-                    native.get("captured_at"), (int, float)
-                ):
-                    timestamps.append(float(native["captured_at"]))
-        return max(timestamps) if timestamps else None
+    @staticmethod
+    def _resolve_session_codex_pool(
+        context: QuotaContext,
+        choice: Any,
+        model_groups: Any,
+        default_pool: str,
+    ) -> str | None:
+        from omnigent.server.session_choice import codex_route_pool
+
+        if context.pool is not None:
+            return context.pool
+        mapped = codex_route_pool(choice, context.model, "codex", model_groups)
+        if mapped is not None:
+            return mapped
+        if isinstance(context.model, str) and "/" in context.model:
+            return None
+        return default_pool
 
     def _pool_agent_quota(
         self,
-        owner_id: str,
         host_id: str | None,
         pool_id: str,
         tiers: QuotaTiers,
@@ -1596,45 +1739,38 @@ class AgentQuotaService:
         model_groups: Any,
         now: float,
         *,
-        all_hosts: bool = False,
-        native_codex: AgentQuota | None = None,
+        accounts: Sequence[tuple[str, dict[str, Any]]],
+        raw_native_codex: AgentQuota | None = None,
+        raw_native_codex_ts: float | None = None,
+        allow_native_codex: bool = False,
         context: QuotaContext | None = None,
     ) -> tuple[AgentQuota, bool]:
         from omnigent.models.model_reference import canonical_pool
 
-        workspace = current_workspace_id()
         matching: list[tuple[int, float, dict[str, Any]]] = []
-        codex_linked_count = 0
-        with self._lock:
-            for key, record in self._accounts.items():
-                if key[:2] != (workspace, owner_id):
-                    continue
+        for account_id, record in accounts:
+            if canonical_pool(account_id, model_groups) == pool_id:
                 rec_host = record.get("host_id")
-                if not all_hosts and host_id is not None and rec_host not in {None, host_id}:
-                    continue
-                if record.get("product") == "codex":
-                    codex_linked_count += 1
-                if canonical_pool(key[2], model_groups) == pool_id:
-                    host_rank = 1 if host_id is not None and rec_host == host_id else 0
-                    ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
-                    matching.append((host_rank, ts, deepcopy(record)))
+                host_rank = 1 if host_id is not None and rec_host == host_id else 0
+                ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
+                matching.append((host_rank, ts, record))
         if not matching:
-            if pool_id == "codex" and native_codex is not None:
-                return native_codex, True
+            if allow_native_codex and pool_id == "codex" and raw_native_codex is not None:
+                return raw_native_codex, True
             return AgentQuota("unknown", None, None, (), reason="no_report"), False
         _, _, record = max(matching, key=lambda item: (item[0], item[1]))
         rejection = record.get("quota_source_rejection")
         if isinstance(rejection, dict) and _fresh(rejection, now):
             return AgentQuota("unknown", None, None, (), reason="source_rejected"), True
         if (
-            record.get("product") == "codex"
-            and codex_linked_count == 1
-            and native_codex is not None
-            and native_codex.reason != "no_report"
+            allow_native_codex
+            and record.get("product") == "codex"
+            and raw_native_codex is not None
+            and raw_native_codex.reason != "no_report"
+            and raw_native_codex_ts is not None
+            and raw_native_codex_ts > float(record.get("read_at") or 0)
         ):
-            native_ts = self._native_codex_captured_at(owner_id, host_id, all_hosts=all_hosts)
-            if native_ts is not None and native_ts > float(record.get("read_at") or 0):
-                return native_codex, True
+            return raw_native_codex, True
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
         windows = report.windows if report is not None else []
@@ -1672,7 +1808,10 @@ class AgentQuotaService:
         model_groups: Any,
         now: float,
         *,
-        native_codex: AgentQuota | None = None,
+        accounts: Sequence[tuple[str, dict[str, Any]]],
+        storage_available: bool = True,
+        raw_native_codex: AgentQuota | None = None,
+        raw_native_codex_ts: float | None = None,
     ) -> tuple[str, dict[str, tuple[AgentQuota, list[str], bool]]]:
         from omnigent.models.model_reference import canonical_pool
 
@@ -1680,32 +1819,45 @@ class AgentQuotaService:
         for route, raw_pool in sorted(choice.codex_route_pools.items()):
             pool_id = canonical_pool(raw_pool, model_groups)
             pool_routes.setdefault(pool_id, []).append(route)
-        if "official" in choice.codex_route_pools:
+        official_mapped = "official" in choice.codex_route_pools
+        if official_mapped:
             default_pool = canonical_pool(choice.codex_route_pools["official"], model_groups)
+            official_bound = True
         else:
-            workspace = current_workspace_id()
-            with self._lock:
-                linked = [
-                    canonical_pool(key[2], model_groups)
-                    for key, record in self._accounts.items()
-                    if key[:2] == (workspace, context.owner_id)
-                    and record.get("product") == "codex"
-                    and record.get("host_id") in {None, context.host_id}
-                ]
+            mapped_external = set(pool_routes)
+            linked = [
+                canonical_pool(account_id, model_groups)
+                for account_id, record in accounts
+                if record.get("product") == "codex"
+                and canonical_pool(account_id, model_groups) not in mapped_external
+            ]
             unique_linked = list(dict.fromkeys(linked))
-            default_pool = unique_linked[0] if len(unique_linked) == 1 else "codex"
+            if len(unique_linked) == 1:
+                default_pool = unique_linked[0]
+                official_bound = True
+            else:
+                default_pool = "codex"
+                official_bound = True
         pool_routes.setdefault(default_pool, [])
+        if not storage_available:
+            unavailable = AgentQuota("unknown", None, None, (), reason="storage_unavailable")
+            return default_pool, {
+                pool_id: (unavailable, pool_routes[pool_id], True)
+                for pool_id in sorted(pool_routes)
+            }
         catalog: dict[str, tuple[AgentQuota, list[str], bool]] = {}
         for pool_id in sorted(pool_routes):
             pool_quota, has_source = self._pool_agent_quota(
-                context.owner_id,
                 context.host_id,
                 pool_id,
                 tiers,
                 settings,
                 model_groups,
                 now,
-                native_codex=native_codex,
+                accounts=accounts,
+                raw_native_codex=raw_native_codex,
+                raw_native_codex_ts=raw_native_codex_ts,
+                allow_native_codex=official_bound and pool_id == default_pool,
                 context=context,
             )
             catalog[pool_id] = (pool_quota, pool_routes[pool_id], has_source)
@@ -1723,7 +1875,16 @@ class AgentQuotaService:
 
         now = time.time()
         context = self.context(conversation)
-        tiers, quotas = self.quotas(context, now=now)
+        (
+            tiers,
+            quotas,
+            storage_available,
+            collab,
+            groups,
+            accounts,
+            raw_native_codex,
+            raw_native_codex_ts,
+        ) = self._evaluate_scoped(context, now=now)
         # Missing reports are explicit at the API boundary; instruction lines
         # still enumerate only products with an actual source in this scope.
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
@@ -1736,11 +1897,7 @@ class AgentQuotaService:
             pool_of,
         )
 
-        collab = read_collab_settings(self.preferences, context.owner_id)
         choice = collab.session_choice
-        from omnigent.server.model_resolution import read_provider_groups
-
-        groups = read_provider_groups(self.preferences, context.owner_id)
         host_caps = self._host_capabilities(context.owner_id, context.host_id)
         pools = []
         products: dict[str, str | None] = {}
@@ -1789,22 +1946,30 @@ class AgentQuotaService:
                 collab,
                 groups,
                 now,
-                native_codex=quotas.get("codex"),
+                accounts=accounts,
+                storage_available=storage_available,
+                raw_native_codex=raw_native_codex,
+                raw_native_codex_ts=raw_native_codex_ts,
             )
             pools_payload = {
                 pool_id: {**asdict(pool_quota), "routes": routes}
                 for pool_id, (pool_quota, routes, _) in catalog.items()
             }
             active_codex_pool = (
-                codex_route_pool(choice, context.model, "codex", groups) or default_pool
+                self._resolve_session_codex_pool(context, choice, groups, default_pool)
                 if context.product == "codex"
                 else default_pool
             )
-            active_codex_quota = (
-                catalog[active_codex_pool][0]
-                if active_codex_pool in catalog
-                else quotas.get("codex", missing)
-            )
+            if active_codex_pool is None:
+                active_codex_quota = (
+                    AgentQuota("unknown", None, None, (), reason="storage_unavailable")
+                    if not storage_available
+                    else missing
+                )
+            elif active_codex_pool in catalog:
+                active_codex_quota = catalog[active_codex_pool][0]
+            else:
+                active_codex_quota = quotas.get("codex", missing)
             agents_payload["codex"] = {
                 **asdict(active_codex_quota),
                 "pool": active_codex_pool,
@@ -1815,10 +1980,23 @@ class AgentQuotaService:
                 default_model = self._default_model_for_harness(
                     context.owner_id, context.host_id, codex_harness
                 )
-                harness_pool = (
-                    codex_route_pool(choice, default_model, "codex", groups) or default_pool
-                )
-                harness_quota = catalog[harness_pool][0] if harness_pool in catalog else missing
+                mapped_default = codex_route_pool(choice, default_model, "codex", groups)
+                if mapped_default is not None:
+                    harness_pool: str | None = mapped_default
+                elif isinstance(default_model, str) and "/" in default_model:
+                    harness_pool = None
+                else:
+                    harness_pool = default_pool
+                if harness_pool is None:
+                    harness_quota = (
+                        AgentQuota("unknown", None, None, (), reason="storage_unavailable")
+                        if not storage_available
+                        else missing
+                    )
+                else:
+                    harness_quota = (
+                        catalog[harness_pool][0] if harness_pool in catalog else missing
+                    )
                 harnesses_payload[codex_harness] = {
                     **asdict(harness_quota),
                     "pool": harness_pool,
@@ -3189,9 +3367,17 @@ class AgentQuotaService:
 
     def context_line(self, context: QuotaContext) -> str:
         now = time.time()
-        tiers, quotas = self.quotas(context, now=now)
+        (
+            tiers,
+            quotas,
+            storage_available,
+            collab,
+            groups,
+            accounts,
+            raw_native_codex,
+            raw_native_codex_ts,
+        ) = self._evaluate_scoped(context, now=now)
         raw_rejections = self._fresh_source_rejections(context, now)
-        collab = read_collab_settings(self.preferences, context.owner_id)
         choice = collab.session_choice
         if not choice.codex_route_pools:
             rejections = {
@@ -3201,10 +3387,7 @@ class AgentQuotaService:
             }
             return quota_line(quotas, tiers, now=now, source_rejections=rejections) or ""
         from omnigent.models.model_reference import canonical_pool
-        from omnigent.server.model_resolution import read_provider_groups
-        from omnigent.server.session_choice import codex_route_pool
 
-        groups = read_provider_groups(self.preferences, context.owner_id)
         line_quotas = {k: v for k, v in quotas.items() if k != "codex"}
         line_rejections = {
             product: _source_rejection_text(observation)
@@ -3222,14 +3405,17 @@ class AgentQuotaService:
             collab,
             groups,
             now,
-            native_codex=quotas.get("codex"),
+            accounts=accounts,
+            storage_available=storage_available,
+            raw_native_codex=raw_native_codex,
+            raw_native_codex_ts=raw_native_codex_ts,
         )
         if context.product == "codex":
-            active_pool = codex_route_pool(choice, context.model, "codex", groups) or default_pool
-            label = f"codex ({active_pool})"
+            active_pool = self._resolve_session_codex_pool(context, choice, groups, default_pool)
+            label = f"codex ({active_pool})" if active_pool else "codex"
             if "codex" in quotas:
                 line_quotas[label] = quotas["codex"]
-            if active_pool in pool_rejections:
+            if active_pool and active_pool in pool_rejections:
                 line_rejections[label] = pool_rejections[active_pool]
         else:
             any_codex_source = any(

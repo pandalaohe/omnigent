@@ -201,7 +201,7 @@ describe("policy edits preserve working copies", () => {
     expect(starter(target, agents, [], true).workTypes).toEqual([{ id: "work", label: "Work" }]);
   });
 
-  it("maps routed Codex links through codexRoutePools and matches AG ACP product meters", () => {
+  it("maps routed Codex links through codexRoutePools and scopes host AG meter guesses", () => {
     const policy: SessionChoiceDocument = {
       ...structuredClone(EMPTY_CHOICE),
       codexRoutePools: { official: "pool-a", "route-b": "pool-b" },
@@ -210,7 +210,8 @@ describe("policy edits preserve working copies", () => {
           id: "code",
           name: "Code",
           links: [
-            { agent: "native", model: "route-b/model-x" },
+            // Route mapping wins over a stale saved meter, matching server pool_of.
+            { agent: "native", model: "route-b/model-x", meter: "pool-a" },
             { agent: "sdk", model: "model-x" },
           ],
         },
@@ -234,20 +235,18 @@ describe("policy edits preserve working copies", () => {
       },
     ];
     const meters = [
-      { id: "pool-a", product: "codex" },
-      { id: "pool-b", product: null },
-      { id: "ag-meter", product: "antigravity" },
+      { id: "pool-a", product: "codex", hosts: [] },
+      { id: "pool-b", product: null, hosts: [] },
+      { id: "ag-host-a", product: "antigravity", hosts: [{ host_id: "host-a" }] },
+      { id: "ag-host-b", product: "antigravity", hosts: [{ host_id: "host-b" }] },
     ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
+    // Routed Codex models do not auto-fill meter (preserving link maxRunning caps).
     expect(
-      guessMeter(
-        { agent: "native", model: "route-b/model-x" },
-        agAgents,
-        meters,
-        policy.codexRoutePools,
-      ),
-    ).toBe("pool-b");
-    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, policy.codexRoutePools)).toBe(
-      "ag-meter",
-    );
+      guessMeter({ agent: "native", model: "route-b/model-x" }, agAgents, meters, "host-a"),
+    ).toBeNull();
+    // Host-scoped AG meters pick only the selected host's meter, never another host's.
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-a")).toBe("ag-host-a");
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-b")).toBe("ag-host-b");
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-c")).toBeNull();
   });
 });
