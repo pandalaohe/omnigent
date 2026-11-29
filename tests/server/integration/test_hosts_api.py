@@ -611,13 +611,23 @@ async def test_codex_rate_limits_follow_session_route_pool(db_uri: str) -> None:
             "pool": "pool-a",
         }
 
+        # Incomplete routed query model (e.g. "route-b/") must preserve the session's
+        # persisted route pool rather than overwriting it and falling back to official.
+        malformed_query_res = await client.get(
+            f"/v1/hosts/{_HOST_ID}/codex-rate-limits",
+            params={"session_id": routed_conv.id, "model": "route-b/"},
+        )
+        assert malformed_query_res.status_code == 200
+        assert malformed_query_res.json()["pool"] == "pool-b"
+        assert malformed_query_res.json()["rate_limits"] is None
+
         # Unmapped external route, stale official pin on unmapped route, conflicting
         # override/report or query model, other-host (direct + inherited child)
         # sessions, and non-Codex sessions stay isolated from official.
         for sid, query_model in (
             (unmapped_conv.id, "other-route/model-x"),
             (stale_pin_unmapped_conv.id, "other-route/model-x"),
-            (conflicting_report_conv.id, "other-route/model-x"),
+            (conflicting_report_conv.id, None),
             (routed_conv.id, "other-route/model-x"),
             (other_host_conv.id, "model-x"),
             (inherited_other_host_child.id, "model-x"),

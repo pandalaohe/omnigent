@@ -2162,16 +2162,15 @@ class AgentQuotaService:
                 return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
             if context.host_id is None:
                 context = replace(context, host_id=host_id)
-            if clean_model is not None and (
-                not context.model
-                or "/" in clean_model
-                or (context.model_override is None and context.reported_model is None)
-            ):
-                context = replace(
-                    context,
-                    model=clean_model,
-                    model_override=clean_model if "/" in clean_model else context.model_override,
-                )
+            if clean_model is not None:
+                route, sep, name = clean_model.partition("/")
+                clean_is_routed = bool(sep and route and name)
+                if clean_is_routed:
+                    context = replace(context, model=clean_model, model_override=clean_model)
+                elif not context.model or (
+                    context.model_override is None and context.reported_model is None
+                ):
+                    context = replace(context, model=clean_model)
         else:
             context = QuotaContext(owner_id, host_id, model=clean_model, product="codex")
 
