@@ -292,8 +292,22 @@ async def test_async_question_image_only_answer_keeps_references_and_rejects_for
     _, other_id = await _create_agent_session(client, "test-async-question-other")
     file_store = SqlAlchemyFileStore(db_uri)
     image = file_store.create("diagram.png", 3, "image/png", session_id=session_id)
+    video = file_store.create(
+        "demo.mp4",
+        7,
+        "video/mp4",
+        session_id=session_id,
+        source_metadata={"delivery": "filesystem"},
+    )
+    pdf = file_store.create("spec.pdf", 8, "application/pdf", session_id=session_id)
     foreign = file_store.create("other.png", 3, "image/png", session_id=other_id)
-    non_image = file_store.create("notes.txt", 3, "text/plain", session_id=session_id)
+    purged = file_store.create(
+        "old.mp4",
+        7,
+        "video/mp4",
+        session_id=session_id,
+        source_metadata={"delivery": "filesystem", "purge": {"state": "done"}},
+    )
     collector = await start_session_stream_collector(session_id)
     try:
         response = await client.post(
@@ -302,7 +316,7 @@ async def test_async_question_image_only_answer_keeps_references_and_rejects_for
         )
         assert response.status_code == 200
         elicitation_id = (await _next_elicitation(collector))["elicitation_id"]
-        for invalid_id in (foreign.id, non_image.id, "0" * 32):
+        for invalid_id in (foreign.id, purged.id, "0" * 32):
             rejected = await _post_approval(
                 client,
                 session_id,
@@ -319,11 +333,11 @@ async def test_async_question_image_only_answer_keeps_references_and_rejects_for
             elicitation_id,
             "accept",
             {"Show the issue": ""},
-            {"omnigent_question_images": {"Show the issue": [image.id]}},
+            {"omnigent_question_images": {"Show the issue": [image.id, video.id, pdf.id]}},
         )
         assert accepted.status_code == 202, accepted.text
         await _wait_until(lambda: bool(delivered.calls))
-        assert delivered.image_calls == [[image.id]]
+        assert delivered.image_calls == [[image.id, video.id, pdf.id]]
         items = await client.get(f"/v1/sessions/{session_id}/items")
         assert items.status_code == 200, items.text
         answers = [
@@ -337,6 +351,330 @@ async def test_async_question_image_only_answer_keeps_references_and_rejects_for
         ]
         assert len(answers) == 1
         assert {"type": "input_image", "file_id": image.id} in answers[0]["content"]
+        assert {
+            "type": "input_file",
+            "file_id": video.id,
+            "filename": "demo.mp4",
+        } in answers[0]["content"]
+        assert {
+            "type": "input_file",
+            "file_id": pdf.id,
+            "filename": "spec.pdf",
+        } in answers[0]["content"]
+    finally:
+        await collector.stop()
+
+
+async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Video (by-path), PDF (inline file), and PNG (image) all reach Claude, Codex, Pi, and AG."""
+    from omnigent.inner import (
+        antigravity_native_executor,
+        claude_native_executor,
+        codex_native_executor,
+        native_attachments,
+        pi_native_executor,
+    )
+    from omnigent.runner.app_support import _resolve_forwarded_message_content
+    from omnigent.runtime.content_resolver import _resolve_message_content
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    _, session_id = await _create_agent_session(client, "test-async-mixed-files-delivery")
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+
+    png_bytes = b"\x89PNG\r\n\x1a\npng-body"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42video-body"
+    pdf_bytes = b"%PDF-1.7\npdf-body"
+
+    image = file_store.create("shot.png", len(png_bytes), "image/png", session_id=session_id)
+    video = file_store.create(
+        "demo.mp4",
+        len(mp4_bytes),
+        "video/mp4",
+        session_id=session_id,
+        source_metadata={"delivery": "filesystem"},
+    )
+    pdf = file_store.create("spec.pdf", len(pdf_bytes), "application/pdf", session_id=session_id)
+    artifact_store.put(image.id, png_bytes)
+    artifact_store.put(video.id, mp4_bytes)
+    artifact_store.put(pdf.id, pdf_bytes)
+
+    dispatched: list[list[dict[str, Any]]] = []
+
+    async def bound_runner(*_args: object) -> object:
+        return object()
+
+    async def dispatch(*args: Any, **_kwargs: Any) -> Any:
+        dispatched.append(list(args[2].data["content"]))
+        return orchestration._SessionEventDispatchResult(item_id=None, pending_id=None)
+
+    import omnigent.runtime as runtime
+
+    monkeypatch.setattr(orchestration, "_get_runner_client", bound_runner)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(orchestration, "_dispatch_session_event_to_runner", dispatch)
+    monkeypatch.setattr(runtime, "get_file_store", lambda: file_store)
+    monkeypatch.setattr(runtime, "get_artifact_store", lambda: artifact_store)
+
+    delivered = await orchestration._post_system_message(
+        session_id,
+        "[System: answers to your question card]",
+        conversation_store=conv_store,
+        runner_router=None,
+        image_ids=[image.id, video.id, pdf.id],
+    )
+    assert delivered
+    assert dispatched == [
+        [
+            {"type": "input_text", "text": "[System: answers to your question card]"},
+            {"type": "input_image", "file_id": image.id},
+            {"type": "input_file", "file_id": video.id, "filename": "demo.mp4"},
+            {"type": "input_file", "file_id": pdf.id, "filename": "spec.pdf"},
+        ]
+    ]
+
+    # Server resolves inline image + PDF to data URIs and defers by-path video for runner fetch.
+    server_resolved = _resolve_message_content(
+        dispatched[0],
+        file_store,
+        artifact_store,
+        session_id=session_id,
+        defer_filesystem_files=True,
+    )
+    assert server_resolved[1]["type"] == "input_image"
+    assert server_resolved[1]["image_url"].startswith("data:image/png;base64,")
+    assert server_resolved[2] == {
+        "type": "input_file",
+        "file_id": video.id,
+        "filename": "demo.mp4",
+    }
+    assert server_resolved[3]["type"] == "input_file"
+    assert server_resolved[3]["file_data"].startswith("data:application/pdf;base64,")
+
+    # Runner streams the deferred video to host disk and turns it into [Attached: <path>].
+    monkeypatch.setattr(native_attachments, "data_dir", lambda: tmp_path / "runner-data")
+
+    def _mock_server_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(f"/resources/files/{video.id}"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": video.id,
+                    "name": "demo.mp4",
+                    "metadata": {
+                        "bytes": len(mp4_bytes),
+                        "content_type": "video/mp4",
+                        "source_metadata": {"delivery": "filesystem"},
+                    },
+                },
+            )
+        if request.url.path.endswith(f"/resources/files/{video.id}/content"):
+            return httpx.Response(200, content=mp4_bytes, headers={"content-type": "video/mp4"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        base_url="http://omnigent.example",
+        transport=httpx.MockTransport(_mock_server_transport),
+    ) as server_client:
+        runner_content = await _resolve_forwarded_message_content(
+            server_resolved,
+            session_id=session_id,
+            server_client=server_client,
+        )
+
+    assert runner_content[2]["type"] == "input_text"
+    video_ref = runner_content[2]["text"]
+    assert video_ref.startswith("[Attached: ") and "demo.mp4]" in video_ref
+    video_path = video_ref.removeprefix("[Attached: ").removesuffix("]")
+    from pathlib import Path
+
+    assert Path(video_path).read_bytes() == mp4_bytes
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+
+    import re
+
+    def _attached_paths(text: str) -> dict[str, Path]:
+        assert "could not be loaded" not in text
+        return {
+            Path(match).name: Path(match)
+            for match in re.findall(r"\[Attached(?: file)?: ([^\]]+)\]", text)
+        }
+
+    # Claude native: image, video, and PDF all materialize to readable files with intact bytes.
+    claude_text = claude_native_executor._content_to_text(runner_content, bridge_dir / "claude")
+    claude_files = _attached_paths(claude_text)
+    assert claude_files["shot.png"].read_bytes() == png_bytes
+    assert claude_files["demo.mp4"].read_bytes() == mp4_bytes
+    assert claude_files["spec.pdf"].read_bytes() == pdf_bytes
+
+    # Codex native: image arrives as localImage; video and PDF arrive as readable path references.
+    codex_items = codex_native_executor._content_to_input_items(
+        runner_content, bridge_dir / "codex"
+    )
+    local_images = [
+        Path(str(item["path"])) for item in codex_items if item.get("type") == "localImage"
+    ]
+    assert len(local_images) == 1
+    assert local_images[0].name == "shot.png" and local_images[0].read_bytes() == png_bytes
+    codex_texts = "\n".join(
+        str(item.get("text", "")) for item in codex_items if item.get("type") == "text"
+    )
+    codex_files = _attached_paths(codex_texts)
+    assert codex_files["demo.mp4"].read_bytes() == mp4_bytes
+    assert codex_files["spec.pdf"].read_bytes() == pdf_bytes
+
+    # Pi native: image, video, and PDF all materialize to readable files with intact bytes.
+    pi_text = pi_native_executor._content_to_text(runner_content, bridge_dir / "pi")
+    pi_files = _attached_paths(pi_text)
+    assert pi_files["shot.png"].read_bytes() == png_bytes
+    assert pi_files["demo.mp4"].read_bytes() == mp4_bytes
+    assert pi_files["spec.pdf"].read_bytes() == pdf_bytes
+
+    # Antigravity native: image, video, and PDF materialize to readable files with intact bytes.
+    ag_text = antigravity_native_executor._content_to_text(runner_content, bridge_dir / "ag")
+    ag_files = _attached_paths(ag_text)
+    assert ag_files["shot.png"].read_bytes() == png_bytes
+    assert ag_files["demo.mp4"].read_bytes() == mp4_bytes
+    assert ag_files["spec.pdf"].read_bytes() == pdf_bytes
+
+
+async def test_validate_question_card_attachments_rejects_over_cap_before_store_lookup() -> None:
+    """More than 20 attachment ids fail before any file_store.get lookup."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.schemas import ElicitationResult
+
+    calls: list[str] = []
+
+    class _CountingStore:
+        def get(self, file_id: str, session_id: str | None = None) -> None:
+            calls.append(file_id)
+
+    result = ElicitationResult(
+        action="accept",
+        content={"q1": ""},
+        _meta={"omnigent_question_images": {"q1": [f"f-{i}" for i in range(21)]}},
+    )
+    params = {
+        "async_kind": "question",
+        "ask_user_question": {"questions": [{"id": "q1", "question": "Attach"}]},
+    }
+    with pytest.raises(OmnigentError, match="Too many question attachments"):
+        orchestration._validate_question_card_attachments(
+            result,
+            "session-a",
+            params,
+            _CountingStore(),  # type: ignore[arg-type]
+        )
+    assert calls == []
+
+
+async def test_failed_dispatch_conflicts_on_input_file_question_reply(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, session_id = await _create_agent_session(client, "test-async-file-dispatch-failure")
+    file_store = SqlAlchemyFileStore(db_uri)
+    pdf = file_store.create("spec.pdf", 8, "application/pdf", session_id=session_id)
+
+    async def runner(*_args: Any, **_kwargs: Any) -> object:
+        return object()
+
+    async def relay(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def failed_dispatch(*_args: Any, **_kwargs: Any) -> Any:
+        return orchestration._SessionEventDispatchResult(
+            item_id="failure-item", pending_id=None, forwarded=False
+        )
+
+    monkeypatch.setattr(events_routes, "_get_runner_client", runner)
+    monkeypatch.setattr(events_routes, "_ensure_runner_relay_ready", relay)
+    monkeypatch.setattr(events_routes, "_dispatch_session_event_to_runner", failed_dispatch)
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "reply"},
+                    {"type": "input_file", "file_id": pdf.id, "filename": "spec.pdf"},
+                ],
+            },
+        },
+    )
+    assert response.status_code == 409, response.text
+
+
+async def test_codex_async_question_hook_enriches_mixed_attachment_blocks(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, session_id = await _create_agent_session(client, "test-codex-async-mixed-attachments")
+    file_store = SqlAlchemyFileStore(db_uri)
+    image = file_store.create("shot.png", 4, "image/png", session_id=session_id)
+    video = file_store.create(
+        "clip.mp4",
+        8,
+        "video/mp4",
+        session_id=session_id,
+        source_metadata={"delivery": "filesystem"},
+    )
+    pdf = file_store.create("spec.pdf", 8, "application/pdf", session_id=session_id)
+
+    import omnigent.runtime as runtime
+
+    monkeypatch.setattr(runtime, "get_file_store", lambda: file_store)
+    collector = await start_session_stream_collector(session_id)
+    try:
+        hook_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/hooks/codex-elicitation-request",
+                json={
+                    "id": "codex-async-1",
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "omnigentAsyncQuestion": True,
+                        "questions": [
+                            {"id": "call_x:0", "question": "Share artifacts"},
+                        ],
+                    },
+                },
+            )
+        )
+        elicitation_id = (await _next_elicitation(collector))["elicitation_id"]
+        accepted = await _post_approval(
+            client,
+            session_id,
+            elicitation_id,
+            "accept",
+            {"call_x:0": "[image 1] [file 1] [file 2]"},
+            {"omnigent_question_images": {"call_x:0": [image.id, video.id, pdf.id]}},
+        )
+        assert accepted.status_code == 202, accepted.text
+        hook_resp = await hook_task
+        assert hook_resp.status_code == 200, hook_resp.text
+        payload = hook_resp.json()
+        assert payload["_meta"]["omnigent_question_images"] == {
+            "call_x:0": [image.id, video.id, pdf.id]
+        }
+        assert payload["_meta"]["omnigent_question_attachments"] == {
+            "call_x:0": [
+                {"type": "input_image", "file_id": image.id},
+                {"type": "input_file", "file_id": video.id, "filename": "clip.mp4"},
+                {"type": "input_file", "file_id": pdf.id, "filename": "spec.pdf"},
+            ]
+        }
     finally:
         await collector.stop()
 

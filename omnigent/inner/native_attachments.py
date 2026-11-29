@@ -1582,10 +1582,13 @@ async def resolve_file_id_block(
     if delivery in (FILESYSTEM_DELIVERY, INLINE_DELIVERY):
         new_block[DELIVERY_KEY] = delivery
     notice: dict[str, int] | None = None
-    if block.get("type") == "input_image":
+    if block.get("type") == "input_image" and content_type.startswith("image/"):
         new_block["image_url"] = f"data:{content_type};base64,{encoded}"
         notice = resize_dimensions(source_metadata)
     else:
+        if block.get("type") == "input_image":
+            new_block["type"] = "input_file"
+            new_block.pop("image_url", None)
         new_block["file_data"] = f"data:{content_type};base64,{encoded}"
     return new_block, notice
 

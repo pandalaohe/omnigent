@@ -568,3 +568,61 @@ def test_session_approval_layout(
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
     assert_layout(card, "session-approval", Path(output_path))
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_session_async_question_attachments_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    open_live(page, chat, {"width": width, "height": height})
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "layout-async-question-files",
+                "params": {
+                    "mode": "form",
+                    "message": "Share your screenshots, recording, or spec.",
+                    "phase": "async_question",
+                    "policy_name": "claude_async_question",
+                    "async_kind": "question",
+                    "ask_user_question": {
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "header": "Attachments",
+                                "question": "Attach the failing screenshot, clip, and PDF spec.",
+                                "options": [{"label": "Use existing baseline"}],
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+    )
+    card = page.get_by_test_id("approval-card")
+    expect(card.get_by_role("button", name="Add file", exact=True)).to_be_visible()
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    card.get_by_label("Choose answer files").set_input_files(
+        [
+            {"name": "shot.png", "mimeType": "image/png", "buffer": png_1x1},
+            {"name": "repro-clip.mp4", "mimeType": "video/mp4", "buffer": b"ftypmp42"},
+            {"name": "design-spec.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.7"},
+        ]
+    )
+    expect(card.get_by_role("button", name="Remove shot.png")).to_be_visible()
+    expect(card.get_by_text("repro-clip.mp4")).to_be_visible()
+    expect(card.get_by_text("design-spec.pdf")).to_be_visible()
+    assert_layout(card, "session-async-question-attachments", Path(output_path))
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    card.screenshot(path=str(shot_dir / f"session-async-question-attachments-{width}.png"))

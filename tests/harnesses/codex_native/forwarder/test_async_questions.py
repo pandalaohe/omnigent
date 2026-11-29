@@ -197,6 +197,54 @@ async def test_image_only_async_answer_keeps_protocol_reply_and_image_blocks(
     ]
 
 
+async def test_mixed_file_async_answer_forwards_image_and_file_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = fwd._CodexAsyncQuestionTracker()
+    question = tracker.register(
+        call_id="call_b",
+        index=0,
+        title="Attach files",
+        options=None,
+        thread_id=None,
+        turn_id=None,
+    )
+    assert question is not None
+    sent: list[dict] = []
+
+    async def fake_hook(*_args: object, **_kwargs: object) -> dict:
+        return {
+            "answers": {"call_b:0": {"answers": ["[image 1] [file 1] [file 2]"]}},
+            "_meta": {
+                "omnigent_question_images": {"call_b:0": ["img-a", "vid-a", "pdf-a"]},
+                "omnigent_question_attachments": {
+                    "call_b:0": [
+                        {"type": "input_image", "file_id": "img-a"},
+                        {"type": "input_file", "file_id": "vid-a", "filename": "demo.mp4"},
+                        {"type": "input_file", "file_id": "pdf-a", "filename": "spec.pdf"},
+                    ]
+                },
+            },
+        }
+
+    async def fake_post(*_args: object, **kwargs: object) -> fwd._PostResult:
+        sent.append(kwargs)
+        return fwd._PostResult(response=httpx.Response(202))
+
+    monkeypatch.setattr(fwd, "_codex_elicitation_hook_result", fake_hook)
+    monkeypatch.setattr(fwd, "_post_session_event_result", fake_post)
+
+    await tracker._run_wait(None, "session-a", question, fwd._async_question_envelope(question))  # type: ignore[arg-type]
+
+    assert question.answered
+    assert len(sent) == 1
+    assert sent[0]["data"]["content"][1:] == [
+        {"type": "input_image", "file_id": "img-a"},
+        {"type": "input_file", "file_id": "vid-a", "filename": "demo.mp4"},
+        {"type": "input_file", "file_id": "pdf-a", "filename": "spec.pdf"},
+    ]
+
+
 async def test_async_answer_reparks_when_server_reports_native_start_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

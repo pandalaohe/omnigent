@@ -1922,3 +1922,53 @@ def test_skips_foreign_session_file() -> None:
     content = [{"type": "input_file", "file_id": "file_csv"}]
     out = extract_text_attachments(content, fs, arts, session_id="mine")  # type: ignore[arg-type]
     assert out == []
+
+
+def test_legacy_input_image_block_for_pdf_normalizes_to_input_file() -> None:
+    """A legacy input_image block pointing at a stored PDF becomes input_file with file_data."""
+    fs, arts = _stores_with("file_pdf", "spec.pdf", "application/pdf", b"%PDF-1.7\nbody")
+    item = _make_conversation_item(
+        [{"type": "input_image", "file_id": "file_pdf", "image_url": "stale"}]
+    )
+
+    result = resolve_content_references([item], fs, arts)  # type: ignore[arg-type]
+
+    assert isinstance(result[0].data, MessageData)
+    block = result[0].data.content[0]
+    assert block["type"] == "input_file"
+    assert block["filename"] == "spec.pdf"
+    assert "image_url" not in block
+    assert block["file_data"].startswith("data:application/pdf;base64,")
+
+
+async def test_runner_resolve_file_id_block_normalizes_legacy_pdf_input_image() -> None:
+    """Runner history/fallback resolution also normalizes legacy PDF input_image blocks."""
+    import httpx
+
+    from omnigent.inner.native_attachments import resolve_file_id_block
+
+    def _transport(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"%PDF-1.7\nbody",
+            headers={"content-type": "application/pdf"},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://omnigent.example",
+        transport=httpx.MockTransport(_transport),
+    ) as client:
+        resolved = await resolve_file_id_block(
+            {"type": "input_image", "file_id": "file_pdf", "image_url": "stale"},
+            session_id="conv_1",
+            client=client,
+            meta={"name": "spec.pdf", "content_type": "application/pdf"},
+        )
+
+    assert resolved is not None
+    block, notice = resolved
+    assert notice is None
+    assert block["type"] == "input_file"
+    assert block["filename"] == "spec.pdf"
+    assert "image_url" not in block
+    assert str(block["file_data"]).startswith("data:application/pdf;base64,")

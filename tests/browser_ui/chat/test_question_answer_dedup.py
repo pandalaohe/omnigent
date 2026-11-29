@@ -38,7 +38,7 @@ def test_question_image_icon_and_tooltip(
             },
         }
     )
-    button = page.get_by_role("button", name="Add image", exact=True)
+    button = page.get_by_role("button", name="Add file", exact=True)
     expect(button).to_be_visible()
     expect(button).to_have_text("")
     bounds = button.bounding_box()
@@ -48,7 +48,7 @@ def test_question_image_icon_and_tooltip(
         button.click()
     page.mouse.move(0, 0)
     button.hover()
-    expect(page.get_by_role("tooltip")).to_have_text("Add image")
+    expect(page.get_by_role("tooltip")).to_have_text("Add file")
     output = Path(output_path)
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"image-icon-after-{width}.png"), full_page=True)
@@ -58,7 +58,7 @@ def test_question_image_icon_and_tooltip(
             element.style.minHeight = '44px';
             element.style.width = 'auto';
             element.style.padding = '0 10px';
-            element.append(document.createTextNode('Add image'));
+            element.append(document.createTextNode('Add file'));
         }"""
     )
     button.blur()

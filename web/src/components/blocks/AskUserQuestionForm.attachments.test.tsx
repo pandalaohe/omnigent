@@ -4,7 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { castAskUserQuestionPayload } from "@/lib/askUserQuestion";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { AttachmentLimits } from "@/lib/attachments";
-import type { ServerInfo } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  type FilesystemAttachmentsInfo,
+  type ServerInfo,
+} from "@/lib/capabilities";
+import { useFileDropTarget } from "@/hooks/useFileDropTarget";
+import { useState } from "react";
 import * as filesApi from "@/lib/filesApi";
 import {
   captureQuestionCardInputTarget,
@@ -41,15 +47,21 @@ function renderAsyncForm(
   specs: { id: string; question: string; options?: { label: string }[] }[],
   onReject = vi.fn(),
   limits?: AttachmentLimits,
+  policy?: FilesystemAttachmentsInfo,
 ) {
   const payload = castAskUserQuestionPayload({ questions: specs });
   if (!payload) throw new Error("Expected valid question payload");
   const onSubmit = vi.fn().mockResolvedValue(true);
+  const info =
+    limits || policy
+      ? ({
+          ...(limits ? { attachment_limits: limits } : {}),
+          ...(policy ? { filesystem_attachments: policy } : {}),
+        } as ServerInfo)
+      : "loading";
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <CapabilitiesProvider
-        info={limits ? ({ attachment_limits: limits } as ServerInfo) : "loading"}
-      >
+      <CapabilitiesProvider info={info}>
         <FileViewerContext.Provider value={fileViewer}>
           <AskUserQuestionForm
             questions={payload.questions}
@@ -64,17 +76,18 @@ function renderAsyncForm(
   return onSubmit;
 }
 
-describe("async question answer images", () => {
-  it("opens the image picker from the named icon button and explains it on focus", async () => {
+describe("async question answer attachments", () => {
+  it("opens the file picker from the named icon button and explains it on focus", async () => {
     renderAsyncForm([{ id: "q1", question: "Show the problem" }]);
-    const button = screen.getByRole("button", { name: "Add image" });
+    const button = screen.getByRole("button", { name: "Add file" });
     expect(button.textContent).toBe("");
-    const picker = screen.getByLabelText("Choose answer images");
+    const picker = screen.getByLabelText("Choose answer files");
+    expect(picker).not.toHaveAttribute("accept");
     const click = vi.spyOn(picker, "click");
     fireEvent.click(button);
     expect(click).toHaveBeenCalledOnce();
     fireEvent.focus(button);
-    expect(await screen.findByRole("tooltip")).toHaveTextContent("Add image");
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Add file");
   });
 
   it("accepts a GIF with blank browser MIME as an answer image", () => {
@@ -83,7 +96,7 @@ describe("async question answer images", () => {
       upload_bytes: 100,
     });
     const gif = new File(["GIF89a"], "moving.gif");
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [gif] },
     });
     expect(screen.getByRole("button", { name: "Remove moving.gif" })).toBeInTheDocument();
@@ -95,7 +108,7 @@ describe("async question answer images", () => {
       image_bytes: 10,
     });
     const image = new File(["sixteen bytes!!!"], "large.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     expect(screen.getByRole("alert")).toHaveTextContent("large.png");
     expect(screen.queryByRole("button", { name: "Remove large.png" })).not.toBeInTheDocument();
   });
@@ -106,7 +119,7 @@ describe("async question answer images", () => {
     });
     const image = new File(["png"], "large.png", { type: "image/png" });
     Object.defineProperty(image, "size", { value: 51 * 1024 * 1024 });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     expect(screen.getByRole("button", { name: "Remove large.png" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -117,7 +130,7 @@ describe("async question answer images", () => {
     >);
     const onSubmit = renderAsyncForm([{ id: "q1", question: "Show the problem" }]);
     const image = new File(["png"], "problem.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue("[image 1] ");
     expect(screen.getByRole("button", { name: "Remove problem.png" })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
@@ -165,7 +178,7 @@ describe("async question answer images", () => {
     act(() => input.setSelectionRange(0, 7));
     fireEvent.select(input);
     const picked = new File(["b"], "picked.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [picked] },
     });
     expect(input).toHaveValue("[image 2] [image 1] after");
@@ -188,7 +201,7 @@ describe("async question answer images", () => {
     const onSubmit = renderAsyncForm([{ id: "q1", question: "Explain" }]);
     const input = screen.getByTestId("ask-user-question-custom-input") as HTMLTextAreaElement;
     const image = new File(["a"], "kept.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     input.setSelectionRange(input.value.length, input.value.length);
     expect(fireEvent.keyDown(input, { key: "Backspace" })).toBe(false);
     expect(input).toHaveValue("");
@@ -211,13 +224,13 @@ describe("async question answer images", () => {
     const first = new File(["a"], "first.png", { type: "image/png" });
     const second = new File(["b"], "second.png", { type: "image/png" });
     const third = new File(["c"], "third.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [first, second] },
     });
     expect(input).toHaveValue("[image 1] [image 2] ");
     fireEvent.click(screen.getByRole("button", { name: "Remove first.png" }));
     expect(input).toHaveValue("[image 1] ");
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [third] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [third] } });
     expect(input).toHaveValue("[image 1] [image 2] ");
     vi.mocked(filesApi.uploadFile).mockImplementation(
       async (_session, file) =>
@@ -239,7 +252,7 @@ describe("async question answer images", () => {
     const input = screen.getByTestId("ask-user-question-custom-input");
     fireEvent.change(input, { target: { value: "literal [image 9]" } });
     const image = new File(["a"], "one.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     fireEvent.change(input, { target: { value: "literal [image 9] [image 1] [image 1]" } });
     vi.mocked(filesApi.uploadFile).mockResolvedValue({ id: "one-id" } as Awaited<
       ReturnType<typeof filesApi.uploadFile>
@@ -416,7 +429,7 @@ describe("async question answer images", () => {
     expect(insertIntoQuestionCard("session-a", "stale question")).toBe("absent");
     const second = screen.getByTestId("ask-user-question-custom-input");
     const image = new File(["png"], "second.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     expect(second).toHaveValue("[image 1] ");
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Upload failed");
@@ -449,10 +462,10 @@ describe("async question answer images", () => {
     ]);
     const first = new File(["a"], "first.png", { type: "image/png" });
     const second = new File(["b"], "second.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [first] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [first] } });
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue("[image 1] ");
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [second] },
     });
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue("[image 1] ");
@@ -484,11 +497,11 @@ describe("async question answer images", () => {
       { id: "2", question: "First" },
       { id: "1", question: "Second" },
     ]);
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [new File(["a"], "first.png", { type: "image/png" })] },
     });
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [new File(["b"], "second.png", { type: "image/png" })] },
     });
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
@@ -515,11 +528,11 @@ describe("async question answer images", () => {
       { id: "q1", question: "First" },
       { id: "q2", question: "Second" },
     ]);
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [new File(["a"], "old.png", { type: "image/png" })] },
     });
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [new File(["b"], "second.png", { type: "image/png" })] },
     });
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
@@ -527,7 +540,7 @@ describe("async question answer images", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("ask-user-question-prev"));
     fireEvent.click(screen.getByRole("button", { name: "Remove old.png" }));
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: {
         files: [
           new File(["c"], "new.png", { type: "image/png" }),
@@ -559,14 +572,14 @@ describe("async question answer images", () => {
     ]);
     const first = new File(["a"], "first.png", { type: "image/png" });
     const shared = new File(["b"], "shared.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [first, shared] },
     });
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue(
       "[image 1] [image 2] ",
     );
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
-    fireEvent.change(screen.getByLabelText("Choose answer images"), {
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
       target: { files: [shared] },
     });
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue("[image 1] ");
@@ -599,7 +612,7 @@ describe("async question answer images", () => {
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
     fireEvent.focus(screen.getByTestId("ask-user-question-custom-input"));
     const image = new File(["png"], "pending.png", { type: "image/png" });
-    fireEvent.change(screen.getByLabelText("Choose answer images"), { target: { files: [image] } });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
     await waitFor(() => expect(finishUpload).not.toBeNull());
 
@@ -696,5 +709,272 @@ describe("async question answer images", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Skip" }));
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ q1: "Skip" }, undefined));
+  });
+
+  it("attaches image, video, and PDF files by picker, paste, and drag, showing composer chips", async () => {
+    vi.mocked(filesApi.uploadFile).mockImplementation(
+      async (_session, file) =>
+        ({
+          id: `${file.name}-id`,
+          filename: file.name,
+          bytes: file.size,
+          created_at: 0,
+        }) as Awaited<ReturnType<typeof filesApi.uploadFile>>,
+    );
+    const onSubmit = renderAsyncForm([{ id: "q1", question: "Share repro artifacts" }]);
+    const image = new File(["png"], "shot.png", { type: "image/png" });
+    const video = new File(["mp4data"], "repro.mp4", { type: "video/mp4" });
+    const pdf = new File(["%PDF-1.7"], "spec.pdf", { type: "application/pdf" });
+
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [image] } });
+    const input = screen.getByTestId("ask-user-question-custom-input");
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", getAsFile: () => video }] },
+    });
+    fireEvent.drop(screen.getByTestId("ask-user-question-form"), {
+      dataTransfer: { types: ["Files"], files: [pdf] },
+    });
+
+    expect(input).toHaveValue("[image 1] [file 1] [file 2] ");
+    expect(screen.getByRole("button", { name: "Remove shot.png" })).toBeInTheDocument();
+    expect(screen.getByText("repro.mp4")).toBeInTheDocument();
+    expect(screen.getByText("MP4 · 7 B")).toBeInTheDocument();
+    expect(screen.getByText("spec.pdf")).toBeInTheDocument();
+    expect(screen.getByText("PDF · 8 B")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "[image 1] [file 1] [file 2]" },
+        { omnigent_question_images: { q1: ["shot.png-id", "repro.mp4-id", "spec.pdf-id"] } },
+      ),
+    );
+  });
+
+  it("renumbers image and non-image file tokens independently across questions", async () => {
+    vi.mocked(filesApi.uploadFile).mockImplementation(
+      async (_session, file) =>
+        ({
+          id: `${file.name}-id`,
+          filename: file.name,
+          bytes: file.size,
+          created_at: 0,
+        }) as Awaited<ReturnType<typeof filesApi.uploadFile>>,
+    );
+    const onSubmit = renderAsyncForm([
+      { id: "q1", question: "First" },
+      { id: "q2", question: "Second" },
+    ]);
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
+      target: {
+        files: [
+          new File(["a"], "one.png", { type: "image/png" }),
+          new File(["v"], "clip.mp4", { type: "video/mp4" }),
+        ],
+      },
+    });
+    fireEvent.click(screen.getByTestId("ask-user-question-next"));
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
+      target: {
+        files: [
+          new File(["b"], "two.png", { type: "image/png" }),
+          new File(["p"], "notes.pdf", { type: "application/pdf" }),
+        ],
+      },
+    });
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "[image 1] [file 1]", q2: "[image 2] [file 2]" },
+        {
+          omnigent_question_images: {
+            q1: ["one.png-id", "clip.mp4-id"],
+            q2: ["two.png-id", "notes.pdf-id"],
+          },
+        },
+      ),
+    );
+  });
+
+  it("refuses oversize videos and PDFs with the configured limit named", () => {
+    renderAsyncForm([{ id: "q1", question: "Attach files" }], vi.fn(), {
+      file_bytes: 2 * 1024 * 1024,
+      pdf_bytes: 1024 * 1024,
+    });
+    const bigVideo = new File(["mp4"], "long-demo.mp4", { type: "video/mp4" });
+    Object.defineProperty(bigVideo, "size", { value: 3 * 1024 * 1024 });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
+      target: { files: [bigVideo] },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("long-demo.mp4");
+    expect(screen.getByRole("alert")).toHaveTextContent("2 MB");
+    expect(screen.queryByText("long-demo.mp4")).not.toBeInTheDocument();
+
+    const bigPdf = new File(["pdf"], "huge.pdf", { type: "application/pdf" });
+    Object.defineProperty(bigPdf, "size", { value: 2 * 1024 * 1024 });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), { target: { files: [bigPdf] } });
+    expect(screen.getByRole("alert")).toHaveTextContent("huge.pdf");
+    expect(screen.getByRole("alert")).toHaveTextContent("1 MB");
+  });
+
+  it("follows the server filesystem attachment policy for picker accept and validation", () => {
+    renderAsyncForm([{ id: "q1", question: "Attach files" }], vi.fn(), undefined, {
+      extensions: [".zip"],
+      all_types: false,
+    });
+    const picker = screen.getByLabelText("Choose answer files");
+    expect(picker).toHaveAttribute(
+      "accept",
+      "image/*,application/pdf,text/*,application/json,.tsv,.zip",
+    );
+    const blocked = new File(["mp4"], "clip.mp4", { type: "video/mp4" });
+    fireEvent.change(picker, { target: { files: [blocked] } });
+    expect(screen.getByRole("alert")).toHaveTextContent("clip.mp4");
+    expect(screen.queryByText("clip.mp4")).not.toBeInTheDocument();
+  });
+
+  it("claims dropped files without duplicating them to an enclosing chat drop target", () => {
+    const outerFiles = vi.fn();
+    const payload = castAskUserQuestionPayload({
+      questions: [{ id: "q1", question: "Drop here" }],
+    });
+    if (!payload) throw new Error("Expected valid question payload");
+    function Wrapped() {
+      const [outer, setOuter] = useState<HTMLElement | null>(null);
+      const outerActive = useFileDropTarget(outer, outerFiles);
+      return (
+        <div ref={setOuter} data-testid="chat-surface" data-drag={outerActive ? "yes" : "no"}>
+          <AskUserQuestionForm
+            questions={payload!.questions}
+            asyncTarget={{ sessionId: "session-a", cardId: "card-a" }}
+            onSubmit={vi.fn()}
+            onReject={vi.fn()}
+          />
+        </div>
+      );
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <FileViewerContext.Provider value={fileViewer}>
+          <Wrapped />
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    const video = new File(["mp4"], "screen.mp4", { type: "video/mp4" });
+    fireEvent.dragEnter(screen.getByTestId("chat-surface"), {
+      dataTransfer: { types: ["Files"], files: [] },
+    });
+    fireEvent.dragEnter(screen.getByTestId("ask-user-question-form"), {
+      dataTransfer: { types: ["Files"], files: [] },
+    });
+    fireEvent.drop(screen.getByTestId("ask-user-question-form"), {
+      dataTransfer: { types: ["Files"], files: [video] },
+    });
+    expect(screen.getByText("screen.mp4")).toBeInTheDocument();
+    expect(outerFiles).not.toHaveBeenCalled();
+    expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-drag", "no");
+  });
+
+  it("reuses completed and in-flight upload promises when retrying after a partial failure", async () => {
+    let resolveVideo!: (value: Awaited<ReturnType<typeof filesApi.uploadFile>>) => void;
+    let pdfAttempts = 0;
+    vi.mocked(filesApi.uploadFile).mockImplementation(async (_session, file) => {
+      if (file.name === "repro.mp4") {
+        return new Promise((resolve) => {
+          resolveVideo = resolve;
+        });
+      }
+      pdfAttempts += 1;
+      if (pdfAttempts === 1) throw new Error("PDF upload failed");
+      return { id: "pdf-id", filename: "spec.pdf", bytes: file.size, created_at: 0 };
+    });
+    const onSubmit = renderAsyncForm([{ id: "q1", question: "Share artifacts" }]);
+    const video = new File(["mp4"], "repro.mp4", { type: "video/mp4" });
+    const pdf = new File(["pdf"], "spec.pdf", { type: "application/pdf" });
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
+      target: { files: [video, pdf] },
+    });
+
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("PDF upload failed");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Retry while repro.mp4 is still in flight: it must reuse the pending promise.
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await act(async () => {
+      resolveVideo({ id: "video-id", filename: "repro.mp4", bytes: video.size, created_at: 0 });
+    });
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "[file 1] [file 2]" },
+        { omnigent_question_images: { q1: ["video-id", "pdf-id"] } },
+      ),
+    );
+    const uploadedNames = vi.mocked(filesApi.uploadFile).mock.calls.map(([, file]) => file.name);
+    expect(uploadedNames.filter((name) => name === "repro.mp4")).toHaveLength(1);
+    expect(uploadedNames.filter((name) => name === "spec.pdf")).toHaveLength(2);
+  });
+
+  it("keeps async custom-answer attachments and radio focus working when CodeMirror composer is enabled", async () => {
+    vi.mocked(filesApi.uploadFile).mockResolvedValue({
+      id: "pdf-cm-id",
+      filename: "notes.pdf",
+      bytes: 8,
+      created_at: 0,
+    } as Awaited<ReturnType<typeof filesApi.uploadFile>>);
+    const payload = castAskUserQuestionPayload({
+      questions: [
+        {
+          id: "q1",
+          header: "Artifact",
+          question: "Attach notes",
+          options: [{ label: "Skip" }],
+        },
+      ],
+    });
+    if (!payload) throw new Error("Expected valid question payload");
+    const onSubmit = vi.fn().mockResolvedValue(true);
+    const codeMirrorInfo: ServerInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { chat_composer_codemirror: true },
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={codeMirrorInfo}>
+          <FileViewerContext.Provider value={fileViewer}>
+            <AskUserQuestionForm
+              questions={payload.questions}
+              asyncTarget={{ sessionId: "session-a", cardId: "card-cm" }}
+              onSubmit={onSubmit}
+              onReject={vi.fn()}
+            />
+          </FileViewerContext.Provider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+
+    // Selecting the custom radio focuses the native textarea and keeps Submit
+    // disabled until text or a file is provided.
+    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
+    const input = screen.getByTestId("ask-user-question-custom-input");
+    expect(input.tagName).toBe("TEXTAREA");
+    expect(input).toHaveFocus();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "See attached " } });
+    const pdf = new File(["%PDF-1.7"], "notes.pdf", { type: "application/pdf" });
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", getAsFile: () => pdf }] },
+    });
+    expect(screen.getByText("notes.pdf")).toBeInTheDocument();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "See attached [file 1]" },
+        { omnigent_question_images: { q1: ["pdf-cm-id"] } },
+      ),
+    );
   });
 });

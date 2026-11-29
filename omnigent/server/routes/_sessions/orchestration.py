@@ -4708,11 +4708,34 @@ async def _persist_unlisted_model_notice(
 
 
 def _question_card_image_ids(result: ElicitationResult) -> list[str]:
-    """Read the already-validated image ids in question order."""
+    """Read the already-validated attachment file ids in question order."""
     raw = (result.meta or {}).get("omnigent_question_images")
     if not isinstance(raw, dict):
         return []
     return [file_id for ids in raw.values() if isinstance(ids, list) for file_id in ids]
+
+
+def _question_card_attachment_blocks(
+    file_ids: Sequence[str],
+    *,
+    session_id: str,
+    file_store: FileStore | None,
+) -> list[dict[str, Any]]:
+    """Build ``input_image`` / ``input_file`` blocks for validated question attachments."""
+    get_file = getattr(file_store, "get", None)
+    blocks: list[dict[str, Any]] = []
+    for file_id in file_ids:
+        stored = get_file(file_id, session_id=session_id) if callable(get_file) else None
+        content_type = getattr(stored, "content_type", None) if stored is not None else None
+        if stored is None or (isinstance(content_type, str) and content_type.startswith("image/")):
+            blocks.append({"type": "input_image", "file_id": file_id})
+            continue
+        block: dict[str, Any] = {"type": "input_file", "file_id": file_id}
+        filename = getattr(stored, "filename", None)
+        if isinstance(filename, str) and filename:
+            block["filename"] = filename
+        blocks.append(block)
+    return blocks
 
 
 def _validate_question_card_attachments(
@@ -4721,7 +4744,7 @@ def _validate_question_card_attachments(
     params: dict[str, Any] | None,
     file_store: FileStore | None,
 ) -> None:
-    """Reject forged, foreign, or non-image references before resolving a card."""
+    """Reject forged, foreign, or purged file references before resolving a card."""
     meta = result.meta or {}
     images = meta.get("omnigent_question_images")
     comments = meta.get("omnigent_comment_ids")
@@ -4745,26 +4768,31 @@ def _validate_question_card_attachments(
                     if isinstance(name, str) and name:
                         allowed.add(name)
     if images is not None:
+        from omnigent.inner.native_attachments import is_purged
+
         if not isinstance(images, dict) or not images or not allowed or file_store is None:
-            raise OmnigentError("Invalid question images.", code=ErrorCode.INVALID_INPUT)
-        count = 0
+            raise OmnigentError("Invalid question attachments.", code=ErrorCode.INVALID_INPUT)
+        file_ids_to_check: list[str] = []
         for key, ids in images.items():
             if key not in allowed or not isinstance(ids, list) or not ids:
                 raise OmnigentError(
-                    "Invalid question image mapping.", code=ErrorCode.INVALID_INPUT
+                    "Invalid question attachment mapping.", code=ErrorCode.INVALID_INPUT
                 )
             for file_id in ids:
                 if not isinstance(file_id, str) or not file_id:
-                    raise OmnigentError("Invalid question image id.", code=ErrorCode.INVALID_INPUT)
-                file = file_store.get(file_id, session_id=session_id)
-                if file is None or not (file.content_type or "").startswith("image/"):
                     raise OmnigentError(
-                        "Question image is missing or not owned by this session.",
-                        code=ErrorCode.INVALID_INPUT,
+                        "Invalid question attachment id.", code=ErrorCode.INVALID_INPUT
                     )
-                count += 1
-        if count > 20:
-            raise OmnigentError("Too many question images.", code=ErrorCode.INVALID_INPUT)
+                file_ids_to_check.append(file_id)
+        if len(file_ids_to_check) > 20:
+            raise OmnigentError("Too many question attachments.", code=ErrorCode.INVALID_INPUT)
+        for file_id in file_ids_to_check:
+            file = file_store.get(file_id, session_id=session_id)
+            if file is None or is_purged(file.source_metadata):
+                raise OmnigentError(
+                    "Question attachment is missing or not owned by this session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
     if comments is not None:
         from omnigent.runtime import get_comment_store
 
@@ -4793,6 +4821,7 @@ async def _persist_elicitation_answer(
     params: dict[str, Any],
     result: ElicitationResult,
     conversation_store: ConversationStore,
+    file_store: FileStore | None = None,
 ) -> None:
     """Save the user's complete answer before resolving or delivering the card."""
     content = result.content or {}
@@ -4860,6 +4889,17 @@ async def _persist_elicitation_answer(
     stable_id = hashlib.sha256(
         f"elicitation_answer:{session_id}:{elicitation_id}:{fingerprint}".encode()
     ).hexdigest()[:32]
+    attachment_ids = _question_card_image_ids(result)
+    attachment_blocks = (
+        await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            attachment_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
+        if attachment_ids
+        else []
+    )
     item = NewConversationItem(
         type="message",
         response_id=generate_task_id(),
@@ -4868,10 +4908,7 @@ async def _persist_elicitation_answer(
             user_authored=actor is None,
             content=[
                 {"type": "input_text", "text": text},
-                *(
-                    {"type": "input_image", "file_id": file_id}
-                    for file_id in _question_card_image_ids(result)
-                ),
+                *attachment_blocks,
             ],
         ),
         stable_id=stable_id,
@@ -5183,7 +5220,12 @@ async def _resolve_elicitation_locked(
         ):
             _observe_detached_result(elicitation_id, answer_result)
             await _persist_elicitation_answer(
-                session_id, elicitation_id, params, answer_result, conversation_store
+                session_id,
+                elicitation_id,
+                params,
+                answer_result,
+                conversation_store,
+                file_store=file_store,
             )
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
@@ -15951,13 +15993,30 @@ async def _post_system_message(
         conversation_store,
         conversation=conv,
     )
+    if image_ids:
+        from omnigent.runtime import get_artifact_store, get_file_store
+
+        file_store = get_file_store()
+        artifact_store = get_artifact_store()
+        if file_store is None or artifact_store is None:
+            return False
+        attachment_blocks = await asyncio.to_thread(
+            _question_card_attachment_blocks,
+            image_ids,
+            session_id=session_id,
+            file_store=file_store,
+        )
+    else:
+        file_store = None
+        artifact_store = None
+        attachment_blocks = []
     body = SessionEventInput(
         type="message",
         data={
             "role": "user",
             "content": [
                 {"type": "input_text", "text": text},
-                *({"type": "input_image", "file_id": file_id} for file_id in (image_ids or [])),
+                *attachment_blocks,
             ],
             "runtime_notice": True,
         },
@@ -15966,16 +16025,6 @@ async def _post_system_message(
         body.data["confirm_delivery"] = True
     elif card_answer_wake is None:
         body.data["_runtime_notice"] = True
-    if image_ids:
-        from omnigent.runtime import get_artifact_store, get_file_store
-
-        file_store = get_file_store()
-        artifact_store = get_artifact_store()
-        if file_store is None or artifact_store is None:
-            return False
-    else:
-        file_store = None
-        artifact_store = None
     agent = (
         await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent_store is not None and conv.agent_id

@@ -6495,7 +6495,7 @@ def register_events_routes(
         if not dispatch.forwarded and (
             comment_ids
             or any(
-                isinstance(block, dict) and block.get("type") == "input_image"
+                isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
                 for block in (body.data.get("content") or [])
             )
         ):

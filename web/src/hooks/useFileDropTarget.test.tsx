@@ -124,4 +124,36 @@ describe("useFileDropTarget", () => {
 
     expect(onFiles).not.toHaveBeenCalled();
   });
+
+  it("delivers a nested drop only to the inner target while clearing outer drag state", () => {
+    const outerFiles = vi.fn();
+    const innerFiles = vi.fn();
+    function NestedHarness() {
+      const [outer, setOuter] = useState<HTMLElement | null>(null);
+      const [inner, setInner] = useState<HTMLElement | null>(null);
+      const outerActive = useFileDropTarget(outer, outerFiles);
+      const innerActive = useFileDropTarget(inner, innerFiles);
+      return (
+        <div ref={setOuter} data-testid="outer">
+          <div data-testid="outer-state">{outerActive ? "active" : "idle"}</div>
+          <div ref={setInner} data-testid="inner">
+            <div data-testid="inner-state">{innerActive ? "active" : "idle"}</div>
+          </div>
+        </div>
+      );
+    }
+    render(<NestedHarness />);
+    const file = new File(["mp4"], "clip.mp4", { type: "video/mp4" });
+    fireEvent.dragEnter(screen.getByTestId("outer"), { dataTransfer: fileDrag() });
+    fireEvent.dragEnter(screen.getByTestId("inner"), { dataTransfer: fileDrag() });
+    expect(screen.getByTestId("outer-state")).toHaveTextContent("active");
+    expect(screen.getByTestId("inner-state")).toHaveTextContent("active");
+
+    fireEvent.drop(screen.getByTestId("inner"), { dataTransfer: fileDrag([file]) });
+
+    expect(innerFiles).toHaveBeenCalledWith([file], expect.objectContaining({ type: "drop" }));
+    expect(outerFiles).not.toHaveBeenCalled();
+    expect(screen.getByTestId("inner-state")).toHaveTextContent("idle");
+    expect(screen.getByTestId("outer-state")).toHaveTextContent("idle");
+  });
 });
