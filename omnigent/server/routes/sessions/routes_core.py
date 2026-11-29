@@ -6925,6 +6925,40 @@ def register_core_routes(
         )
         return ResetSessionModelOverrideResponse(reset=reset)
 
+    def _required_patch_access_level(request: Request, body: UpdateSessionRequest) -> int:
+        set_project = "project_id" in body.model_fields_set
+        tool_settings = ORCHESTRATION_SOURCE_HEADER in request.headers and bool(
+            {"model_override", "reasoning_effort"} & body.model_fields_set
+        )
+        set_nest = "nest_source_id" in body.model_fields_set
+        set_launch_args = (
+            body.terminal_launch_args is not None
+            or body.permission_mode is not None
+            or body.approval_mode is not None
+            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
+        )
+        set_share_workspace = "share_workspace_files" in body.model_fields_set
+        # Mute is a per-viewer preference like a pin, so it needs only READ too.
+        viewer_preference_only = (
+            body.model_fields_set == {"labels"}
+            and bool(body.labels)
+            and set(body.labels) <= {PINNED_LABEL_KEY, MUTED_LABEL_KEY}
+        )
+        if viewer_preference_only:
+            return LEVEL_READ
+        if (
+            body.archived is not None
+            or body.archive_locked is not None
+            or set_project
+            or set_nest
+            or set_launch_args
+            or tool_settings
+        ):
+            return LEVEL_OWNER
+        if set_share_workspace:
+            return LEVEL_MANAGE
+        return LEVEL_EDIT
+
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
@@ -6982,24 +7016,41 @@ def register_core_routes(
                     session_acp_harness, current, agent_store, agent_cache
                 ):
                     body = body.model_copy(update={"silent": False})
-        needs_live_lock = bool(
+        if body.runner_id is not None:
+            from omnigent.server.managed_hosts import move_claim_is_live
+
+            user_id = _get_user_id(request, auth_provider)
+            await _require_access(
+                user_id,
+                session_id,
+                _required_patch_access_level(request, body),
+                permission_store,
+                conversation_store,
+            )
+            await asyncio.to_thread(
+                require_named_source_private,
+                request,
+                user_id,
+                conversation_store,
+                permission_store,
+            )
+            current_for_move = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            if current_for_move is not None and move_claim_is_live(current_for_move.runner_id):
+                # Reject live move claims immediately without waiting behind recovery
+                # settlement; every actual runner mutation still acquires live_change.lock.
+                raise OmnigentError(
+                    "The session is moving to a new sandbox. Try again once the move finishes.",
+                    code=ErrorCode.CONFLICT,
+                )
+        if (
             "speed_tier" in body.model_fields_set
             or "permission_mode" in body.model_fields_set
             or "approval_mode" in body.model_fields_set
+            or body.runner_id is not None
             or (not body.silent and settings_change_requested)
-        )
-        if not needs_live_lock and body.runner_id is not None:
-            from omnigent.server.managed_hosts import is_move_claim
-
-            current_for_lock = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id
-            )
-            # Move-claimed sessions have no bound runner and must reject competing
-            # runner mutations immediately rather than queuing behind recovery settlement.
-            needs_live_lock = current_for_lock is None or not is_move_claim(
-                current_for_lock.runner_id
-            )
-        if needs_live_lock:
+        ):
             live_change = _live_settings_change(session_id)
             async with live_change.lock:
                 return await _update_session(
@@ -7081,42 +7132,13 @@ def register_core_routes(
         # resolved (strictest requested) level gates them all with no redundant
         # second permission-store read.
         set_project = "project_id" in body.model_fields_set
-        tool_settings = ORCHESTRATION_SOURCE_HEADER in request.headers and bool(
-            {"model_override", "reasoning_effort"} & body.model_fields_set
-        )
         set_nest = "nest_source_id" in body.model_fields_set
         if set_nest and body.model_fields_set != {"nest_source_id"}:
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
-        set_launch_args = (
-            body.terminal_launch_args is not None
-            or body.permission_mode is not None
-            or body.approval_mode is not None
-            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
-        )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
-        # Mute is a per-viewer preference like a pin, so it needs only READ too.
-        viewer_preference_only = (
-            body.model_fields_set == {"labels"}
-            and bool(body.labels)
-            and set(body.labels) <= {PINNED_LABEL_KEY, MUTED_LABEL_KEY}
-        )
-        if viewer_preference_only:
-            required_level = LEVEL_READ
-        elif (
-            body.archived is not None
-            or body.archive_locked is not None
-            or set_project
-            or set_nest
-            or set_launch_args
-            or tool_settings
-        ):
-            required_level = LEVEL_OWNER
-        elif set_share_workspace:
-            required_level = LEVEL_MANAGE
-        else:
-            required_level = LEVEL_EDIT
+        required_level = _required_patch_access_level(request, body)
         await _require_access(
             user_id, session_id, required_level, permission_store, conversation_store
         )

@@ -17487,15 +17487,17 @@ def _build_spawn_env_from_spec(
                         launch_default_spec, cwd=cwd, workdir=workdir
                     )
                 except ModelNotAllowedError:
+                    if (
+                        getattr(getattr(launch_default_spec, "executor", None), "model", None)
+                        is None
+                    ):
+                        raise
                     # An obsolete spec pin must not block an allowed override.
-                    try:
-                        default_env = _build_pi_spawn_env(
-                            _with_executor_model(launch_default_spec, None),
-                            cwd=cwd,
-                            workdir=workdir,
-                        )
-                    except ModelNotAllowedError:
-                        default_env = {}
+                    default_env = _build_pi_spawn_env(
+                        _with_executor_model(launch_default_spec, None),
+                        cwd=cwd,
+                        workdir=workdir,
+                    )
                 env["HARNESS_PI_DEFAULT_MODEL"] = default_env.get("HARNESS_PI_MODEL", "")
         elif harness == "openai-agents":
             env = _build_openai_agents_sdk_spawn_env(effective_spec)
