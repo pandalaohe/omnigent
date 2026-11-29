@@ -6,19 +6,35 @@
 // The query is disabled when either `conversationId` or `path` is null/undefined.
 
 import { useEffect, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { withBasePath } from "@/lib/basePath";
-import { isDatabricksWorkspace, resolveMediaUrl } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
+import { readVideoResponse } from "@/lib/videoFetch";
+import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import {
   browseLocationBase,
   browseLocationSegment,
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { fileWritesSettled } from "@/hooks/useWriteFileContent";
+import {
+  isPdfFile,
+  previewMimeTypeForPath,
+  resolveBinaryPreviewKind,
+} from "@/shell/codeViewerHelpers";
+import {
+  PDF_RANGE_CHUNK_SIZE,
+  isEmptyContentRangeHeader,
+  isStrongEtag,
+  parseContentRangeHeader,
+  readBoundedRangeBytes,
+  type PdfRangeSource,
+} from "@/shell/pdfRangeHelpers";
 import { useChatStore } from "@/store/chatStore";
 
 // The primary workspace environment is always "default".  This hook targets
@@ -68,8 +84,9 @@ function workspaceFileUrl(
  *
  * A `<video src>` load sends no request headers, so the session host's routing
  * key rides `?omnigent_slice_key=`, as the terminal attach WebSocket does. A
- * host already proven to route keyless is left unkeyed, matching
- * `authenticatedFetch`.
+ * host already proven to route keyless is left unkeyed. With the host unknown,
+ * returns null so the load goes through `authenticatedFetch`, which recovers
+ * from a wrong-replica miss.
  *
  * :param conversationId: The session/conversation ID, e.g. ``"sess_abc123"``.
  * :param path: Workspace-relative or host-absolute file path.
@@ -77,34 +94,487 @@ function workspaceFileUrl(
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
+  if (isHostRoutingEnabled() && hostId === null) return null;
   if (hostId && !isHostKeyless(hostId)) query.omnigent_slice_key = hostId;
   return resolveMediaUrl(workspaceFileUrl(conversationId, path, query));
 }
 
-/** Read complete media bytes through the host's authenticated transport, with cancellation. */
-export async function fetchWorkspaceFileBlob(
+/**
+ * Maximum file size streamed into browser memory for inline image, PDF, and 3D
+ * previews (64 MiB). Matches the server's default artifact preview ceiling and
+ * sits below the host tunnel's 72 MiB cap; larger files remain downloadable
+ * with no size cap.
+ */
+export const BINARY_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+
+// Server `_MAX_READ_BYTES` cap applied when falling back to the JSON endpoint
+// for a sleeping runner (host-tunnel read).
+const JSON_FALLBACK_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Thrown when a binary preview exceeds its inline preview byte ceiling. */
+export class FilePreviewTooLargeError extends Error {
+  readonly limitBytes: number;
+
+  constructor(limitBytes: number) {
+    const limitMiB = Math.round(limitBytes / (1024 * 1024));
+    super(`File is too large to preview (${limitMiB} MiB limit).`);
+    this.name = "FilePreviewTooLargeError";
+    this.limitBytes = limitBytes;
+  }
+}
+
+/**
+ * Thrown when a passive `?download=true&wake=false` request cannot be served by
+ * a live runner (runner asleep or predates downloads), signalling the caller to
+ * fall back once to the host-backed JSON endpoint.
+ */
+class RawDownloadUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RawDownloadUnavailableError";
+  }
+}
+
+export interface BinaryPreviewResponse {
+  blob?: Blob;
+  /** Range-backed PDF descriptor when the server answered the initial probe with `206`. */
+  pdfRange?: PdfRangeSource;
+  contentType: string;
+  bytes: number;
+  /** Content fingerprint so unchanged refetches keep the cached Blob/source identity. */
+  fingerprint: string;
+  /** True for small UTF-8 text-backed previews (SVG/OBJ/ASCII STL) that poll while visible. */
+  pollable: boolean;
+}
+
+// Keep closed binary previews cached briefly (30 s) rather than TanStack Query's
+// default 5 minutes so 64 MiB Blobs release memory promptly after closing a tab.
+const BINARY_PREVIEW_GC_MS = 30_000;
+
+// Preview extensions whose files can be UTF-8 text edited on disk while open.
+const TEXT_POLLABLE_PREVIEW_EXTENSIONS = new Set(["svg", "obj", "stl"]);
+
+function isPollableUtf8Preview(
+  path: string,
+  chunks: readonly Uint8Array[],
+  bytes: number,
+): boolean {
+  if (bytes > FILE_CONTENT_POLL_MAX_BYTES) return false;
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  if (!TEXT_POLLABLE_PREVIEW_EXTENSIONS.has(ext)) return false;
+  for (const chunk of chunks) {
+    if (chunk.includes(0)) return false;
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  try {
+    for (const chunk of chunks) {
+      decoder.decode(chunk, { stream: true });
+    }
+    decoder.decode();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast synchronous 64-bit (two 32-bit FNV-1a lanes) fingerprint over the byte
+ * stream, invariant to how the response is split into chunks. Works on
+ * non-secure LAN HTTP where `crypto.subtle` is unavailable and lets
+ * `structuralSharing` keep the same `Blob` reference on unchanged refetches.
+ */
+function fingerprintChunks(
+  chunks: readonly Uint8Array[],
+  bytes: number,
+  contentType: string,
+): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let offset = 0;
+  for (const chunk of chunks) {
+    const len = chunk.byteLength;
+    for (let i = 0; i < len; i++) {
+      const b = chunk[i];
+      h1 = Math.imul(h1 ^ b, 0x01000193);
+      h2 = Math.imul(h2 ^ ((b + offset) & 0xff), 0x85ebca6b);
+      offset++;
+    }
+  }
+  return `${bytes}:${contentType}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+function previewAbortError(): DOMException {
+  return new DOMException("The file preview request was cancelled.", "AbortError");
+}
+
+function cancelResponseBody(response: Response): void {
+  void response.body?.cancel().catch(() => {});
+}
+
+/**
+ * Read a raw `?download=true` response into a `Blob` up to `maxBytes`.
+ *
+ * Rejects before buffering when `Content-Length` exceeds `maxBytes`, and also
+ * counts streamed chunks in case the header is absent or understated. Cancels
+ * the underlying stream on overflow or abort.
+ */
+export async function readBoundedBinaryPreviewResponse(
+  res: Response,
+  path: string,
+  { signal, maxBytes = BINARY_PREVIEW_MAX_BYTES }: { signal?: AbortSignal; maxBytes?: number } = {},
+): Promise<BinaryPreviewResponse> {
+  const contentType = previewMimeTypeForPath(path, res.headers?.get("content-type"));
+  const declaredRaw = res.headers?.get("content-length");
+  if (declaredRaw !== null && declaredRaw !== undefined && declaredRaw.trim() !== "") {
+    const declared = Number(declaredRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      cancelResponseBody(res);
+      throw new FilePreviewTooLargeError(maxBytes);
+    }
+  }
+  if (signal?.aborted) {
+    cancelResponseBody(res);
+    throw previewAbortError();
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const rawBlob = await res.blob();
+    if (signal?.aborted) throw previewAbortError();
+    if (rawBlob.size > maxBytes) {
+      throw new FilePreviewTooLargeError(maxBytes);
+    }
+    const blob =
+      rawBlob.type === contentType ? rawBlob : rawBlob.slice(0, rawBlob.size, contentType);
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    return {
+      blob,
+      contentType,
+      bytes: blob.size,
+      fingerprint: fingerprintChunks([buf], blob.size, contentType),
+      pollable: isPollableUtf8Preview(path, [buf], blob.size),
+    };
+  }
+
+  const onAbort = () => void reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let received = 0;
+  try {
+    // Each read advances the same stream reader sequentially.
+    /* oxlint-disable no-await-in-loop */
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw previewAbortError();
+      if (done) break;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        // Reject immediately even if cancelling a stalled stream takes time.
+        void reader.cancel().catch(() => {});
+        throw new FilePreviewTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+    /* oxlint-enable no-await-in-loop */
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  const blob = new Blob(chunks, { type: contentType });
+  return {
+    blob,
+    contentType,
+    bytes: received,
+    fingerprint: fingerprintChunks(chunks, received, contentType),
+    pollable: isPollableUtf8Preview(path, chunks, received),
+  };
+}
+
+async function isRunnerUnavailableResponse(res: Response): Promise<boolean> {
+  if (res.status !== 503) return false;
+  try {
+    const payload = (await res.json()) as { error?: { code?: unknown } };
+    return payload?.error?.code === "runner_unavailable";
+  } catch {
+    return false;
+  }
+}
+
+// Weak ETag validators associated with the exact cached response objects in
+// TanStack Query's cache. Using a WeakMap keeps validators scoped per cached
+// object (no cross-QueryClient test bleed, GC-collected on eviction) and clears
+// them automatically whenever optimistic saves replace the cached object.
+const responseEtag = new WeakMap<object, string>();
+
+function recordResponseEtag(target: object, res: Response): void {
+  const etag = res.headers?.get("etag")?.trim();
+  if (etag) responseEtag.set(target, etag);
+}
+
+function conditionalHeadersFor(cached: object | undefined): HeadersInit | undefined {
+  const etag = cached ? responseEtag.get(cached) : undefined;
+  return etag ? { "If-None-Match": etag } : undefined;
+}
+
+function propagateResponseEtag(oldData: unknown, newData: unknown, shared: unknown): void {
+  if (!shared || typeof shared !== "object") return;
+  if (newData && typeof newData === "object") {
+    const nextEtag = responseEtag.get(newData);
+    if (nextEtag) {
+      responseEtag.set(shared, nextEtag);
+      return;
+    }
+  }
+  // If a newer 200 arrived without an ETag (e.g. legacy runner/host), drop any
+  // stale validator carried by a structurally-reused object.
+  if (oldData !== newData) {
+    responseEtag.delete(shared);
+  }
+}
+
+/**
+ * Fetch raw binary bytes for an inline image, PDF, or 3D preview via the
+ * existing `?download=true&wake=false` route, avoiding JSON+base64 expansion
+ * and main-thread `atob()` decoding without waking an asleep runner.
+ *
+ * For PDFs, starts with an initial 64 KiB `Range` probe so multi-page PDFs
+ * stream on demand via HTTP `206 Partial Content` instead of downloading the
+ * entire file up front, falling back cleanly when a server answers `200 OK`.
+ */
+export async function fetchWorkspaceBinaryPreview(
+  conversationId: string,
+  path: string,
+  {
+    signal,
+    maxBytes = BINARY_PREVIEW_MAX_BYTES,
+    cached,
+  }: { signal?: AbortSignal; maxBytes?: number; cached?: BinaryPreviewResponse } = {},
+): Promise<BinaryPreviewResponse> {
+  const url = workspaceFileUrl(conversationId, path, { download: "true", wake: "false" });
+  const headers = conditionalHeadersFor(cached);
+  if (isPdfFile(path)) {
+    const res = await authenticatedFetch(url, {
+      headers: { ...headers, Range: `bytes=0-${PDF_RANGE_CHUNK_SIZE - 1}` },
+      signal,
+    });
+    if (res.status === 304 && cached !== undefined) {
+      cancelResponseBody(res);
+      recordResponseEtag(cached, res);
+      return cached;
+    }
+    if (res.status === 416) {
+      cancelResponseBody(res);
+      if (isEmptyContentRangeHeader(res.headers?.get("content-range"))) {
+        const emptyResult: BinaryPreviewResponse = {
+          blob: new Blob([], { type: "application/pdf" }),
+          contentType: "application/pdf",
+          bytes: 0,
+          fingerprint: "0:application/pdf:empty",
+          pollable: false,
+        };
+        recordResponseEtag(emptyResult, res);
+        return emptyResult;
+      }
+    } else if (!res.ok) {
+      if (await isRunnerUnavailableResponse(res)) {
+        throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
+      }
+      cancelResponseBody(res);
+      throw new Error(`${res.status} ${res.statusText}`);
+    } else if (res.status === 206) {
+      const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
+      if (parsed && parsed.start === 0) {
+        if (parsed.total > maxBytes) {
+          cancelResponseBody(res);
+          throw new FilePreviewTooLargeError(maxBytes);
+        }
+        const rawContentType = res.headers?.get("content-type");
+        const resolvedKind = resolveBinaryPreviewKind(path, rawContentType);
+        const expected = parsed.end - parsed.start + 1;
+        const rawEtag = res.headers?.get("etag")?.trim();
+        const strongEtag = isStrongEtag(rawEtag) ? rawEtag : undefined;
+        const fitsInProbe = parsed.end + 1 >= parsed.total;
+        // Multi-chunk ranged assembly requires a strong ETag validator so
+        // follow-up ranges cannot splice bytes across same-size replacements.
+        if (
+          resolvedKind === "pdf" &&
+          expected <= PDF_RANGE_CHUNK_SIZE &&
+          (fitsInProbe || strongEtag)
+        ) {
+          let probeRead: { bytes: Uint8Array<ArrayBuffer>; exceeded: boolean } | null = null;
+          try {
+            probeRead = await readBoundedRangeBytes(res, expected, signal);
+          } catch (err) {
+            if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+              throw err;
+            }
+            // Interrupted partial stream: fall through to one bounded full GET.
+          }
+          if (probeRead && !probeRead.exceeded && probeRead.bytes.byteLength === expected) {
+            const initialBytes = probeRead.bytes;
+            const contentType = previewMimeTypeForPath(path, rawContentType);
+            const baseFingerprint = fingerprintChunks([initialBytes], parsed.total, contentType);
+            const fingerprint = strongEtag ? `${strongEtag}:${baseFingerprint}` : baseFingerprint;
+            if (fitsInProbe) {
+              const singleResult: BinaryPreviewResponse = {
+                blob: new Blob([initialBytes], { type: contentType }),
+                contentType,
+                bytes: parsed.total,
+                fingerprint,
+                pollable: false,
+              };
+              recordResponseEtag(singleResult, res);
+              return singleResult;
+            }
+            const rangeResult: BinaryPreviewResponse = {
+              pdfRange: {
+                url,
+                totalBytes: parsed.total,
+                initialBytes,
+                chunkSize: PDF_RANGE_CHUNK_SIZE,
+                etag: strongEtag,
+              },
+              contentType,
+              bytes: parsed.total,
+              fingerprint,
+              pollable: false,
+            };
+            recordResponseEtag(rangeResult, res);
+            return rangeResult;
+          }
+        }
+      }
+      // Malformed 206, proxy-stripped Content-Range, or non-PDF MIME (e.g. a
+      // .pdf symlink targeting an image): cancel partial bytes and retry once.
+      cancelResponseBody(res);
+    } else if (res.status === 200) {
+      const fullProbeResult = await readBoundedBinaryPreviewResponse(res, path, {
+        signal,
+        maxBytes,
+      });
+      recordResponseEtag(fullProbeResult, res);
+      return fullProbeResult;
+    } else {
+      cancelResponseBody(res);
+      throw new Error(`Unexpected binary preview status: ${res.status}`);
+    }
+
+    const fullRes = await authenticatedFetch(url, headers ? { signal, headers } : { signal });
+    if (fullRes.status === 304 && cached !== undefined) {
+      cancelResponseBody(fullRes);
+      recordResponseEtag(cached, fullRes);
+      return cached;
+    }
+    if (!fullRes.ok) {
+      if (await isRunnerUnavailableResponse(fullRes)) {
+        throw new RawDownloadUnavailableError(`${fullRes.status} ${fullRes.statusText}`);
+      }
+      cancelResponseBody(fullRes);
+      throw new Error(`${fullRes.status} ${fullRes.statusText}`);
+    }
+    if (fullRes.status !== 200) {
+      cancelResponseBody(fullRes);
+      throw new Error(`Unexpected binary preview status: ${fullRes.status}`);
+    }
+    const fallbackResult = await readBoundedBinaryPreviewResponse(fullRes, path, {
+      signal,
+      maxBytes,
+    });
+    recordResponseEtag(fallbackResult, fullRes);
+    return fallbackResult;
+  }
+
+  const res = await authenticatedFetch(url, headers ? { signal, headers } : { signal });
+  if (res.status === 304 && cached !== undefined) {
+    cancelResponseBody(res);
+    recordResponseEtag(cached, res);
+    return cached;
+  }
+  if (!res.ok) {
+    if (await isRunnerUnavailableResponse(res)) {
+      throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
+    }
+    cancelResponseBody(res);
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  const result = await readBoundedBinaryPreviewResponse(res, path, { signal, maxBytes });
+  recordResponseEtag(result, res);
+  return result;
+}
+
+/**
+ * A video's bytes for the player, through the host's authenticated transport,
+ * typed with its allowlisted video type and capped at the video payload limit.
+ */
+export async function fetchWorkspaceVideoBlob(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await authenticatedFetch(
     workspaceFileUrl(conversationId, path, { download: "true" }),
-    {
-      signal,
-    },
+    { signal },
   );
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  return readVideoResponse(res, path, { signal });
+}
+
+async function fetchFileContentConditional(
+  conversationId: string,
+  path: string,
+  {
+    signal,
+    cached,
+    query = {},
+  }: { signal?: AbortSignal; cached?: FileContentResponse; query?: { scope?: "workspace" } } = {},
+): Promise<FileContentResponse> {
+  const headers = conditionalHeadersFor(cached);
+  const res = await authenticatedFetch(
+    workspaceFileUrl(conversationId, path, query),
+    headers ? { signal, headers } : { signal },
+  );
+  if (res.status === 304 && cached !== undefined) {
+    if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
+      throw new Error("Workspace-constrained file reads are unavailable");
+    }
+    recordResponseEtag(cached, res);
+    return cached;
+  }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return res.blob();
+  // Older servers ignore scope; automatic previews must fail closed there.
+  if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
+    throw new Error("Workspace-constrained file reads are unavailable");
+  }
+  const data = (await res.json()) as FileContentResponse;
+  recordResponseEtag(data, res);
+  return data;
 }
 
 export async function fetchFileContent(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
+  options: { scope?: "workspace"; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
-  const res = await authenticatedFetch(workspaceFileUrl(conversationId, path), { signal });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return (await res.json()) as FileContentResponse;
+  const { sshTarget, ...query } = options;
+  // The workspace API reads only inside the workspace, so it serves either scope.
+  if (!browseLocationBase(path)) {
+    const viaApi = await readFileViaWorkspaceApi(conversationId, path, signal, sshTarget);
+    if (viaApi) return viaApi;
+  }
+  return fetchFileContentViaRest(conversationId, path, signal, query);
+}
+
+/** {@link fetchFileContent} through the REST route only, for a caller that already asked the API. */
+export async function fetchFileContentViaRest(
+  conversationId: string,
+  path: string,
+  signal?: AbortSignal,
+  query: { scope?: "workspace" } = {},
+): Promise<FileContentResponse> {
+  return fetchFileContentConditional(conversationId, path, { signal, query });
 }
 
 /**
@@ -173,7 +643,19 @@ function clickDownloadLink(href: string, filename: string): void {
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
   const url = workspaceFileUrl(conversationId, path, { download: "true" });
-  const filename = path.split("/").pop() ?? path;
+  await downloadApiFile(url, path.split("/").pop() ?? path);
+}
+
+/**
+ * Save an app API response's bytes as `filename`; see {@link downloadWorkspaceFile}.
+ * `typeImageName` adds an image extension from the fetched type; the link path
+ * gets the server's `Content-Disposition` name instead.
+ */
+async function downloadApiFile(
+  url: string,
+  filename: string,
+  typeImageName = false,
+): Promise<void> {
   if (!isDatabricksWorkspace() && !isIOSShell() && !isAndroidShell()) {
     // A direct anchor navigation, so it must carry the deployment subpath the
     // fetch paths get for free via hostFetch/authenticatedFetch. Without it a
@@ -185,7 +667,101 @@ export async function downloadWorkspaceFile(conversationId: string, path: string
   }
   const res = await authenticatedFetch(url);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  triggerBrowserDownload(await res.blob(), filename);
+  const blob = await res.blob();
+  triggerBrowserDownload(blob, typeImageName ? withImageExtension(filename, blob.type) : filename);
+}
+
+// The page already holds these bytes, so saving them sends no request.
+const IN_MEMORY_IMAGE_SOURCE = /^(?:blob|data):/i;
+
+/** Each savable image type's extensions; the first is the one a name gets. */
+const IMAGE_EXTENSIONS_BY_TYPE = new Map<string, readonly string[]>([
+  ["image/png", ["png"]],
+  ["image/jpeg", ["jpg", "jpeg"]],
+  ["image/gif", ["gif"]],
+  ["image/webp", ["webp"]],
+  ["image/avif", ["avif"]],
+  ["image/bmp", ["bmp"]],
+  ["image/svg+xml", ["svg"]],
+]);
+
+function imageExtensions(type: string): readonly string[] | undefined {
+  return IMAGE_EXTENSIONS_BY_TYPE.get(type.split(";")[0].trim().toLowerCase());
+}
+
+/**
+ * End a save's name in its image type's extension. The name can come from a
+ * transcript, so an SVG named `invoice.html` saves as `invoice.html.svg`.
+ */
+function withImageExtension(name: string, type: string): string {
+  const extensions = imageExtensions(type);
+  if (!extensions) return name;
+  const extension = name.match(/\.([^./\s]+)$/)?.[1].toLowerCase();
+  return extension && extensions.includes(extension) ? name : `${name}.${extensions[0]}`;
+}
+
+/** The type a `data:` URL declares, e.g. ``"image/png"``; undefined for other sources. */
+function dataUrlType(src: string): string | undefined {
+  return src.match(/^data:([^;,]*)/i)?.[1];
+}
+
+/** Only the app's own API is re-read; anything else would be a new request elsewhere. */
+function isAppApiPath(path: string | undefined): path is string {
+  return path !== undefined && path.startsWith("/v1/");
+}
+
+/** Where to read an on-screen image's bytes from, besides the source it displays. */
+export interface ImageDownloadSource {
+  /** The app API path the image was read from. */
+  apiPath?: string;
+  /** The image's bytes, which stay valid after the page revokes its object URL. */
+  blob?: Blob;
+}
+
+/**
+ * Whether {@link downloadImage} can save an on-screen image.
+ *
+ * :param src: The source the `<img>` displays.
+ * :param source: Other places its bytes can be read from.
+ */
+export function canDownloadImage(
+  src: string | undefined,
+  { apiPath, blob }: ImageDownloadSource = {},
+): boolean {
+  // The iOS shell's web view has no download handler, so a save would never land.
+  if (src === undefined || isIOSShell()) return false;
+  if (blob !== undefined) return true;
+  // A browser shows a `data:` image of any `image/*` type it can decode; only
+  // types this can name are saved.
+  const dataType = dataUrlType(src);
+  if (dataType !== undefined) return imageExtensions(dataType) !== undefined;
+  return IN_MEMORY_IMAGE_SOURCE.test(src) || isAppApiPath(apiPath);
+}
+
+/**
+ * Save an on-screen image from held bytes, its `blob:`/`data:` source, or its
+ * app API path; never fetches a remote URL.
+ *
+ * :param src: The source the `<img>` displays.
+ * :param filename: The suggested filename for the save dialog.
+ * :param source: The held bytes or app API path, e.g. an `apiPath` of
+ *     ``"/v1/sessions/s/resources/files/f/content"``.
+ */
+export async function downloadImage(
+  src: string,
+  filename: string,
+  { apiPath, blob }: ImageDownloadSource = {},
+): Promise<void> {
+  if (!canDownloadImage(src, { apiPath, blob })) throw new Error("This image can't be downloaded");
+  if (blob) {
+    triggerBrowserDownload(blob, withImageExtension(filename, blob.type));
+    return;
+  }
+  if (IN_MEMORY_IMAGE_SOURCE.test(src)) {
+    clickDownloadLink(src, withImageExtension(filename, dataUrlType(src) ?? ""));
+    return;
+  }
+  if (apiPath) await downloadApiFile(apiPath, filename, true);
 }
 
 /** How often an on-screen text file is re-read to show other writers' edits. */
@@ -216,6 +792,38 @@ export function fileContentPollInterval(
 }
 
 /**
+ * The query for one file's contents, shared by the viewer and prefetch so a
+ * prefetched file opens from the cache.
+ */
+export function fileContentQuery(serverId: string, path: string, sshTarget?: string | null) {
+  return {
+    queryKey: ["file-content", serverId, path],
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      await fileWritesSettled(serverId, path);
+      // Cancelled while waiting (a newer write started): don't send the read.
+      signal.throwIfAborted();
+      return fetchFileContent(serverId, path, signal, { sshTarget });
+    },
+    staleTime: 5_000,
+  };
+}
+
+/**
+ * Decide how often to re-read an on-screen raw binary preview.
+ *
+ * Mirrors `fileContentPollInterval`: only small UTF-8 text-backed previews
+ * (SVG, OBJ, ASCII STL up to `FILE_CONTENT_POLL_MAX_BYTES`) poll while visible
+ * so external edits appear live; binary images, PDFs, and larger files do not.
+ */
+export function binaryPreviewPollInterval(
+  data: BinaryPreviewResponse | undefined,
+  failing: boolean,
+): number | false {
+  if (!data?.pollable || data.bytes > FILE_CONTENT_POLL_MAX_BYTES) return false;
+  return failing ? FILE_CONTENT_FAILING_POLL_MS : FILE_CONTENT_POLL_MS;
+}
+
+/**
  * Fetch the content of a workspace file for the given conversation.
  *
  * Disabled (no request made) when `conversationId` or `path` is
@@ -232,11 +840,13 @@ export function fileContentPollInterval(
  *
  * :param options.visible: True while the viewer is on screen, e.g. an open
  *     panel in the active viewport.
+ * :param options.sshTarget: The host's SSH alias, which the desktop may use to
+ *     read a host on another machine directly.
  */
 export function useFileContent(
   conversationId: string | undefined,
   path: string | null,
-  options: { retry?: boolean; visible?: boolean } = {},
+  options: { retry?: boolean; visible?: boolean; sshTarget?: string | null } = {},
 ) {
   const visible = options.visible ?? false;
   // A `temp:*` id (navigate-first new-chat window) has no server session yet,
@@ -273,20 +883,179 @@ export function useFileContent(
   }, [serverId, path, sessionActive, visible, queryClient]);
 
   return useQuery({
-    queryKey: ["file-content", serverId, path],
+    ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     queryFn: async ({ signal }) => {
       await fileWritesSettled(serverId!, path!);
       // Cancelled while waiting (a newer write started): don't send the read.
       signal.throwIfAborted();
-      return fetchFileContent(serverId!, path!, signal);
+      if (!browseLocationBase(path!)) {
+        const viaApi = await readFileViaWorkspaceApi(serverId!, path!, signal, options.sshTarget);
+        if (viaApi) return viaApi;
+      }
+      const state = queryClient.getQueryState<FileContentResponse>([
+        "file-content",
+        serverId,
+        path,
+      ]);
+      const cached = state?.status === "success" ? state.data : undefined;
+      return fetchFileContentConditional(serverId!, path!, { signal, cached });
     },
     enabled: !!serverId && !!path && serveable !== false,
-    staleTime: 5_000,
     refetchInterval: visible
       ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
       : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
     refetchOnWindowFocus: visible ? "always" : false,
+    structuralSharing: (oldData, newData) => {
+      const shared = replaceEqualDeep(oldData, newData);
+      propagateResponseEtag(oldData, newData, shared);
+      return shared;
+    },
     ...(options.retry === undefined ? {} : { retry: options.retry }),
+  });
+}
+
+/**
+ * Fetch raw bytes for a previewable binary file (image, PDF, or 3D model).
+ *
+ * Uses the streaming `?download=true` route whenever the runner is online (or
+ * liveness is still unknown), eliminating JSON+base64 wire overhead and
+ * main-thread `atob()` decoding. When the runner is known-offline but the host
+ * can still serve the workspace (asleep session), falls back to the host-backed
+ * JSON endpoint so viewing a preview neither wakes the agent nor fails for
+ * read-only viewers.
+ */
+export function useBinaryFilePreview(
+  conversationId: string | undefined,
+  path: string | null,
+  options: { retry?: boolean; visible?: boolean; maxBytes?: number } = {},
+) {
+  const visible = options.visible ?? false;
+  const maxBytes = options.maxBytes ?? BINARY_PREVIEW_MAX_BYTES;
+  const serverId = isTempConvId(conversationId) ? undefined : conversationId;
+  const focusedId = useChatStore((s) => s.conversationId);
+  const sessionStatus = useChatStore((s) => s.sessionStatus);
+  const sessionActive =
+    !!serverId &&
+    serverId === focusedId &&
+    (sessionStatus === "running" || sessionStatus === "waiting");
+  const runnerOnline = useSessionRunnerOnline(serverId);
+  const serveable = useWorkspaceServeable(serverId);
+  const queryClient = useQueryClient();
+
+  const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
+    id: serverId,
+    active: sessionActive,
+    visible,
+  });
+  useEffect(() => {
+    const sameSession = prevRef.current.id === serverId;
+    const justWentIdle = sameSession && prevRef.current.active && !sessionActive;
+    const justShown = visible && !prevRef.current.visible;
+    prevRef.current = { id: serverId, active: sessionActive, visible };
+    if ((justWentIdle || justShown) && serverId && path) {
+      void queryClient.invalidateQueries({
+        queryKey: ["file-binary-preview", serverId, path],
+      });
+    }
+  }, [serverId, path, sessionActive, visible, queryClient]);
+
+  const defaultRetry = queryClient.getDefaultOptions().queries?.retry;
+  const retryOption =
+    options.retry === false || defaultRetry === false
+      ? false
+      : (failureCount: number, error: Error) => {
+          if (error instanceof FilePreviewTooLargeError) return false;
+          if (typeof defaultRetry === "function") return defaultRetry(failureCount, error);
+          const maxRetries = typeof defaultRetry === "number" ? defaultRetry : 3;
+          return failureCount < maxRetries;
+        };
+
+  const fetchJsonFallback = async (
+    signal: AbortSignal | undefined,
+    cached: BinaryPreviewResponse | undefined,
+  ): Promise<BinaryPreviewResponse> => {
+    const headers = conditionalHeadersFor(cached);
+    const res = await authenticatedFetch(
+      workspaceFileUrl(serverId!, path!),
+      headers ? { signal, headers } : { signal },
+    );
+    if (res.status === 304 && cached !== undefined) {
+      recordResponseEtag(cached, res);
+      return cached;
+    }
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const data = (await res.json()) as FileContentResponse;
+    if (data.truncated) {
+      throw new FilePreviewTooLargeError(JSON_FALLBACK_MAX_BYTES);
+    }
+    const blob = fileContentToBlob(data);
+    const contentType = previewMimeTypeForPath(path!, data.content_type);
+    const typedBlob = blob.type === contentType ? blob : blob.slice(0, blob.size, contentType);
+    const bytes = new Uint8Array(await typedBlob.arrayBuffer());
+    const result: BinaryPreviewResponse = {
+      blob: typedBlob,
+      contentType,
+      bytes: typedBlob.size,
+      fingerprint: fingerprintChunks([bytes], typedBlob.size, contentType),
+      pollable: data.encoding === "utf-8" && typedBlob.size <= FILE_CONTENT_POLL_MAX_BYTES,
+    };
+    recordResponseEtag(result, res);
+    return result;
+  };
+
+  return useQuery({
+    queryKey: ["file-binary-preview", serverId, path],
+    queryFn: async ({ signal }): Promise<BinaryPreviewResponse> => {
+      await fileWritesSettled(serverId!, path!);
+      signal.throwIfAborted();
+      const state = queryClient.getQueryState<BinaryPreviewResponse>([
+        "file-binary-preview",
+        serverId,
+        path,
+      ]);
+      const cached = state?.status === "success" ? state.data : undefined;
+      if (runnerOnline === false) {
+        // Runner is asleep; use host-backed JSON fallback without waking it.
+        return fetchJsonFallback(signal, cached);
+      }
+      try {
+        return await fetchWorkspaceBinaryPreview(serverId!, path!, { signal, maxBytes, cached });
+      } catch (error) {
+        // Cold open, stale health, or legacy runner without download support:
+        // fall back once to host-backed JSON without waking the runner.
+        if (error instanceof RawDownloadUnavailableError) {
+          return fetchJsonFallback(signal, cached);
+        }
+        throw error;
+      }
+    },
+    enabled: !!serverId && !!path && serveable !== false,
+    staleTime: 5_000,
+    gcTime: BINARY_PREVIEW_GC_MS,
+    refetchInterval: visible
+      ? (query) => binaryPreviewPollInterval(query.state.data, query.state.status === "error")
+      : false,
+    refetchOnWindowFocus: visible ? "always" : false,
+    retry: retryOption,
+    structuralSharing: (oldData, newData) => {
+      const prev = oldData as BinaryPreviewResponse | undefined;
+      const next = newData as BinaryPreviewResponse | undefined;
+      if (
+        prev &&
+        next &&
+        prev.bytes === next.bytes &&
+        prev.contentType === next.contentType &&
+        prev.fingerprint === next.fingerprint &&
+        prev.pollable === next.pollable &&
+        Boolean(prev.pdfRange) === Boolean(next.pdfRange) &&
+        prev.pdfRange?.url === next.pdfRange?.url &&
+        prev.pdfRange?.totalBytes === next.pdfRange?.totalBytes
+      ) {
+        propagateResponseEtag(prev, next, prev);
+        return prev;
+      }
+      return newData;
+    },
   });
 }

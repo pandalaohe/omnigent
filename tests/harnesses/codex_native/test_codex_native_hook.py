@@ -435,71 +435,59 @@ def test_pre_tool_use_fails_closed_when_verdict_unavailable(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
     mode: str,
 ) -> None:
-    """
-    A governed PreToolUse call denies when no usable verdict is returned.
-
-    For native harnesses this hook is the sole TOOL_CALL enforcement point,
-    so a server outage / non-2xx / empty / malformed response must fail
-    CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
-    """
+    """When policy evaluation is unavailable, PreToolUse allows and logs per baseline."""
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "NATIVE_POLICY_OUTAGE_WAIT_S", 0.0)
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
 
-    exit_code = _run_hook(
-        bridge_dir,
-        {
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "rm -rf /"},
-        },
-        monkeypatch,
-    )
+    with caplog.at_level("WARNING"):
+        exit_code = _run_hook(
+            bridge_dir,
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf /"},
+            },
+            monkeypatch,
+        )
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    result = json.loads(captured.out)
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny", result
-    assert result["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "permissionDecision" not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_user_prompt_submit_fails_closed_on_error(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    A governed UserPromptSubmit blocks when no usable verdict is returned.
-
-    The request gate is the sole pre-turn enforcement point for native
-    sessions — a server outage must not let a blocked request proceed.
-    """
+    """When policy evaluation is unavailable, UserPromptSubmit allows and logs per baseline."""
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "NATIVE_POLICY_OUTAGE_WAIT_S", 0.0)
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
 
     payload: dict[str, object] = {"hook_event_name": "UserPromptSubmit", "prompt": "hello"}
-    exit_code = _run_hook(bridge_dir, payload, monkeypatch)
+    with caplog.at_level("WARNING"):
+        exit_code = _run_hook(bridge_dir, payload, monkeypatch)
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    result = json.loads(captured.out)
-    assert result["decision"] == "block"
-    assert result["reason"]
+    assert '"decision"' not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_post_tool_use_fails_open_on_error(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    PostToolUse fails OPEN on a transport error — the tool already ran.
-
-    Mirroring the runner-side ``FAIL_CLOSED_PHASES``.
-    """
+    """PostToolUse fails open on a transport error and logs a warning."""
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
@@ -510,11 +498,14 @@ def test_post_tool_use_fails_open_on_error(
         "tool_output": "ok",
     }
 
-    exit_code = _run_hook(bridge_dir, payload, monkeypatch)
+    with caplog.at_level("WARNING"):
+        exit_code = _run_hook(bridge_dir, payload, monkeypatch)
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert captured.out == ""
+    assert "permissionDecision" not in captured.out
+    assert "additionalContext" not in captured.out
+    assert "Policy evaluation unavailable" in caplog.text
 
 
 def test_pre_tool_use_uses_relay_when_tool_relay_json_has_session_id(

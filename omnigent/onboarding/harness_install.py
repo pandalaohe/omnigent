@@ -35,6 +35,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -50,7 +51,8 @@ from typing import NamedTuple
 
 from packaging.version import InvalidVersion, Version
 
-from omnigent._platform import resolve_cli_binary
+from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_availability import (
@@ -62,8 +64,11 @@ from omnigent.harness_install_spec import HarnessInstallSpec, SetupStep
 from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MAX_VERSION_EXCLUSIVE,
     OPENCODE_MIN_VERSION,
+    OPENCODE_SKIP_VERSION_CHECK_ENV,
+    opencode_version_check_skipped,
 )
 from omnigent.inner import _proc
+from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
 from omnigent.util.console_output import decode_console_output
 
@@ -947,6 +952,9 @@ def _harness_cli_version_readiness(
     version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
     if version is None:
         return False
+    if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
+        _warn_opencode_version_check_skipped(version, _version_range_str(spec))
+        return True
     try:
         parsed = Version(version)
     except InvalidVersion:
@@ -973,6 +981,17 @@ def _harness_cli_version_readiness(
         except InvalidVersion:
             return False
     return True
+
+
+@functools.cache
+def _warn_opencode_version_check_skipped(version: str, supported: str | None) -> None:
+    """Warn once per installed version; readiness probes run this repeatedly."""
+    _logger.warning(
+        "%s set; treating OpenCode %s as installed (supported %s)",
+        OPENCODE_SKIP_VERSION_CHECK_ENV,
+        version,
+        supported,
+    )
 
 
 def harness_install_spec(key: str) -> HarnessInstallSpec | None:
@@ -1130,17 +1149,19 @@ def _harness_cli_version_string(
             cached = _VERSION_PROBE_CACHE.get(sig)
         if cached is not None and time.monotonic() < cached[1]:
             return cached[0]
+    cmd_argv, shim_env = windows_launch_spec(binary, is_windows=IS_WINDOWS)
+    probe_env = merge_shim_env(None, shim_env)
     try:
-        completed = subprocess.run(
-            [binary, "--version"],
+        completed = run_isolated(
+            [*cmd_argv, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=sys.platform != "win32",
             encoding="utf-8" if sys.platform != "win32" else None,
             errors="replace" if sys.platform != "win32" else None,
             timeout=timeout,
-            check=False,
             cwd=probe_cwd,
+            env=probe_env,
         )
     except subprocess.TimeoutExpired:
         if raise_on_timeout:
@@ -1461,7 +1482,11 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    binary = (
+        resolve_cli_binary(spec.binary)
+        if (key == GEMINI_FAMILY or IS_WINDOWS)
+        else shutil.which(spec.binary)
+    )
     if binary is None:
         return False
     probe_cwd = _cli_probe_cwd()
@@ -1478,10 +1503,11 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+    cmd_argv, shim_env = windows_launch_spec(binary, is_windows=IS_WINDOWS)
+    probe_env = merge_shim_env(None, shim_env)
     try:
-        result = subprocess.run(
-            [binary, *spec.status_args],
-            check=False,
+        result = run_isolated(
+            [*cmd_argv, *spec.status_args],
             timeout=timeout,
             # Concurrent probes must not change or restore a shared terminal's input mode.
             stdin=subprocess.DEVNULL,
@@ -1490,6 +1516,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
             encoding="utf-8" if sys.platform != "win32" else None,
             errors="replace" if sys.platform != "win32" else None,
             cwd=probe_cwd,
+            env=probe_env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1538,10 +1565,19 @@ def harness_login(key: str) -> bool:
     spec = harness_install_spec(key)
     if spec is None or spec.login_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    binary = (
+        resolve_cli_binary(spec.binary)
+        if (key == GEMINI_FAMILY or IS_WINDOWS)
+        else shutil.which(spec.binary)
+    )
     if binary is None:
         return False
-    argv_binary = binary if key == GEMINI_FAMILY else spec.binary
+    cmd_argv, shim_env = (
+        windows_launch_spec(binary, is_windows=True)
+        if IS_WINDOWS
+        else ([binary if key == GEMINI_FAMILY else spec.binary], {})
+    )
+    login_env = merge_shim_env(None, shim_env)
     if harness_cli_logged_in(key):
         return True
     try:
@@ -1557,14 +1593,20 @@ def harness_login(key: str) -> bool:
                 tty_fd = os.open("/dev/tty", os.O_RDWR)
             except OSError:
                 tty_fd = None
-        argv = [argv_binary, *spec.login_args]
+        argv = [*cmd_argv, *spec.login_args]
         try:
             if tty_fd is not None:
                 subprocess.run(
-                    argv, check=False, timeout=600, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd
+                    argv,
+                    check=False,
+                    timeout=600,
+                    stdin=tty_fd,
+                    stdout=tty_fd,
+                    stderr=tty_fd,
+                    env=login_env,
                 )
             else:
-                subprocess.run(argv, check=False, timeout=600)
+                subprocess.run(argv, check=False, timeout=600, env=login_env)
         finally:
             if tty_fd is not None:
                 os.close(tty_fd)

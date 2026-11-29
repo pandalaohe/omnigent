@@ -1,14 +1,6 @@
+import { useEffect, useMemo, useRef, useState, Fragment, type ReactNode } from "react";
 import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  Fragment,
-  type FormEvent,
-  type KeyboardEvent,
-  type ReactNode,
-} from "react";
-import {
+  AppWindowIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
   BellIcon,
@@ -66,8 +58,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isIndentedSibling } from "@/lib/sessionFamilies";
+import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
+import { canFlagUnread } from "@/lib/sessionMute";
 import { exportSessionTranscript, retrySession } from "@/lib/sessionsApi";
 import { copyText } from "@/lib/clipboard";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -78,11 +71,9 @@ import { useComments } from "@/hooks/useComments";
 import { effectiveWorktree } from "@/lib/types";
 import { triggerBrowserDownload } from "@/hooks/useFileContent";
 import {
-  PINNED_LABEL_KEY,
   type Conversation,
   useArchiveConversation,
   useMoveToProject,
-  useRenameConversation,
   useStopAndDeleteConversation,
   useStopSession,
   useTogglePinnedConversation,
@@ -95,6 +86,7 @@ import {
   automationDeletedWith,
   useDeleteSourceAutomations,
 } from "@/lib/automationFromSession";
+import { type OpenSessionCommandId, useOpenSessionPaletteCommands } from "./openSessionCommands";
 import { ProjectPicker } from "./ProjectPicker";
 import {
   markConversationRead,
@@ -104,18 +96,17 @@ import {
 import { useSoundAlertPreferences } from "@/hooks/useSoundAlertPreferences";
 import { readSoundAlertPreferences, writeSoundAlertPreferences } from "@/lib/soundAlertPreferences";
 import { useChatStore } from "@/store/chatStore";
+import { useAddSiblingSessionHotkey } from "@/hooks/useAddSiblingSessionHotkey";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { menuRow, type MobileMenuPinId, type PinnableMenuRow } from "@/lib/mobileMenuPins";
 import { toggleMobileMenuPin, useMobileMenuPins } from "@/lib/mobileMenuPinPreferences";
 import { MobileMenuPinToggle, withPinControl } from "./MobileMenuPinToggle";
+import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
+import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
-import { useIsEmbedded } from "@/lib/embedded";
-import { getEmbedRoot } from "@/lib/host";
-import { hasCommandModifier, isFocusInDialogOrMenu } from "@/lib/hotkeys";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { unpinWithUndo } from "./unpinUndoToast";
 import { useArchivePrompt } from "./ArchivePrompt";
@@ -125,6 +116,7 @@ import { cn } from "@/lib/utils";
 import { MOBILE_GLASS_SURFACE } from "./mobileGlass";
 import { conversationDisplayLabel } from "./sidebarNav";
 import { MobileHeaderButton } from "./MobileHeaderButton";
+import { RenameSessionDialog } from "./RenameSessionDialog";
 import { SessionMenuHeader } from "./SessionMenuHeader";
 
 interface HeaderConversationMenuProps {
@@ -192,13 +184,12 @@ export function HeaderConversationMenu({
   const info = useServerInfo();
   const queryClient = useQueryClient();
   const isMobile = useIsMobileViewport();
+  const openSessionWindow = useOpenSessionWindow();
   const mobileMenuPins = useMobileMenuPins();
-  const isEmbedded = useIsEmbedded();
   const { trackClick } = useOmnigentAnalytics();
   const togglePinned = useTogglePinnedConversation();
   // Pin writes don't overlap, so Pin/Unpin is disabled while one is saving.
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
-  const rename = useRenameConversation();
   const moveToProject = useMoveToProject();
   const archive = useArchiveConversation();
   const archivePrompt = useArchivePrompt(conversation.id);
@@ -224,7 +215,6 @@ export function HeaderConversationMenu({
   useRunnerHealthRegistration(healthSessions);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [renameTitle, setRenameTitle] = useState(conversation.title ?? "");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [stopOpen, setStopOpen] = useState(false);
   const [deleteBranch, setDeleteBranch] = useState(false);
@@ -250,9 +240,10 @@ export function HeaderConversationMenu({
   const automationSourceOf = automationDeletedWith(info, conversation);
   const deleteSourceAutomations = useDeleteSourceAutomations();
   const previousConversationId = useRef(conversation.id);
-  const isPinned = conversation.labels?.[PINNED_LABEL_KEY] != null;
+  const isPinned = isSessionPinned(conversation);
   const isArchived = conversation.archived === true;
   const isChild = conversation.parent_session_id != null;
+  const canPin = !isChild && !isIndentedSibling(conversation);
   const runnerOnline = useSessionRunnerOnline(conversation.id);
   const canStop =
     !isArchived &&
@@ -311,49 +302,19 @@ export function HeaderConversationMenu({
   }, []);
 
   useEffect(() => {
-    if (!renameOpen) setRenameTitle(conversation.title ?? "");
-  }, [conversation.title, renameOpen]);
-
-  useEffect(() => {
     if (previousConversationId.current === conversation.id) return;
     previousConversationId.current = conversation.id;
     setMenuOpen(false);
     setProjectPickerOpen(false);
     setRenameOpen(false);
-    setRenameTitle(conversation.title ?? "");
     setDeleteOpen(false);
     setStopOpen(false);
     setWorktreeDetailsOpen(false);
     setDeleteBranch(false);
     setAutomationOpen(false);
-  }, [conversation.id, conversation.title]);
+  }, [conversation.id]);
 
-  useEffect(() => {
-    if (!canAddAgent) return;
-    const handleAddAgent = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.defaultPrevented ||
-        event.repeat ||
-        event.isComposing ||
-        !hasCommandModifier(event) ||
-        !event.altKey ||
-        event.shiftKey ||
-        event.getModifierState("AltGraph") ||
-        event.code !== "KeyA"
-      ) {
-        return;
-      }
-      const embedRoot = getEmbedRoot();
-      if (isEmbedded && (!embedRoot || !event.composedPath().includes(embedRoot))) return;
-      if (isFocusInDialogOrMenu() || document.activeElement?.closest(".xterm, .monaco-editor"))
-        return;
-      event.preventDefault();
-      event.stopPropagation();
-      navigate(addAgentPath);
-    };
-    window.addEventListener("keydown", handleAddAgent);
-    return () => window.removeEventListener("keydown", handleAddAgent);
-  }, [addAgentPath, canAddAgent, isEmbedded, navigate]);
+  useAddSiblingSessionHotkey(() => navigate(addAgentPath), !!canAddAgent);
 
   const closeMenu = () => {
     setMenuOpen(false);
@@ -363,15 +324,6 @@ export function HeaderConversationMenu({
   const handleProjectSelect = (project: string) => {
     closeMenu();
     moveToProject.mutate({ id: conversation.id, project });
-  };
-
-  const submitRename = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const title = renameTitle.trim();
-    if (title && title !== (conversation.title ?? "")) {
-      rename.mutate({ id: conversation.id, title });
-    }
-    setRenameOpen(false);
   };
 
   const confirmDelete = async () => {
@@ -481,10 +433,69 @@ export function HeaderConversationMenu({
       : togglePinned.mutate({ id: conversation.id, pinned: true });
   // Desktop Session → Pin (⌥⌘P), Archive (⇧⌘A) and Fork (⌥⌘F) act on the session shown here.
   // Like the menu item, Pin waits out a pending pin write (from any row).
-  useDesktopCommand("toggle-pin-session", pinSaving ? null : togglePin, { active: isPinned });
+  useDesktopCommand("toggle-pin-session", pinSaving || !canPin ? null : togglePin, {
+    active: isPinned,
+  });
   useDesktopCommand("archive-session", archiveConversation, { active: isArchived });
   useDesktopCommand("fork-session", canFork && !forkDisabledReason ? onFork : null);
   const desktopShortcuts = supportsDesktopCommands();
+  const runOpenSessionCommand = (id: OpenSessionCommandId) => {
+    switch (id) {
+      case "add-nested-agent":
+        navigate(addAgentPath);
+        return;
+      case "pin":
+      case "unpin":
+        togglePin();
+        return;
+      case "share":
+        onShare();
+        return;
+      case "fork":
+        onFork();
+        return;
+      case "export":
+        void exportConversation();
+        return;
+      case "rename":
+        setRenameOpen(true);
+        return;
+      case "mark-unread":
+        markConversationUnread(conversation.id, conversation.updated_at);
+        return;
+      case "create-automation":
+        setAutomationOpen(true);
+        return;
+      case "archive":
+      case "unarchive":
+        archiveConversation();
+        return;
+      case "delete":
+        setDeleteOpen(true);
+        return;
+    }
+  };
+  // ⌘K offers these same items for the session shown here.
+  useOpenSessionPaletteCommands({
+    conversationId: conversation.id,
+    facts: {
+      canAddAgent: canAddAgent === true,
+      pinnable: canPin,
+      pinned: isPinned,
+      pinSaving,
+      canShare,
+      shareDisabledReason: shareDisabled
+        ? (shareDisabledReason ?? "Sharing is unavailable.")
+        : undefined,
+      canFork,
+      forkDisabledReason,
+      canMarkUnread: canFlagUnread(conversation),
+      canCreateAutomation,
+      archived: isArchived,
+      desktopShortcuts,
+    },
+    onRun: runOpenSessionCommand,
+  });
 
   // The menu's own rows, each declared once. The same node renders either in
   // the pinned group or in its usual place, and the surface draws the pin
@@ -512,7 +523,7 @@ export function HeaderConversationMenu({
           ),
         ]
       : []),
-    ...(!isChild
+    ...(canPin
       ? [
           menuRow("session-pin", "session", () => (
             <DropdownMenuItem
@@ -648,25 +659,29 @@ export function HeaderConversationMenu({
         Rename
       </DropdownMenuItem>
     )),
-    readState.explicitlyUnread || readState.unseen
-      ? menuRow("mark-unread", "Mark as read", () => (
-          <DropdownMenuItem
-            data-testid="header-mark-read-conversation"
-            className={itemClass}
-            onSelect={() => markConversationRead(conversation.id, conversation.updated_at)}
-          >
-            <MailOpenIcon className="size-3.5" /> Mark as read
-          </DropdownMenuItem>
-        ))
-      : menuRow("mark-unread", "Mark as unread", () => (
-          <DropdownMenuItem
-            data-testid="header-mark-unread-conversation"
-            className={itemClass}
-            onSelect={() => markConversationUnread(conversation.id, conversation.updated_at)}
-          >
-            <MailIcon className="size-3.5" /> Mark as unread
-          </DropdownMenuItem>
-        )),
+    ...(canFlagUnread(conversation)
+      ? [
+          readState.explicitlyUnread || readState.unseen
+            ? menuRow("mark-unread", "Mark as read", () => (
+                <DropdownMenuItem
+                  data-testid="header-mark-read-conversation"
+                  className={itemClass}
+                  onSelect={() => markConversationRead(conversation.id, conversation.updated_at)}
+                >
+                  <MailOpenIcon className="size-3.5" /> Mark as read
+                </DropdownMenuItem>
+              ))
+            : menuRow("mark-unread", "Mark as unread", () => (
+                <DropdownMenuItem
+                  data-testid="header-mark-unread-conversation"
+                  className={itemClass}
+                  onSelect={() => markConversationUnread(conversation.id, conversation.updated_at)}
+                >
+                  <MailIcon className="size-3.5" /> Mark as unread
+                </DropdownMenuItem>
+              )),
+        ]
+      : []),
     ...(surface === "row"
       ? [
           menuRow("copy-session-id", "Copy session ID", () => (
@@ -898,6 +913,16 @@ export function HeaderConversationMenu({
           <DropdownMenuSeparator />
         </>
       )}
+      {openSessionWindow && !isOwnSessionWindow(conversation.id, conversation.id) && (
+        <DropdownMenuItem
+          data-testid="header-open-session-window"
+          className={itemClass}
+          onSelect={() => openSessionWindow(conversation.id)}
+        >
+          <AppWindowIcon className="size-3.5" />
+          Open in new window
+        </DropdownMenuItem>
+      )}
       {renderUnpinned(sessionRows)}
       {workspaceRows.some((row) => !pinnedSet.has(row.id)) && (
         <>
@@ -1020,45 +1045,12 @@ export function HeaderConversationMenu({
           onOpenChange={setAutomationOpen}
         />
       )}
-      <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
-        <DialogContent>
-          <form onSubmit={submitRename}>
-            <DialogHeader>
-              <DialogTitle>Rename session</DialogTitle>
-              <DialogDescription>Choose a short name that is easy to find later.</DialogDescription>
-            </DialogHeader>
-            <input
-              autoFocus
-              aria-label="Session name"
-              data-testid="header-rename-conversation-input"
-              maxLength={USER_SESSION_TITLE_MAX_CHARS}
-              value={renameTitle}
-              onChange={(event) => setRenameTitle(event.target.value)}
-              onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
-                if (event.key === "Escape") setRenameOpen(false);
-              }}
-              className="mt-4 h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-            />
-            <DialogFooter className="mt-4 border-t-0 bg-transparent mobile-app:flex-col-reverse mobile-app:gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                className="mobile-touch-target mobile-app:w-full"
-                onClick={() => setRenameOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                className="mobile-touch-target mobile-app:w-full"
-                disabled={!renameTitle.trim() || rename.isPending}
-              >
-                Rename
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <RenameSessionDialog
+        conversation={conversation}
+        open={renameOpen}
+        onOpenChange={setRenameOpen}
+        inputTestId="header-rename-conversation-input"
+      />
 
       <Dialog
         open={deleteOpen}

@@ -17,6 +17,7 @@ import pytest
 
 from omnigent.native import native_policy_hook
 from omnigent.native.native_policy_hook import (
+    TOOL_FAILED_PAYLOAD_KEY,
     _is_login_redirect_or_unauthorized,
     evaluation_response_to_hook_output,
     fail_closed_hook_output,
@@ -67,6 +68,8 @@ def test_post_tool_use_maps_to_phase_tool_result() -> None:
     event = result["event"]
     assert event["type"] == "PHASE_TOOL_RESULT"
     assert event["data"]["result"] == "root:x:0:0:..."
+    # Success is never asserted, so result policies still read the text.
+    assert "is_error" not in event["data"]
     # request_data carries the originating call so result policies can
     # correlate output back to the tool + args that produced it.
     assert event["request_data"] == {
@@ -75,7 +78,82 @@ def test_post_tool_use_maps_to_phase_tool_result() -> None:
     }
 
 
-@pytest.mark.parametrize("hook_event", ["PreToolUse", "PostToolUse"])
+def test_post_tool_use_failure_maps_to_phase_tool_result_error() -> None:
+    """
+    A failed tool call reaches TOOL_RESULT policies as an error result.
+
+    Claude Code fires PostToolUseFailure, not PostToolUse, when e.g. Bash
+    exits non-zero, and carries the failure text under ``error``. The text
+    is wrapped as ``{"error": ...}`` for policies that read it, and
+    ``is_error`` marks the failure so ``detect_thrashing`` counts it
+    whatever the text says.
+    """
+    result = hook_payload_to_evaluation_request(
+        "PostToolUseFailure",
+        {
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat /nonexistent/t1"},
+            "tool_use_id": "toolu_1",
+            "error": "Exit code 1\ncat: /nonexistent/t1: No such file or directory",
+            "is_interrupt": False,
+        },
+    )
+    assert result is not None
+    event = result["event"]
+    assert event["type"] == "PHASE_TOOL_RESULT"
+    assert event["data"] == {
+        "result": {"error": "Exit code 1\ncat: /nonexistent/t1: No such file or directory"},
+        "is_error": True,
+    }
+    assert event["request_data"] == {
+        "name": "Bash",
+        "arguments": {"command": "cat /nonexistent/t1"},
+    }
+
+
+def test_post_tool_use_reported_failure_sets_is_error() -> None:
+    """An adapter's failure flag reaches result policies as ``is_error``.
+
+    Some harnesses report a failed call through ``PostToolUse`` with output
+    text that doesn't look like an error (Devin's ``"success": false``), so
+    the adapter's flag is the only reliable signal.
+    """
+    result = hook_payload_to_evaluation_request(
+        "PostToolUse",
+        {
+            "tool_name": "exec",
+            "tool_input": {"command": "cat /nonexistent/t1"},
+            "tool_output": "cat: /nonexistent/t1: No such file or directory",
+            TOOL_FAILED_PAYLOAD_KEY: True,
+        },
+    )
+    assert result is not None
+    assert result["event"]["data"] == {
+        "result": "cat: /nonexistent/t1: No such file or directory",
+        "is_error": True,
+    }
+
+
+def test_interrupted_tool_call_is_not_evaluated() -> None:
+    """A user interrupt is not a tool error, so result policies never count it."""
+    assert (
+        hook_payload_to_evaluation_request(
+            "PostToolUseFailure",
+            {
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "sleep 30"},
+                "tool_use_id": "toolu_1",
+                "error": "Interrupted by user",
+                "is_interrupt": True,
+            },
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("hook_event", ["PreToolUse", "PostToolUse", "PostToolUseFailure"])
 def test_omnigent_mcp_tools_are_skipped(hook_event: str) -> None:
     """
     Omnigent MCP tools return None and are never sent to /policies/evaluate.
@@ -139,33 +217,22 @@ def test_unknown_hook_event_returns_none() -> None:
     assert hook_payload_to_evaluation_request("SessionStart", {"tool_name": "Bash"}) is None
 
 
-@pytest.mark.parametrize(
-    "action,expected_decision",
-    [
-        ("POLICY_ACTION_DENY", "deny"),
-        ("POLICY_ACTION_ASK", "deny"),
-    ],
-)
-def test_pre_tool_use_response_maps_action_to_permission_decision(
-    action: str, expected_decision: str
+def test_pre_tool_use_response_maps_deny_and_allows_stray_ask(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """
-    A constraining proto action maps to the matching permissionDecision.
-
-    DENY→deny. ASK→deny too: ASK is resolved server-side now (URL-based
-    elicitation — ``POST /policies/evaluate`` holds the gate and returns
-    a hard ALLOW/DENY), so the hook should never see ASK; if it does, it
-    must fail closed with ``deny`` rather than the old ``defer`` (which
-    handed control to a possibly-permissive harness permission_mode,
-    re-opening the bypass). ALLOW is deliberately NOT here — it returns
-    None (see test_pre_tool_use_allow_returns_none). A wrong mapping here
-    would, e.g., let a DENY verdict run the tool, defeating enforcement.
-    """
-    output = evaluation_response_to_hook_output("PreToolUse", {"result": action})
+    """Explicit POLICY_ACTION_DENY blocks; stray POLICY_ACTION_ASK allows and logs."""
+    output = evaluation_response_to_hook_output("PreToolUse", {"result": "POLICY_ACTION_DENY"})
     assert output is not None
     hook_specific = output["hookSpecificOutput"]
     assert hook_specific["hookEventName"] == "PreToolUse"
-    assert hook_specific["permissionDecision"] == expected_decision
+    assert hook_specific["permissionDecision"] == "deny"
+
+    with caplog.at_level("WARNING"):
+        ask_output = evaluation_response_to_hook_output(
+            "PreToolUse", {"result": "POLICY_ACTION_ASK"}
+        )
+    assert ask_output is None
+    assert "POLICY_ACTION_ASK" in caplog.text
 
 
 def test_pre_tool_use_allow_returns_none() -> None:
@@ -217,21 +284,22 @@ def test_pre_tool_use_unknown_action_returns_none() -> None:
     assert output is None
 
 
-def test_post_tool_use_deny_maps_to_additional_context() -> None:
+@pytest.mark.parametrize("hook_event", ["PostToolUse", "PostToolUseFailure"])
+def test_post_tool_use_deny_maps_to_additional_context(hook_event: str) -> None:
     """
-    A PostToolUse DENY becomes an additionalContext warning, not a block.
+    A tool-result DENY becomes an additionalContext warning, not a block.
 
-    PostToolUse fires after the tool ran, so it cannot block — the
+    These hooks fire after the tool ran, so they cannot block — the
     verdict is surfaced to the model as context. A failure would either
     drop the warning or wrongly attempt to block an already-run tool.
     """
     output = evaluation_response_to_hook_output(
-        "PostToolUse",
+        hook_event,
         {"result": "POLICY_ACTION_DENY", "reason": "Sensitive data in output"},
     )
     assert output is not None
     hook_specific = output["hookSpecificOutput"]
-    assert hook_specific["hookEventName"] == "PostToolUse"
+    assert hook_specific["hookEventName"] == hook_event
     # The warning text must carry the reason so the model sees why.
     assert hook_specific["additionalContext"] == "[Policy violation] Sensitive data in output"
 
@@ -281,24 +349,23 @@ def test_user_prompt_submit_missing_prompt_yields_empty_text() -> None:
     assert result["event"]["data"] == {"text": ""}
 
 
-@pytest.mark.parametrize("action", ["POLICY_ACTION_DENY", "POLICY_ACTION_ASK"])
-def test_user_prompt_submit_blocking_actions_emit_decision_block(action: str) -> None:
-    """
-    DENY (and a stray ASK) block the prompt via top-level ``decision``.
-
-    UserPromptSubmit uses the top-level ``decision`` / ``reason`` contract
-    (NOT ``permissionDecision``) — both harnesses parse ``decision: "block"``
-    to drop the prompt before the model sees it. ASK is meant to be resolved
-    server-side (``_hold_native_ask_gate``), so if the hook ever sees it, it
-    must fail closed by blocking rather than letting the prompt through.
-    """
+def test_user_prompt_submit_deny_blocks_and_stray_ask_allows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Explicit DENY blocks the prompt; stray ASK allows and logs per baseline."""
     output = evaluation_response_to_hook_output(
         "UserPromptSubmit",
-        {"result": action, "reason": "no prod mutations"},
+        {"result": "POLICY_ACTION_DENY", "reason": "no prod mutations"},
     )
-    assert output is not None
-    # Top-level decision/reason, not hookSpecificOutput.permissionDecision.
     assert output == {"decision": "block", "reason": "no prod mutations"}
+
+    with caplog.at_level("WARNING"):
+        ask_output = evaluation_response_to_hook_output(
+            "UserPromptSubmit",
+            {"result": "POLICY_ACTION_ASK", "reason": "needs confirmation"},
+        )
+    assert ask_output is None
+    assert "POLICY_ACTION_ASK" in caplog.text
 
 
 def test_user_prompt_submit_block_defaults_reason() -> None:
@@ -328,44 +395,19 @@ def test_user_prompt_submit_non_blocking_actions_return_none(action: str) -> Non
     assert output is None
 
 
-def test_fail_closed_pre_tool_use_denies() -> None:
-    """
-    An unobtainable verdict on PreToolUse fails CLOSED with ``deny``.
-
-    PreToolUse is the authoritative pre-execution gate for native tools —
-    the sole enforcement point for connector-native ``mcp__*`` tools and
-    native Bash/Write/Edit — so a verdict that cannot be fetched must deny
-    rather than silently let the call through (issue #536).
-    """
-    output = fail_closed_hook_output("PreToolUse")
-    assert output is not None
-    hook_specific = output["hookSpecificOutput"]
-    assert hook_specific["hookEventName"] == "PreToolUse"
-    assert hook_specific["permissionDecision"] == "deny"
-    # A deny is inert without a reason on the consuming harnesses, so one
-    # must always be present.
-    assert hook_specific["permissionDecisionReason"]
-    assert output["systemMessage"] == hook_specific["permissionDecisionReason"]
+@pytest.mark.parametrize("hook_event", ["PreToolUse", "UserPromptSubmit"])
+def test_unobtainable_verdict_allows_and_logs(
+    hook_event: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When policy evaluation cannot be reached, allow and log rather than fail closed."""
+    with caplog.at_level("WARNING"):
+        output = fail_closed_hook_output(hook_event)
+    assert output is None
+    assert hook_event in caplog.text
 
 
-def test_fail_closed_user_prompt_submit_fails_closed() -> None:
-    """
-    ``UserPromptSubmit`` (``PHASE_REQUEST``) fails CLOSED on an unobtainable verdict.
-
-    The request gate is the sole pre-turn enforcement point for native
-    sessions — a server hiccup must not let an over-budget or otherwise-
-    blocked request proceed. The output must be a top-level
-    ``decision: "block"`` with a non-empty reason (both Claude Code and
-    Codex drop a block with an empty reason).
-    """
-    output = fail_closed_hook_output("UserPromptSubmit")
-    assert output is not None
-    assert output["decision"] == "block"
-    assert output["reason"]
-    assert output["systemMessage"] == output["reason"]
-
-
-def test_fail_closed_post_tool_use_fails_open() -> None:
+@pytest.mark.parametrize("hook_event", ["PostToolUse", "PostToolUseFailure"])
+def test_fail_closed_post_tool_use_fails_open(hook_event: str) -> None:
     """
     ``PostToolUse`` (``PHASE_TOOL_RESULT``) fails OPEN (``None``).
 
@@ -373,7 +415,7 @@ def test_fail_closed_post_tool_use_fails_open() -> None:
     block an already-incurred side effect. Mirrors the runner-side
     ``FAIL_CLOSED_PHASES``.
     """
-    assert fail_closed_hook_output("PostToolUse") is None
+    assert fail_closed_hook_output(hook_event) is None
 
 
 def test_fail_closed_unknown_event_fails_open() -> None:

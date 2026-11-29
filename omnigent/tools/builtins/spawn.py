@@ -21,6 +21,7 @@ from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
 from omnigent.tools.base import Tool, ToolContext
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -616,16 +617,14 @@ class SysSessionListTool(Tool):
             "runner connectivity, creation-origin session id, project, workspace, "
             "last activity time and a last-message excerpt. Pass visibility 'shared' "
             "for sessions other users shared with you, or 'all' for both; those rows "
-            "carry owner. Inspect via sys_agent_get / sys_session_get_info; read "
+            "carry owner. Pass created_by_this_session=true to list the current session’s "
+            "independent workers. Inspect via sys_agent_get / sys_session_get_info; read "
             "transcripts via sys_session_get_history or drive via sys_session_send "
             "by session_id. Pass agent_name to filter the global list, and "
             "archived='include' or 'only' to include or select archived sessions. "
-            "include_archived remains an alias for archived='include'. Calls "
-            "without pagination keep "
-            "the complete result while it fits the tool-output budget; "
-            "larger global session lists return a page with has_more "
-            "metadata and an opaque next_cursor. Pass that cursor to continue; sub_agents stays "
-            "complete."
+            "include_archived remains an alias for archived='include'. The global list "
+            "returns the newest 50 by default. When more remain, pass page.next_cursor "
+            "as cursor. The sub_agents list stays complete."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -644,6 +643,13 @@ class SysSessionListTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": (
+                                'Filter global sessions by project name; "" lists unfiled '
+                                "sessions. Sub_agents is unchanged."
+                            ),
+                        },
                         "agent_name": {
                             "type": "string",
                             "description": (
@@ -671,13 +677,21 @@ class SysSessionListTool(Tool):
                                 "'archived'. Defaults to false."
                             ),
                         },
+                        "created_by_this_session": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: list only sessions this session started "
+                                "(created_by_session_id is your session ID) in the "
+                                "global 'sessions' view, in one call where possible; "
+                                "sub_agents is then empty. Defaults to false."
+                            ),
+                        },
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 100,
                             "description": (
-                                "Optional maximum rows returned from 'sessions'. "
-                                "Omit it to keep the complete result while it fits."
+                                "Optional maximum rows returned from 'sessions'. Defaults to 50."
                             ),
                         },
                         "archived": {
@@ -768,10 +782,10 @@ class SysSessionGetInfoTool(Tool):
     A **global read**: resolves against any session the caller is
     permitted to access (bounded by the server's per-user permission
     model), not just the caller's spawn subtree. Reports lifecycle
-    status, title, agent binding (id + name), runner binding and live
+    status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
-    effective model, parent
-    linkage, workspace / git branch, persisted last-activity time,
+    effective model, current permission mode, parent
+    linkage, workspace / git branch, project, persisted last-activity time,
     outstanding approval prompts, cost, context usage, last error, archive
     state / reason, keep-warm state, and a last-message excerpt.
 
@@ -781,8 +795,9 @@ class SysSessionGetInfoTool(Tool):
     the server observes status; for a claude-native session without its
     status file a quiet lull reads as idle and restarts it. Comparing
     ``running_since`` / ``last_activity_at`` across polls distinguishes a
-    running session that is advancing from one that has stalled. For the
-    conversation transcript, use
+    running session that is advancing from one that has stalled. With
+    ``include_usage`` the metadata includes aggregate cost and tokens by
+    model. For the conversation transcript, use
     ``sys_session_get_history`` instead. List rows carry project,
     workspace, last activity time and a last-message excerpt.
 
@@ -793,7 +808,7 @@ class SysSessionGetInfoTool(Tool):
     inaccessible id.
 
     Runner-dispatched: the runner proxies ``GET /v1/sessions/{id}``
-    (plus best-effort runner status and host readiness lookups) and projects
+    (plus best-effort runner status, host readiness and project name lookups) and projects
     the result. Returns
     ``session_not_found`` when the id is unknown and ``access_denied``
     when the server refuses the read.
@@ -812,7 +827,8 @@ class SysSessionGetInfoTool(Tool):
             "agent binding (id/name), runner binding + connectivity, "
             "host + configured harness readiness, reasoning effort, model "
             "(plus requested, launched, and running when reliable for the harness), "
-            "parent session, workspace, persisted last-activity time, "
+            "current permission mode, parent session, workspace, project_id, project_name, "
+            "persisted last-activity time, "
             "outstanding approval prompts, cost, context usage "
             "(compact_used_fraction is occupancy against the harness's "
             "auto-compaction window when it reports one), last error, "
@@ -821,6 +837,7 @@ class SysSessionGetInfoTool(Tool):
             "server clock; running_since is the start of the current running "
             "period as the server observes status (for claude-native without "
             "its status file, a quiet lull reads as idle and restarts it). "
+            "Pass include_usage: true to aggregate cost and token usage by model. "
             "Global read — any session you can access. Pass session_id to "
             "target one session, or session_ids (up to 20) to describe many "
             'in one call as {"sessions": [...]} with per-item errors; omit '
@@ -851,7 +868,7 @@ class SysSessionGetInfoTool(Tool):
         :returns: Dict with ``"type": "function"`` and a
             ``"function"`` sub-dict; ``session_id`` / ``session_ids`` are
             optional and mutually exclusive, and ``include_host_readiness``
-            opts the batch form into host readiness.
+            opts the batch form into host readiness. ``include_usage`` requests usage totals.
         """
         return {
             "type": "function",
@@ -870,6 +887,14 @@ class SysSessionGetInfoTool(Tool):
                                 "sys_session_send handle. Omit to "
                                 "describe the calling session itself. "
                                 "Mutually exclusive with session_ids."
+                            ),
+                        },
+                        "include_usage": {
+                            "type": "boolean",
+                            "description": (
+                                "Also return the session's cost and token "
+                                "usage so far. Off by default because it sums "
+                                "usage over the session's sub-agents."
                             ),
                         },
                         "session_ids": {
@@ -1095,12 +1120,13 @@ class SysSessionCreateTool(Tool):
       / effort). An error when the project has no default for the host.
 
     An optional ``message`` starts the session's first user turn;
-    an optional ``title`` labels the session.
+    an optional ``title`` labels the session. With ``agent_id``, an optional
+    ``workflow_id`` starts the session as a run of a saved workflow.
 
-    Returns a handle ``{conversation_id, agent_id, title, status, project_id}``. The
-    session runs asynchronously — use ``sys_session_get_history`` /
-    ``sys_session_get_info`` to monitor it. Use ``sys_session_send`` for
-    further child work and ``sys_session_message`` for independent sessions.
+    Returns a handle ``{conversation_id, agent_id, title, status, project_id}``. Independent
+    sessions also include ``project_name``. The session runs asynchronously — use
+    ``sys_session_get_history`` or ``sys_session_get_info`` to monitor it.
+    Use ``sys_session_send`` for child work or ``sys_session_message`` for independent sessions.
     """
 
     @classmethod
@@ -1135,7 +1161,9 @@ class SysSessionCreateTool(Tool):
             "re-upload its bundle. Optionally queue an initial user "
             "message. By default the new session is a child of the caller. "
             "With agent_id, placement='same_host' creates a private independent session "
-            "on the caller's host/workspace; placement='managed' creates one on a new sandbox "
+            "on the caller's host/workspace; placement='host' uses your chosen host_id "
+            "and absolute workspace, optionally creating a git worktree. "
+            "placement='managed' creates one on a new sandbox "
             "using the server's configured default provider. These sessions are grouped as "
             "nested agents when enabled on the server; otherwise they appear at the top level. "
             "Managed creation requires a "
@@ -1143,8 +1171,12 @@ class SysSessionCreateTool(Tool):
             "These placements require orchestration enabled "
             "and a sending session that is private or shared read-only, including its "
             "side-chat source chain. "
+            "project_name files an independent session in your project with that name, "
+            "or in a new one; the project's agent, workspace and git defaults don't apply. "
+            "A project_name other than this session's project makes a standalone "
+            "session there, not a nested agent. "
             "An independent worker's optional "
-            "first message must contain 1–8000 characters. "
+            f"first message must contain 1–{SESSION_MESSAGE_MAX_CHARS} characters. "
             "Independent sessions do not forward replies: "
             "read their status/history, and use sys_session_message for subsequent work. "
             "With the default child placement you can place the child anywhere: `host` picks a "
@@ -1160,7 +1192,8 @@ class SysSessionCreateTool(Tool):
             "different host requires a workspace or worktree there. A child's "
             "worktree is never removed automatically. "
             "Returns {conversation_id, agent_id, title, status, project_id, "
-            "host_id, host_name, workspace, worktree, git_branch, harness}; "
+            "host_id, host_name, workspace, worktree, git_branch, harness} for children. "
+            "Independent results include project_id and project_name. "
             "First-message delivery waits up to 90 seconds after creation; "
             "initial_message reports sent, failed, or pending separately. "
             "For pending, check sys_session_get_info with conversation_id; "
@@ -1198,11 +1231,12 @@ class SysSessionCreateTool(Tool):
                     "properties": {
                         "placement": {
                             "type": "string",
-                            "enum": ["child", "same_host", "managed"],
+                            "enum": ["child", "same_host", "host", "managed"],
                             "description": (
-                                "Default child; same_host or managed launches a private "
+                                "Default child; same_host, host or managed launches a private "
                                 "independent session (agent_id only), grouped in this family "
-                                "when nested agents are enabled."
+                                "when nested agents are enabled, unless project_name names "
+                                "another project."
                             ),
                         },
                         "permission_tier": {
@@ -1212,6 +1246,22 @@ class SysSessionCreateTool(Tool):
                                 "Host tier for a registered or default child agent. "
                                 "Use a tier the user authorized for the target harness."
                             ),
+                        },
+                        "host_id": {
+                            "type": "string",
+                            "description": "Owned host ID; required for placement='host'.",
+                        },
+                        "git": {
+                            "type": "object",
+                            "description": (
+                                "For placement='host', create a new worktree from workspace."
+                            ),
+                            "properties": {
+                                "branch_name": {"type": "string", "minLength": 1},
+                                "base_branch": {"type": "string", "minLength": 1},
+                            },
+                            "required": ["branch_name"],
+                            "additionalProperties": False,
                         },
                         "sandbox_provider": {
                             "type": "string",
@@ -1268,6 +1318,17 @@ class SysSessionCreateTool(Tool):
                                 "The stored session title remains verbatim."
                             ),
                         },
+                        "project_name": {
+                            "type": "string",
+                            "description": (
+                                "Optional project, by the name shown in the UI (not "
+                                "the project id), to file an independent session "
+                                "(same_host, host or managed) in: your existing project "
+                                "with this name, or a new one if you have none. "
+                                "A project other than this session's project gives a "
+                                "standalone session, not a nested agent."
+                            ),
+                        },
                         "message": {
                             "type": "string",
                             "description": (
@@ -1307,6 +1368,22 @@ class SysSessionCreateTool(Tool):
                                 "agent's default."
                             ),
                         },
+                        "permission_mode": {
+                            "type": "string",
+                            "description": (
+                                "Optional permission mode for the new session, in its "
+                                "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
+                                "'approve-for-me' (agent_id only). Modes that skip "
+                                "approval, such as 'bypassPermissions' or 'full-access', "
+                                "are refused. Omit it and a child of a Claude Code "
+                                "session starts in the closest match to that session's "
+                                "current mode, if the agent sets none; another session "
+                                "starts in your current mode when both run Claude Code or "
+                                "Codex and its agent sets none (a mode that skips approval "
+                                "only on your own host), else in "
+                                "the agent's default."
+                            ),
+                        },
                         "speed": {
                             "type": "string",
                             "enum": ["standard", "fast"],
@@ -1330,17 +1407,19 @@ class SysSessionCreateTool(Tool):
                             "type": "string",
                             "description": (
                                 "Placement (agent_id mode): absolute "
-                                "directory the child runs in on the target "
-                                "host, e.g. '/srv/repos/app'. Omit to keep "
-                                "your working directory."
+                                "directory the new session runs in on the target host, "
+                                "e.g. '/srv/repos/app'. Required for placement='host'. "
+                                "For a child on your own host, omit to keep your working "
+                                "directory."
                             ),
                         },
                         "project_id": {
                             "type": "string",
                             "description": (
-                                "Placement (agent_id mode): project id the "
-                                "child joins, e.g. 'project_abc123'. Omit "
-                                "to use the parent session's project."
+                                "Existing project ID, e.g. 'project_abc123'. For a child, "
+                                "omit to inherit the parent's project. An independent session "
+                                "accepts either project_id or project_name and skips "
+                                "project defaults."
                             ),
                         },
                         "worktree": {
@@ -1387,6 +1466,17 @@ class SysSessionCreateTool(Tool):
                                 "Without 'workspace', the worktree is cut from "
                                 "or joined at your working directory. The "
                                 "worktree is never removed automatically."
+                            ),
+                        },
+                        "workflow_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional ID of one of your saved workflows, from "
+                                "sys_workflow_list or sys_workflow_load (agent_id only). "
+                                "The session starts as a run of it, with the workflow's "
+                                "steps as its plan, and the workflow's page lists the run. "
+                                "Still give it a message asking it to run the workflow "
+                                "with the workflow skill."
                             ),
                         },
                     },

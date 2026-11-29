@@ -938,6 +938,7 @@ async def test_only_the_owner_starts_and_lists_side_chats(
         assert response.status_code == 200, response.text
         return response.json()
 
+    # The PR panel reads this as the session-owner signal too, so it must stay is_session_owner.
     assert (await snapshot(owner))["side_chat_allowed"] is True
     # An admin sees owner level but, without the owner grant, no side chats.
     assert (await snapshot(admin))["permission_level"] == LEVEL_OWNER
@@ -1278,6 +1279,8 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
     # Explicit launch args ⇒ drop the source's copied mode labels so a stale
     # permission-mode label can't shadow the freshly chosen mode.
     assert "omnigent.claude_native.permission_mode" in fork_call["dropped_label_keys"]
+    # The pick itself becomes the fork's recorded mode.
+    assert fork_call["extra_labels"]["omnigent.claude_native.permission_mode"] == "auto"
 
 
 @pytest.mark.asyncio
@@ -3285,7 +3288,7 @@ def test_fork_enforces_current_policy_before_creating_destination(
     [
         ("auto-relaxed", "ask", "ask"),
         ("plan", None, "plan"),
-        ("full", None, "auto"),
+        ("full", None, "full"),
         ("ask", "full", "full"),
     ],
 )
@@ -3326,6 +3329,7 @@ def test_antigravity_fork_tier_stamping(source_tier, requested, expected):
 
 
 def test_antigravity_fork_requires_permission_protocol_before_persistence():
+    """Protocol header gate is retired; AG forks succeed without X-Omnigent-Permission-Tiers."""
     from omnigent.native.native_coding_agents import ANTIGRAVITY_NATIVE_CODING_AGENT
 
     source = _make_conversation(labels={"omnigent.wrapper": "antigravity-native-ui"})
@@ -3341,9 +3345,8 @@ def test_antigravity_fork_requires_permission_protocol_before_persistence():
     response = TestClient(_build_app(store, _AgentStore({agent.id: agent}))).post(
         f"/v1/sessions/{source.id}/fork", json={}
     )
-    assert response.status_code == 426, response.text
-    assert response.json()["detail"]["code"] == "permission_tiers_refresh_required"
-    assert not store.fork_calls
+    assert response.status_code == 201, response.text
+    assert len(store.fork_calls) == 1
 
 
 def test_fork_tier_rejected_for_other_harness_and_invalid_value_rejected():

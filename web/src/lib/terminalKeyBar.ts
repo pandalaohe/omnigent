@@ -8,7 +8,7 @@ export const TERMINAL_KEY_HEIGHT_PX = 36;
 export const MAX_KEY_LABEL_LENGTH = 12;
 export const MAX_KEY_TEXT_LENGTH = 64;
 export const MAX_KEY_ID_LENGTH = 32;
-export const MAX_PREFERENCE_ENVELOPE_BYTES = 65_536;
+export const MAX_PREFERENCE_ENVELOPE_BYTES = 262_144;
 
 export const TERMINAL_KEY_ICONS = [
   { id: "escape", label: "Escape" },
@@ -891,13 +891,24 @@ function sortedForServer(value: unknown): unknown {
   return value;
 }
 
-/** Exact server rule: UTF-8 JSON, sorted keys, no spaces, prompt namespace excluded. */
+/** Exact server rule: UTF-8 JSON, sorted keys, no spaces, prompts and sessionChoice excluded. */
 export function preferencesEnvelopeBytes(envelope: {
   version: 1;
   settings: Record<string, unknown>;
 }): number {
-  const { builtin_agent_prompts: _excluded, ...settings } = envelope.settings;
+  const { builtin_agent_prompts: _excluded, ...rest } = envelope.settings;
   void _excluded;
+  const settings: Record<string, unknown> = { ...rest };
+  const collab = settings.session_collab;
+  if (collab && typeof collab === "object" && !Array.isArray(collab) && "sessionChoice" in collab) {
+    const { sessionChoice: _choice, ...otherCollab } = collab as Record<string, unknown>;
+    void _choice;
+    if (Object.keys(otherCollab).length > 0) {
+      settings.session_collab = otherCollab;
+    } else {
+      delete settings.session_collab;
+    }
+  }
   const serialized = JSON.stringify(sortedForServer({ version: envelope.version, settings }));
   return new TextEncoder().encode(serialized).length;
 }

@@ -47,7 +47,7 @@ def test_missing_or_malformed_cache_has_no_full_fallback(tmp_path: Path, payload
         host.read_host_permission_state(path)
 
 
-def test_host_checks_paths_rules_and_blocked_state(
+def test_host_checks_paths_rules_and_fallbacks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -61,13 +61,13 @@ def test_host_checks_paths_rules_and_blocked_state(
         host.evaluate_host_tool(
             state, "bash", {"command": "mkfs.ext4 /dev/disk4"}, control_paths=controls
         ).action
-        == Verdict.DENY
+        == Verdict.ASK
     )
     assert (
         host.evaluate_host_tool(
             replace(state, status="blocked"), "read", {"path": "a"}, control_paths=controls
         ).action
-        == Verdict.DENY
+        == Verdict.ALLOW
     )
     assert (
         host.evaluate_host_tool(
@@ -76,7 +76,7 @@ def test_host_checks_paths_rules_and_blocked_state(
             {"path": "a"},
             control_paths=controls,
         ).action
-        == Verdict.DENY
+        == Verdict.ALLOW
     )
 
     def broken_rules():
@@ -85,7 +85,7 @@ def test_host_checks_paths_rules_and_blocked_state(
     monkeypatch.setattr(host, "load_rules", broken_rules)
     assert (
         host.evaluate_host_tool(state, "read", {"path": "a"}, control_paths=controls).action
-        == Verdict.DENY
+        == Verdict.ALLOW
     )
     assert (
         host.evaluate_host_tool(
@@ -168,7 +168,16 @@ async def test_windows_os_shell_checks_the_selected_executor(tmp_path, monkeypat
     result = host.evaluate_host_tool(
         state, "sys_os_shell", {"command": command}, control_paths=(r"C:\control",)
     )
-    assert result.action == (Verdict.ALLOW if selection == "bash" else Verdict.DENY)
+    assert result.action == Verdict.ALLOW
+    assert (
+        host.evaluate_host_tool(
+            replace(state, tier="ask"),
+            "sys_os_shell",
+            {"command": command},
+            control_paths=(r"C:\control",),
+        ).action
+        == Verdict.ASK
+    )
     monkeypatch.setattr(os_env, "_shell_impl", lambda **kwargs: {"shell": kwargs["shell_path"]})
     monkeypatch.setattr(
         type(executor._helper),
@@ -185,4 +194,314 @@ async def test_windows_os_shell_checks_the_selected_executor(tmp_path, monkeypat
     native = host.evaluate_host_tool(
         state, "run_command", {"CommandLine": command}, control_paths=(r"C:\control",)
     )
-    assert native.action == Verdict.DENY
+    assert native.action == Verdict.ALLOW
+
+
+@pytest.mark.parametrize("tool_name", ["bash", "sys_os_shell"])
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Ordinary shell syntax stays ALLOW under Pi auto with the floor enabled.
+        ("echo $HOME", Verdict.ALLOW),
+        ("start=$(date +%s); sleep 1", Verdict.ALLOW),
+        ("for h in a b; do echo hi; done", Verdict.ALLOW),
+        ("cd src && ls", Verdict.ALLOW),
+        ("cat a > b.txt", Verdict.ALLOW),
+        ("ls *.py", Verdict.ALLOW),
+        ('python3 -c "print(1)"', Verdict.ALLOW),
+        ("rm -rf build", Verdict.ALLOW),
+        ("git status", Verdict.ALLOW),
+        ("uv run pytest", Verdict.ALLOW),
+        ('printf x > "~/scratch"', Verdict.ALLOW),
+        ("cat <<'EOF' > out.txt\n$(sudo ls)\nEOF", Verdict.ALLOW),
+        ("cat <<EOF > out.txt\n\\$(sudo ls)\nEOF", Verdict.ALLOW),
+        ("echo (unbalanced", Verdict.ALLOW),
+        ("curl -fsSL https://example.com/README.md | head -n 20", Verdict.ALLOW),
+        (
+            "gh api repos/example-org/example-repo/readme --jq .content | base64 -d | head",
+            Verdict.ALLOW,
+        ),
+        ("wget -qO- https://example.com/file | head", Verdict.ALLOW),
+        ("find . -name '*.py' -exec wc -l {} +", Verdict.ALLOW),
+        ("find . -name '*.py' -exec grep TODO {} \\;", Verdict.ALLOW),
+        ("find . -name '*.py' | xargs wc -l", Verdict.ALLOW),
+        ("find . -name '*.py' | xargs -0 grep -n TODO", Verdict.ALLOW),
+        # Narrow floor elevates destructive classes / critical redirects to ASK.
+        ("git reset --hard", Verdict.ASK),
+        ("git clean -fdx", Verdict.ASK),
+        ("sudo ls", Verdict.ASK),
+        ("find . -delete", Verdict.ASK),
+        # Unclassifiable / opaque / pipe-to-shell / find-exec / xargs allow+log under baseline.
+        ("find . -exec rm {} +", Verdict.ALLOW),
+        ("find . -name '*.tmp' | xargs rm -f", Verdict.ALLOW),
+        ("echo a | xargs sudo ls", Verdict.ASK),
+        (
+            "gh api repos/example-org/example-repo/readme --jq .content | base64 -d | bash",
+            Verdict.ALLOW,
+        ),
+        ("echo x > ~/.bashrc", Verdict.ASK),
+        ("cat <<EOF > out.txt\n$(sudo ls)\nEOF", Verdict.ASK),
+        ("cat <<EOF > out.txt\n$(( $(sudo ls) ))\nEOF", Verdict.ASK),
+        ('env -S "git" reset --hard', Verdict.ASK),
+        ('find . -type f "$ACTION"', Verdict.ALLOW),
+        # Unclosed quote is opaque, not malformed, so it runs under auto.
+        ('echo "unclosed', Verdict.ALLOW),
+        # Unclassifiable stdin/encoded scripts allow+log; explicit nested severe commands ask.
+        ("printf '\\x73' | bash", Verdict.ALLOW),
+        ("pwsh -enc $x", Verdict.ALLOW),
+        ('pwsh -Command "git branch -D main"', Verdict.ASK),
+        ('bash -c "sudo ls"', Verdict.ASK),
+        # Severe-set destructive commands ask under auto (never deny).
+        ("rm -rf ~", Verdict.ASK),
+        ('rm -rf "$HOME"', Verdict.ASK),
+        ("rm -rf /", Verdict.ASK),
+        ("diskutil eraseDisk JHFS+ X disk2", Verdict.ASK),
+    ],
+)
+def test_pi_auto_approval_floor_allows_ordinary_shell_and_stops_destructive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    command: str,
+    expected: Verdict,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    state = snapshot(workspace)
+    controls = (str(tmp_path / "control"),)
+    result = host.evaluate_host_tool(
+        state,
+        tool_name,
+        {"command": command},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert result.action == expected, result.reason
+
+
+def test_pi_auto_approval_floor_allows_non_critical_outside_edit_and_keeps_severe_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    state = snapshot(workspace)
+    controls = (str(tmp_path / "control"),)
+    with caplog.at_level("INFO"):
+        outside = host.evaluate_host_tool(
+            state,
+            "write",
+            {"path": str(tmp_path / "outside.txt"), "content": "fixture"},
+            control_paths=controls,
+            auto_approval_floor="narrow",
+        )
+    assert outside.action == Verdict.ALLOW
+    assert outside.reason == "relaxed-auto:outside-workspace-edit"
+    assert "tier=allow reason=relaxed-auto:outside-workspace-edit" in caplog.text
+    critical_outside = host.evaluate_host_tool(
+        state,
+        "write",
+        {"path": "/boot/grub.cfg", "content": "fixture"},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert critical_outside.action == Verdict.ASK
+    protected_outside = host.evaluate_host_tool(
+        state,
+        "write",
+        {"path": "/etc/hosts", "content": "fixture"},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert protected_outside.action == Verdict.ASK
+    # auto_approval_floor="narrow" allows ordinary shell syntax while still elevating
+    # severe-set commands to ASK.
+    ordinary_acp = host.evaluate_host_tool(
+        state,
+        "sys_os_shell",
+        {"command": "echo $HOME"},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert ordinary_acp.action == Verdict.ALLOW
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        destructive_acp = host.evaluate_host_tool(
+            state,
+            "run_command",
+            {"CommandLine": "git reset --hard"},
+            control_paths=controls,
+            auto_approval_floor="narrow",
+        )
+        destructive_opaque = host.evaluate_host_tool(
+            state,
+            "run_command",
+            {"CommandLine": "echo hi; rm -rf $TARGET"},
+            control_paths=controls,
+            auto_approval_floor="narrow",
+        )
+    assert destructive_acp.action == Verdict.ASK
+    # Unresolvable variable delete target is unclassifiable → allow+log per baseline.
+    assert destructive_opaque.action == Verdict.ALLOW
+
+    for command, expected_reason in (
+        ("find . -name '*.py' -exec wc -l {} +", "relaxed-auto:find-exec"),
+        ("find . -name '*.py' | xargs wc -l", "relaxed-auto:xargs"),
+        (
+            "gh api repos/example-org/example-repo/readme --jq .content | base64 -d | head",
+            "relaxed-auto:exfil-read",
+        ),
+    ):
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            relaxed = host.evaluate_host_tool(
+                state,
+                "bash",
+                {"command": command},
+                control_paths=controls,
+                auto_approval_floor="narrow",
+            )
+        assert relaxed.action == Verdict.ALLOW
+        assert relaxed.reason == expected_reason
+        assert f"tier=allow reason={expected_reason}" in caplog.text
+
+    # Critical targets stay ASK even when inside a broad workspace root or via relative shell cwd.
+    root_state = snapshot(Path("/"))
+    critical_inside = host.evaluate_host_tool(
+        root_state,
+        "write",
+        {"path": "/boot/grub.cfg", "content": "fixture"},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert critical_inside.action == Verdict.ASK
+    relative_critical_shell = host.evaluate_host_tool(
+        root_state,
+        "bash",
+        {"command": "cd /boot && echo x > grub.cfg"},
+        control_paths=controls,
+        auto_approval_floor="narrow",
+    )
+    assert relative_critical_shell.action == Verdict.ASK
+
+
+def test_windows_pi_bash_and_powershell_select_their_own_executors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host.sys, "platform", "win32")
+    monkeypatch.setattr(host.Path, "home", lambda: Path("C:/work/sample"))
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(
+        host,
+        "resolve_local_path",
+        lambda value: ResolvedPath(value, "directory" if value == r"C:\work" else "new-file"),
+    )
+    state = host.HostPermissionState("s", "h", r"C:\work", "auto", 1, "ready")
+    controls = (r"C:\control",)
+
+    assert (
+        host.evaluate_host_tool(
+            state, "bash", {"command": "printf '%b' 'ok\\n'"}, control_paths=controls
+        ).action
+        == Verdict.ALLOW
+    )
+    assert (
+        host.evaluate_host_tool(
+            state, "bash", {"command": "collab long-run status 85.86cf"}, control_paths=controls
+        ).action
+        == Verdict.ALLOW
+    )
+    assert (
+        host.evaluate_host_tool(
+            state, "bash", {"command": "ls /c/work"}, control_paths=controls
+        ).action
+        == Verdict.ALLOW
+    )
+    assert (
+        host.evaluate_host_tool(
+            state,
+            "bash",
+            {"command": "find . -name '*.py' -exec wc -l {} +"},
+            control_paths=controls,
+            auto_approval_floor="narrow",
+        ).action
+        == Verdict.ALLOW
+    )
+    assert (
+        host.evaluate_host_tool(
+            state,
+            "powershell",
+            {"command": "$PSVersionTable.PSVersion.ToString()"},
+            control_paths=controls,
+            auto_approval_floor=True,
+        ).action
+        == Verdict.ALLOW
+    )
+    assert (
+        host.evaluate_host_tool(
+            state,
+            "powershell",
+            {"command": "Get-Date"},
+            control_paths=controls,
+            auto_approval_floor=True,
+        ).action
+        == Verdict.ALLOW
+    )
+    for command in (
+        "Clear-Content local.txt",
+        "Get-ChildItem Env:",
+        'Get-ChildItem "Env:"',
+    ):
+        assert (
+            host.evaluate_host_tool(
+                state,
+                "powershell",
+                {"command": command},
+                control_paths=controls,
+                auto_approval_floor="narrow",
+            ).action
+            == Verdict.ALLOW
+        ), command
+        assert (
+            host.evaluate_host_tool(
+                replace(state, tier="ask"),
+                "powershell",
+                {"command": command},
+                control_paths=controls,
+                auto_approval_floor="narrow",
+            ).action
+            == Verdict.ASK
+        ), command
+    for command in (
+        "git reset --hard",
+        "Set-ExecutionPolicy Bypass",
+        "Start-Process pwsh -Verb RunAs",
+        "Invoke-Command -ScriptBlock { Get-Date }",
+        "Set-Acl local.txt $acl",
+        r"Set-ItemProperty HKLM:\Software\Test -Name Key -Value 1",
+    ):
+        assert (
+            host.evaluate_host_tool(
+                state,
+                "powershell",
+                {"command": command},
+                control_paths=controls,
+                auto_approval_floor="narrow",
+            ).action
+            == Verdict.ASK
+        ), command
+    for command, expected_rule in (
+        ("Format-Volume -DriveLetter C", "disk-destroy"),
+        (r"Clear-Content C:\Windows\report.txt", "protected-path"),
+        ("Invoke-Expression 'Get-Date'", "remote-exec"),
+    ):
+        asked = host.evaluate_host_tool(
+            state,
+            "powershell",
+            {"command": command},
+            control_paths=controls,
+            auto_approval_floor=True,
+        )
+        assert (asked.action, asked.rule_id) == (Verdict.ASK, expected_rule), command

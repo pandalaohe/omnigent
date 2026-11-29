@@ -59,12 +59,14 @@ function TreeGlyph({ state }: { state: WorktreeState }) {
 export function WorktreeStatusMark({
   sessionId,
   className,
+  enabled = true,
 }: {
   sessionId: string | null | undefined;
   className?: string;
+  enabled?: boolean;
 }) {
-  const { data, supported, isError, isFetching } = useWorktreeStatus(sessionId);
-  if (!sessionId || !supported) return null;
+  const { data, supported, isError, isFetching } = useWorktreeStatus(sessionId, { enabled });
+  if (!sessionId || !supported || !enabled) return null;
   const state: WorktreeState = isError || isFetching || !data ? "unknown" : data.own.state;
   const label = WORKTREE_LABELS[state];
   const blockers = (data?.blockers ?? []).filter(

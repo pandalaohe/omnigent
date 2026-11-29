@@ -37,6 +37,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Final
@@ -126,6 +127,34 @@ def usage_read_request_allowed(request: HTTPConnection) -> bool:
     return scope_allows("usage:read", request.scope.get("method", ""), request.url.path)
 
 
+ADMIN_VIEW_COOKIE = "omnigent_admin_view"
+_admin_view_enabled: ContextVar[bool] = ContextVar("admin_view_enabled", default=True)
+
+
+def effective_admin(eligible: bool) -> bool:
+    """Apply the browser view without changing the account's admin role."""
+    return eligible and _admin_view_enabled.get()
+
+
+class AdminViewMiddleware:
+    """Apply the browser preference to HTTP requests and WebSocket connections."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        token = _admin_view_enabled.set(
+            HTTPConnection(scope).cookies.get(ADMIN_VIEW_COOKIE) != "off"
+        )
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            _admin_view_enabled.reset(token)
+
+
 # Path prefixes a restricted (device-grant or machine client-credential)
 # access token may reach.
 # Fail-closed allowlist: a token carrying a ``scope`` claim is rejected on
@@ -151,6 +180,8 @@ _DELEGATED_ALLOWED_PREFIXES = (
     "/v1/mcp",
     "/v1/skills",
     "/v1/runners",
+    # Agents save and load their owner's workflows through these routes.
+    "/v1/workflows",
     "/oauth/token",
     "/oauth/revoke",
 )
@@ -954,6 +985,9 @@ class UnifiedAuthProvider(AuthProvider):
         # a hit on one path would replay past both checks on every other.
         grant_id = payload.get("grant_id")
         scope = payload.get("scope")
+        purpose = payload.get("purpose")
+        if isinstance(purpose, str) and purpose:
+            request.state.auth_purpose = purpose
         # Only client-credentials tokens (scope without a grant) are machine
         # principals. Every user-backed credential carries the account generation.
         if self._account_check is not None and not (scope is not None and grant_id is None):
@@ -1018,7 +1052,7 @@ class UnifiedAuthProvider(AuthProvider):
                 return None
             return user_id
 
-        if self._account_check is None:
+        if self._account_check is None and purpose is None:
             remaining = payload.get("exp", 0) - time.time()
             if remaining > 0:
                 self._cookie_cache[cache_key] = (user_id, time.monotonic() + remaining)

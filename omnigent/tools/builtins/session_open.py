@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from omnigent.tools.base import Tool
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 
 
 class SysSessionOpenTool(Tool):
@@ -138,7 +139,7 @@ class SysSessionOpenTool(Tool):
                         },
                         "message": {
                             "type": "string",
-                            "maxLength": 16000,
+                            "maxLength": SESSION_MESSAGE_MAX_CHARS,
                             "description": (
                                 "Optional first message, delivered as a peer "
                                 "message from you; replies come back as peer "

@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewTerminalButton } from "./NewTerminalButton";
 
@@ -57,7 +58,7 @@ async function openMenu() {
 }
 async function options() {
   await openMenu();
-  fireEvent.click(screen.getByRole("button", { name: "Shell options" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Options" }));
   await screen.findByText("Shell options");
 }
 beforeEach(() => {
@@ -90,11 +91,12 @@ describe("unified shell entry", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
   it("uses the shell selected in Options as the next default", async () => {
+    const user = userEvent.setup();
     render(<NewTerminalButton conversationId="session" />);
     await options();
-    fireEvent.change(screen.getByRole("combobox", { name: "Shell" }), {
-      target: { value: "bash" },
-    });
+    const shell = screen.getByRole("combobox", { name: "Shell" });
+    await user.click(shell);
+    await user.selectOptions(shell, "bash");
     fireEvent.click(screen.getByRole("button", { name: "Open shell" }));
     await waitFor(() =>
       expect(state.local).toHaveBeenCalledWith(expect.objectContaining({ terminal: "bash" })),
@@ -118,7 +120,8 @@ describe("unified shell entry", () => {
   it("has one default Shell entry and no separate Admin entry", async () => {
     render(<NewTerminalButton conversationId="session" />);
     await openMenu();
-    expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+    expect(screen.getAllByRole("menuitem")).toHaveLength(2);
+    expect(screen.getByRole("menuitem", { name: "Options" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitem", { name: "Shell (zsh)" }));
     expect(state.launch).toHaveBeenCalledWith("zsh", expect.any(Object));
   });
@@ -148,12 +151,13 @@ describe("unified shell entry", () => {
     );
   });
   it("admin defaults to Off and other-host opening preserves the selected Read tier", async () => {
+    const user = userEvent.setup();
     const created = vi.fn();
     render(<NewTerminalButton conversationId="session" onCreated={created} />);
     await options();
-    fireEvent.change(screen.getByRole("combobox", { name: "Host" }), {
-      target: { value: "host-b" },
-    });
+    const host = screen.getByRole("combobox", { name: "Host" });
+    await user.click(host);
+    await user.selectOptions(host, "host-b");
     fireEvent.click(screen.getByRole("checkbox", { name: "Administrator" }));
     const group = within(screen.getByRole("radiogroup", { name: "Initial agent access" }));
     expect(group.getByRole("radio", { name: "Off" })).toHaveAttribute("aria-checked", "true");

@@ -11,10 +11,12 @@ import { keepWarmTooltipLine } from "@/lib/keepWarmStatus";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { cn } from "@/lib/utils";
 import type { ReactElement } from "react";
-import { CircleAlertIcon } from "lucide-react";
+import { CircleAlertIcon, SquareTerminalIcon } from "lucide-react";
 
 export interface SessionStateBadgeProps {
   state: SessionState;
+  /** In the sidebar, the tag takes the row highlight's color instead of clashing with it. */
+  inSidebar?: boolean;
   /**
    * Render the cold keep-warm treatment (blue dot / blue framed tag) for the
    * unseen and awaiting states. Other states are unaffected.
@@ -53,7 +55,7 @@ function awaitingTooltip(count: number, terminalReason: string | undefined): str
   return count === 1 ? "1 approval prompt waiting" : `${count} approval prompts waiting`;
 }
 
-function describe(state: SessionState, cold: boolean): Visual {
+function describe(state: SessionState, cold: boolean, inSidebar: boolean): Visual {
   switch (state.kind) {
     case "awaiting": {
       const tooltip = awaitingTooltip(state.count, state.terminalReason);
@@ -70,7 +72,9 @@ function describe(state: SessionState, cold: boolean): Visual {
             className={cn(
               cold
                 ? "border-keep-cold bg-keep-cold/15 text-keep-cold"
-                : "border-transparent bg-brand-accent/15 text-brand-accent",
+                : inSidebar
+                  ? "border-transparent bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
+                  : "border-transparent bg-brand-accent/15 text-brand-accent",
             )}
           >
             {label}
@@ -79,11 +83,27 @@ function describe(state: SessionState, cold: boolean): Visual {
       };
     }
     case "running": {
-      const tooltip = state.background ? "Working in the background" : "Session running";
+      if (state.background) {
+        // Static terminal glyph (as on the composer's background-task pill): a
+        // dev server left running between turns must not read as a busy turn.
+        return {
+          kind: state.kind,
+          ariaLabel: "Working in the background",
+          tooltip: "Working in the background",
+          cold: false,
+          render: () => (
+            <SquareTerminalIcon
+              aria-hidden
+              strokeWidth={1.5}
+              className="size-3.5 shrink-0 text-muted-foreground"
+            />
+          ),
+        };
+      }
       return {
         kind: state.kind,
-        ariaLabel: tooltip,
-        tooltip,
+        ariaLabel: "Working",
+        tooltip: "Session is working",
         cold: false,
         render: () => <RunningDot className="size-3" />,
       };
@@ -141,8 +161,9 @@ export function SessionStateBadge({
   state,
   cold = false,
   keepWarm = null,
+  inSidebar = false,
 }: SessionStateBadgeProps) {
-  const visual = describe(state, cold);
+  const visual = describe(state, cold, inSidebar);
   const coldLine = visual.cold ? keepWarmTooltipLine(keepWarm) : null;
   return (
     <Tooltip>

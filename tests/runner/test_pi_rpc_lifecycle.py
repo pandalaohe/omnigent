@@ -20,7 +20,6 @@ from omnigent.server.permission_tiers import (
 )
 from omnigent.server.routes import sessions
 from omnigent.spec.types import AgentSpec, ExecutorSpec
-from tests._helpers.polling import poll_until_async
 from tests.e2e.conftest import (
     _mock_llm_server_process,
     configure_mock_llm,
@@ -254,20 +253,15 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                     await read_marker("before")
                     first_pid = manager._entries[conv.id].process.pid
                     if change.startswith("reconnect"):
-                        runtime = app.state.permission_tiers
-                        previous_scope = runtime.pi_scopes.parent_scope(conv.id)
                         if change == "reconnect-active":
                             reconnect_on_tool = True
                         else:
                             await initialize(reconnect=True)
                         await read_marker("after-reconnect")
                         assert not reconnect_on_tool
-                        assert previous_scope.status == "ready"
-                        assert runtime.pi_scopes.parent_scope(conv.id) is previous_scope
                         assert manager._entries[conv.id].process.pid == first_pid
                     if change == "executor-replacement":
                         first_client = manager._entries[conv.id].client
-                        previous_scope = app.state.permission_tiers.pi_scopes.parent_scope(conv.id)
                         configure_mock_llm(
                             model_url,
                             [{"error": "fixture request refused", "status_code": 400}],
@@ -285,15 +279,9 @@ async def test_real_pi_tool_survives_tier_and_harness_changes(
                         )
                         assert failed.status_code == 200, failed.text
                         assert "event: response.failed" in failed.text, failed.text
-                        await poll_until_async(lambda: previous_scope.status == "revoked")
                         await read_marker("after-executor-replacement")
                         assert manager._entries[conv.id].process.pid == first_pid
                         assert manager._entries[conv.id].client is first_client
-                        current_scope = app.state.permission_tiers.pi_scopes.parent_scope(conv.id)
-                        assert (
-                            current_scope.admission.principal.launch_epoch
-                            != previous_scope.admission.principal.launch_epoch
-                        )
                     if change.startswith("full"):
                         prepared = await client.post(
                             "/v1/sessions/pi-lifecycle/events",

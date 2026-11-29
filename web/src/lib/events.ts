@@ -2,6 +2,7 @@ import type { AssistantMessagePhase } from "./conversationItems";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { TerminalAccessRequest } from "./terminalAccess";
+import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
 //
 // Hand-ported. When _events.py changes, update this file and the
@@ -196,6 +197,8 @@ export interface ElicitationRequest {
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
   elicitationId: string;
+  /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
+  isBlocking?: false;
   /**
    * Session that owns the parked elicitation Future. Usually the
    * active session; set to a child session id when the server mirrors
@@ -230,6 +233,8 @@ export interface ElicitationRequest {
    * PermissionRequest for non-AskUserQuestion tools).
    */
   askUserQuestion?: Record<string, unknown> | null;
+  /** Producer-supplied extra (workflow questions only): the ID of the plan step the question is about. */
+  journalStep?: string;
   /**
    * Producer-supplied extra (claude-native only): the FULL
    * ``ExitPlanMode`` tool_input, untruncated — present when the
@@ -253,10 +258,11 @@ export interface ElicitationRequest {
    * without dumping the full Codex JSON-RPC payload.
    */
   codexCommand?: {
-    command: string;
+    command: string | null;
     cwd: string | null;
     reason: string | null;
     execPolicyAmendment: string[] | null;
+    requestFingerprint?: string | null;
   } | null;
   /**
    * Producer-supplied extra (claude-native edit-tool prompts only):
@@ -628,6 +634,7 @@ export const TERMINAL_PROMPT_BLOCKED_ON = "terminal prompt";
  *   (server-computed, the cost-budget total). Present only when the
  *   session is priced; absent on an unpriced session or a broadcast
  *   carrying no cost change, in which case the cached value is kept.
+ * - `costHidden`: the operator hides USD cost; clear any cached cost.
  * - `usageByModel`: per-model breakdown of the subtree usage, keyed by
  *   raw harness model id; absent on a broadcast carrying no per-model
  *   change (the client keeps its cached map).
@@ -641,6 +648,7 @@ export interface SessionUsageEvent {
   contextModel?: string | null;
   providerUsageLimits?: ProviderUsageLimitsSnapshot | null;
   totalCostUsd?: number;
+  costHidden?: true;
   usageByModel?: Record<string, ModelUsage>;
 }
 
@@ -998,6 +1006,17 @@ export interface SessionChildSessionUpdatedEvent {
 }
 
 /**
+ * `session.journal.appended` — an entry was appended to the session's journal.
+ * Transient: a client that reconnects catches up from the REST journal.
+ */
+export interface SessionJournalAppendedEvent {
+  type: "session_journal_appended";
+  conversationId: string;
+  /** The new entry, shaped like a `GET …/journal` entry. */
+  entry: JournalEntry;
+}
+
+/**
  * `session.changed_files.invalidated` — the session's changed-files list
  * may have changed; the consumer should refetch it. Coarse signal (no
  * per-file payload).
@@ -1054,9 +1073,8 @@ export interface SessionPresenceEvent {
  * `session.superseded` — this conversation was superseded and the client
  * should follow to `targetConversationId`.
  *
- * Emitted when a Claude `/clear` rotates a session away: the old
- * conversation keeps its history but the live terminal moves to a fresh
- * conversation. A client actively viewing the old conversation
+ * Emitted when `/clear` or `/rewind` moves a session's work to another
+ * conversation; the old one keeps its history. A client actively viewing the old conversation
  * auto-redirects. Live-only (no SSE replay): a client connecting after
  * the rotation instead renders the persisted notice message appended to
  * the old conversation.
@@ -1067,8 +1085,8 @@ export interface SessionSupersededEvent {
   conversationId: string;
   /** The conversation id to redirect to. */
   targetConversationId: string;
-  /** Why the session was superseded. Currently always `"clear"`. */
-  reason: "clear";
+  /** Why the session was superseded. */
+  reason: "clear" | "rewind";
 }
 
 /**
@@ -1190,9 +1208,11 @@ export type StreamEvent =
       sinceMs: number | null;
       /** The native agent accepted the input; it may wait for the turn's next step. */
       received?: boolean;
+      canDismiss?: boolean;
       /** The client's id for the input, for a sender whose POST has not returned yet. */
       stableId?: string;
     }
+  | { type: "session_input_dismissed"; pendingId: string }
   | SessionInterruptedEvent
   | SessionCreatedEvent
   | SessionSupersededEvent
@@ -1200,6 +1220,7 @@ export type StreamEvent =
   | SessionResourceDeletedEvent
   | SessionResourceChangedEvent
   | SessionChildSessionUpdatedEvent
+  | SessionJournalAppendedEvent
   | SessionChangedFilesInvalidatedEvent
   | SessionTerminalActivityEvent
   | SessionModelOptionsEvent

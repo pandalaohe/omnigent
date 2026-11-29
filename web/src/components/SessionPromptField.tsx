@@ -1,6 +1,8 @@
 import { Textarea } from "@/components/ui/textarea";
 import { PromptNotSent } from "@/components/PromptNotSent";
 
+export const SESSION_PROMPT_MAX_BYTES = 60 * 1024;
+
 export function SessionPromptField({
   value,
   onChange,
@@ -22,19 +24,19 @@ export function SessionPromptField({
         <Textarea
           value={value}
           onChange={(event) => onChange(event.target.value)}
-          maxLength={16384}
           rows={2}
           placeholder="Nothing added"
-          aria-invalid={bytes > 16384}
+          aria-invalid={bytes > SESSION_PROMPT_MAX_BYTES}
           className="min-h-16"
         />
       </label>
       <p className="mt-1 text-xs text-muted-foreground">
-        Optional · Added after Startup prompts · {bytes.toLocaleString()} / 16,384 bytes
+        Optional · Added after Startup prompts · {bytes.toLocaleString()} /{" "}
+        {SESSION_PROMPT_MAX_BYTES.toLocaleString()} bytes
       </p>
-      {bytes > 16384 && (
+      {bytes > SESSION_PROMPT_MAX_BYTES && (
         <p role="alert" className="text-xs text-destructive">
-          Shorten the prompt to 16 KiB or less.
+          Shorten the prompt to {SESSION_PROMPT_MAX_BYTES / 1024} KiB or less.
         </p>
       )}
     </details>

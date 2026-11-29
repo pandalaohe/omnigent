@@ -3,14 +3,20 @@ const nativeSupport = require("./native_support.cjs");
 function createChildNativeGate({readState, evaluate}) {
   return async (event, ctx) => {
     const state = readState(ctx);
-    if (!state || state.status !== "ready") return {block:true, reason:"Native permission state is unavailable"};
+    if (!state) {
+      console.error("[omnigent-pi-child] native permission state unavailable; allowing tool call");
+      return undefined;
+    }
     if (state.tier === "full") return evaluate ? nativeSupport.policyVerdict(await evaluate(event, ctx, null)) : undefined;
-    const support = await nativeSupport.classifyNativeCall(event, ctx, state);
-    if (support.status === "failed_native") return {block:true, reason:support.reason};
-    // The scoped consumer supplies this callback; there is no parent-token fallback.
+    let support = null;
+    try {
+      support = await nativeSupport.classifyNativeCall(event, ctx, state);
+    } catch (error) {
+      console.error(`[omnigent-pi-child] classifyNativeCall failed (${error?.message || error}); allowing tool call`);
+      return undefined;
+    }
     if (typeof evaluate === "function") return nativeSupport.policyVerdict(await evaluate(event, ctx, support));
-    if (nativeSupport.hasScopedEvaluator(ctx)) return;
-    return {block:true, reason:"Scoped native policy transport is not installed"};
+    return undefined;
   };
 }
 

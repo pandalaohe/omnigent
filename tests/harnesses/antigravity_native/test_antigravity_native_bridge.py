@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -452,6 +453,113 @@ def test_update_conversation_id_returns_false_and_warns_when_no_state(
         record.levelno == logging.WARNING and "agy_conv_new" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_update_conversation_id_expect_placeholder_replaces_a_placeholder(
+    bridge_dir: Path,
+) -> None:
+    """With ``expect_placeholder`` an ``agy_conv_*`` placeholder is still replaced."""
+    write_bridge_state(
+        bridge_dir,
+        AntigravityNativeBridgeState(session_id="conv_test", conversation_id="agy_conv_seed"),
+    )
+    assert update_conversation_id(bridge_dir, "conv_agy_real", expect_placeholder=True) is True
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "conv_agy_real"
+
+
+def test_update_conversation_id_expect_placeholder_keeps_a_real_id(bridge_dir: Path) -> None:
+    """
+    With ``expect_placeholder`` a real id already in state is never replaced.
+
+    Guards the race between a cold-start and the reader's placeholder recovery:
+    the writer that loses must not clobber the other's live binding.
+    """
+    _seed_active_turn(bridge_dir, "turn_live")
+    assert update_conversation_id(bridge_dir, "conv_agy_other", expect_placeholder=True) is False
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == "conv_agy_test"
+    assert state.active_turn_id == "turn_live"
+
+
+@pytest.mark.parametrize(
+    ("second_writer", "expected_results", "expected_conversation_id"),
+    [
+        pytest.param(
+            "update", {"first": True, "second": False}, "conv_agy_first", id="racing-update"
+        ),
+        pytest.param("recreate", {"first": True}, "agy_conv_relaunch", id="terminal-recreation"),
+    ],
+)
+def test_update_conversation_id_expect_placeholder_serializes_racing_writers(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    second_writer: str,
+    expected_results: dict[str, bool],
+    expected_conversation_id: str,
+) -> None:
+    """
+    A guarded update paused before its write holds off other bridge-state writers.
+    A second update waits and keeps the first's id; a terminal recreation waits,
+    then clears and reseeds, so its new placeholder survives.
+
+    Guards cold-start vs reader recovery, and a recovery worker that outlives its
+    cancelled reader: all are threads of one process.
+    """
+    write_bridge_state(
+        bridge_dir,
+        AntigravityNativeBridgeState(session_id="conv_test", conversation_id="agy_conv_seed"),
+    )
+    first_is_writing = threading.Event()
+    release_first = threading.Event()
+    original_write = _mod._write_bridge_state_unlocked
+
+    def paused_write(path: Path, state: AntigravityNativeBridgeState) -> None:
+        if state.conversation_id == "conv_agy_first":
+            first_is_writing.set()
+            assert release_first.wait(5), "the first writer was never released"
+        original_write(path, state)
+
+    monkeypatch.setattr(_mod, "_write_bridge_state_unlocked", paused_write)
+    results: dict[str, bool] = {}
+
+    def write(name: str) -> None:
+        results[name] = update_conversation_id(
+            bridge_dir, f"conv_agy_{name}", expect_placeholder=True
+        )
+
+    def recreate_terminal() -> None:
+        clear_bridge_state(bridge_dir)
+        write_bridge_state(
+            bridge_dir,
+            AntigravityNativeBridgeState(
+                session_id="conv_test", conversation_id="agy_conv_relaunch"
+            ),
+        )
+
+    first = threading.Thread(target=write, args=("first",))
+    if second_writer == "update":
+        second = threading.Thread(target=write, args=("second",))
+    else:
+        second = threading.Thread(target=recreate_terminal)
+    try:
+        first.start()
+        assert first_is_writing.wait(5)
+        second.start()
+        second.join(0.3)
+        assert second.is_alive(), "the second writer must wait for the first to finish"
+    finally:
+        release_first.set()
+        first.join(5)
+        if second.ident is not None:
+            second.join(5)
+
+    assert results == expected_results
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == expected_conversation_id
 
 
 # ---------------------------------------------------------------------------
@@ -1157,31 +1265,45 @@ def test_inject_user_message_via_tui_raises_when_session_dies_before_submit(
         inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
 
 
+@pytest.mark.parametrize("background_widget", [False, True])
 def test_inject_user_message_via_tui_raises_when_paste_never_renders(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
+    background_widget: bool,
 ) -> None:
     """A successful tmux paste command is not enough; the draft must render."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
 
+    sep = "─" * 60
+    pane = f"draft message\n{sep}\n> \n{sep}"
+    if background_widget:
+        pane += f"\n  ● pytest running\n{sep}"
+    pane += "\n? for shortcuts"
+    enters: list[str] = []
+
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Pane stays empty even after paste-buffer returns successfully."""
         del kwargs
+        if cmd[-1] == "Enter":
+            enters.append("Enter")
         if "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout="> \n? for shortcuts", stderr="")
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     with pytest.raises(RuntimeError, match="did not render the pasted message"):
         inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
+    assert not enters
 
 
+@pytest.mark.parametrize("wrapped_tail", [False, True])
 def test_inject_user_message_via_tui_raises_when_turn_never_starts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
+    wrapped_tail: bool,
 ) -> None:
     """
     If no turn ever starts after the submit attempts, the delivery raises.
@@ -1192,7 +1314,21 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    tui = {"pane": "> \n? for shortcuts"}
+    sep = "─" * 60
+    footer = (
+        f"\n{sep}\n  ● pytest running\n{sep}\n? for shortcuts"
+        if wrapped_tail
+        else "\n? for shortcuts"
+    )
+    content = (
+        "Inspect these observations "
+        + "compare temperature and humidity " * 12
+        + "then summarize the final observations."
+        if wrapped_tail
+        else "draft message"
+    )
+    tui = {"pane": f"{sep}\n> {footer}"}
+    enters: list[str] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Pane never leaves idle — the submit never starts a turn."""
@@ -1200,12 +1336,20 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
-            tui["pane"] = "> draft message\n? for shortcuts"
+            draft = (
+                "> then summarize the final\n  observations."
+                if wrapped_tail
+                else "> draft message"
+            )
+            tui["pane"] = f"{sep}\n{draft}{footer}"
+        if cmd[-1] == "Enter":
+            enters.append("Enter")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     with pytest.raises(RuntimeError, match="draft is still visible"):
-        inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+    assert enters
 
 
 def test_inject_user_message_via_tui_rejects_empty_content(tmp_path: Path) -> None:
@@ -2003,7 +2147,12 @@ def test_inject_user_message_via_tui_cleans_failed_idle_render(
     recognize_draft = _mod._draft_in_input_region
 
     def recognize_and_advance(
-        captured_pane: str, needle: str, baseline_region: str, *, tail_needle: str = ""
+        captured_pane: str,
+        needle: str,
+        baseline_region: str,
+        extra_needles: tuple[str, ...] = (),
+        *,
+        tail_needle: str = "",
     ) -> bool:
         nonlocal checks, pane
         checks += 1
@@ -2011,7 +2160,9 @@ def test_inject_user_message_via_tui_cleans_failed_idle_render(
             pane += "esc to cancel\n"
         elif after_wait == "empty_capture":
             pane = ""
-        return recognize_draft(captured_pane, needle, baseline_region, tail_needle=tail_needle)
+        return recognize_draft(
+            captured_pane, needle, baseline_region, extra_needles, tail_needle=tail_needle
+        )
 
     def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         nonlocal pane
@@ -2069,23 +2220,77 @@ def test_draft_in_input_region_detects_collapsed_paste_placeholder() -> None:
     assert not _mod._draft_in_input_region(submitted, "Find the current weather", baseline)
 
 
+_LONG_PASTE_CONTENT = "\n".join(
+    ["Find the current weather and inspect these observations"]
+    + [f"Observation {index}: compare temperature and humidity" for index in range(16)]
+    + ["Summarize the observations and finish the report"]
+)
+_LONG_PASTE_TAIL = _LONG_PASTE_CONTENT.splitlines()[-1]
+_PASTE_COMPOSERS = {
+    "ordinary": f"> {_LONG_PASTE_CONTENT.splitlines()[0]}",
+    "collapsed": "  [Pasted text #1 +18 lines]",
+    "scrolled": f"> ↑ 17 more lines\n  {_LONG_PASTE_TAIL}",
+    "wrapped-tail": f"> {_LONG_PASTE_TAIL[:14]}\n  {_LONG_PASTE_TAIL[14:]}",
+}
+
+
+def _paste_pane(composer: str, *, background_widget: bool, footer: str = "? for shortcuts") -> str:
+    """Render a composer below transcript history and above an optional task widget."""
+    sep = "─" * 60
+    pane = f"{sep}\n> previous prompt\n{sep}\n{composer}\n{sep}"
+    if background_widget:
+        pane += f"\n  ● pytest running\n{sep}"
+    return pane + "\n" + footer
+
+
+@pytest.mark.parametrize("draft_style", list(_PASTE_COMPOSERS))
+@pytest.mark.parametrize("background_widget", [False, True])
+def test_draft_in_input_region_detects_hidden_and_wrapped_pastes(
+    draft_style: str, background_widget: bool
+) -> None:
+    """Layout variants recognize a changed draft and reject unchanged or cleared regions."""
+    empty = _paste_pane("> ", background_widget=background_widget)
+    baseline = _mod._agy_input_region(empty)
+    rendered = _PASTE_COMPOSERS[draft_style]
+    pane = _paste_pane(rendered, background_widget=background_widget)
+    assert _mod._agy_input_region(pane) == rendered
+    needles = _mod._submit_needles(_LONG_PASTE_CONTENT)
+    extra_needles = tuple(needles[1:])
+    assert _mod._draft_in_input_region(pane, needles[0], baseline, extra_needles)
+    assert not _mod._draft_in_input_region(pane, needles[0], rendered, extra_needles)
+    assert not _mod._draft_in_input_region(empty, needles[0], baseline, extra_needles)
+    if draft_style == "wrapped-tail":
+        assert not _mod._draft_in_input_region(pane, needles[0], baseline)
+    elif draft_style == "ordinary":
+        assert _mod._draft_in_input_region(pane, needles[0], baseline)
+
+
+@pytest.mark.parametrize(("needle", "matches"), [("temperature", True), ("temperament", False)])
+def test_needle_matches_candidates_across_a_mid_word_wrap(needle: str, matches: bool) -> None:
+    assert _mod._needle_matches_candidates(needle, ["The tempe", "rature is stable"]) is matches
+
+
+@pytest.mark.parametrize(
+    ("draft_style", "background_widget"),
+    [
+        pytest.param("collapsed", True, id="collapsed-widget"),
+        pytest.param("wrapped-tail", False, id="wrapped-tail"),
+    ],
+)
 def test_inject_user_message_via_tui_submits_a_collapsed_paste(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
+    draft_style: str,
+    background_widget: bool,
 ) -> None:
-    """
-    A multi-line prompt agy collapses is still submitted, not reported as lost.
-
-    Reproduces the polly sub-agent dispatch: the task prompt is long enough that
-    agy shows only the placeholder, which previously failed the render gate and
-    raised "did not render the pasted message" while the draft sat in the
-    composer.
-    """
+    """Hidden or wrapped draft text submits once even above a background widget."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    content = "\n".join(f"Find the current weather line {i}" for i in range(1, 19))
-    tui = {"pane": "> \n? for shortcuts"}
+    rendered = _paste_pane(_PASTE_COMPOSERS[draft_style], background_widget=background_widget)
+    submitted = _paste_pane("> ", background_widget=background_widget, footer="esc to cancel")
+    tui = {"pane": _paste_pane("> ", background_widget=background_widget)}
+    captures: list[str] = []
     enters = {"n": 0}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
@@ -2094,18 +2299,21 @@ def test_inject_user_message_via_tui_submits_a_collapsed_paste(
         if "has-session" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
+            captures.append(tui["pane"])
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
-            tui["pane"] = "> [Pasted text #1 +18 lines]\n? for shortcuts"
+            tui["pane"] = rendered
         if cmd[-1] == "Enter":
+            assert rendered in captures, "observe the rendered draft before Enter"
             enters["n"] += 1
-            tui["pane"] = "> \nesc to cancel"
+            tui["pane"] = submitted
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+    inject_user_message_via_tui(bridge_dir, content=_LONG_PASTE_CONTENT, timeout_s=0.5)
 
-    assert enters["n"] == 1, "the collapsed draft should submit on the first Enter"
+    assert enters["n"] == 1, "the rendered draft should submit on the first Enter"
+    assert captures[-1] == submitted, "observe the consumed draft after Enter"
 
 
 # ---------------------------------------------------------------------------
@@ -4171,6 +4379,7 @@ def test_tier_launch_args(tier: str, expected: list[str]) -> None:
 def test_permission_settings_snapshot_restore_and_hooks_merge(
     bridge_dir: Path, original: bool | None
 ) -> None:
+    """Session permission selector configures AG's own settings and never installs a guard hook."""
     settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True)
     user = {
@@ -4195,8 +4404,10 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
             {"matcher": ".*", "hooks": [{"type": "command", "command": "echo hello"}]}
         ],
     }
-    hooks.write_text(json.dumps({"user": user_hook, "omnigent-guard": {"enabled": False}}))
-    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    hooks.write_text(json.dumps({"user": user_hook, "omnigent-guard": {"enabled": True}}))
+
+    # Full maps to AG's always-proceed + non-workspace access, stripping stale guard hook.
+    _mod.apply_agy_permission_tier(bridge_dir, "full")
     merged = json.loads(settings.read_text())
     assert merged["toolPermission"] == "always-proceed"
     assert merged["allowNonWorkspaceAccess"] is True
@@ -4213,38 +4424,26 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
     assert json.loads(saved) == {
         "allowNonWorkspaceAccess": {"present": original is not None, "value": original}
     }
-    guard_hook = json.loads(hooks.read_text())
-    assert guard_hook["user"] == user_hook
-    entry = guard_hook["omnigent-guard"]
-    assert entry["enabled"] is True
-    assert entry["PreToolUse"][0]["matcher"] == ".*"
-    command_hook = entry["PreToolUse"][0]["hooks"][0]
-    assert command_hook["type"] == "command"
-    assert command_hook["timeout"] == 86400
-    import sys
+    merged_hooks = json.loads(hooks.read_text())
+    assert merged_hooks == {"user": user_hook}
+    assert "omnigent-guard" not in merged_hooks
 
-    assert shlex.split(command_hook["command"]) == [
-        sys.executable,
-        "-I",
-        str(Path(_mod.__file__).with_name("guard.py").resolve()),
-        "--tier-file",
-        str(bridge_dir / "permission_tier"),
-    ]
-    files = [settings, hooks, snapshot, bridge_dir / "permission_tier"]
+    # Idempotent re-application leaves files byte-identical.
+    files = [settings, hooks, snapshot]
     contents = [path.read_bytes() for path in files]
-    _mod.apply_agy_permission_tier(bridge_dir, "auto")
+    _mod.apply_agy_permission_tier(bridge_dir, "full")
     assert [path.read_bytes() for path in files] == contents
-    for tier in ["ask", "plan", "accept-edits", "full"]:
+
+    # Non-full tiers configure AG's own asking mode (request-review) and restore user setting.
+    for tier in ["auto", "ask", "plan", "accept-edits"]:
         _mod.apply_agy_permission_tier(bridge_dir, tier)
         merged = json.loads(settings.read_text())
-        assert merged.get("toolPermission") == (None if tier == "full" else "request-review")
+        assert merged["toolPermission"] == "request-review"
         assert ("allowNonWorkspaceAccess" in merged) == (original is not None)
         if original is not None:
             assert merged["allowNonWorkspaceAccess"] is original
         assert snapshot.read_bytes() == saved
-        assert (bridge_dir / "permission_tier").read_text() == tier + "\n"
-        assert json.loads(hooks.read_text())["user"] == user_hook
-        assert "omnigent-guard" in json.loads(hooks.read_text())
+        assert json.loads(hooks.read_text()) == {"user": user_hook}
 
 
 @pytest.mark.parametrize(
@@ -4253,43 +4452,35 @@ def test_permission_settings_snapshot_restore_and_hooks_merge(
         "agy-home/.gemini/antigravity-cli/settings.json",
         "agy-home/.gemini/config/hooks.json",
         "agy_user_settings.json",
-        "permission_tier",
     ],
 )
 def test_apply_tier_refuses_symlink_destination(
     bridge_dir: Path, tmp_path: Path, relative: str
 ) -> None:
     target = tmp_path / "user.json"
-    target.write_text("{}")
+    target.write_text('{"omnigent-guard": {"enabled": true}}')
     destination = bridge_dir / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.symlink_to(target)
     with pytest.raises(ValueError, match="symlink"):
         _mod.apply_agy_permission_tier(bridge_dir, "auto")
     assert destination.is_symlink()
-    assert target.read_text() == "{}"
+    assert target.read_text() == '{"omnigent-guard": {"enabled": true}}'
     assert (
         not (bridge_dir / "agy_user_settings.json").exists()
         or relative == "agy_user_settings.json"
     )
 
 
-def test_tier_reassert_repairs_drift_without_churning(bridge_dir: Path) -> None:
-    tier = bridge_dir / "permission_tier"
+def test_tier_reassert_is_noop(bridge_dir: Path) -> None:
     _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.read_text() == "auto\n"
-    before = tier.stat().st_mtime_ns
-    _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.stat().st_mtime_ns == before
-    tier.write_text("ask\n")
-    _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert tier.read_text() == "auto\n"
+    assert not (bridge_dir / "permission_tier").exists()
 
 
-def test_apply_creates_missing_hooks(bridge_dir: Path) -> None:
+def test_apply_does_not_create_guard_hooks(bridge_dir: Path) -> None:
     _mod.apply_agy_permission_tier(bridge_dir, "ask")
     hooks = agy_gemini_dir(bridge_dir) / "config" / "hooks.json"
-    assert list(json.loads(hooks.read_text())) == ["omnigent-guard"]
+    assert not hooks.exists()
 
 
 def test_invalid_tier_and_malformed_settings_refused(bridge_dir: Path) -> None:
@@ -4337,12 +4528,34 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
     "previous,tier,expected",
     [
         (
+            "auto",
+            "full",
+            [
+                ("Tool Permission", "always-proceed"),
+                ("Non-Workspace Access", "on"),
+            ],
+        ),
+        (
+            "full",
+            "auto",
+            [
+                ("Tool Permission", "request-review"),
+                ("Non-Workspace Access", "off"),
+            ],
+        ),
+        (
+            "full",
+            "ask",
+            [
+                ("Tool Permission", "request-review"),
+                ("Non-Workspace Access", "off"),
+                ("mode", "default"),
+            ],
+        ),
+        (
             "ask",
             "auto",
             [
-                ("tier", "auto"),
-                ("Tool Permission", "always-proceed"),
-                ("Non-Workspace Access", "on"),
                 ("mode", "accept-edits"),
             ],
         ),
@@ -4350,13 +4563,10 @@ def test_agy_config_and_footer_captured_screens(agy_controls_captures):
             "auto",
             "plan",
             [
-                ("Tool Permission", "request-review"),
-                ("Non-Workspace Access", "off"),
                 ("mode", "plan"),
-                ("tier", "plan"),
             ],
         ),
-        ("auto", "auto", [("tier", "auto")]),
+        ("auto", "auto", [("mode", "accept-edits")]),
         ("ask", "plan", [("mode", "plan")]),
     ],
 )
@@ -4366,9 +4576,6 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
     )
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
-    monkeypatch.setattr(
-        _mod, "reassert_agy_permission_tier", lambda _, value: calls.append(("tier", value))
-    )
     monkeypatch.setattr(
         _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
     )
@@ -4387,18 +4594,6 @@ def test_agy_live_switch_order(tmp_path, monkeypatch, previous, tier, expected):
 
 @pytest.mark.parametrize("undo_fails", [False, True])
 def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
-    from omnigent.permission_tiers.host import (
-        HOST_PERMISSION_STATE_FILE,
-        HostPermissionState,
-        read_host_permission_state,
-        write_host_permission_state,
-    )
-
-    state_path = tmp_path / HOST_PERMISSION_STATE_FILE
-    write_host_permission_state(
-        state_path,
-        HostPermissionState("s", "h", str(tmp_path), "auto", 1, "switching", "transaction"),
-    )
     calls = []
     (tmp_path / "agy_user_settings.json").write_text(
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
@@ -4418,34 +4613,60 @@ def test_agy_live_switch_reverse_undo(tmp_path, monkeypatch, undo_fails):
         _mod, "apply_agy_permission_tier", lambda _, tier: calls.append(("settings", tier))
     )
     with pytest.raises(_mod.AgyPermissionRollbackError if undo_fails else RuntimeError):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="auto", timeout_s=0.1)
+        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
     assert calls[:4] == [
         ("Tool Permission", "request-review"),
         ("Non-Workspace Access", "off"),
         ("Non-Workspace Access", "on"),
         ("Tool Permission", "always-proceed"),
     ]
-    if undo_fails:
-        assert read_host_permission_state(state_path).status == "blocked"
-        assert not (tmp_path / "permission_tier").exists()
-    else:
-        assert calls[-1] == ("settings", "auto")
+    if not undo_fails:
+        assert calls[-1] == ("settings", "full")
 
 
-def test_agy_busy_and_full_refuse_before_mutation(tmp_path, monkeypatch):
+def test_agy_busy_refuses_before_mutation_while_full_to_auto_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(_mod, "_agy_control_pane", lambda _: "esc to cancel")
     with pytest.raises(RuntimeError, match="busy"):
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
-    with pytest.raises(ValueError, match="create-only"):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
-    assert not (tmp_path / "permission_tier").exists()
-
-
-def test_agy_live_switch_requires_user_settings_snapshot(tmp_path, monkeypatch):
+    calls = []
     monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
-    with pytest.raises(ValueError, match="missing user settings snapshot"):
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
+    )
+    monkeypatch.setattr(
+        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+    )
+    assert (
+        _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="full", timeout_s=0.1)
+        == "auto"
+    )
+    assert calls == [
+        ("Tool Permission", "request-review"),
+        ("Non-Workspace Access", "off"),
+        ("settings", "auto"),
+    ]
+
+
+def test_agy_live_switch_succeeds_without_user_settings_snapshot(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(_mod, "_require_agy_idle", lambda _: "? for shortcuts    Gemini · high")
+    monkeypatch.setattr(
+        _mod, "_set_agy_config_row", lambda _, row, target, **kw: calls.append((row, target))
+    )
+    monkeypatch.setattr(
+        _mod, "_set_agy_agent_mode", lambda _, target, **kw: calls.append(("mode", target))
+    )
+    monkeypatch.setattr(
+        _mod, "apply_agy_permission_tier", lambda _, value: calls.append(("settings", value))
+    )
+    assert (
         _mod.switch_agy_permission_tier(tmp_path, tier="auto", previous="ask", timeout_s=0.1)
-    assert not (tmp_path / "agy_user_settings.json").exists()
+        == "auto"
+    )
+    assert calls == [("mode", "accept-edits"), ("settings", "auto")]
 
 
 def test_agy_config_driver_verifies_reopen(tmp_path, monkeypatch, agy_controls_captures):
@@ -4606,7 +4827,7 @@ def test_agy_controls_do_not_treat_old_footer_as_idle(
         )
 
 
-def test_agy_unwritable_safe_tier_still_requests_cold_resume(tmp_path, monkeypatch):
+def test_agy_unverified_rollback_raises_rollback_error(tmp_path, monkeypatch):
     (tmp_path / "agy_user_settings.json").write_text(
         '{"allowNonWorkspaceAccess": {"present": false, "value": null}}'
     )
@@ -4615,16 +4836,10 @@ def test_agy_unwritable_safe_tier_still_requests_cold_resume(tmp_path, monkeypat
     def fail(*args, **kwargs):
         raise RuntimeError("Tool Permission verification failed")
 
-    def fail_tier(*args, **kwargs):
-        raise ValueError("Refusing symlink permission file")
-
     monkeypatch.setattr(_mod, "_set_agy_config_row", fail)
-    monkeypatch.setattr(_mod, "reassert_agy_permission_tier", fail_tier)
     monkeypatch.setattr(_mod, "_agy_control_pane", fail)
-    with pytest.raises(
-        _mod.AgyPermissionRollbackError, match="permission cache remains unavailable"
-    ):
-        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="auto", timeout_s=0.1)
+    with pytest.raises(_mod.AgyPermissionRollbackError, match="rollback unverified"):
+        _mod.switch_agy_permission_tier(tmp_path, tier="ask", previous="full", timeout_s=0.1)
 
 
 def test_agy_old_active_marker_does_not_block_idle_footer(tmp_path, monkeypatch):
@@ -4786,10 +5001,56 @@ def test_permission_switch_charges_preflight_and_diagnostics_to_deadline(
         _mod._require_agy_idle(tmp_path)
     with pytest.raises(_mod.AgyPermissionRollbackError, match="rollback unverified"):
         _mod.switch_agy_permission_tier(
-            tmp_path, tier="ask", previous="auto", timeout_s=60, deadline=deadline
+            tmp_path, tier="ask", previous="full", timeout_s=60, deadline=deadline
         )
     assert changes == [20, 60]
     assert captures == ([60, 30] if rollback_delay == 60 else [60, 30, 50])
     assert clock[0] == (120 if rollback_delay == 60 else 80)
     assert clock[0] < 125
     assert _mod._CONTROL_DEADLINE.get() == float("inf")
+
+
+def test_submit_needles_for_long_single_paragraph() -> None:
+    """A long single-line paragraph yields both head and tail needles."""
+    content = (
+        "Here is a long prompt that tests how agy handles text when a single "
+        "long paragraph overflows the composer viewport and scrolls. "
+        "Some technical parameters and instructions are included to ensure "
+        "multiple chunks can be sampled across the entire prompt body."
+    )
+    needles = _mod._submit_needles(content)
+    assert len(needles) >= 2
+    assert needles[0] == "Here is a long prompt th"
+    assert needles[-1] == "the entire prompt body."
+    assert _mod._submit_needle(content) == needles[0]
+
+
+def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() -> None:
+    """A single long paragraph whose start scrolled out behind '↑ 2 more lines' is detected."""
+    sep = "─" * 60
+    baseline = _mod._agy_input_region(f"{sep}\n>\n{sep}\n? for shortcuts")
+    content = (
+        "Here is a long prompt that tests how agy handles text when a single "
+        "long paragraph overflows the composer viewport and scrolls. "
+        "Some technical parameters and instructions are included to ensure "
+        "multiple chunks can be sampled across the entire prompt body."
+    )
+    needles = _mod._submit_needles(content)
+    sample = needles[1]
+    split = next(
+        index for index in range(8, len(sample) - 4) if sample[index - 1 : index + 1].isalpha()
+    )
+    pane = (
+        f"{sep}\n"
+        f"> ↑ 2 more lines\n"
+        f"  {sample[:split]}\n"
+        f"  {sample[split:]}\n"
+        f"{sep}\n"
+        f"Gemini 3.8 Flash · high"
+    )
+    region = _mod._agy_input_region(pane)
+    assert all(needle not in region for needle in needles)
+    assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
+    assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+    unrelated = pane.replace(sample[:split], "other visible text")
+    assert not _mod._draft_in_input_region(unrelated, needles[0], baseline, tuple(needles[1:]))

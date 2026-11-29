@@ -50,18 +50,22 @@ from omnigent.models.model_reference import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
+    SESSION_CHOICE_MAX_BYTES,
     DrainLock,
     DrainLockKey,
     SessionChoice,
     choice_revision,
     parse_session_choice,
     revalidate_drain_locks,
+    validate_session_choice_size,
 )
 
 logger = logging.getLogger(__name__)
 
 USER_PREFERENCE_VERSION = 1
-USER_PREFERENCES_MAX_BYTES = 64 * 1024
+USER_PREFERENCES_MAX_BYTES = 256 * 1024
+_SESSION_COLLAB_MAX_DECODED_BYTES = USER_PREFERENCES_MAX_BYTES + SESSION_CHOICE_MAX_BYTES
+CHECKIN_INSTRUCTIONS_MAX_CHARS = 16_000
 _TERMINAL_KEYBOARD_PLATFORMS = ("macos", "windows", "linux")
 _TERMINAL_KEYBOARD_BINDINGS = {
     "lineStart": ("Move to start of line", "meta", ("ArrowLeft",)),
@@ -374,9 +378,10 @@ def normalize_checkin_instructions(value: Any) -> str | None:
             "child_idle.checkinInstructions must be a string or null"
         )
     value = value.replace("\x00", "")
-    if len(value) > 4000:
+    if len(value) > CHECKIN_INSTRUCTIONS_MAX_CHARS:
         raise UserPreferencesValidationError(
-            "child_idle.checkinInstructions must be at most 4000 characters"
+            f"child_idle.checkinInstructions must be at most {CHECKIN_INSTRUCTIONS_MAX_CHARS} "
+            "characters"
         )
     if value and not value.strip():
         raise UserPreferencesValidationError(
@@ -761,10 +766,11 @@ def _choice_configuration_error(value: Any) -> dict[str, Any] | None:
 
     if value is None:
         return None
+    version = value.get("schemaVersion", 1) if isinstance(value, dict) else None
     try:
+        validate_session_choice_size(value)
         parse_session_choice(value)
     except ValidationError as exc:
-        version = value.get("schemaVersion", 1) if isinstance(value, dict) else None
         return {
             "state": "unsupported"
             if type(version) is int and version not in (1, 2)
@@ -773,6 +779,12 @@ def _choice_configuration_error(value: Any) -> dict[str, Any] | None:
             "issues": [
                 {"path": list(error["loc"]), "reason": error["msg"]} for error in exc.errors()
             ],
+        }
+    except ValueError as exc:
+        return {
+            "state": "invalid",
+            "schemaVersion": version,
+            "issues": [{"path": [], "reason": str(exc)}],
         }
     return None
 
@@ -2065,13 +2077,15 @@ def _validate_json(value: Any, *, depth: int = 0) -> None:
     )
 
 
-def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
+def validate_preferences_envelope(
+    envelope: Any, *, validate_choice_size: bool = True
+) -> PreferencesEnvelope:
     """Validate and copy a version-1 preferences envelope.
 
     ``settings`` is deliberately namespaced and allowlisted. Namespace values
     remain client-versioned JSON (for example, ``context_indicator`` is a
     string while shortcut settings are objects); the server still guarantees
-    JSON-only content, bounded nesting, and a 64 KiB serialized cap.
+    JSON-only content, bounded nesting, and a 256 KiB serialized cap.
     """
     if not isinstance(envelope, dict) or set(envelope) != {"version", "settings"}:
         raise UserPreferencesValidationError(
@@ -2126,11 +2140,31 @@ def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
         child_idle["checkinInstructions"] = normalize_checkin_instructions(
             child_idle["checkinInstructions"]
         )
+    collab = copied["settings"].get(SESSION_COLLAB_NAMESPACE)
+    if validate_choice_size and isinstance(collab, dict) and "sessionChoice" in collab:
+        try:
+            validate_session_choice_size(collab["sessionChoice"])
+        except ValueError as exc:
+            raise UserPreferencesValidationError(str(exc)) from exc
+    shared_settings: dict[str, Any] = {}
+    for key, value in copied["settings"].items():
+        if key == NAMESPACE:
+            continue
+        if (
+            key == SESSION_COLLAB_NAMESPACE
+            and isinstance(value, dict)
+            and "sessionChoice" in value
+        ):
+            stripped = {k: v for k, v in value.items() if k != "sessionChoice"}
+            if stripped:
+                shared_settings[key] = stripped
+        else:
+            shared_settings[key] = value
     try:
         serialized = json.dumps(
             {
                 **copied,
-                "settings": {k: v for k, v in copied["settings"].items() if k != NAMESPACE},
+                "settings": shared_settings,
             },
             ensure_ascii=False,
             allow_nan=False,
@@ -2140,7 +2174,9 @@ def validate_preferences_envelope(envelope: Any) -> PreferencesEnvelope:
     except UnicodeEncodeError as exc:
         raise UserPreferencesValidationError("preferences strings must be valid UTF-8") from exc
     if len(serialized) > USER_PREFERENCES_MAX_BYTES:
-        raise UserPreferencesValidationError("preferences exceed the 64 KiB limit")
+        raise UserPreferencesValidationError(
+            f"preferences exceed the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
+        )
     return copied
 
 
@@ -2164,6 +2200,16 @@ def _encode_namespace(namespace: str, value: Any) -> str:
     return _encode_value(value)
 
 
+def _namespace_max_decoded_bytes(namespace: str) -> int:
+    from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPTS_MAX_BYTES
+
+    if namespace == NAMESPACE:
+        return PROMPTS_MAX_BYTES
+    if namespace == SESSION_COLLAB_NAMESPACE:
+        return _SESSION_COLLAB_MAX_DECODED_BYTES
+    return USER_PREFERENCES_MAX_BYTES
+
+
 def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool]:
     """Read the user's namespace rows and whether an envelope was initialized.
 
@@ -2183,21 +2229,17 @@ def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool
     ).all()
     settings: dict[str, Any] = {}
     for key, raw in rows:
+        namespace = key[len(_SETTINGS_KEY_PREFIX) :]
         try:
-            from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPTS_MAX_BYTES
-
             text = decode(
                 raw,
-                max_decoded_bytes=PROMPTS_MAX_BYTES
-                if key == _settings_key(NAMESPACE)
-                else USER_PREFERENCES_MAX_BYTES,
+                max_decoded_bytes=_namespace_max_decoded_bytes(namespace),
             )
         except (ValueError, zstandard.ZstdError) as exc:
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
         if key == _ENVELOPE_VERSION_KEY:
             continue
         try:
-            namespace = key[len(_SETTINGS_KEY_PREFIX) :]
             value = json.loads(text or "")
             settings[namespace] = (
                 _approval_preference(value) if namespace == SESSION_COLLAB_NAMESPACE else value
@@ -2207,10 +2249,13 @@ def _read_settings(session: Session, user_id: str) -> tuple[dict[str, Any], bool
     return settings, bool(rows)
 
 
-def _assemble_envelope(settings: dict[str, Any]) -> PreferencesEnvelope:
+def _assemble_envelope(
+    settings: dict[str, Any], *, validate_choice_size: bool = True
+) -> PreferencesEnvelope:
     """Rebuild and validate the whole envelope from decoded namespace values."""
     return validate_preferences_envelope(
-        {"version": USER_PREFERENCE_VERSION, "settings": settings}
+        {"version": USER_PREFERENCE_VERSION, "settings": settings},
+        validate_choice_size=validate_choice_size,
     )
 
 
@@ -2275,7 +2320,9 @@ def _read_choice_snapshot(session: Session, user_id: str) -> SessionChoiceSnapsh
         .all()
     )
     collab = (
-        json.loads(decode(rows[collab_key], max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "{}")
+        json.loads(
+            decode(rows[collab_key], max_decoded_bytes=_SESSION_COLLAB_MAX_DECODED_BYTES) or "{}"
+        )
         if collab_key in rows
         else {}
     )
@@ -2348,7 +2395,7 @@ class SqlAlchemyUserPreferencesStore:
             settings, initialized = _read_settings(session, user_id)
             if not initialized:
                 return None
-            return _assemble_envelope(settings)
+            return _assemble_envelope(settings, validate_choice_size=False)
 
     def stop_line_owners(self) -> list[tuple[int, str, SessionChoice]]:
         """Find persisted stop lines across workspaces, including after a restart."""
@@ -2363,7 +2410,9 @@ class SqlAlchemyUserPreferencesStore:
         result = []
         for workspace, owner, raw in rows:
             try:
-                value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+                value = json.loads(
+                    decode(raw, max_decoded_bytes=_SESSION_COLLAB_MAX_DECODED_BYTES) or ""
+                )
                 settings = _parse_collab_settings(value).session_choice
                 if any(
                     cap.reserve and cap.reserve.stop_pct is not None
@@ -2394,9 +2443,14 @@ class SqlAlchemyUserPreferencesStore:
                 )
             ).all()
         values: list[tuple[str, Any]] = []
+        max_bytes = (
+            _SESSION_COLLAB_MAX_DECODED_BYTES
+            if namespace == SESSION_COLLAB_NAMESPACE
+            else USER_PREFERENCES_MAX_BYTES
+        )
         for user_id, raw in rows:
             try:
-                text = decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES)
+                text = decode(raw, max_decoded_bytes=max_bytes)
                 values.append((user_id, json.loads(text or "")))
             except (ValueError, zstandard.ZstdError):
                 continue
@@ -2429,7 +2483,7 @@ class SqlAlchemyUserPreferencesStore:
             _require_user_row(session, user_id, create_if_missing)
             settings, initialized = _read_settings(session, user_id)
             if initialized:
-                return _assemble_envelope(settings)
+                return _assemble_envelope(settings, validate_choice_size=False)
             workspace_id = current_workspace_id()
             session.add(
                 SqlPreference(
@@ -2568,7 +2622,7 @@ class SqlAlchemyUserPreferencesStore:
                 settings[namespace] = {
                     key: row for key, row in settings[namespace].items() if row is not None
                 }
-            merged = _assemble_envelope(settings)
+            merged = _assemble_envelope(settings, validate_choice_size=False)
             if namespace in merged["settings"]:
                 self._upsert_row(
                     session,
@@ -2612,7 +2666,7 @@ class SqlAlchemyUserPreferencesStore:
             )
             settings, _ = _read_settings(session, user_id)
             settings[namespace] = transform(deepcopy(settings.get(namespace)))
-            envelope = _assemble_envelope(settings)
+            envelope = _assemble_envelope(settings, validate_choice_size=False)
             self._upsert_row(
                 session,
                 user_id=user_id,
@@ -2789,6 +2843,11 @@ class SqlAlchemyUserPreferencesStore:
         )
 
         incoming = parse_session_choice(value) if value is not None else None
+        if incoming is not None:
+            try:
+                validate_session_choice_size(choice_document(incoming))
+            except ValueError as exc:
+                raise UserPreferencesValidationError(str(exc)) from exc
 
         def write(session: Session) -> dict[str, Any]:
             _require_user_row(session, user_id, create_if_missing)
@@ -2899,7 +2958,7 @@ class SqlAlchemyUserPreferencesStore:
                     value=_encode_value(USER_PREFERENCE_VERSION),
                 )
             namespaces, _ = _read_settings(session, user_id)
-            _assemble_envelope(namespaces)
+            _assemble_envelope(namespaces, validate_choice_size=False)
             namespace = namespaces.get(KEEP_WARM_NAMESPACE)
             if not isinstance(namespace, dict):
                 namespace = {}
@@ -2927,7 +2986,8 @@ class SqlAlchemyUserPreferencesStore:
                     _assemble_envelope(namespaces)
                 except UserPreferencesValidationError as exc:
                     raise UserPreferencesValidationError(
-                        f"Keep-warm conversion exceeds the 64 KiB envelope: "
+                        f"Keep-warm conversion exceeds the "
+                        f"{USER_PREFERENCES_MAX_BYTES // 1024} KiB envelope: "
                         f"{len(set(hosts) | {''})} hosts, "
                         f"{sum(len(rows) for rows in layers['cells'].values())} cells; {exc}"
                     ) from exc
@@ -2975,7 +3035,8 @@ class SqlAlchemyUserPreferencesStore:
                 _assemble_envelope(namespaces)
             except UserPreferencesValidationError as exc:
                 raise UserPreferencesValidationError(
-                    f"Keep-warm conversion exceeds the 64 KiB envelope: "
+                    f"Keep-warm conversion exceeds the "
+                    f"{USER_PREFERENCES_MAX_BYTES // 1024} KiB envelope: "
                     f"{len(set(hosts) | {''})} hosts, {len(columns)} columns, "
                     f"{cell_count} cells; {exc}"
                 ) from exc

@@ -12,9 +12,11 @@ import { parseTerminalAccess } from "./terminalAccess";
 // catch — please add an SSE-parser test when you touch this.
 
 import { assistantMessagePhase } from "./conversationItems";
+import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { codexPermissionObservationFromEvent } from "./codexApprovalMode";
 import { sessionStartupFromWire } from "./sessionStartup";
+import { readTaskActivity } from "./taskActivity";
 import type {
   ArtifactOpenRequestEvent,
   BrowserActionRequestEvent,
@@ -46,6 +48,7 @@ import type {
   SessionChangedFilesInvalidatedEvent,
   SessionChildSessionUpdatedEvent,
   SessionStandingApprovalEvent,
+  SessionJournalAppendedEvent,
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
@@ -696,6 +699,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       }
       totalCostUsd = rawCost;
     }
+    const costHidden = raw.cost_hidden === true;
     // Per-model breakdown (cumulative subtree map). The server sends the full
     // merged map when it changes, so a present value replaces the cached map
     // wholesale. Absent → undefined (keep cached); a malformed entry/bucket
@@ -710,6 +714,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       autoCompactTokenLimit === undefined &&
       providerUsageLimits === undefined &&
       totalCostUsd === undefined &&
+      !costHidden &&
       usageByModel === undefined
     ) {
       return null;
@@ -726,6 +731,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         : {}),
       ...(providerUsageLimits !== undefined ? { providerUsageLimits } : {}),
       ...(totalCostUsd !== undefined ? { totalCostUsd } : {}),
+      ...(costHidden ? { costHidden } : {}),
       ...(usageByModel !== undefined ? { usageByModel } : {}),
     } satisfies SessionUsageEvent;
   }
@@ -990,8 +996,15 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       pendingId,
       sinceMs,
       ...(data.received === true ? { received: true } : {}),
+      ...(data.can_dismiss === true ? { canDismiss: true } : {}),
       ...(typeof data.stable_id === "string" ? { stableId: data.stable_id } : {}),
     };
+  }
+  if (eventType === "session.input.dismissed") {
+    const pendingId = data.pending_id;
+    return typeof pendingId === "string" && pendingId
+      ? { type: "session_input_dismissed", pendingId }
+      : null;
   }
   if (eventType === "session.input.consumed") {
     // Nested envelope: `{type, data: {item_id, type, data}}`.
@@ -1056,7 +1069,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_superseded",
       conversationId,
       targetConversationId,
-      reason: "clear",
+      reason: data.reason === "rewind" ? "rewind" : "clear",
     } satisfies SessionSupersededEvent;
   }
   if (eventType === "session.btw_sidechat") {
@@ -1125,6 +1138,20 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_standing_approval",
       conversationId,
     } satisfies SessionStandingApprovalEvent;
+  }
+
+  if (eventType === "session.journal.appended") {
+    const conversationId = data.conversation_id;
+    const entry = data.entry;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const { id, position } = entry as Record<string, unknown>;
+    if (typeof id !== "string" || typeof position !== "number") return null;
+    return {
+      type: "session_journal_appended",
+      conversationId,
+      entry: entry as JournalEntry,
+    } satisfies SessionJournalAppendedEvent;
   }
   if (eventType === "session.changed_files.invalidated") {
     const sessionId = data.session_id;
@@ -1326,6 +1353,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(p.native_delivery
         ? { nativeDelivery: parseNativePermissionDelivery(p.native_delivery) }
         : {}),
+      ...(p.is_blocking === false ? { isBlocking: false as const } : {}),
       elicitationId,
       targetSessionId:
         typeof targetSessionId === "string" && targetSessionId ? targetSessionId : null,
@@ -1345,15 +1373,20 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         !Array.isArray(askUserQuestionRaw)
           ? (askUserQuestionRaw as Record<string, unknown>)
           : null,
+      ...(typeof p.journal_step === "string" && p.journal_step
+        ? { journalStep: p.journal_step }
+        : {}),
       exitPlanMode:
         exitPlanModeRaw && typeof exitPlanModeRaw === "object" && !Array.isArray(exitPlanModeRaw)
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
       codexCommand:
-        phase === "codex_command_approval" && typeof command === "string" && command
+        phase === "codex_command_approval" &&
+        ((typeof command === "string" && command) ||
+          typeof p.approval_request_fingerprint === "string")
           ? {
-              command,
+              command: typeof command === "string" && command ? command : null,
               cwd: typeof cwd === "string" && cwd ? cwd : null,
               reason: typeof reason === "string" && reason ? reason : null,
               execPolicyAmendment:
@@ -1361,6 +1394,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
                 execPolicyAmendment.every((entry): entry is string => typeof entry === "string")
                   ? execPolicyAmendment
                   : null,
+              ...(typeof p.approval_request_fingerprint === "string"
+                ? { requestFingerprint: p.approval_request_fingerprint }
+                : {}),
             }
           : null,
       allowAllEdits,
@@ -1384,18 +1420,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (typeof elicitationId !== "string" || !elicitationId) return null;
     const action = data.action;
     const hasVerdict = action === "accept" || action === "decline" || action === "cancel";
-    const actor = data.answered_by;
+    const rawActor = data.answered_by;
+    const actor =
+      rawActor && typeof rawActor === "object" && !Array.isArray(rawActor)
+        ? (rawActor as Record<string, unknown>)
+        : undefined;
+    const answerReason = actor?.reason ?? data.reason;
     const answeredBy =
-      hasVerdict &&
-      actor &&
-      typeof actor === "object" &&
-      !Array.isArray(actor) &&
-      typeof (actor as Record<string, unknown>).session_id === "string" &&
-      typeof (actor as Record<string, unknown>).title === "string"
+      hasVerdict && typeof actor?.session_id === "string" && typeof actor.title === "string"
         ? {
-            sessionId: (actor as Record<string, unknown>).session_id as string,
-            title: (actor as Record<string, unknown>).title as string,
-            reason: typeof data.reason === "string" ? data.reason : "",
+            sessionId: actor.session_id,
+            title: actor.title,
+            reason: typeof answerReason === "string" ? answerReason : "",
           }
         : undefined;
     return {
@@ -1620,7 +1656,8 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
     } satisfies TerminalCommandEvent;
   }
 
-  if (readSubagentActivity(rec)) {
+  // Task markers place and fold like sub-agent markers, so they share the notice kind.
+  if (readSubagentActivity(rec) || readTaskActivity(rec)) {
     return {
       type: "native_tool_call",
       toolType: "subagent_activity",

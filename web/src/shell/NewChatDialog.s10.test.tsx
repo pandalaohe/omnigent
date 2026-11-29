@@ -42,6 +42,7 @@ vi.mock("@/hooks/useSkills", () => ({
   }),
 }));
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseHostWorktreesModule from "@/hooks/useHostWorktrees";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as CustomAgentsApiModule from "@/lib/customAgentsApi";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
@@ -65,6 +66,7 @@ import { clearSessionDrafts, hasSessionDraft, setSessionDraft } from "@/lib/sess
 import { assignLabels } from "@/lib/composerTokens";
 
 const navigateMock = vi.fn();
+const replaceSearchParamsMock = vi.fn();
 const setPendingInitialPromptMock = vi.fn();
 const beginLocalConversationMock = vi.fn();
 const hydrateLocalConversationMock = vi.fn();
@@ -78,6 +80,7 @@ const TEMP_ID = "temp:1234567890abcdef1234567890abcdef";
 vi.mock("@/lib/routing", () => ({
   useLocation: () => ({ pathname: "/new", search: "", state: null }),
   useNavigate: () => navigateMock,
+  useReplaceSearchParams: () => replaceSearchParamsMock,
   useSearchParams: () => [searchParams, vi.fn()],
 }));
 
@@ -138,7 +141,8 @@ vi.mock("@/hooks/useHostFilesystem", () => ({
   useHostFilesystemRoots: () => ({ data: undefined, isLoading: false, error: null }),
   useCreateHostDirectory: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
-vi.mock("@/hooks/useHostWorktrees", () => ({
+vi.mock("@/hooks/useHostWorktrees", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseHostWorktreesModule>()),
   useHostWorktrees: () => ({ data: undefined }),
   useVerifiedGitWorktrees: () => [],
 }));
@@ -473,13 +477,14 @@ describe("NewChatLandingScreen tokens", () => {
     expect(landingInput().className).not.toContain("text-transparent");
   });
 
-  it("T20 — a command plus a token mounts the backdrop and tints both", () => {
+  it("T20 — a command with an attachment tints only the attachment token", () => {
     renderLanding();
     attach([img()]);
     typeMessage("/review [image 1] ");
 
     const overlay = screen.getByTestId("composer-highlight-overlay");
-    expect(overlay.querySelector(".text-brand-accent")?.textContent).toBe("/review");
+    expect(overlay).toHaveTextContent("/review");
+    expect(overlay.querySelector(".text-brand-accent")).toBeNull();
     expect(overlay.querySelector(".text-primary")?.textContent).toBe("[image 1]");
     expect(landingInput()).toHaveClass("text-transparent");
   });

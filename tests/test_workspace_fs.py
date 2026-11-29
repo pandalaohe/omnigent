@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent import workspace_fs
 from omnigent.workspace_fs import WorkspaceReader, WorkspaceReaderError, read_repository_branches
 
 
@@ -178,6 +179,45 @@ def test_read_missing_file_raises_not_found(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceReaderError) as excinfo:
         reader.list_or_read("nope.txt")
     assert excinfo.value.status == 404
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+@pytest.mark.parametrize("raw", [False, True])
+def test_read_fifo_raises_not_found_without_blocking(tmp_path: Path, raw: bool) -> None:
+    """A FIFO with no writer answers 404 instead of hanging the reader thread."""
+    os.mkfifo(tmp_path / "pipe")
+    reader = WorkspaceReader(tmp_path)
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.read_file_bytes("pipe")
+    assert excinfo.value.status == 404
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.list_or_read("pipe", raw=raw, max_bytes=16 if raw else None)
+    assert excinfo.value.status == 404
+
+
+def test_list_directory_skips_a_non_utf8_name_and_pages_past_it(tmp_path: Path) -> None:
+    """A name that isn't valid UTF-8 can't be sent; every other entry stays reachable."""
+    for name in ("a.txt", "z.txt"):
+        (tmp_path / name).write_text("x")
+    try:
+        with open(os.fsencode(tmp_path) + b"/m\xff.txt", "wb"):
+            pass
+    except OSError:
+        pytest.skip("this filesystem rejects non-UTF-8 names")
+    reader = WorkspaceReader(tmp_path)
+
+    names: list[str] = []
+    after: str | None = None
+    while True:
+        page = reader.list_directory("", limit=1, after=after)
+        names += [e["name"] for e in page.data]
+        if not page.has_more:
+            break
+        after = page.last_id
+
+    assert names == ["a.txt", "z.txt"]
+    listing = reader.list_or_read("", limit=10, order="asc")
+    assert [e["name"] for e in listing["data"]] == ["a.txt", "z.txt"]  # type: ignore[union-attr]
 
 
 def test_read_oversize_file_is_capped_and_flagged(tmp_path: Path, monkeypatch) -> None:
@@ -354,6 +394,72 @@ def test_read_with_within_confirms_enforcement(tmp_path: Path) -> None:
     assert "within_enforced" not in reader.list_or_read("bundle/notes.txt")
 
 
+def test_http_etag_weak_comparison_and_generation(tmp_path: Path) -> None:
+    """Weak ETags reflect stat metadata and match per RFC 9110 weak comparison."""
+    from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
+
+    target = tmp_path / "sample.txt"
+    target.write_text("v1")
+    st1 = target.stat()
+    etag1 = workspace_file_etag(st1)
+    assert etag1.startswith('W/"')
+    assert etag1.endswith('"')
+
+    assert if_none_match_matches(etag1, etag1)
+    assert if_none_match_matches(etag1.removeprefix("W/"), etag1)
+    assert if_none_match_matches(f'W/"other", {etag1}', etag1)
+    assert if_none_match_matches("*", etag1)
+    assert not if_none_match_matches(None, etag1)
+    assert not if_none_match_matches("", etag1)
+    assert not if_none_match_matches('W/"different"', etag1)
+    assert not if_none_match_matches("unquoted", "unquoted")
+
+    # Atomic replace with same length still yields a new inode/etag.
+    replacement = tmp_path / "sample.txt.tmp"
+    replacement.write_text("v2")
+    os.utime(replacement, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+    replacement.replace(target)
+    etag2 = workspace_file_etag(target.stat())
+    assert etag2 != etag1
+
+
+def test_list_or_read_etag_and_not_modified_short_circuit(tmp_path: Path) -> None:
+    """Host fallback emits ``_etag`` when asked and short-circuits unchanged reads."""
+    target = tmp_path / "notes.md"
+    target.write_text("hello world")
+    reader = WorkspaceReader(tmp_path)
+
+    # Default callers see the exact legacy shape with no `_etag`.
+    legacy = reader.list_or_read("notes.md")
+    assert "_etag" not in legacy
+
+    first = reader.list_or_read("notes.md", include_etag=True)
+    etag = first["_etag"]
+    assert isinstance(etag, str)
+    assert etag.startswith('W/"')
+    assert first["content"] == "hello world"
+
+    unchanged = reader.list_or_read("notes.md", include_etag=True, if_none_match=etag)
+    assert unchanged == {
+        "object": "session.environment.filesystem.not_modified",
+        "path": "notes.md",
+        "etag": etag,
+    }
+
+    # Modified file invalidates the validator and returns fresh content.
+    target.write_text("hello updated")
+    updated = reader.list_or_read("notes.md", include_etag=True, if_none_match=etag)
+    assert updated["object"] == "session.environment.filesystem.file_content"
+    assert updated["content"] == "hello updated"
+    assert updated["_etag"] != etag
+
+    # Deleted file never returns not_modified even with a stale validator.
+    target.unlink()
+    with pytest.raises(WorkspaceReaderError) as excinfo:
+        reader.list_or_read("notes.md", include_etag=True, if_none_match=str(updated["_etag"]))
+    assert excinfo.value.status == 404
+
+
 # ── search ────────────────────────────────────────────────────────────
 
 
@@ -492,13 +598,14 @@ def test_changes_lists_git_working_tree_modifications(tmp_path: Path) -> None:
     by_path = {e["path"]: e for e in result["data"]}
     assert by_path["committed.txt"]["status"] == "modified"
     assert by_path["new.txt"]["status"] == "created"
-    # Line counts come from numstat (git diff HEAD), so the host-served
-    # list surfaces them just like the runner endpoint. The tracked edit
-    # rewrote one line; the untracked file isn't in numstat → no counts.
+    # The host-served list matches the runner: the tracked edit gets numstat
+    # counts (one line rewritten); the untracked file reports untracked_lines.
     assert by_path["committed.txt"]["lines_added"] == 1
     assert by_path["committed.txt"]["lines_removed"] == 1
+    assert by_path["committed.txt"]["untracked_lines"] is None
     assert by_path["new.txt"]["lines_added"] is None
     assert by_path["new.txt"]["lines_removed"] is None
+    assert by_path["new.txt"]["untracked_lines"] == 1
 
 
 def test_diff_returns_before_and_after_for_modified_file(tmp_path: Path) -> None:
@@ -826,3 +933,27 @@ def test_search_from_filesystem_root_keeps_paths_intact(monkeypatch: pytest.Monk
     paths = [e["path"] for e in result["data"]]
     assert "etc" in paths, paths
     assert all((Path("/") / p).exists() for p in paths), paths
+
+
+def test_listing_and_reading_never_start_the_change_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starting the registry may write Git config, so only changes, diffs and search start it."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "a.txt").write_text("a")
+    started: list[Path] = []
+    real = workspace_fs.create_filesystem_registry
+
+    def recording(root: Path) -> object:
+        started.append(root)
+        return real(root)
+
+    monkeypatch.setattr(workspace_fs, "create_filesystem_registry", recording)
+    reader = WorkspaceReader(tmp_path)
+
+    reader.list_directory("", limit=10, after=None)
+    reader.read_file_bytes("a.txt")
+    assert started == []
+    reader.changes("s1")
+    reader.changes("s1")
+    assert started == [tmp_path.resolve()]
