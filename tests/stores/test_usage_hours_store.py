@@ -475,16 +475,32 @@ def test_delete_account_removes_only_that_account(db_uri):
 
 
 def test_basis_resolution_freezes_the_host_login_kind():
-    kinds = {"claude": "subscription", "codex": "api_key", "pi": "providers"}
+    kinds = {
+        "claude": "subscription",
+        "codex": "api_key",
+        "pi": "providers",
+        "antigravity": "subscription",
+    }
     recorder = UsageHoursRecorder(
         UsageHoursStore("sqlite://"),
         login_kind=lambda host_id, agent_key: kinds.get(agent_key or ""),
     )
-    # The lookup is keyed by the harness's agent key, and the login kind maps to
+    # The lookup is keyed by the harness's quota product, and the login kind maps to
     # the accounting basis frozen on the row.
     assert recorder.basis_for("host-1", "claude-native") == "subscription"
     assert recorder.basis_for("host-1", "codex-native") == "metered"
     assert recorder.basis_for("host-1", "pi-native") == "metered"
+    assert recorder.basis_for("host-1", "antigravity-native") == "subscription"
+    assert recorder.basis_for("host-1", "ag-acp") == "subscription"
+    assert recorder.basis_for("host-1", "acp:ag") == "subscription"
+    assert (
+        recorder.basis_for(
+            "host-1",
+            "acp:custom-agy",
+            host_capabilities=("agy_acp_permissions:acp:custom-agy",),
+        )
+        == "subscription"
+    )
     # No host, no harness, an unknown login and a failing probe all leave the
     # figure out of the money total rather than inflating it.
     assert recorder.basis_for("", "codex-native") == "unknown"

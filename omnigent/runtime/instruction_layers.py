@@ -130,6 +130,47 @@ def agent_key_for_harness(harness: str | None) -> str | None:
     return next((a.key for a in descriptors if a.key == product and a.key in native_keys), None)
 
 
+def quota_product_for_harness(
+    harness: str | None,
+    *,
+    host_capabilities: Sequence[str] | None = None,
+    acp_command: str | None = None,
+) -> str | None:
+    """Resolve the quota product a harness draws from without altering GI scopes."""
+    if harness is None:
+        return None
+    normalized = _canonical(harness)
+    if normalized == "ag-acp":
+        return "antigravity"
+    if normalized.startswith("acp:"):
+        from omnigent.acp_cli_harnesses import is_antigravity_acp_command
+        from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
+
+        if acp_command is not None:
+            if is_antigravity_acp_command(acp_command):
+                return "antigravity"
+            return agent_key_for_harness(harness)
+        if host_capabilities is not None and (
+            f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}{normalized}" in host_capabilities
+            or f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}{harness}" in host_capabilities
+        ):
+            return "antigravity"
+        if normalized == "acp:ag":
+            from omnigent.onboarding.acp_auth import acp_agents
+
+            try:
+                local_cmd = next(
+                    (agent.command for agent in acp_agents() if f"acp:{agent.slug}" == normalized),
+                    None,
+                )
+            except (OSError, ValueError):
+                local_cmd = None
+            if local_cmd is None or is_antigravity_acp_command(local_cmd):
+                return "antigravity"
+            return agent_key_for_harness(harness)
+    return agent_key_for_harness(harness)
+
+
 @dataclass(frozen=True)
 class RouteInstructions:
     """The route text and its contributing, nonblank revisions in received order."""

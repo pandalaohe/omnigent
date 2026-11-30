@@ -3210,24 +3210,49 @@ def _cumulative_tokens_by_model(data: Mapping[str, Any]) -> dict[str, dict[str, 
     return result
 
 
-def native_account_id(harness: str | None) -> str:
+def native_account_id(
+    harness: str | None,
+    *,
+    host_capabilities: Sequence[str] | None = None,
+) -> str:
     """
     The usage account id for usage Omnigent recorded itself.
 
-    ``native:<agent key>`` namespaces native rows so a pushed account whose id
-    happens to equal an agent key can never overwrite them; when the harness
-    resolves to no registered agent the canonical harness spelling is used
+    ``native:<quota product>`` namespaces native rows so a pushed account whose
+    id happens to equal a product key can never overwrite them; when the harness
+    resolves to no registered product the canonical harness spelling is used
     instead, so the row still has a stable, non-empty account.
 
-    :param harness: Canonical harness name, e.g. ``"codex-native"``.
-    :returns: The account id, e.g. ``"native:codex"``.
+    :param harness: Harness name, e.g. ``"codex-native"`` or ``"ag-acp"``.
+    :param host_capabilities: Optional connected-host capabilities used to
+        identify host-advertised Antigravity ACP slugs.
+    :returns: The account id, e.g. ``"native:antigravity"``.
     """
-    from omnigent.runtime.instruction_layers import agent_key_for_harness
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
     from omnigent.stores.usage_hours_store import NATIVE_ACCOUNT_PREFIX
 
     if not harness:
         return f"{NATIVE_ACCOUNT_PREFIX}unknown"
-    return f"{NATIVE_ACCOUNT_PREFIX}{agent_key_for_harness(harness) or harness}"
+    product = quota_product_for_harness(
+        harness,
+        host_capabilities=host_capabilities,
+    )
+    return f"{NATIVE_ACCOUNT_PREFIX}{product or canonicalize_harness(harness) or harness}"
+
+
+def _usage_host_capabilities(host_id: str, owner_id: str) -> tuple[str, ...] | None:
+    if not host_id:
+        return None
+    registry = get_server_host_registry()
+    if registry is None:
+        return None
+    conn = registry.get(host_id)
+    if conn is None or (conn.owner is not None and conn.owner != owner_id):
+        return None
+    caps = getattr(conn.hello, "capabilities", None) or ()
+    filtered = tuple(cap for cap in caps if isinstance(cap, str))
+    return filtered or None
 
 
 def _session_owner_authority(
@@ -3344,11 +3369,12 @@ def _record_usage_hours(
         from omnigent.db.account_authority import target_account_scope
 
         host_id = conv.host_id or ""
-        harness = _resolve_harness(conv)
+        harness = _resolve_harness(conv, preserve_acp_namespace=True)
+        host_capabilities = _usage_host_capabilities(host_id, owner_id)
         with target_account_scope(owner_id, generation):
             record_turn_usage(
                 owner=owner_id,
-                account_id=native_account_id(harness),
+                account_id=native_account_id(harness, host_capabilities=host_capabilities),
                 model=model or "",
                 host_id=host_id,
                 harness=harness,
@@ -3356,6 +3382,7 @@ def _record_usage_hours(
                 cost_usd=cost_usd,
                 priced=priced,
                 price_ref=price_ref,
+                host_capabilities=host_capabilities,
             )
     except Exception:  # noqa: BLE001 — bookkeeping must never fail the turn
         _logger.warning("usage_hours attribution failed; continuing the turn", exc_info=True)

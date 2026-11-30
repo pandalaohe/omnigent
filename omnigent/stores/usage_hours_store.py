@@ -1074,7 +1074,13 @@ class UsageHoursRecorder:
         """Whether the deployment records usage."""
         return self._enabled
 
-    def basis_for(self, host_id: str, harness: str | None) -> str:
+    def basis_for(
+        self,
+        host_id: str,
+        harness: str | None,
+        *,
+        host_capabilities: Sequence[str] | None = None,
+    ) -> str:
         """The accounting basis of a session's turns, from its host login.
 
         Frozen per turn so history never changes with a later reading:
@@ -1084,16 +1090,21 @@ class UsageHoursRecorder:
         money total rather than inflating it.
 
         :param host_id: The host that ran the session, or ``""``.
-        :param harness: The session's harness; its agent key names the entry
+        :param harness: The session's harness; its quota product names the entry
             in the host's reported login kinds.
+        :param host_capabilities: Optional connected-host capabilities used to
+            identify host-advertised Antigravity ACP slugs.
         :returns: ``metered``, ``subscription`` or ``unknown``.
         """
         if not host_id or self._login_kind is None:
             return "unknown"
-        from omnigent.runtime.instruction_layers import agent_key_for_harness
+        from omnigent.runtime.instruction_layers import quota_product_for_harness
 
         try:
-            kind = self._login_kind(host_id, agent_key_for_harness(harness))
+            kind = self._login_kind(
+                host_id,
+                quota_product_for_harness(harness, host_capabilities=host_capabilities),
+            )
         except Exception:
             _logger.debug("usage basis lookup failed for host %s", host_id, exc_info=True)
             return "unknown"
@@ -1116,6 +1127,7 @@ class UsageHoursRecorder:
         priced: bool,
         hour: int | None = None,
         price_ref: str | None = None,
+        host_capabilities: Sequence[str] | None = None,
     ) -> None:
         """Record one turn's growth at the current UTC hour.
 
@@ -1124,7 +1136,7 @@ class UsageHoursRecorder:
         """
         if not self._enabled:
             return
-        basis = self.basis_for(host_id, harness)
+        basis = self.basis_for(host_id, harness, host_capabilities=host_capabilities)
         try:
             self._store.add_turn(
                 owner,
@@ -1171,6 +1183,7 @@ def record_turn_usage(
     cost_usd: float,
     priced: bool,
     price_ref: str | None = None,
+    host_capabilities: Sequence[str] | None = None,
 ) -> None:
     """Record a turn's usage through the configured recorder, if any."""
     recorder = _recorder
@@ -1186,6 +1199,7 @@ def record_turn_usage(
         cost_usd=cost_usd,
         priced=priced,
         price_ref=price_ref,
+        host_capabilities=host_capabilities,
     )
 
 

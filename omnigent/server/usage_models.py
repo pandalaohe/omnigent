@@ -7,7 +7,7 @@ from typing import Any
 
 from omnigent.harness_plugins import native_agents
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
-from omnigent.runtime.instruction_layers import agent_key_for_harness
+from omnigent.runtime.instruction_layers import quota_product_for_harness
 from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 
@@ -40,12 +40,21 @@ def usage_models(
     by_host = {host.host_id: host for host in hosts}
     if catalogs is not None and account.product:
         for record in catalogs.list(list(by_host)):
-            if agent_key_for_harness(record["harness"]) != account.product:
-                continue
             origin = by_host[record["host_id"]]
-            offline = (
-                service.host_registry is None or service.host_registry.get(origin.host_id) is None
+            conn = (
+                service.host_registry.get(origin.host_id)
+                if service.host_registry is not None
+                else None
             )
+            host_caps = (
+                tuple(getattr(conn.hello, "capabilities", ()) or ()) if conn is not None else None
+            )
+            if (
+                quota_product_for_harness(record["harness"], host_capabilities=host_caps)
+                != account.product
+            ):
+                continue
+            offline = conn is None
             for model in record["models"]:
                 model_id = model.get("id") if isinstance(model, dict) else None
                 if not isinstance(model_id, str) or not model_id:

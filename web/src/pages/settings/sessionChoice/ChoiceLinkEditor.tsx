@@ -81,7 +81,7 @@ export function ChoiceLinkEditor({
     model?.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? model?.efforts ?? [];
   function changeIdentity(patch: Partial<ChoiceLink>) {
     const next = { ...link, ...patch };
-    if (!meterPicked) next.meter = guessMeter(next, agents, meters);
+    if (!meterPicked) next.meter = guessMeter(next, agents, meters, host?.host_id);
     if (next.meter) delete next.maxRunning;
     onChange(next);
   }

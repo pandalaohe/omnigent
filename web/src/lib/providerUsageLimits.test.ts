@@ -147,4 +147,120 @@ describe("provider usage limits", () => {
       }),
     ).toBe(true);
   });
+
+  it("uses pool provider_usage_limits and blocks unscoped official snapshots on routed Codex models", () => {
+    const routedLimits = {
+      provider: "Codex",
+      scope: "Pool B",
+      pool: "pool-b",
+      capturedAt: 1_900_000_000,
+      windows: [
+        { label: "5h", ariaLabel: "5 hour", usedPercent: 14, durationMinutes: 300 },
+        { label: "w", ariaLabel: "weekly", usedPercent: 27, durationMinutes: 10_080 },
+      ],
+    };
+    expect(
+      providerUsageLimitsFromCodex(
+        {
+          captured_at: 1_900_000_000,
+          limits: [],
+          pool: "pool-b",
+          provider_usage_limits: routedLimits,
+        },
+        "route-b/model-x",
+      ),
+    ).toEqual(routedLimits);
+
+    // An unscoped host snapshot (no pool metadata) must not be displayed for a routed Codex model.
+    expect(
+      providerUsageLimitsFromCodex(
+        {
+          captured_at: 1_900_000_000,
+          limits: [
+            {
+              limit_id: "codex",
+              limit_name: "Codex",
+              windows: [{ kind: "primary", used_percent: 98, window_duration_mins: 300 }],
+            },
+          ],
+        },
+        "route-b/model-x",
+      ),
+    ).toBeNull();
+
+    // Explicitly unmapped pool (pool: null) hides even when limits exist.
+    expect(
+      providerUsageLimitsFromCodex(
+        {
+          captured_at: 1_900_000_000,
+          limits: [],
+          pool: null,
+          provider_usage_limits: null,
+        },
+        "other-route/model-x",
+      ),
+    ).toBeNull();
+  });
+
+  it("rejects cached Codex snapshots from another pool, untagged official cache, or before pool resolution", () => {
+    const officialCached = {
+      provider: "Codex",
+      scope: "Codex",
+      capturedAt: 1_900_000_000,
+      windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: 98 }],
+    };
+    const officialPoolCached = { ...officialCached, pool: "pool-a" };
+    const routedCached = { ...officialCached, scope: "Pool B", pool: "pool-b" };
+
+    expect(
+      providerUsageLimitsMatchesSource(officialCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        pool: "pool-b",
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        model: "route-b/model-x",
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        model: "model-x",
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialPoolCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        pool: "pool-a",
+        model: "model-x",
+      }),
+    ).toBe(true);
+    expect(
+      providerUsageLimitsMatchesSource(routedCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        pool: "pool-b",
+      }),
+    ).toBe(true);
+    expect(
+      providerUsageLimitsMatchesSource(routedCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        pool: null,
+      }),
+    ).toBe(false);
+    expect(
+      providerUsageLimitsMatchesSource(officialCached, {
+        agentName: "codex",
+        harness: "codex-native",
+        model: "route-b/model-x",
+      }),
+    ).toBe(false);
+  });
 });

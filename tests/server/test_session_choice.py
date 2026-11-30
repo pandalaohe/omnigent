@@ -1049,6 +1049,7 @@ async def test_floor_controls_and_preview_use_owner_tiles_without_changing_docum
             == meters.json()["products"]["codex"]
             == "codex"
         )
+        assert meters.json()["products"]["ag-acp"] == "antigravity"
         assert meters.json()["floors"]["account-a"]["active"]
         assert (
             await client.post(url + "/floor", json={"tile": "missing", "off": True})
@@ -1063,6 +1064,49 @@ async def test_floor_controls_and_preview_use_owner_tiles_without_changing_docum
         ).json() == {}
         result = await client.put(url, json={"settings": settings, "expected_revision": revision})
         assert result.status_code == 200, result.text
+
+
+@pytest.mark.asyncio
+async def test_session_choice_meters_maps_host_agy_acp_harnesses_to_antigravity(db_uri, tmp_path):
+    from types import SimpleNamespace
+
+    from omnigent.stores.host_store import HostStore
+
+    hosts = HostStore(db_uri)
+    host_id = "2" * 32
+    hosts.upsert_on_connect(host_id, "AG Host", OWNER)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts)
+    app.state.host_registry = SimpleNamespace(
+        get=lambda hid, workspace_id=0: (
+            SimpleNamespace(
+                owner=OWNER,
+                hello=SimpleNamespace(
+                    codex_rate_limits=None,
+                    capabilities=("agy_acp_permissions:acp:custom-ag",),
+                    configured_harnesses={
+                        "acp:ag": True,
+                        "acp:custom-ag": True,
+                        "acp:other": True,
+                    },
+                ),
+            )
+            if hid == host_id
+            else None
+        ),
+        online_host_ids=lambda workspace_id=0: [host_id],
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        response = await client.get(f"/v1/me/session-choice/meters?host_id={host_id}")
+        assert response.status_code == 200, response.text
+        products = response.json()["products"]
+        assert products["ag-acp"] == "antigravity"
+        assert products["acp:ag"] == "antigravity"
+        assert products["acp:custom-ag"] == "antigravity"
+        assert products.get("acp:other") != "antigravity"
 
 
 @pytest.mark.asyncio

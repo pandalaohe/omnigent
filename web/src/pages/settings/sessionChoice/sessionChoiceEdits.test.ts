@@ -7,6 +7,7 @@ import {
   applyPreset,
   copyStrategy,
   choiceDocumentLinks,
+  guessMeter,
   referencedChoicePools,
   removePreset,
   removeWorkType,
@@ -198,5 +199,68 @@ describe("policy edits preserve working copies", () => {
     expect(next.workTypes.filter((w) => w.definition)).toHaveLength(2);
     expect(next.enabled).toBe(false);
     expect(starter(target, agents, [], true).workTypes).toEqual([{ id: "work", label: "Work" }]);
+  });
+
+  it("maps routed Codex links through codexRoutePools and scopes host AG meter guesses", () => {
+    const policy: SessionChoiceDocument = {
+      ...structuredClone(EMPTY_CHOICE),
+      codexRoutePools: { official: "pool-a", "route-b": "pool-b" },
+      presets: [
+        {
+          id: "code",
+          name: "Code",
+          links: [
+            // Route mapping wins over a stale saved meter, matching server pool_of.
+            { agent: "native", model: "route-b/model-x", meter: "pool-a" },
+            { agent: "sdk", model: "model-x" },
+          ],
+        },
+      ],
+    };
+    const refs = referencedChoicePools(policy, agents, {
+      "codex-native": "codex",
+      codex: "codex",
+    });
+    expect([...refs.pools]).toEqual(["pool-b", "codex:model-x"]);
+    expect(refs.complete).toBe(true);
+
+    // Pending product metadata does not mark a routed link with a stale meter complete.
+    const pending = referencedChoicePools(policy, agents, {});
+    expect(pending.complete).toBe(false);
+    expect([...pending.pools]).not.toContain("pool-a");
+
+    const agAgents: ChoiceAgent[] = [
+      ...agents,
+      {
+        id: "ag-acp-id",
+        name: "ag-acp",
+        display_name: "AG ACP",
+        harness: "ag-acp",
+        product: "antigravity",
+      },
+    ];
+    const meters = [
+      { id: "pool-a", product: "codex", hosts: [] },
+      { id: "pool-b", product: null, hosts: [] },
+      { id: "ag-host-a", product: "antigravity", hosts: [{ host_id: "host-a" }] },
+      { id: "ag-host-b", product: "antigravity", hosts: [{ host_id: "host-b" }] },
+    ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
+    // Routed Codex models do not auto-fill meter (preserving link maxRunning caps).
+    expect(
+      guessMeter({ agent: "native", model: "route-b/model-x" }, agAgents, meters, "host-a"),
+    ).toBeNull();
+    // Host-scoped AG meters pick only the selected host's meter, never another host's.
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-a")).toBe("ag-host-a");
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-b")).toBe("ag-host-b");
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, meters, "host-c")).toBeNull();
+    // Even a sole native AG meter tied to host-a is not guessed for host-b or an unknown host.
+    const soleNativeAg = [
+      { id: "antigravity", kind: "native", product: "antigravity", hosts: [{ host_id: "host-a" }] },
+    ] as unknown as ReturnType<typeof usageBoardData>["accounts"];
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg, "host-a")).toBe(
+      "antigravity",
+    );
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg, "host-b")).toBeNull();
+    expect(guessMeter({ agent: "ag-acp-id" }, agAgents, soleNativeAg)).toBeNull();
   });
 });

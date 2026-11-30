@@ -1733,9 +1733,13 @@ def create_hosts_router(
 
     @router.get("/hosts/{host_id}/codex-rate-limits")
     async def get_host_codex_rate_limits(
-        request: Request, host_id: str, response: Response
+        request: Request,
+        host_id: str,
+        response: Response,
+        session_id: str | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
-        """Return the live Host's sanitized Codex subscription quota snapshot."""
+        """Return the Host's Codex quota snapshot, scoped to a session's route pool."""
         user_id = require_user(request, auth_provider)
         host = await asyncio.to_thread(host_store.get_host, host_id)
         if host is None:
@@ -1746,7 +1750,48 @@ def create_hosts_router(
         response.headers["Cache-Control"] = "private, no-store"
         conn = host_registry.get(host.host_id)
         snapshot = conn.hello.codex_rate_limits if conn is not None else None
-        return {"rate_limits": fresh_codex_rate_limits(snapshot, now=now_epoch())}
+        now = now_epoch()
+        if session_id is None and model is None:
+            return {"rate_limits": fresh_codex_rate_limits(snapshot, now=now)}
+
+        conv: Conversation | None = None
+        if session_id is not None:
+            from sqlalchemy.exc import StatementError
+
+            from omnigent.server.auth import LEVEL_READ
+            from omnigent.server.routes._auth_helpers import require_access
+            from omnigent.util.uuid import InvalidUuidError
+
+            try:
+                await require_access(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            except InvalidUuidError:
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND) from None
+            except StatementError as exc:
+                if isinstance(exc.orig, InvalidUuidError):
+                    raise OmnigentError(
+                        "Conversation not found", code=ErrorCode.NOT_FOUND
+                    ) from None
+                raise
+            if conv is None:
+                raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+            if conv.host_id is not None and conv.host_id != host.host_id:
+                return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+
+        quota_service = getattr(request.app.state, "agent_quota_service", None)
+        if quota_service is None:
+            return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+        return await asyncio.to_thread(
+            quota_service.codex_rate_limits_for_session,
+            owner_id=user_id or RESERVED_USER_LOCAL,
+            host_id=host.host_id,
+            conversation=conv,
+            model=model,
+            native_snapshot=snapshot,
+            now=now,
+        )
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(

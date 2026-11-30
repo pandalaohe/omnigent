@@ -2209,3 +2209,774 @@ def test_partial_refresh_across_sources_upgrade_bounds_and_weekly_model_mapping(
     assert claude_line["state"] == "stop"
     assert claude_line["remaining_pct"] == pytest.approx(2.0)
     assert claude_line["read_at"] == NOW + 50
+
+
+def test_ag_acp_and_acp_ag_share_host_antigravity_quota(db_uri):
+    from omnigent.stores.conversation_store import Conversation
+
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_a_conn = SimpleNamespace(
+        owner=owner,
+        hello=SimpleNamespace(
+            codex_rate_limits=None,
+            capabilities=("agy_acp_permissions:acp:custom-ag",),
+        ),
+    )
+    host_b_conn = SimpleNamespace(
+        owner=owner,
+        hello=SimpleNamespace(codex_rate_limits=None, capabilities=()),
+    )
+    registry = SimpleNamespace(
+        get=lambda hid, workspace_id=0: {"host-a": host_a_conn, "host-b": host_b_conn}.get(hid),
+        online_host_ids=lambda workspace_id=0: ["host-a", "host-b"],
+    )
+    service = AgentQuotaService(conversations, None, None, registry, None)
+    now = time.time()
+    reset_at = now + 7200
+    service.report(
+        owner,
+        "host-a",
+        "antigravity",
+        {
+            "captured_at": now,
+            "windows": [
+                {"label": "5h", "used_percent": 98.0, "duration_mins": 300, "resets_at": reset_at}
+            ],
+        },
+        now=now,
+    )
+    service.report(
+        owner,
+        "host-b",
+        "antigravity",
+        {
+            "captured_at": now,
+            "windows": [
+                {"label": "5h", "used_percent": 10.0, "duration_mins": 300, "resets_at": reset_at}
+            ],
+        },
+        now=now,
+    )
+    for harness in ("ag-acp", "acp:ag", "acp:custom-ag"):
+        conv_a = Conversation(
+            id=f"conv-{harness}",
+            created_at=int(now),
+            updated_at=int(now),
+            root_conversation_id=f"conv-{harness}",
+            host_id="host-a",
+            harness_override=harness,
+        )
+        ctx = service.context(conv_a, owner_hint=owner)
+        assert ctx.product == "antigravity", harness
+        payload_a = service.payload(conv_a)
+        assert payload_a["agents"]["antigravity"]["state"] == "low"
+        assert payload_a["harness_products"] == {"acp:custom-ag": "antigravity"}
+
+    conv_b = Conversation(
+        id="conv-b",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-b",
+        host_id="host-b",
+        harness_override="ag-acp",
+    )
+    payload_b = service.payload(conv_b)
+    assert payload_b["agents"]["antigravity"]["state"] == "ok"
+    assert "harness_products" not in payload_b
+
+
+def test_codex_route_pools_display_selected_pool_and_labelled_pools(db_uri):
+    from omnigent.stores.conversation_store import Conversation
+
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    now = time.time()
+    reset_at = now + 7 * 86400 - 3600
+
+    # Without codexRoutePools, payload keeps its existing shape.
+    plain_service = AgentQuotaService(conversations, None, preferences, None, None)
+    plain_service.report_account(
+        owner,
+        "pool-a",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 98.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    conv_plain = Conversation(
+        id="conv-plain",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-plain",
+        host_id=HOST,
+        harness_override="claude-native",
+    )
+    plain_payload = plain_service.payload(conv_plain)
+    assert "harnesses" not in plain_payload
+    assert "pool" not in plain_payload["agents"]["codex"]
+    assert "pools" not in plain_payload["agents"]["codex"]
+
+    # Configure codexRoutePools and calling_defaults for host harnesses.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {
+                "official": "pool-a",
+                "route-b": "pool-b",
+                "route-c": "pool-c",
+            }
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    preferences.patch_namespace(
+        owner,
+        "calling_defaults",
+        {
+            HOST: {
+                "codex-native": {"model": "route-b/model-x"},
+                "codex": {"model": "model-x"},
+            }
+        },
+    )
+    service = AgentQuotaService(conversations, None, preferences, None, None)
+    service.report_account(
+        owner,
+        "pool-a",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 98.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+
+    # Routed Codex session sees pool-b, never pool-a.
+    _, routed_quotas = service.quotas(
+        QuotaContext(owner, HOST, model="route-b/model-x", product="codex"), now=now
+    )
+    assert routed_quotas["codex"].state == "ok"
+
+    # Unreported mapped route pool returns unknown/no_report, never falls back to pool-a.
+    _, missing_quotas = service.quotas(
+        QuotaContext(owner, HOST, model="route-c/model-x", product="codex"), now=now
+    )
+    assert missing_quotas["codex"].state == "unknown"
+    assert missing_quotas["codex"].reason == "no_report"
+
+    # context_line labels the active route pool for a Codex session and all pools for host preview.
+    routed_line = service.context_line(
+        QuotaContext(owner, HOST, model="route-b/model-x", product="codex")
+    )
+    assert "codex (pool-b): ok" in routed_line
+    assert "pool-a" not in routed_line
+
+    host_preview_line = service.context_line(QuotaContext(owner, HOST))
+    assert "codex (pool-a): low" in host_preview_line
+    assert "codex (pool-b): ok" in host_preview_line
+    assert "codex (pool-c): unknown" in host_preview_line
+
+    # Payload exposes per-harness route pool selection + labelled pools map.
+    conv = Conversation(
+        id="conv-routed",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-routed",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+    )
+    payload = service.payload(conv)
+    assert payload["agents"]["codex"]["pool"] == "pool-b"
+    assert payload["agents"]["codex"]["state"] == "ok"
+    assert payload["harnesses"]["codex-native"]["pool"] == "pool-b"
+    assert payload["harnesses"]["codex-native"]["state"] == "ok"
+    assert payload["harnesses"]["codex"]["pool"] == "pool-a"
+    assert payload["harnesses"]["codex"]["state"] == "low"
+    pools = payload["harnesses"]["codex-native"]["pools"]
+    assert pools["pool-a"]["state"] == "low"
+    assert pools["pool-a"]["routes"] == ["official"]
+    assert pools["pool-b"]["state"] == "ok"
+    assert pools["pool-b"]["routes"] == ["route-b"]
+    assert pools["pool-c"]["state"] == "unknown"
+    assert pools["pool-c"]["reason"] == "no_report"
+    assert pools["pool-c"]["routes"] == ["route-c"]
+
+
+def test_codex_route_pool_edge_cases_review_guards(db_uri, monkeypatch):
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL
+    from omnigent.stores.conversation_store import Conversation
+
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    now = time.time()
+    reset_at = now + 7 * 86400 - 3600
+
+    # Global "*" calling_defaults row sets routed Codex model without a host-specific cell.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-b"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    preferences.patch_namespace(
+        owner,
+        "calling_defaults",
+        {"*": {"codex-native": {"model": "route-b/model-x"}}},
+    )
+    service = AgentQuotaService(conversations, None, preferences, None, None)
+    # Only pool-b is reported with product="codex", while native codex has a newer low reading.
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": reset_at,
+                    }
+                ],
+            }
+        ),
+        now=now,
+    )
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {
+            "captured_at": now + 30,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98.0,
+                    "duration_mins": 10080,
+                    "resets_at": reset_at,
+                }
+            ],
+        },
+        now=now + 30,
+    )
+
+    # 1. External pool-b never inherits the newer unbound native official reading.
+    # 2. Global "*" calling_defaults row drives codex-native's displayed pool.
+    # 3. Bare reported_model preserves the routed model_override's pool.
+    conv_bare_report = Conversation(
+        id="conv-bare-report",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-bare-report",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+        reported_model="model-x",
+    )
+    payload = service.payload(conv_bare_report)
+    assert payload["agents"]["codex"]["pool"] == "pool-b"
+    assert payload["agents"]["codex"]["state"] == "ok"
+    assert payload["harnesses"]["codex-native"]["pool"] == "pool-b"
+    assert payload["harnesses"]["codex-native"]["state"] == "ok"
+    assert payload["harnesses"]["codex-native"]["pools"]["pool-b"]["state"] == "ok"
+    assert "codex (pool-b): ok" in service.line(conv_bare_report)
+
+    # 4. Unmapped external route returns unknown/no_report rather than official default.
+    conv_unmapped = Conversation(
+        id="conv-unmapped",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-unmapped",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="other-route/model-x",
+        reported_model="model-x",
+    )
+    unmapped_payload = service.payload(conv_unmapped)
+    assert unmapped_payload["agents"]["codex"]["pool"] is None
+    assert unmapped_payload["agents"]["codex"]["state"] == "unknown"
+    assert unmapped_payload["agents"]["codex"]["reason"] == "no_report"
+
+    # 5. Admitted CHOICE_LABEL pool stays bound even after codexRoutePools is remapped.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-c"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_admitted = Conversation(
+        id="conv-admitted",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-admitted",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+        reported_model="model-x",
+        labels={
+            CHOICE_LABEL: '{"pool":"pool-b","model":"route-b/model-x"}',
+            SLOT_LABEL: f"admitted@{HOST}",
+        },
+    )
+    admitted_payload = service.payload(conv_admitted)
+    assert admitted_payload["agents"]["codex"]["pool"] == "pool-b"
+    assert admitted_payload["agents"]["codex"]["state"] == "ok"
+
+    # 6. Storage outage stays storage_unavailable on every pool and harness entry.
+    monkeypatch.setattr(service, "_hydrate", lambda _owner, **_kw: False)
+    outage_payload = service.payload(conv_bare_report)
+    assert outage_payload["agents"]["codex"]["reason"] == "storage_unavailable"
+    assert outage_payload["harnesses"]["codex-native"]["reason"] == "storage_unavailable"
+    assert all(
+        entry["reason"] == "storage_unavailable"
+        for entry in outage_payload["harnesses"]["codex-native"]["pools"].values()
+    )
+
+
+def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monkeypatch):
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL
+    from omnigent.stores.conversation_store import Conversation
+
+    now = time.time()
+    owner = RESERVED_USER_LOCAL
+    conversations = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-b"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service = AgentQuotaService(conversations, None, preferences, None, None)
+    # External router pool reported at now-30 with healthy 20% usage; official
+    # native Codex reported newer at now-10 with 98% usage.
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now - 30,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now - 30,
+    )
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {
+            "captured_at": now - 10,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": now + 600_000,
+                }
+            ],
+        },
+        now=now - 10,
+    )
+
+    # 1. Settings overview / meters never merges newer native Codex into pool-b.
+    overview = service.overview(owner, now=now)
+    by_id = {acct.id: acct for acct in overview.accounts}
+    assert by_id["pool-b"].windows[0].percent_used == 20
+    assert by_id["pool-b"].state == "ok"
+
+    # 2. External route mapped to "codex" without "official" never inherits native Codex.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_ext = Conversation(
+        id="conv-ext-codex",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-ext-codex",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+    )
+    ext_payload = service.payload(conv_ext)
+    assert ext_payload["agents"]["codex"]["pool"] == "codex"
+    assert ext_payload["agents"]["codex"]["state"] == "unknown"
+    assert ext_payload["agents"]["codex"]["reason"] == "no_report"
+
+    # 3. Newer empty official report overrides an older retained display snapshot.
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"official": "pool-a", "route-b": "pool-b"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {"captured_at": now, "windows": []},
+        now=now,
+    )
+    conv_official = Conversation(
+        id="conv-official-empty",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-official-empty",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    official_payload = service.payload(conv_official)
+    assert official_payload["agents"]["codex"]["state"] == "unknown"
+    assert official_payload["agents"]["codex"]["reason"] == "empty_report"
+
+    # 4. Clearing codexRoutePools still keeps external sessions and saved bindings isolated.
+    service.report(
+        owner,
+        HOST,
+        "codex",
+        {
+            "captured_at": now + 1,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": now + 600_000,
+                }
+            ],
+        },
+        now=now + 1,
+    )
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {}},
+        preferences.session_choice(owner)["revision"],
+    )
+    unmapped_after_clear = service.payload(conv_ext)
+    assert unmapped_after_clear["agents"]["codex"]["state"] == "unknown"
+    assert unmapped_after_clear["agents"]["codex"]["reason"] == "no_report"
+
+    conv_saved = Conversation(
+        id="conv-saved-after-clear",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-saved-after-clear",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-b/model-x",
+        reported_model="model-x",
+        labels={
+            CHOICE_LABEL: '{"pool":"pool-b","model":"route-b/model-x"}',
+            SLOT_LABEL: f"admitted@{HOST}",
+        },
+    )
+    saved_after_clear = service.payload(conv_saved)
+    assert saved_after_clear["agents"]["codex"]["state"] == "ok"
+
+    # 5. context_line derives source rejections from the single evaluated snapshot.
+    monkeypatch.setattr(
+        service,
+        "_fresh_source_rejections",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not re-read rejections")),
+    )
+    line = service.context_line(service.context(conv_saved))
+    assert "codex: ok" in line
+    assert "codex: low" not in line
+
+    # 6. Empty-map admitted external session keeps native harness row even if pool-b is newer.
+    assert saved_after_clear["harnesses"]["codex-native"]["state"] == "low"
+    service.report_account(
+        owner,
+        "pool-b",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 2,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now + 2,
+    )
+    saved_newer_external = service.payload(conv_saved)
+    assert saved_newer_external["agents"]["codex"]["state"] == "ok"
+    assert saved_newer_external["harnesses"]["codex-native"]["state"] == "low"
+
+    # 7. Empty-map plain model_override does not mask a route-qualified reported_model.
+    conv_masked = Conversation(
+        id="conv-masked-route",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-masked-route",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="model-x",
+        reported_model="route-b/model-x",
+    )
+    masked_payload = service.payload(conv_masked)
+    assert masked_payload["agents"]["codex"]["state"] == "unknown"
+    assert masked_payload["agents"]["codex"]["reason"] == "no_report"
+
+    # 8. Unlabeled plain-model Codex session matching a configured link uses that link's meter.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "pool-b"},
+            "presets": [
+                {
+                    "id": "p1",
+                    "name": "P1",
+                    "links": [{"agent": "codex-native", "model": "model-x", "meter": "pool-b"}],
+                }
+            ],
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_linked_plain = Conversation(
+        id="conv-linked-plain",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-linked-plain",
+        host_id=HOST,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    linked_payload = service.payload(conv_linked_plain)
+    assert linked_payload["agents"]["codex"]["pool"] == "pool-b"
+    assert linked_payload["agents"]["codex"]["state"] == "ok"
+
+    # 9. Literal "codex" external pool collision with both native (98%) and external (20%) reports.
+    service.delete_account(owner, "pool-b")
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    service.report_account(
+        owner,
+        "codex",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 2,
+                "fresh_until": now + 900,
+                "status": "available",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 600_000,
+                    }
+                ],
+            }
+        ),
+        now=now + 2,
+    )
+    collision_overview = service.overview(owner, now=now + 3)
+    collision_tiles = {acct.id: acct for acct in collision_overview.accounts}
+    assert collision_tiles["codex"].kind == "account"
+    assert collision_tiles["codex"].windows[0].percent_used == 20.0
+    assert collision_tiles["native:codex"].kind == "native"
+    assert collision_tiles["native:codex"].windows[0].percent_used == 98.0
+
+    collision_native = service.payload(conv_official)
+    assert collision_native["agents"]["codex"]["pool"] == "native:codex"
+    assert collision_native["agents"]["codex"]["state"] == "low"
+    collision_routed = service.payload(conv_ext)
+    assert collision_routed["agents"]["codex"]["pool"] == "codex"
+    assert collision_routed["agents"]["codex"]["state"] == "ok"
+
+    # 10. Synthetic native ID stays disjoint even if another route maps to "native:codex".
+    preferences.replace_session_choice(
+        owner,
+        {"codexRoutePools": {"route-b": "codex", "route-c": "native:codex"}},
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_route_c = Conversation(
+        id="conv-route-c",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-route-c",
+        host_id=HOST,
+        harness_override="codex-native",
+        model_override="route-c/model-x",
+    )
+    route_c_payload = service.payload(conv_route_c)
+    assert route_c_payload["agents"]["codex"]["pool"] == "native:codex"
+    assert route_c_payload["agents"]["codex"]["state"] == "unknown"
+    assert route_c_payload["agents"]["codex"]["reason"] == "no_report"
+    disjoint_native = service.payload(conv_official)
+    assert disjoint_native["agents"]["codex"]["pool"] == "native:codex:2"
+    assert disjoint_native["agents"]["codex"]["state"] == "low"
+
+    # 11. Host-specific link lookup never borrows another host's meter.
+    host_b = "b" * 32
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "pool-b"},
+            "workTypes": [{"id": "w", "label": "Work"}],
+            "hosts": {
+                HOST: {
+                    "w": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": "codex-native",
+                                        "model": "model-x",
+                                        "meter": "pool-b",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                },
+                host_b: {
+                    "w": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": "codex-native",
+                                        "model": "model-x",
+                                        "meter": "pool-a",
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                },
+            },
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_host_b = Conversation(
+        id="conv-host-b",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-host-b",
+        host_id=host_b,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    host_b_payload = service.payload(conv_host_b)
+    assert host_b_payload["agents"]["codex"]["pool"] == "pool-a"
+
+    # 12. An unmetered host row never suppresses a matching shared preset's meter.
+    preferences.replace_session_choice(
+        owner,
+        {
+            "codexRoutePools": {"official": "pool-a", "route-b": "codex"},
+            "presets": [
+                {
+                    "id": "shared",
+                    "name": "Shared",
+                    "links": [{"agent": "codex-native", "model": "model-x", "meter": "codex"}],
+                }
+            ],
+            "workTypes": [{"id": "w", "label": "Work"}],
+            "hosts": {
+                HOST: {"w": [[{"links": [{"agent": "codex-native", "model": "model-x"}]}]]},
+            },
+        },
+        preferences.session_choice(owner)["revision"],
+    )
+    conv_preset_fallback = Conversation(
+        id="conv-preset-fallback",
+        created_at=int(now),
+        updated_at=int(now),
+        root_conversation_id="conv-preset-fallback",
+        host_id=HOST,
+        agent_id="codex-native",
+        harness_override="codex-native",
+        model_override="model-x",
+    )
+    preset_fallback_payload = service.payload(conv_preset_fallback)
+    assert preset_fallback_payload["agents"]["codex"]["pool"] == "codex"
+    assert preset_fallback_payload["agents"]["codex"]["state"] == "ok"

@@ -16,8 +16,16 @@ export interface ProviderUsageWindow {
 export interface ProviderUsageLimitsSnapshot {
   provider: string;
   scope?: string;
+  pool?: string;
   capturedAt: number;
   windows: ProviderUsageWindow[];
+}
+
+export function isRoutedModelName(model: string | null | undefined): boolean {
+  if (typeof model !== "string") return false;
+  const trimmed = model.trim();
+  const slash = trimmed.indexOf("/");
+  return slash > 0 && slash < trimmed.length - 1;
 }
 
 export interface FormattedProviderUsageLimits {
@@ -83,23 +91,37 @@ export function providerUsageLimitsFromStoredValue(
     ...(typeof raw.scope === "string" && raw.scope.trim().length > 0 && raw.scope.length <= 64
       ? { scope: raw.scope.trim() }
       : {}),
+    ...(typeof raw.pool === "string" && raw.pool.trim().length > 0 && raw.pool.length <= 64
+      ? { pool: raw.pool.trim() }
+      : {}),
     capturedAt: raw.capturedAt,
     windows,
   };
 }
 
-/** Reject a stale snapshot from a different native agent family. */
+/** Reject a stale snapshot from a different native agent family or route pool. */
 export function providerUsageLimitsMatchesSource(
   snapshot: ProviderUsageLimitsSnapshot | null | undefined,
   source: {
     agentName: string | null | undefined;
     harness: string | null | undefined;
+    pool?: string | null;
+    model?: string | null;
   },
 ): snapshot is ProviderUsageLimitsSnapshot {
   if (!snapshot) return false;
   const identity = `${source.agentName ?? ""} ${source.harness ?? ""}`.toLowerCase();
   const provider = snapshot.provider.toLowerCase();
-  if (identity.includes("codex")) return provider.includes("codex");
+  if (identity.includes("codex")) {
+    if (!provider.includes("codex")) return false;
+    if (source.pool !== undefined || snapshot.pool !== undefined) {
+      return (
+        typeof source.pool === "string" && source.pool.length > 0 && snapshot.pool === source.pool
+      );
+    }
+    if (isRoutedModelName(source.model)) return false;
+    return true;
+  }
   if (identity.includes("claude")) return provider.includes("claude");
   if (identity.includes("opencode")) return provider.includes("opencode");
   return true;
@@ -143,6 +165,9 @@ export function providerUsageLimitsFromWire(value: unknown): ProviderUsageLimits
   return {
     provider: raw.provider,
     ...(typeof raw.scope === "string" ? { scope: raw.scope } : {}),
+    ...(typeof raw.pool === "string" && raw.pool.trim().length > 0 && raw.pool.length <= 64
+      ? { pool: raw.pool.trim() }
+      : {}),
     capturedAt: raw.captured_at,
     windows,
   };
@@ -206,14 +231,26 @@ function codexDisplayWindows(bucket: CodexRateLimitBucket): ProviderUsageWindow[
   });
 }
 
-/** Adapt Codex's account/bucket RPC into the same shape used by other harnesses. */
+/** Adapt Codex's account/bucket RPC or pool-scoped snapshot into the shared UI shape. */
 export function providerUsageLimitsFromCodex(
   snapshot: CodexRateLimitsSnapshot | null | undefined,
   model: string | null | undefined,
 ): ProviderUsageLimitsSnapshot | null {
-  if (!snapshot || !Array.isArray(snapshot.limits) || snapshot.limits.length === 0) return null;
+  if (!snapshot) return null;
+  if (snapshot.provider_usage_limits) {
+    return snapshot.pool && !snapshot.provider_usage_limits.pool
+      ? { ...snapshot.provider_usage_limits, pool: snapshot.pool }
+      : snapshot.provider_usage_limits;
+  }
+  if (snapshot.pool === null) return null;
+  if (snapshot.pool === undefined && isRoutedModelName(model)) return null;
+  if (!Array.isArray(snapshot.limits) || snapshot.limits.length === 0) return null;
   const buckets = snapshot.limits.filter(isCodexRateLimitBucket);
-  const normalizedModel = normalizedLimitName(model);
+  const effectiveModel =
+    isRoutedModelName(model) && typeof model === "string"
+      ? model.trim().slice(model.trim().indexOf("/") + 1)
+      : model;
+  const normalizedModel = normalizedLimitName(effectiveModel);
   const modelBuckets = normalizedModel
     ? buckets
         .filter((bucket) => {
@@ -238,6 +275,7 @@ export function providerUsageLimitsFromCodex(
     return {
       provider: "Codex",
       scope: bucket.limit_name ?? bucket.limit_id,
+      ...(typeof snapshot.pool === "string" && snapshot.pool ? { pool: snapshot.pool } : {}),
       capturedAt: snapshot.captured_at,
       windows,
     };
