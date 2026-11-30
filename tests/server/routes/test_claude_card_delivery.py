@@ -86,7 +86,7 @@ async def test_card_delivery_retries_after_runner_accepts_failed_injection(
             await orchestration._forward_native_terminal_message(
                 runner,
                 session_id,
-                Mock(agent_id="card-agent", harness_override=None),
+                Mock(agent_id="card-agent", harness_override=None, cancel_generation=0),
                 SessionEventInput(
                     type="message",
                     data={

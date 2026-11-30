@@ -307,8 +307,20 @@ def test_catalog_row_is_fully_registered(name: str) -> None:
         assert caps[name].subagents is True, name
         assert dataclasses.replace(caps[name], subagents=caps["acp"].subagents) == caps["acp"]
     else:
-        # Same declared profile as the generic "acp" harness they run through.
-        assert caps[name] == caps["acp"]
+        # Same declared profile as the generic "acp" harness they run through,
+        # plus any explicit row overrides such as workspace_file_mentions or keep_warm_family.
+        normalized = caps[name]
+        if row.workspace_file_mentions is not None:
+            assert normalized.workspace_file_mentions == row.workspace_file_mentions
+            normalized = dataclasses.replace(
+                normalized, workspace_file_mentions=caps["acp"].workspace_file_mentions
+            )
+        if name == "ag-acp":
+            assert normalized.keep_warm_family == "antigravity"
+            normalized = dataclasses.replace(
+                normalized, keep_warm_family=caps["acp"].keep_warm_family
+            )
+        assert normalized == caps["acp"]
     assert install_specs()[name] == row.install
     for spelling in (name, *row.aliases):
         assert harness_install_keys()[spelling] == name
