@@ -181,7 +181,6 @@ export function supportsEffortControl(
   }
   if (session?.harness === "pi") {
     return (
-      session.parentSessionId == null &&
       (effortLevelsFor(
         "pi",
         models ?? session.codexModelOptions ?? [],

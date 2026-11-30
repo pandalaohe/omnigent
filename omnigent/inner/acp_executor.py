@@ -96,6 +96,7 @@ from omnigent.inner.executor import (
     Message,
     ReasoningChunk,
     SessionModeChanged,
+    SessionModelChanged,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -2135,7 +2136,12 @@ class AcpExecutor(Executor):
                         if self._is_agy_acp and isinstance(params, dict):
                             self._note_agy_interaction_activity(params.get("sessionId"), update)
                         if update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION:
+                            previous_model = self._active_model
                             self._note_config_options(update.get("configOptions"))
+                            if self._active_model and self._active_model != previous_model:
+                                await self._queue.put(
+                                    {"_omnigent_model_changed": self._active_model}
+                                )
                             continue
                         if update.get("sessionUpdate") == "current_mode_update":
                             self._note_session_modes(update)
@@ -5433,6 +5439,9 @@ class AcpExecutor(Executor):
             yield SessionModeChanged(
                 mode=reported_mode, requested_mode=requested_mode, selection_id=mode_selection
             )
+        reported_model = self._active_model
+        if reported_model:
+            yield SessionModelChanged(model=reported_model)
 
         self._rpc_id += 1
         req_id = self._rpc_id
@@ -5566,6 +5575,8 @@ class AcpExecutor(Executor):
                             requested_mode=requested_mode,
                             selection_id=mode_selection,
                         )
+                    if self._active_model and self._active_model != reported_model:
+                        yield SessionModelChanged(model=self._active_model)
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
 
@@ -5668,6 +5679,13 @@ class AcpExecutor(Executor):
 
                 if notification.get("_omnigent_prompt_done") == req_id:
                     prompt_marker_seen = True
+                    continue
+
+                changed_model = notification.get("_omnigent_model_changed")
+                if isinstance(changed_model, str) and changed_model:
+                    if changed_model != reported_model:
+                        reported_model = changed_model
+                        yield SessionModelChanged(model=reported_model)
                     continue
 
                 if notification.get("type") == "error":
@@ -5842,6 +5860,8 @@ class AcpExecutor(Executor):
                     requested_mode=requested_mode,
                     selection_id=mode_selection,
                 )
+            if self._active_model and self._active_model != reported_model:
+                yield SessionModelChanged(model=self._active_model)
             yield TurnComplete(response="".join(accumulated_text), usage=usage)
         finally:
             if permission_requests:

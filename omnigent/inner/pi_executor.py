@@ -2369,6 +2369,11 @@ def _clean_pi_env(extra_allowed: Sequence[str] | None = None) -> dict[str, str]:
     )
     # Pi derives this from its own session manager when a native shell runs.
     env.pop("PI_SESSION_ID", None)
+    if IS_WINDOWS and not env.get("TMPDIR"):
+        # Windows sets TEMP/TMP rather than TMPDIR; POSIX tools and Git bash expect TMPDIR.
+        fallback_tmp = env.get("TEMP") or env.get("TMP")
+        if fallback_tmp:
+            env["TMPDIR"] = fallback_tmp
     return env
 
 

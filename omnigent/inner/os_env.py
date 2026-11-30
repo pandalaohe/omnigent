@@ -2375,6 +2375,11 @@ def _child_shell_env() -> dict[str, str]:
     set is preserved, in order.
     """
     env = os.environ.copy()
+    if IS_WINDOWS and not env.get("TMPDIR"):
+        # Git bash and POSIX tools read TMPDIR while Windows sets TEMP/TMP.
+        fallback_tmp = env.get("TEMP") or env.get("TMP")
+        if fallback_tmp:
+            env["TMPDIR"] = fallback_tmp
     raw = env.get("PYTHONPATH")
     if not raw:
         return env

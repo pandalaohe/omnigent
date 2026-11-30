@@ -152,6 +152,13 @@ class SessionModeChanged(ExecutorEvent):
 
 
 @dataclass
+class SessionModelChanged(ExecutorEvent):
+    """Active model readback reported by the executor before or during a turn."""
+
+    model: str
+
+
+@dataclass
 class ExecutorWait(ExecutorEvent):
     """A checked external prerequisite is still pending before input delivery.
 

@@ -1873,6 +1873,24 @@ async function postModelOptions(config, ctx) {
     }
   }
   if (!Array.isArray(models) || models.length === 0) return;
+  const PI_THINKING_LADDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const effortsForPiModel = (model) => {
+    if (!model || typeof model !== "object") return undefined;
+    if (model.reasoning === false) return ["none"];
+    if (model.reasoning !== true) return undefined;
+    const mapped =
+      model.thinkingLevelMap && typeof model.thinkingLevelMap === "object"
+        ? model.thinkingLevelMap
+        : {};
+    const efforts = [];
+    for (const level of PI_THINKING_LADDER) {
+      const target = Object.prototype.hasOwnProperty.call(mapped, level) ? mapped[level] : level;
+      if (target == null) continue;
+      if ((level === "xhigh" || level === "max") && typeof mapped[level] !== "string") continue;
+      efforts.push(level === "off" ? "none" : level);
+    }
+    return efforts;
+  };
   const options = [];
   const seen = new Set();
   for (const model of models) {
@@ -1883,7 +1901,12 @@ async function postModelOptions(config, ctx) {
     seen.add(id);
     const name =
       model && typeof model.name === "string" && model.name ? model.name : modelId;
-    options.push({ id, model: id, displayName: name });
+    const efforts = effortsForPiModel(model);
+    options.push(
+      efforts !== undefined
+        ? { id, model: id, displayName: name, efforts }
+        : { id, model: id, displayName: name },
+    );
   }
   if (options.length === 0) return;
   await postEvent(config, {

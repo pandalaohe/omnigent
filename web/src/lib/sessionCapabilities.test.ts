@@ -210,3 +210,32 @@ it("uses the active ACP model without changing the reset default", () => {
   rows[1].efforts = ["deliberate"];
   expect(supportsEffortControl(session, null, rows)).toBe(true);
 });
+
+it("shows the effort picker for pi child sessions when the model supports effort", () => {
+  const rows = [
+    { id: "prov/reasoning", isActive: true, efforts: ["none", "high"] },
+    { id: "prov/empty", efforts: [] },
+  ];
+  expect(
+    supportsEffortControl(
+      {
+        harness: "pi",
+        parentSessionId: "parent",
+        modelOverride: "prov/reasoning",
+        codexModelOptions: rows,
+      },
+      "pi",
+    ),
+  ).toBe(true);
+  expect(
+    supportsEffortControl(
+      {
+        harness: "pi",
+        parentSessionId: "parent",
+        modelOverride: "prov/empty",
+        codexModelOptions: rows,
+      },
+      "pi",
+    ),
+  ).toBe(false);
+});

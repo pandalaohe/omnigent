@@ -6900,3 +6900,157 @@ async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_she
     allow, _opt, _reason = await ex._decide_permission_detail(shell_req)
     assert allow is True
     ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_turn_yields_session_model_changed_before_turn_complete(
+    tmp_path: Path,
+) -> None:
+    """ACP reports its active model before the turn completes so running readback is immediate."""
+    from omnigent.inner.executor import SessionModelChanged
+
+    agent_path = tmp_path / "model_report_agent.py"
+    agent_path.write_text(
+        """
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}},
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "s-model",
+                "models": {
+                    "currentModelId": "gemini-4-neon",
+                    "availableModels": [{"modelId": "gemini-4-neon"}],
+                },
+            },
+        })
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-model",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "ok"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"""
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    try:
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "hi"}], [], "", ExecutorConfig()
+            )
+        ]
+    finally:
+        await ex.close()
+
+    model_indices = [i for i, ev in enumerate(events) if isinstance(ev, SessionModelChanged)]
+    text_indices = [i for i, ev in enumerate(events) if isinstance(ev, TextChunk)]
+    done_indices = [i for i, ev in enumerate(events) if isinstance(ev, TurnComplete)]
+    assert model_indices and text_indices and done_indices
+    assert events[model_indices[0]] == SessionModelChanged(model="gemini-4-neon")
+    assert model_indices[0] < text_indices[0] < done_indices[0]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_emits_mid_turn_config_option_model_before_prompt_finishes(
+    tmp_path: Path,
+) -> None:
+    """A mid-turn config_option_update model is yielded while the prompt is still open."""
+    from omnigent.inner.executor import SessionModelChanged
+
+    gate = tmp_path / "release"
+    agent_path = tmp_path / "mid_turn_model_agent.py"
+    agent_path.write_text(
+        f"""
+import json, pathlib, sys, time
+
+gate = pathlib.Path({str(gate)!r})
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}},
+        }})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s-mid"}}}})
+    elif method == "session/prompt":
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "s-mid",
+                "update": {{
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {{
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-4-neon",
+                            "options": [{{"value": "gemini-4-neon"}}],
+                        }}
+                    ],
+                }},
+            }},
+        }})
+        deadline = time.monotonic() + 5.0
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"""
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    stream = ex.run_turn([{"role": "user", "content": "hi"}], [], "", ExecutorConfig())
+    try:
+        first = await asyncio.wait_for(anext(stream), timeout=5.0)
+        assert first == SessionModelChanged(model="gemini-4-neon")
+        # Release the prompt only after proving the model event arrived mid-turn.
+        gate.write_text("go")
+        rest = [ev async for ev in stream]
+        assert any(isinstance(ev, TurnComplete) for ev in rest)
+    finally:
+        gate.write_text("go")
+        await ex.close()

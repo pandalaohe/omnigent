@@ -2113,3 +2113,54 @@ async def test_idle_watchdog_attaches_recent_forwarder_post_failure(
     assert "idle watchdog" in message, message
     assert "external_session_status" in message, message
     assert "No route to host" in message, message
+
+
+@pytest.mark.asyncio
+async def test_session_model_event_does_not_block_watchdog_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Emitting a pre-prompt SessionModelEvent must not disable idle-watchdog retry."""
+    from omnigent.runtime.harnesses import _scaffold
+    from omnigent.server.schemas import OutputTextDeltaEvent, SessionModelEvent
+
+    calls = 0
+
+    class _ModelThenStallOnceApp(HarnessApp):
+        async def run_turn(self, request: Any, ctx: TurnContext) -> None:
+            nonlocal calls
+            del request
+            calls += 1
+            ctx.emit(
+                SessionModelEvent(
+                    type="session.model",
+                    conversation_id="conv_model_wd",
+                    model="gemini-4-neon",
+                    reported=True,
+                )
+            )
+            assert ctx._has_progress is False
+            if calls == 1:
+                await asyncio.Event().wait()
+            ctx.emit(OutputTextDeltaEvent(type="response.output_text.delta", delta="recovered"))
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(_scaffold, "_TURN_ABSOLUTE_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(_scaffold, "_WEDGED_TURN_RECOVERY_RETRIES", 1)
+
+    app = _ModelThenStallOnceApp()
+    queue: asyncio.Queue = asyncio.Queue()
+    ctx = TurnContext(
+        response_id="resp_model_wd",
+        event_queue=queue,
+        cancelled=asyncio.Event(),
+        session_id="conv_model_wd",
+    )
+    await app._guarded_run_turn(None, ctx)  # type: ignore[arg-type]
+    assert calls == 2
+    emitted_types = []
+    while not queue.empty():
+        ev = queue.get_nowait()
+        if ev is not None:
+            emitted_types.append(ev.type)
+    assert "session.model" in emitted_types
+    assert "response.output_text.delta" in emitted_types
