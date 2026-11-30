@@ -4122,7 +4122,9 @@ def test_controlled_rpc_launch_loads_guard_through_regular_cli(
     )
     try:
         assert config.executable is None
-        assert "--extension" in config.extra_args
+        guard = Path(config.extra_args[config.extra_args.index("--extension") + 1])
+        assert guard == Path(config.tmp_dir) / "omnigent_tools.js"
+        assert "installPermissionHooks(pi);" in guard.read_text()
         assert config.extra_args[-2:] == ["--tools", "read"]
     finally:
         shutil.rmtree(config.tmp_dir)
