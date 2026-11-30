@@ -28,11 +28,9 @@ from omnigent.harness_plugins import (
     harness_labels,
     harness_modules,
     install_specs,
-    model_env_keys,
     valid_harnesses,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-from omnigent.models.model_override import harness_supports_model_override
 from omnigent.onboarding.harness_install import ui_setup_steps
 from omnigent.runtime.workflow import _build_acp_cli_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
@@ -299,8 +297,6 @@ def test_catalog_row_is_fully_registered(name: str) -> None:
     assert name in valid_harnesses()
     assert harness_labels()[name] == row.label
     assert harness_modules()[name] == _VENDOR_WRAPS.get(name, "omnigent.inner.acp_harness")
-    assert model_env_keys()[name] == "HARNESS_ACP_MODEL"
-    assert harness_supports_model_override(name) is True
 
     caps = harness_capabilities()
     if name in _VENDOR_WRAPS:

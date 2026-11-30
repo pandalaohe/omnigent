@@ -4462,6 +4462,35 @@ def create_runner_app(
             await _session_snapshot(session_id)
         return _session_worktree_cache.get(session_id)
 
+    async def _read_session_model_override(session_id: str) -> tuple[bool, str | None]:
+        """One-shot uncached read of the persisted ``/model`` override.
+
+        Returns ``(True, override_or_None)`` on HTTP 200 and ``(False, None)``
+        when the lookup fails, so callers can distinguish an unset override
+        from a transient server error.
+        """
+        try:
+            resp = await server_client.get(
+                f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
+            )
+            if resp.status_code == 200:
+                raw = resp.json().get("model_override")
+                return True, raw if isinstance(raw, str) and raw else None
+            _logger.warning(
+                "legacy model_override fallback for %s: session GET returned "
+                "HTTP %s; a model-pinned first turn may respawn",
+                session_id,
+                resp.status_code,
+            )
+        except Exception:
+            _logger.warning(
+                "legacy model_override fallback for %s failed; a model-pinned "
+                "first turn may respawn",
+                session_id,
+                exc_info=True,
+            )
+        return False, None
+
     async def _fetch_session_model_override(session_id: str) -> str | None:
         """One-shot uncached read of the persisted ``/model`` override.
 
@@ -4472,29 +4501,8 @@ def create_runner_app(
         the old model on a later re-init, forcing a needless respawn. Each init
         re-reads it fresh.
         """
-        try:
-            resp = await server_client.get(
-                f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
-            )
-            if resp.status_code == 200:
-                raw = resp.json().get("model_override")
-                if isinstance(raw, str) and raw:
-                    return raw
-            else:
-                _logger.warning(
-                    "legacy model_override fallback for %s: session GET returned "
-                    "HTTP %s; a model-pinned first turn may respawn",
-                    session_id,
-                    resp.status_code,
-                )
-        except Exception:
-            _logger.warning(
-                "legacy model_override fallback for %s failed; a model-pinned "
-                "first turn may respawn",
-                session_id,
-                exc_info=True,
-            )
-        return None
+        _, override = await _read_session_model_override(session_id)
+        return override
 
     async def _session_explicit_workspace(
         session_id: str,
@@ -16178,6 +16186,7 @@ def create_runner_app(
                 continue
             try:
                 after_id = _last_server_item_id.get(session_id)
+                last_fetched_id: str | None = None
                 all_new: list[_JsonObject] = []
                 while True:
                     params: dict[str, str] = {
@@ -16201,7 +16210,7 @@ def create_runner_app(
                     last_id = page_items[-1].get("id")
                     if last_id:
                         after_id = last_id
-                        _last_server_item_id[session_id] = last_id
+                        last_fetched_id = last_id
                     if not page.get("has_more", False):
                         break
                 if not all_new:
@@ -16226,28 +16235,39 @@ def create_runner_app(
                         )
                     )
                 ):
-                    catchup_model_override = await _fetch_session_model_override(session_id)
-                # A forward can join the queue during any catch-up await.
-                # Leave its history and admission metadata to the FIFO drain.
+                    override_ok, catchup_model_override = await _read_session_model_override(
+                        session_id
+                    )
+                    if not override_ok:
+                        continue
+                # A forward can join the queue or land directly in history during
+                # any catch-up await. Leave those items out so neither history nor
+                # turn execution duplicates them.
+                existing_history = _session_histories.get(session_id)
+                if existing_history is None:
+                    continue
                 queued_item_ids = {
                     item_id
                     for body in _session_message_buffers.get(session_id, ())
                     if isinstance(item_id := body.get("persisted_item_id"), str) and item_id
                 }
-                if queued_item_ids:
-                    new_items = [
-                        item for item in new_items if item.get("id") not in queued_item_ids
-                    ]
-                if session_id not in _session_histories:
-                    continue
-                _session_histories[session_id].extend(new_items)
+                existing_item_ids = {
+                    item_id
+                    for item in existing_history
+                    if isinstance(item_id := item.get("id"), str) and item_id
+                }
+                skip_item_ids = queued_item_ids | existing_item_ids
+                if skip_item_ids:
+                    new_items = [item for item in new_items if item.get("id") not in skip_item_ids]
+                existing_history.extend(new_items)
+                if last_fetched_id:
+                    _last_server_item_id[session_id] = last_fetched_id
                 if (
                     session_id not in _active_turns
                     and _turn_bind_epoch.get(session_id) == pre_fetch_epoch
                     and replay_item.get("role") == "user"
                     and (
-                        not isinstance(replay_item_id, str)
-                        or replay_item_id not in queued_item_ids
+                        not isinstance(replay_item_id, str) or replay_item_id not in skip_item_ids
                     )
                     and not _trailing_nonreplayable_item(
                         all_new, _session_harness_name(session_id)
@@ -17647,7 +17667,12 @@ def _build_spawn_env_from_spec(
             # ``_BASE_URLS`` JSON; without the fallback it logs base_url=None.
             env.get(f"{prefix}_GATEWAY_BASE_URL") or env.get(f"{prefix}_GATEWAY_BASE_URLS"),
             env.get(f"{prefix}_DATABRICKS_PROFILE"),
-            env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
+            env.get(
+                _HARNESS_MODEL_ENV_KEY.get(
+                    harness,
+                    "HARNESS_ACP_MODEL" if harness in ACP_CLI_HARNESSES else f"{prefix}_MODEL",
+                )
+            ),
             extra={"session_id": session_id},
         )
     return env
