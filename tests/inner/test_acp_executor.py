@@ -3410,8 +3410,8 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         assert low_value in source_by_name
         assert low_value not in fitted_by_name
 
-    # Child headless session: core + high-value non-core stay whole; realistic
-    # ~15 KB imagegen registry tools survive (trimmed as needed) while low-value tools drop.
+    # Child headless session: core + all user-installed registry MCP tools stay whole
+    # while lower-priority helpers trim and redundant/admin tools drop.
     child_headless = [
         tool
         for tool in full_tools
@@ -3435,17 +3435,19 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
     )
     assert child_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
     child_by_name = {tool["name"]: tool for tool in child_fitted}
+    registry_names = {
+        tool["name"] for tool in registry_mcp_tools if tool["name"] != "sys_terminal__lookup"
+    }
     for name in (
         "sys_session_send",
         "sys_terminal_launch",
         "load_skill",
         "read_skill_file",
-        "sys_agent_list",
+        *sorted(registry_names),
     ):
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
         assert child_by_name[name]["parameters"] == source_by_name[name]["parameters"]
-    for mcp_name in ("imagegen__generate_image", "imagegen__check", "trilium__search_notes"):
-        assert mcp_name in child_by_name
+    assert "sys_agent_list" in child_by_name
     assert "sys_os_read" not in child_by_name
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
@@ -3462,7 +3464,8 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         assert "sys_os_read" not in ex._bridge_tool_aliases
         assert "browser_navigate" not in turn1_names
 
-        # Turn 2: viewer attaches and browser tools appear; sync_tools keeps browser basics whole.
+        # Turn 2: viewer attaches and browser tools appear; sync_tools keeps browser basics
+        # whole and retains every registry MCP server tool ahead of mother-only helpers.
         child_with_browser = [
             tool
             for tool in full_tools
@@ -3495,6 +3498,8 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
             assert turn2_by_name[basic]["description"] == source_by_name[basic]["description"]
             assert turn2_by_name[basic]["inputSchema"] == source_by_name[basic]["parameters"]
             assert basic in ex._bridge_tool_aliases
+        assert registry_names <= set(turn2_by_name)
+        assert "sys_child_cap" not in turn2_by_name
         assert (
             turn2_by_name["sys_terminal_launch"]["description"]
             == source_by_name["sys_terminal_launch"]["description"]

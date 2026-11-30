@@ -63,8 +63,9 @@ class _CatalogTier(NamedTuple):
 
 
 # Ordered highest-to-lowest priority for agy's 52 KB MCP catalog budget.
-# Each entry lists exact tool names or ``prefix*`` globs; ``"*"`` marks the
-# default tier for registry MCP servers (``service__tool``) and unlisted tools.
+# Each entry lists exact tool names or ``prefix*`` globs; ``"*__*"`` marks the
+# non-core tier for external namespaced MCP servers (``service__tool``) and
+# ``"*"`` marks the default tier for other unlisted tools.
 # Operational ``sys_session_*`` tools are core; opt-in ``sys_session_open`` /
 # ``sys_session_share`` and settings/diagnostic ``sys_session_*`` tools sit
 # lower so core sessions + terminals + skills + browser basics fit within 52 KB.
@@ -123,6 +124,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         core=True,
     ),
     _CatalogTier(("sys_session_open", "sys_session_share")),
+    _CatalogTier(("*__*",)),
     _CatalogTier(
         (
             "sys_agent_list",
@@ -176,6 +178,9 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         )
     ),
     _CatalogTier(("sys_os_*",)),
+)
+_REGISTRY_MCP_TIER_INDEX = next(
+    index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns
 )
 _DEFAULT_AGY_TIER_INDEX = next(
     index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*" in tier.patterns
@@ -308,13 +313,15 @@ def _trim_descriptions_to_budget(
 
 def _classify_agy_tool(name: object) -> tuple[int, int]:
     """Return ``(tier_index, pattern_index)`` from :data:`_AGY_TOOL_PRIORITY_TIERS`."""
-    # Proxy/runner-namespaced external MCP tools (``service__tool``) always take
-    # the default tier so a server named after a builtin prefix cannot claim core.
-    if not isinstance(name, str) or "__" in name:
+    if not isinstance(name, str):
         return (_DEFAULT_AGY_TIER_INDEX, 0)
+    # External namespaced MCP tools (``service__tool``) always take their own
+    # non-core tier so a server named after a builtin prefix cannot claim core.
+    if "__" in name:
+        return (_REGISTRY_MCP_TIER_INDEX, 0)
     for tier_index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS):
         for pattern_index, pattern in enumerate(tier.patterns):
-            if pattern == "*":
+            if pattern in ("*", "*__*"):
                 continue
             if pattern.endswith("*"):
                 if name.startswith(pattern[:-1]):
