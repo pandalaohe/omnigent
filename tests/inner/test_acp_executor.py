@@ -7957,9 +7957,12 @@ def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publis
 
     written = acp_mod._materialize_inline_upload(session_id, "spec.pdf", b"%PDF-1.7\nbody")
     assert written is not None and written.read_bytes() == b"%PDF-1.7\nbody"
-    # All 3 ancestor handles pinned before open+replace, and closed only after replace.
-    assert events.index("replace") < events.index(f"close:{written.parent.name}")
+    # All 3 ancestor handles pinned before open+replace, and ALL 3 closed only after replace.
+    expected_ancestors = [root.name, session_attachment_dir(session_id).name, written.parent.name]
     assert events.index("open") < events.index("replace")
+    for ancestor in expected_ancestors:
+        assert events.index(f"pin:{ancestor}") < events.index("open")
+        assert events.index("replace") < events.index(f"close:{ancestor}")
 
     events.clear()
     opened = acp_mod._open_session_attachment_file(session_id, str(written))
@@ -7967,12 +7970,57 @@ def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publis
     fd, validated = opened
     os.close(fd)
     assert validated == written
-    assert events.index("open") < events.index(f"close:{written.parent.name}")
+    for ancestor in expected_ancestors:
+        assert events.index(f"pin:{ancestor}") < events.index("open")
+        assert events.index("open") < events.index(f"close:{ancestor}")
+
+    # Failed-publish cleanup (unlink) must also happen while all 3 handles remain open.
+    events.clear()
+    real_unlink = Path.unlink
+
+    def _tracked_unlink(self: Path, missing_ok: bool = False) -> None:
+        events.append("unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    def _fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        del src, dst
+        events.append("replace-fail")
+        raise OSError("simulated windows replace error")
+
+    monkeypatch.setattr(acp_mod.os, "replace", _fail_replace)
+    monkeypatch.setattr(Path, "unlink", _tracked_unlink)
+    assert acp_mod._materialize_inline_upload(session_id, "fail.pdf", b"%PDF-fail") is None
+    assert "unlink" in events
+    for ancestor in expected_ancestors[:2]:
+        assert events.index("unlink") < events.index(f"close:{ancestor}")
+    assert events.index("unlink") < max(
+        i for i, e in enumerate(events) if e.startswith("close:acp-")
+    )
+    assert list(session_attachment_dir(session_id).rglob("*.tmp")) == []
 
     # Redirected final handle path is rejected on read.
     monkeypatch.setattr(acp_mod, "_windows_final_handle_path", lambda _fd: "c:\\outside\\evil")
     assert acp_mod._open_session_attachment_file(session_id, str(written)) is None
     assert session_attachment_dir(session_id).exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Native Windows directory lock check")
+def test_windows_pinned_dir_handle_blocks_concurrent_rename(tmp_path: Path) -> None:
+    """On Windows, _open_windows_pinned_dir_handle blocks renaming the pinned dir until closed."""
+    from omnigent.inner.acp_executor import _close_windows_handle, _open_windows_pinned_dir_handle
+
+    pinned = tmp_path / "pinned-dir"
+    renamed = tmp_path / "renamed-dir"
+    pinned.mkdir()
+    handle = _open_windows_pinned_dir_handle(str(pinned))
+    assert handle is not None
+    try:
+        with pytest.raises(OSError):
+            os.rename(pinned, renamed)
+    finally:
+        _close_windows_handle(handle)
+    os.rename(pinned, renamed)
+    assert renamed.is_dir()
 
 
 @pytest.mark.asyncio

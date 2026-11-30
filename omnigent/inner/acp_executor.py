@@ -49,6 +49,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import ctypes
 import hashlib
 import json
 import logging
@@ -1080,13 +1081,33 @@ def _windows_workspace_root_norm(cwd: str) -> str | None:
         _close_windows_handle(handle)
 
 
+class _WinByHandleFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTimeLow", ctypes.c_uint32),
+        ("ftCreationTimeHigh", ctypes.c_uint32),
+        ("ftLastAccessTimeLow", ctypes.c_uint32),
+        ("ftLastAccessTimeHigh", ctypes.c_uint32),
+        ("ftLastWriteTimeLow", ctypes.c_uint32),
+        ("ftLastWriteTimeHigh", ctypes.c_uint32),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+_WIN_BY_HANDLE_FILE_INFO_PTR = ctypes.POINTER(_WinByHandleFileInfo)
+_WIN_DIR_PIN_ACCESS = 0x00000001 | 0x00000080  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+
+
 def _open_windows_pinned_dir_handle(path: str) -> int | None:
     """Open a non-reparse Windows directory handle that blocks concurrent delete/rename."""
     if not IS_WINDOWS:
         return None
     try:
-        import ctypes
-
         windll = getattr(ctypes, "windll", None)
         if windll is None:
             return None
@@ -1102,37 +1123,20 @@ def _open_windows_pinned_dir_handle(path: str) -> int | None:
         ]
         create_file.restype = ctypes.c_void_p
         invalid_handle = ctypes.c_void_p(-1).value
-        # FILE_READ_ATTRIBUTES (0x80) with FILE_SHARE_READ | FILE_SHARE_WRITE (3, no
-        # FILE_SHARE_DELETE) pins the directory against concurrent rename/replacement while
-        # FILE_FLAG_OPEN_REPARSE_POINT avoids traversing junctions or symlinks.
+        # Request share-checked FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES without
+        # FILE_SHARE_DELETE (dwShareMode=3) so NTFS blocks concurrent rename/delete while open;
+        # FILE_FLAG_OPEN_REPARSE_POINT avoids traversing junctions or directory symlinks.
         flags = 0x02000000 | 0x00200000
-        handle = create_file(path, 0x80, 3, None, 3, flags, None)
+        handle = create_file(path, _WIN_DIR_PIN_ACCESS, 3, None, 3, flags, None)
         if not handle or handle == invalid_handle:
             return None
         handle_int = int(handle)
 
-        class _ByHandleFileInfo(ctypes.Structure):
-            _fields_ = [
-                ("dwFileAttributes", ctypes.c_uint32),
-                ("ftCreationTimeLow", ctypes.c_uint32),
-                ("ftCreationTimeHigh", ctypes.c_uint32),
-                ("ftLastAccessTimeLow", ctypes.c_uint32),
-                ("ftLastAccessTimeHigh", ctypes.c_uint32),
-                ("ftLastWriteTimeLow", ctypes.c_uint32),
-                ("ftLastWriteTimeHigh", ctypes.c_uint32),
-                ("dwVolumeSerialNumber", ctypes.c_uint32),
-                ("nFileSizeHigh", ctypes.c_uint32),
-                ("nFileSizeLow", ctypes.c_uint32),
-                ("nNumberOfLinks", ctypes.c_uint32),
-                ("nFileIndexHigh", ctypes.c_uint32),
-                ("nFileIndexLow", ctypes.c_uint32),
-            ]
-
         try:
             get_info = windll.kernel32.GetFileInformationByHandle
-            get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInfo)]
+            get_info.argtypes = [ctypes.c_void_p, _WIN_BY_HANDLE_FILE_INFO_PTR]
             get_info.restype = ctypes.c_int
-            info = _ByHandleFileInfo()
+            info = _WinByHandleFileInfo()
             if not get_info(handle_int, ctypes.byref(info)):
                 _close_windows_handle(handle_int)
                 return None
