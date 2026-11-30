@@ -18,7 +18,7 @@ import {
 } from "@/hooks/useInstructionLayers";
 import type { Host } from "@/hooks/useHosts";
 import {
-  agentPresentOnHost,
+  agentConfiguredOnHost,
   agentProductHarness,
   agentSettingsHost,
   agentSettingsPath,
@@ -27,6 +27,8 @@ import { missingCellText } from "@/lib/layeredValues";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { Link } from "@/lib/routing";
 import type { HarnessCapabilityMap } from "@/lib/sessionDefaultModes";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 function instructionAgent(
   data: InstructionLayers | undefined,
@@ -164,6 +166,7 @@ function ContextTable({
                   harness,
                   hosts,
                   visibleHostId ?? (hosts.length === 1 ? hosts[0].host_id : undefined),
+                  capabilities,
                 ),
               )}
               aria-label={`${names[harness] ?? harness} details`}
@@ -177,7 +180,12 @@ function ContextTable({
         };
       })}
       detailRows={detailRows}
-      foldUnavailableBy={foldUnavailable ? hosts.map((host) => host.host_id) : undefined}
+      foldUnavailableBy={
+        foldUnavailable && hosts.length > 0 ? hosts.map((host) => host.host_id) : undefined
+      }
+      foldControlProps={(count) =>
+        settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "fold", { runtime: String(count) })
+      }
       columns={hosts
         .filter((host) => !visibleHostId || host.host_id === visibleHostId)
         .map((host) => ({ id: host.host_id, label: host.name || host.host_id }))}
@@ -188,7 +196,7 @@ function ContextTable({
       )}
       renderCell={(harness, hostId) => {
         const host = hosts.find((candidate) => candidate.host_id === hostId)!;
-        if (!agentPresentOnHost(harness, host))
+        if (!agentConfiguredOnHost(harness, host, capabilities))
           return { content: null, unavailable: missingCellText(harness, host.platform) };
         if (field === "provider")
           return {

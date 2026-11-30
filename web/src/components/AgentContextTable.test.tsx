@@ -148,6 +148,40 @@ describe("agent context lenses", () => {
     expect(screen.getByRole("button", { name: "Not installed (1)" })).toBeVisible();
   });
 
+  it("folds bare acp and needs-auth in-process SDK rows in provider and prompt views", () => {
+    const macHost: Host = {
+      ...host,
+      configured_harnesses: { "codex-native": true, acp: true, "openai-agents": "needs-auth" },
+    };
+    for (const field of ["provider", "prompt"] as const) {
+      const { unmount } = render(
+        <MemoryRouter>
+          <AgentContextTable
+            {...props}
+            field={field}
+            capabilities={{
+              "codex-native": { integration_mode: "native-tui" },
+              acp: { integration_mode: "acp-subprocess" },
+              "openai-agents": { integration_mode: "sdk-in-process" },
+            }}
+            harnesses={["codex-native", "acp", "openai-agents"]}
+            names={{ "codex-native": "Codex", acp: "ACP", "openai-agents": "OpenAI Agents" }}
+            foldUnavailable
+            hosts={[macHost]}
+          />
+        </MemoryRouter>,
+      );
+      expect(screen.getByText("Codex")).toBeVisible();
+      expect(screen.queryByText("ACP")).toBeNull();
+      expect(screen.queryByText("OpenAI Agents")).toBeNull();
+      expect(screen.getByRole("button", { name: "Not installed (2)" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      unmount();
+    }
+  });
+
   it("reads the same Claude account for Native and SDK through the product family", () => {
     render(
       <MemoryRouter>

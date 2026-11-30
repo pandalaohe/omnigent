@@ -7,6 +7,8 @@ import { ArrowRightIcon } from "lucide-react";
 import { Link } from "@/lib/routing";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
@@ -40,7 +42,7 @@ import type { CallingDefaultsCatalogRow } from "@/lib/callingDefaultsApi";
 import { isAcpHarness } from "@/lib/agentLabels";
 import { nativeModelLabel, normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
-  agentPresentOnHost,
+  agentConfiguredOnHost,
   agentSettingsHost,
   agentSettingsPath,
   groupAgentHarnesses,
@@ -532,9 +534,10 @@ export function AgentDefaultsTable({
       ? harnesses.filter(
           (candidate) =>
             at.level !== "col" ||
-            agentPresentOnHost(
+            agentConfiguredOnHost(
               candidate,
               hostList.find((candidateHost) => candidateHost.host_id === col),
+              capabilities,
             ),
         )
       : [];
@@ -590,7 +593,8 @@ export function AgentDefaultsTable({
             .map(label)
         }
         canPromote={
-          at.level === "cell" && hostList.filter((host) => agentPresentOnHost(row, host)).length > 1
+          at.level === "cell" &&
+          hostList.filter((host) => agentConfiguredOnHost(row, host, capabilities)).length > 1
         }
         belowCount={below.length}
         onClearBelow={() => {
@@ -688,7 +692,10 @@ export function AgentDefaultsTable({
             ),
             action: linkToDetails ? (
               <Link
-                to={agentSettingsPath(row, agentSettingsHost(row, hostList, visibleHostId))}
+                to={agentSettingsPath(
+                  row,
+                  agentSettingsHost(row, hostList, visibleHostId, capabilities),
+                )}
                 aria-label={`${label(row)} details`}
                 aria-description={kind ?? undefined}
                 className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
@@ -708,7 +715,12 @@ export function AgentDefaultsTable({
           };
         })}
         detailRows={detailRows}
-        foldUnavailableBy={foldUnavailable ? hostList.map((host) => host.host_id) : undefined}
+        foldUnavailableBy={
+          foldUnavailable && hostList.length > 0 ? hostList.map((host) => host.host_id) : undefined
+        }
+        foldControlProps={(count) =>
+          settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "fold", { runtime: String(count) })
+        }
         columns={hostList
           .filter((host) => !visibleHostId || host.host_id === visibleHostId)
           .map((host) => ({
@@ -736,7 +748,7 @@ export function AgentDefaultsTable({
         renderEditor={renderEditor}
         renderCell={(row, col) => {
           const host = hostList.find((candidate) => candidate.host_id === col);
-          if (!agentPresentOnHost(row, host))
+          if (!agentConfiguredOnHost(row, host, capabilities))
             return { content: null, unavailable: missingCellText(row, host?.platform) };
           const resolved = resolve(row, col);
           const clashes = crossingClashes(layers, row, col, [field], layerOptions(col));

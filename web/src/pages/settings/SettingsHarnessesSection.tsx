@@ -17,6 +17,7 @@ import { useAgentRegistry } from "@/hooks/useAgentRegistry";
 import { useHarnessCapabilities } from "@/lib/agentLabels";
 import type { HarnessCapabilityMap } from "@/lib/sessionDefaultModes";
 import {
+  agentConfiguredOnHost,
   agentPresentOnHost,
   agentSettingsHarnessLabel,
   agentSettingsPath,
@@ -243,7 +244,8 @@ export const SettingsHarnessesSection = () => {
   const fixCatalogHarness = fixTarget ? catalogHarness(fixTarget.entry.harness) : undefined;
 
   const notSetUp = offered.filter(
-    (entry) => !sortedHosts.some((host) => agentPresentOnHost(entry.harness, host)),
+    (entry) =>
+      !sortedHosts.some((host) => agentConfiguredOnHost(entry.harness, host, capabilities)),
   );
 
   const registered = registry.items.find(
@@ -933,7 +935,7 @@ function HarnessDetail({
                   (integration) =>
                     callingDefaultParent(integration, capabilities) === entry.harness &&
                     host &&
-                    agentPresentOnHost(integration, host),
+                    agentConfiguredOnHost(integration, host, capabilities),
                 )
                 .map((integration) => (
                   <span key={integration} title={capabilities?.[integration]?.label ?? integration}>
