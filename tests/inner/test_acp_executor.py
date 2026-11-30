@@ -7187,7 +7187,7 @@ for line in sys.stdin:
                     "cachedReadTokens": 0,
                     "cachedWriteTokens": 0,
                     "thoughtTokens": 171,
-                    "totalTokens": 28252,
+                    "totalTokens": 29500,
                 }},
             }},
         }})
@@ -7206,26 +7206,36 @@ for line in sys.stdin:
         ]
         init_params = json.loads(seen_init_path.read_text())
         assert init_params["clientCapabilities"]["session"] == {"compaction": {}}
-        assert ex._embedded_context_supported is True
         assert ex.max_context_tokens() == 1048576
-        assert ex.context_tokens() == 28252
         assert ex.supports_compact_command() is True
         assert ex.available_commands() == [
             {"name": "goal", "description": "Run until the goal is finished."},
             {"name": "compact", "description": "Compact the conversation now."},
-            {
-                "name": "plan",
-                "description": "Plan carefully before executing.",
-                "input_hint": "<task>",
-            },
+            {"name": "plan", "description": "Plan carefully before executing."},
         ]
         turn_complete = next(ev for ev in events if isinstance(ev, TurnComplete))
         assert turn_complete.usage is not None
+        # usage_update.used (28252) takes precedence over result.usage.totalTokens (29500).
         assert turn_complete.usage["context_tokens"] == 28252
         assert turn_complete.usage["context_window"] == 1048576
         assert turn_complete.usage["context_model"] == "gemini-4-neon"
         assert turn_complete.usage["input_tokens"] == 28079
         assert turn_complete.usage["output_tokens"] == 173
+
+        # Foreign-session updates must not overwrite this session's usage or commands.
+        ex._handle_session_update(
+            {"sessionUpdate": "usage_update", "used": 999999, "size": 123},
+            update_session_id="other-session",
+        )
+        ex._handle_session_update(
+            {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "hijack", "description": "Wrong session"}],
+            },
+            update_session_id="other-session",
+        )
+        assert ex.max_context_tokens() == 1048576
+        assert [c["name"] for c in ex.available_commands()] == ["goal", "compact", "plan"]
     finally:
         await ex.close()
 
@@ -7246,9 +7256,9 @@ def test_turn_usage_falls_back_to_result_usage_when_usage_update_used_absent() -
 
 @pytest.mark.asyncio
 async def test_acp_compact_routes_when_advertised_and_emits_synthetic_notice(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Silent /compact (agy 1.5.20 shape) sends /compact verbatim and emits CompactionComplete."""
+    """Silent agy /compact emits display-only CompactionComplete without erasing history."""
     seen_prompts_path = tmp_path / "prompts.json"
     agent_path = tmp_path / "compact_agent.py"
     agent_path.write_text(
@@ -7284,13 +7294,20 @@ for line in sys.stdin:
                 "sessionId": "s-compact",
                 "update": {{
                     "sessionUpdate": "available_commands_update",
-                    "availableCommands": [{{"name": "compact", "description": "Compact now"}}],
+                    "availableCommands": [
+                        {{"name": "compact", "description": "Compact now"}},
+                        {{"name": "plan", "description": "Plan work"}},
+                    ],
                 }},
             }},
         }})
     elif method == "session/prompt":
         prompts.append(msg["params"]["prompt"])
         seen_path.write_text(json.dumps(prompts))
+        first_text = msg["params"]["prompt"][0].get("text", "")
+        if first_text == "/compact refusal":
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "refusal"}}}})
+            continue
         send({{
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -7314,44 +7331,86 @@ for line in sys.stdin:
         }})
 """
     )
+    monkeypatch.setattr(
+        "omnigent.inner.acp_executor.is_antigravity_acp_command", lambda _cmd: True
+    )
     ex = AcpExecutor(
         AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
         cwd=str(tmp_path),
     )
     try:
+        # Fresh-session /compact is refused so we never claim compaction succeeded on empty state.
+        fresh_compact = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "/compact"}], [], "System guidance.", ExecutorConfig()
+            )
+        ]
+        assert len(fresh_compact) == 1
+        assert isinstance(fresh_compact[0], ExecutorError)
+        assert not seen_prompts_path.exists()
+
+        # First real turn with an advertised /plan command keeps /plan in block 0.
+        _ = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "/plan ship it"}],
+                [],
+                "System guidance.",
+                ExecutorConfig(),
+            )
+        ]
+        sent_after_first = json.loads(seen_prompts_path.read_text())
+        assert sent_after_first[0][0] == {"type": "text", "text": "/plan ship it"}
+        assert sent_after_first[0][1] == {"type": "text", "text": "System guidance."}
+
+        # /compact runs on the live session and emits display-only completion (summary="").
         events = [
             ev
             async for ev in ex.run_turn(
                 [{"role": "user", "content": "/compact"}],
                 [],
-                "System guidance should not wrap /compact.",
+                "System guidance.",
                 ExecutorConfig(),
             )
         ]
         sent_prompts = json.loads(seen_prompts_path.read_text())
-        assert sent_prompts == [[{"type": "text", "text": "/compact"}]]
+        assert sent_prompts[1] == [{"type": "text", "text": "/compact"}]
         assert any(isinstance(ev, CompactionStarted) for ev in events)
         completed = [ev for ev in events if isinstance(ev, CompactionComplete)]
         assert len(completed) == 1
-        assert completed[0].summary == "Conversation compacted."
+        assert completed[0].summary == ""
         assert completed[0].token_count is None
         assert any(isinstance(ev, TurnComplete) for ev in events)
-        # System prompt was skipped for /compact, so the first real user turn still gets it.
-        assert ex._system_prompt_sent is False
+
+        # Non-end_turn stopReason (e.g. refusal) must NOT emit synthetic CompactionComplete.
+        refusal_events = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "/compact refusal"}],
+                [],
+                "",
+                ExecutorConfig(),
+            )
+        ]
+        assert not any(isinstance(ev, CompactionComplete) for ev in refusal_events)
     finally:
         await ex.close()
 
 
 @pytest.mark.asyncio
-async def test_acp_compact_refused_without_prompt_when_not_advertised(tmp_path: Path) -> None:
-    """When compact is not in availableCommands, /compact fails without calling session/prompt."""
-    prompt_called_path = tmp_path / "prompt_called.flag"
+async def test_acp_compact_refused_for_agy_when_unadvertised_and_passthrough_for_generic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AG refuses unadvertised /compact; generic acp:<slug> preserves plaintext pass-through."""
+    seen_prompts_path = tmp_path / "prompts.json"
     agent_path = tmp_path / "no_compact_agent.py"
     agent_path.write_text(
         f"""
 import json, pathlib, sys
 
-flag = pathlib.Path({str(prompt_called_path)!r})
+out = pathlib.Path({str(seen_prompts_path)!r})
+prompts = []
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
@@ -7384,37 +7443,65 @@ for line in sys.stdin:
             }},
         }})
     elif method == "session/prompt":
-        flag.write_text("called")
+        prompts.append(msg["params"]["prompt"])
+        out.write_text(json.dumps(prompts))
         send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
 """
     )
-    ex = AcpExecutor(
+    # 1. Generic acp:<slug> without compact advertised keeps plaintext prompt pass-through.
+    generic_ex = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    try:
+        generic_events = [
+            ev
+            async for ev in generic_ex.run_turn(
+                [{"role": "user", "content": "/compact"}], [], "", ExecutorConfig()
+            )
+        ]
+        assert any(isinstance(ev, TurnComplete) for ev in generic_events)
+        assert not any(isinstance(ev, CompactionComplete) for ev in generic_events)
+        assert json.loads(seen_prompts_path.read_text()) == [
+            [{"type": "text", "text": "/compact"}]
+        ]
+    finally:
+        await generic_ex.close()
+
+    # 2. AG ACP without compact advertised refuses without calling session/prompt.
+    seen_prompts_path.unlink()
+    monkeypatch.setattr(
+        "omnigent.inner.acp_executor.is_antigravity_acp_command", lambda _cmd: True
+    )
+    agy_ex = AcpExecutor(
         AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
         cwd=str(tmp_path),
     )
     try:
         events = [
             ev
-            async for ev in ex.run_turn(
+            async for ev in agy_ex.run_turn(
                 [{"role": "user", "content": "/compact"}], [], "", ExecutorConfig()
             )
         ]
-        assert not prompt_called_path.exists()
+        assert not seen_prompts_path.exists()
         assert len(events) == 1
         assert isinstance(events[0], ExecutorError)
         assert events[0].preserve_session is True
         assert "compact" in events[0].message.lower()
     finally:
-        await ex.close()
+        await agy_ex.close()
 
 
 @pytest.mark.asyncio
 async def test_acp_compaction_update_frames_emit_once_and_update_tokens(tmp_path: Path) -> None:
-    """Explicit compaction_update frames emit CompactionStarted/Complete without fallback dup."""
+    """ACP v1 compaction_update supports content-block summaries, compactionId, dedup, and fail."""
     agent_path = tmp_path / "compaction_update_agent.py"
     agent_path.write_text(
         """
 import json, sys
+
+turn = 0
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
@@ -7447,38 +7534,76 @@ for line in sys.stdin:
             },
         })
     elif method == "session/prompt":
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "s-cu",
-                "update": {"sessionUpdate": "compaction_update", "status": "in_progress"},
-            },
-        })
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "s-cu",
-                "update": {
-                    "sessionUpdate": "compaction_summary_chunk",
-                    "content": {"type": "text", "text": "Retained key architecture facts."},
+        turn += 1
+        if turn == 1:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif turn == 2:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": "in_progress",
+                    },
                 },
-            },
-        })
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "s-cu",
-                "update": {
-                    "sessionUpdate": "compaction_update",
-                    "status": "completed",
-                    "tokensAfter": 4500,
+            })
+            # Interleaved second compactionId that fails must not leak into cmp-1.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_summary_chunk",
+                        "compactionId": "cmp-other",
+                        "content": {"type": "text", "text": "Unrelated failed summary."},
+                    },
                 },
-            },
-        })
-        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-other",
+                        "status": "failed",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": "completed",
+                        "summary": [{"type": "text", "text": "Retained key architecture facts."}],
+                        "tokensAfter": 4500,
+                    },
+                },
+            })
+            # Duplicate completed frame for cmp-1 is ignored.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-1",
+                        "status": "completed",
+                        "summary": [{"type": "text", "text": "Duplicate."}],
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 """
     )
     ex = AcpExecutor(
@@ -7486,6 +7611,14 @@ for line in sys.stdin:
         cwd=str(tmp_path),
     )
     try:
+        # Turn 1 establishes session context.
+        _ = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "hello"}], [], "", ExecutorConfig()
+            )
+        ]
+        # Turn 2 compacts with ACP v1 content-block summary and interleaved compactionIds.
         events = [
             ev
             async for ev in ex.run_turn(
@@ -7506,17 +7639,35 @@ for line in sys.stdin:
 
 
 def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Small UTF-8 text embeds as resource when embeddedContext=True; else resource_link."""
+    """Workspace mentions, materialized uploads, and inline files use anchored reads + caps."""
+    import base64
+
+    from omnigent.inner.native_attachments import session_attachment_dir
+
+    data_dir = tmp_path / "omnigent-data"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(data_dir))
+    session_id = "conv-acp-attach-1"
+    attach_dir = session_attachment_dir(session_id) / "file-1"
+    attach_dir.mkdir(parents=True)
+    uploaded_small = attach_dir / "report.md"
+    uploaded_small.write_text("# Uploaded Report\n", encoding="utf-8")
+    uploaded_large = attach_dir / "archive.bin"
+    uploaded_large.write_bytes(b"\x00\x01" * (60 * 1024))
+
     workspace = tmp_path / "project"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
     outside.write_text("secret outside workspace", encoding="utf-8")
+    escape_link = workspace / "escape.txt"
+    escape_link.symlink_to(outside)
 
     small_py = workspace / "src" / "hello.py"
     small_py.parent.mkdir(parents=True)
     small_py.write_text("line1\nline2\nline3\n", encoding="utf-8")
+    readme = workspace / "README.md"
+    readme.write_text("workspace readme\n", encoding="utf-8")
 
     large_log = workspace / "big.log"
     large_log.write_bytes(b"a" * (100 * 1024))
@@ -7524,16 +7675,18 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
     binary_blob = workspace / "data.bin"
     binary_blob.write_bytes(b"\x00\x01\x02binary")
 
-    # 1. Small text + embeddedContext=True -> resource block; line range slices lines;
-    #    large file and binary file -> resource_link; path traversal ignored.
+    # 1. AG workspace mentions + materialized session uploads:
+    #    small UTF-8 -> resource; line range slices lines; large/binary -> resource_link;
+    #    traversal and escaping symlink rejected.
     blocks_embedded = AcpExecutor._ordered_prompt_blocks(
         [
             {
                 "type": "input_text",
                 "text": (
-                    "Check [Attached: src/hello.py] and [Attached: src/hello.py:2-3] "
-                    "and [Attached: big.log] and [Attached: data.bin] "
-                    "and [Attached: ../outside.txt]"
+                    f"Check [Attached: src/hello.py] and [Attached: src/hello.py:2-3] "
+                    f"and [Attached: big.log] and [Attached: data.bin] "
+                    f"and [Attached: ../outside.txt] and [Attached: escape.txt] "
+                    f"and [Attached: {uploaded_small}] and [Attached: {uploaded_large}]"
                 ),
             },
             {
@@ -7544,21 +7697,28 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
         image_supported=True,
         embedded_context_supported=True,
         cwd=str(workspace),
+        allow_workspace_mentions=True,
+        session_key=session_id,
     )
     assert blocks_embedded[0]["type"] == "text"
     resource_blocks = [b for b in blocks_embedded if b["type"] == "resource"]
     link_blocks = [b for b in blocks_embedded if b["type"] == "resource_link"]
     image_blocks = [b for b in blocks_embedded if b["type"] == "image"]
 
-    assert len(resource_blocks) == 2
+    assert len(resource_blocks) == 3
     assert resource_blocks[0]["resource"] == {
         "uri": small_py.resolve().as_uri(),
         "mimeType": "text/x-python",
         "text": "line1\nline2\nline3\n",
     }
     assert resource_blocks[1]["resource"]["text"] == "line2\nline3\n"
+    assert resource_blocks[2]["resource"] == {
+        "uri": uploaded_small.resolve().as_uri(),
+        "mimeType": "text/markdown",
+        "text": "# Uploaded Report\n",
+    }
 
-    assert len(link_blocks) == 2
+    assert len(link_blocks) == 3
     assert link_blocks[0] == {
         "type": "resource_link",
         "uri": large_log.resolve().as_uri(),
@@ -7573,6 +7733,13 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
         "mimeType": "application/octet-stream",
         "size": len(b"\x00\x01\x02binary"),
     }
+    assert link_blocks[2] == {
+        "type": "resource_link",
+        "uri": uploaded_large.resolve().as_uri(),
+        "name": "archive.bin",
+        "mimeType": "application/octet-stream",
+        "size": len(b"\x00\x01" * (60 * 1024)),
+    }
     # Images keep native ACP image block.
     assert image_blocks == [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]
 
@@ -7582,6 +7749,7 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
         image_supported=True,
         embedded_context_supported=False,
         cwd=str(workspace),
+        allow_workspace_mentions=True,
     )
     assert [b["type"] for b in blocks_no_embed] == ["text", "resource_link"]
     assert blocks_no_embed[1] == {
@@ -7592,32 +7760,51 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
         "size": len("line1\nline2\nline3\n"),
     }
 
-    # 3. Uploaded input_file (small text data URI) embeds as ACP resource when supported.
-    import base64
+    # 3. Generic acp:<slug> (allow_workspace_mentions=False) does NOT scrape prose markers.
+    blocks_generic = AcpExecutor._ordered_prompt_blocks(
+        [{"type": "input_text", "text": "Prose [Attached: src/hello.py]"}],
+        image_supported=True,
+        embedded_context_supported=True,
+        cwd=str(workspace),
+        allow_workspace_mentions=False,
+        session_key=session_id,
+    )
+    assert blocks_generic == [{"type": "text", "text": "Prose [Attached: src/hello.py]"}]
 
+    # 4. Inline upload embeds when small UTF-8, and a binary upload named README.md
+    #    must NEVER fall back to linking the workspace's README.md.
     small_b64 = base64.b64encode(b"hello notes\n").decode("ascii")
+    bin_b64 = base64.b64encode(b"\x00\xffbinary").decode("ascii")
     blocks_upload = AcpExecutor._ordered_prompt_blocks(
         [
             {
                 "type": "input_file",
                 "filename": "notes.md",
                 "file_data": f"data:text/markdown;base64,{small_b64}",
-            }
+            },
+            {
+                "type": "input_file",
+                "filename": "README.md",
+                "file_data": f"data:application/octet-stream;base64,{bin_b64}",
+            },
         ],
         image_supported=True,
         embedded_context_supported=True,
         cwd=str(workspace),
+        allow_workspace_mentions=True,
     )
     assert blocks_upload == [
         {
             "type": "resource",
             "resource": {
-                "uri": (workspace.resolve() / "notes.md").as_uri(),
+                "uri": "attachment:///notes.md",
                 "mimeType": "text/markdown",
                 "text": "hello notes\n",
             },
-        }
+        },
+        {"type": "text", "text": "[attached file: README.md]"},
     ]
+    assert readme.exists()
 
 
 @pytest.mark.asyncio
@@ -7633,7 +7820,7 @@ async def test_acp_harness_available_commands_endpoint_exposes_executor_commands
     fake_ex._note_available_commands(
         [
             {"name": "compact", "description": "Compact context"},
-            {"name": "plan", "description": "Plan work", "input": {"hint": "<goal>"}},
+            {"name": "plan", "description": "Plan work"},
         ]
     )
     monkeypatch.setattr(acp_harness, "_build_acp_executor", lambda _ext: fake_ex)
@@ -7641,12 +7828,13 @@ async def test_acp_harness_available_commands_endpoint_exposes_executor_commands
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        # Before executor lazily constructs: empty list.
+        # Before executor lazily constructs: empty list with known=False.
         cold = await client.get("/v1/available-commands")
         assert cold.status_code == 200
-        assert cold.json() == {"commands": []}
+        assert cold.json() == {"commands": [], "known": False}
 
+    assert fake_ex.available_commands_known() is True
     assert fake_ex.available_commands() == [
         {"name": "compact", "description": "Compact context"},
-        {"name": "plan", "description": "Plan work", "input_hint": "<goal>"},
+        {"name": "plan", "description": "Plan work"},
     ]

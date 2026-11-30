@@ -353,7 +353,7 @@ describe("useSkills", () => {
           skills,
           agent_commands: [
             { name: "compact", description: "Compact the conversation now." },
-            { name: "plan", description: "Plan carefully.", input_hint: "<goal>" },
+            { name: "plan", description: "Plan carefully." },
             { name: "   ", description: "ignored blank" },
           ],
         }),
@@ -367,7 +367,7 @@ describe("useSkills", () => {
     expect(result.current.skills).toEqual(skills);
     expect(result.current.agentCommands).toEqual([
       { name: "compact", description: "Compact the conversation now." },
-      { name: "plan", description: "Plan carefully.", input_hint: "<goal>" },
+      { name: "plan", description: "Plan carefully." },
     ]);
   });
 });

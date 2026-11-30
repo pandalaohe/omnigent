@@ -797,7 +797,6 @@ export interface SkillSummary {
 export interface AgentCommandSummary {
   name: string;
   description: string;
-  input_hint?: string | null;
 }
 
 /** A host's discovered catalog plus the sources it could not read. */

@@ -12397,14 +12397,15 @@ def create_runner_app(
                                                     "output": _item["output"],
                                                 }
                                             )
-                                elif _evt_type == "response.compaction.completed" and event.get(
-                                    "summary"
-                                ):
-                                    # A real compaction landed; the completed event clears
-                                    # the up-front spinner, so drop the pending flag and
-                                    # skip the stream-end `failed` fallback.
+                                elif _evt_type == "response.compaction.completed":
+                                    # Compaction completed; clear the up-front spinner so
+                                    # stream-end does not emit `failed`. Persist a replay
+                                    # boundary and replace cached history only when the
+                                    # harness supplied an actual replacement summary.
                                     _sdk_compact_inprogress.discard(conv_id)
-                                    if await _handle_harness_compaction(conv_id, event):
+                                    if (
+                                        event.get("summary") or event.get("compacted_messages")
+                                    ) and await _handle_harness_compaction(conv_id, event):
                                         del _text_acc[:_text_acc_before_tool]
                                         _text_acc_before_tool = 0
 
@@ -15095,15 +15096,14 @@ def create_runner_app(
             if harness_name in ("claude-sdk", "pi"):
                 return await _handle_claude_sdk_compact(conversation_id)
             if is_acp_harness(harness_name):
-                try:
-                    live_commands = await _runtime_available_commands(conversation_id)
-                except (httpx.HTTPError, RuntimeError):
-                    live_commands = []
-                if live_commands:
-                    if any(cmd.get("name") == "compact" for cmd in live_commands):
-                        return await _handle_claude_sdk_compact(conversation_id)
+                live_acp, commands_known, live_commands = await _runtime_available_commands_status(
+                    conversation_id
+                )
+                if not live_acp:
                     return Response(status_code=204)
-                if harness_name == "ag-acp":
+                if any(cmd.get("name") == "compact" for cmd in live_commands):
+                    return await _handle_claude_sdk_compact(conversation_id)
+                if not commands_known and harness_name == "ag-acp":
                     return await _handle_claude_sdk_compact(conversation_id)
             return Response(status_code=204)
 
@@ -15836,18 +15836,35 @@ def create_runner_app(
         rows = response.json().get("models", [])
         return [row for row in rows if isinstance(row, dict)]
 
-    async def _runtime_available_commands(session_id: str) -> list[_JsonObject]:
+    async def _runtime_available_commands_status(
+        session_id: str,
+    ) -> tuple[bool, bool, list[_JsonObject]]:
         if process_manager is None:
-            return []
+            return False, False, []
         try:
             client = await process_manager.get_client(session_id, "any")
         except NoLiveHarnessError:
-            return []
-        response = await client.get("/v1/available-commands", timeout=5.0)
+            return False, False, []
+        try:
+            response = await client.get("/v1/available-commands", timeout=5.0)
+        except (httpx.HTTPError, RuntimeError):
+            return True, False, []
         if response.status_code != 200:
-            return []
-        rows = response.json().get("commands", [])
-        return [row for row in rows if isinstance(row, dict)]
+            return True, False, []
+        try:
+            payload = response.json()
+        except ValueError:
+            return True, False, []
+        if not isinstance(payload, dict):
+            return True, False, []
+        rows = payload.get("commands", [])
+        commands = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        known = payload.get("known") is True or bool(commands)
+        return True, known, commands
+
+    async def _runtime_available_commands(session_id: str) -> list[_JsonObject]:
+        _, _, commands = await _runtime_available_commands_status(session_id)
+        return commands
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(

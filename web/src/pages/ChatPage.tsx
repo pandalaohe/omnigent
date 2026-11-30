@@ -2398,9 +2398,10 @@ const EMPTY_AGENT_COMMANDS: readonly AgentCommandSummary[] = [];
  * host-discovered skills for the composer ``/`` menu.
  *
  * Omnigent's own built-ins always win (Omnigent intercepts them locally).
- * Resolved skills stay in the skill set (invoked via ``slash_command``).
- * Remaining agent commands appear in the menu and pass through verbatim as
- * ``/name args`` prompt text.
+ * Live ACP agent commands take precedence over host-discovered skills on the
+ * ``/`` menu so advertised agent commands pass through verbatim as
+ * ``/name args`` prompt text. Non-colliding skills stay in the skill set
+ * (invoked via ``slash_command``).
  */
 export function mergeSlashCommandCatalog(
   offeredBuiltinCommands: Readonly<Record<string, string>>,
@@ -2409,11 +2410,9 @@ export function mergeSlashCommandCatalog(
   skillPrefix: "/" | "$",
 ): {
   commands: Record<string, string>;
-  agentCommandMap: Record<string, string>;
   agentCommandNames: Set<string>;
   skillCommandNames: string[];
 } {
-  const skillMap = buildSkillCommandMap(commandSkills, skillPrefix);
   const agentCommandMap: Record<string, string> = {};
   const agentCommandNames = new Set<string>();
   for (const entry of agentCommands) {
@@ -2422,7 +2421,6 @@ export function mergeSlashCommandCatalog(
     const key = `/${name}`;
     if (
       Object.hasOwn(offeredBuiltinCommands, key.toLowerCase()) ||
-      Object.hasOwn(skillMap, key) ||
       Object.hasOwn(agentCommandMap, key)
     ) {
       continue;
@@ -2430,13 +2428,16 @@ export function mergeSlashCommandCatalog(
     agentCommandMap[key] = entry.description;
     agentCommandNames.add(key);
   }
+  const filteredSkills = commandSkills.filter(
+    (skill) => !agentCommandNames.has(`${skillPrefix}${skill.name}`),
+  );
+  const skillMap = buildSkillCommandMap(filteredSkills, skillPrefix);
   return {
     commands: {
       ...offeredBuiltinCommands,
       ...agentCommandMap,
       ...skillMap,
     },
-    agentCommandMap,
     agentCommandNames,
     skillCommandNames: Object.keys(skillMap),
   };

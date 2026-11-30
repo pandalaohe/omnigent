@@ -528,7 +528,7 @@ async def test_session_skills_returns_live_acp_agent_commands(
                 json={
                     "commands": [
                         {"name": "compact", "description": "Compact now"},
-                        {"name": "plan", "description": "Plan work", "input_hint": "<goal>"},
+                        {"name": "plan", "description": "Plan work"},
                     ]
                 },
             )
@@ -593,7 +593,12 @@ async def test_session_skills_returns_live_acp_agent_commands(
         "skills": [{"name": "audit", "description": "Audit a doc", "display_name": None}],
         "warnings": [],
         "agent_commands": [
-            {"name": "compact", "description": "Compact now", "input_hint": None},
-            {"name": "plan", "description": "Plan work", "input_hint": "<goal>"},
+            {"name": "compact", "description": "Compact now"},
+            {"name": "plan", "description": "Plan work"},
         ],
     }
+
+    from omnigent.server.routes.skills import SkillsResponse
+
+    schema_props = SkillsResponse.model_json_schema(mode="serialization")["properties"]
+    assert {"skills", "warnings", "agent_commands"}.issubset(schema_props)

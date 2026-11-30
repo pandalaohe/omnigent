@@ -2336,14 +2336,17 @@ describe("initialPromptAgentId", () => {
 });
 
 describe("mergeSlashCommandCatalog", () => {
-  it("keeps Omnigent built-ins and skills authoritative while merging ACP agent commands", () => {
+  it("keeps Omnigent built-ins first, gives advertised ACP commands precedence over skills, and retains other skills", () => {
     const builtins = buildSlashCommandMap([], true, true, true, false, false, "/", false, true);
-    const skills = [{ name: "audit", description: "Audit design doc" }];
+    const skills = [
+      { name: "audit", description: "Host-discovered audit skill" },
+      { name: "review-doc", description: "Host-only review skill" },
+    ];
     const agentCommands = [
       { name: "compact", description: "Agent compact should not override Omnigent /compact" },
       { name: "plan", description: "Plan carefully before executing a task." },
       { name: "grill-me", description: "Interview me to align on a plan." },
-      { name: "audit", description: "Duplicate of resolved disk skill" },
+      { name: "audit", description: "Agent-advertised audit command" },
     ];
 
     const merged = mergeSlashCommandCatalog(builtins, skills, agentCommands, "/");
@@ -2353,12 +2356,13 @@ describe("mergeSlashCommandCatalog", () => {
     expect(merged.agentCommandNames.has("/compact")).toBe(false);
     expect(merged.skillCommandNames).not.toContain("/compact");
 
-    // Non-colliding agent commands appear in commands and agentCommandNames,
+    // Live advertised ACP commands take precedence over colliding host skills (like /audit)
     // and stay out of skillCommandNames so submit passes them through verbatim.
     expect(merged.commands["/plan"]).toBe("Plan carefully before executing a task.");
     expect(merged.commands["/grill-me"]).toBe("Interview me to align on a plan.");
-    expect(Array.from(merged.agentCommandNames)).toEqual(["/plan", "/grill-me"]);
-    expect(merged.skillCommandNames).toEqual(["/audit"]);
+    expect(merged.commands["/audit"]).toBe("Agent-advertised audit command");
+    expect(Array.from(merged.agentCommandNames)).toEqual(["/plan", "/grill-me", "/audit"]);
+    expect(merged.skillCommandNames).toEqual(["/review-doc"]);
 
     // Selecting an agent command fills `/name ` instead of running locally.
     const withArgs = buildSlashCommandWithArgsSet(
@@ -2373,6 +2377,7 @@ describe("mergeSlashCommandCatalog", () => {
     expect(withArgs.has("/plan")).toBe(true);
     expect(withArgs.has("/grill-me")).toBe(true);
     expect(withArgs.has("/audit")).toBe(true);
+    expect(withArgs.has("/review-doc")).toBe(true);
     expect(withArgs.has("/compact")).toBe(false);
   });
 

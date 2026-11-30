@@ -1852,7 +1852,7 @@ class ExecutorAdapter(HarnessApp):
                 CompactionCompletedEvent(
                     type="response.compaction.completed",
                     total_tokens=event.token_count,
-                    summary=event.summary,
+                    summary=event.summary or None,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
                 )

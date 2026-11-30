@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
+from pydantic import BaseModel, Field
 
 from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness
@@ -50,14 +50,10 @@ class SkillsResponse(BaseModel):
     # Sources the host could not read; non-empty means ``skills`` is incomplete.
     warnings: list[str] = Field(default_factory=list)
     # Live slash commands advertised dynamically by the session's running agent (ACP).
-    agent_commands: list[AgentCommandSummary] | None = None
-
-    @model_serializer(mode="wrap")
-    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data = handler(self)
-        if self.agent_commands is None:
-            data.pop("agent_commands", None)
-        return data
+    agent_commands: list[AgentCommandSummary] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 def create_skills_router(
@@ -289,14 +285,10 @@ async def _fetch_acp_agent_commands(
             if not isinstance(name, str) or not name.strip():
                 continue
             description = entry.get("description")
-            input_hint = entry.get("input_hint")
             out.append(
                 AgentCommandSummary(
                     name=name.strip(),
                     description=description if isinstance(description, str) else "",
-                    input_hint=(
-                        input_hint if isinstance(input_hint, str) and input_hint.strip() else None
-                    ),
                 )
             )
         return out

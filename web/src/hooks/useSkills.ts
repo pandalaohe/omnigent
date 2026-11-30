@@ -73,9 +73,6 @@ export async function fetchSkills(
           .map((entry) => ({
             name: (entry.name as string).trim(),
             description: typeof entry.description === "string" ? entry.description : "",
-            ...(typeof entry.input_hint === "string" && entry.input_hint.trim()
-              ? { input_hint: entry.input_hint.trim() }
-              : {}),
           }))
       : [];
     return { skills: body.skills, warnings, agentCommands };

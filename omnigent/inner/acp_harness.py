@@ -531,8 +531,13 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
         if (denied := adapter._check_auth(request)) is not None:
             return denied
         if executor is None:
-            return JSONResponse({"commands": []})
-        return JSONResponse({"commands": executor.available_commands()})
+            return JSONResponse({"commands": [], "known": False})
+        return JSONResponse(
+            {
+                "commands": executor.available_commands(),
+                "known": executor.available_commands_known(),
+            }
+        )
 
     @app.post("/v1/sessions/{conversation_id}/acp-settings")
     async def apply_settings(conversation_id: str, request: Request) -> Response:

@@ -451,7 +451,6 @@ class AgentCommandSummary(BaseModel):
 
     name: str
     description: str = ""
-    input_hint: str | None = None
 
 
 class NativeReasoningEffortOption(BaseModel):
