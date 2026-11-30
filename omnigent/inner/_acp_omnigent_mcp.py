@@ -389,6 +389,41 @@ def _compact_tier(
     return size, remaining
 
 
+def _description_free_size(tool: _JsonObject) -> int:
+    """Return compact JSON byte length of *tool* with all schema/tool descriptions emptied."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    stripped = copy.deepcopy(tool)
+    if isinstance(stripped.get("description"), str):
+        stripped["description"] = ""
+    for node in _schema_description_nodes(stripped.get("parameters")):
+        node["description"] = ""
+    return _json_size(_mcp_tool_schema_from_spec(stripped))
+
+
+def _drop_individually_unfit(
+    compacted: list[_JsonObject],
+    *,
+    current_size: int,
+    dropped: set[int],
+    remaining: int,
+) -> tuple[int, int]:
+    """Drop tools whose stripped schema alone exceeds the catalog budget."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    # Wrapper overhead for a single-element tools array is ``{"tools":[...]}`` (12 bytes).
+    max_tool_bytes = _AGY_MCP_CATALOG_BUDGET_BYTES - _json_size({"tools": []})
+    for idx, tool in enumerate(compacted):
+        if idx in dropped:
+            continue
+        if _description_free_size(tool) > max_tool_bytes:
+            tool_bytes = _json_size(_mcp_tool_schema_from_spec(tool))
+            dropped.add(idx)
+            current_size -= tool_bytes + (1 if remaining > 1 else 0)
+            remaining -= 1
+    return current_size, remaining
+
+
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
     """Fit the advertisement to agy's budget, keeping core tool docs whole."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
@@ -402,29 +437,98 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
     dropped: set[int] = set()
     remaining = len(compacted)
 
-    # Walk non-core tiers first, then core tiers only if core tools alone still
-    # exceed the budget; within each pass walk lowest-priority tiers first.
-    for target_core in (False, True):
+    # First drop tools that cannot fit even alone with empty descriptions, so one
+    # irreducible schema never forces eviction of smaller usable tools.
+    size, remaining = _drop_individually_unfit(
+        compacted,
+        current_size=size,
+        dropped=dropped,
+        remaining=remaining,
+    )
+
+    # Walk non-core tiers lowest-priority first: trim descriptions, then drop
+    # tools from that tier (restoring survivor docs) before touching higher tiers.
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            continue
+        tier_items = [
+            (idx, pat_idx)
+            for idx, t_idx, pat_idx in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if not tier_items:
+            continue
+        size, remaining = _compact_tier(
+            compacted,
+            tier_items,
+            current_size=size,
+            dropped=dropped,
+            remaining=remaining,
+        )
+
+    # Fallback only when core tools alone still exceed the budget: try trimming
+    # all core tiers (lowest core tier first, load_skill last) before evicting
+    # any core tool; if eviction is still needed, restore surviving core docs
+    # and refit only the survivors.
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        core_originals = {
+            idx: copy.deepcopy(compacted[idx])
+            for idx, t_idx, _ in ranked
+            if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
+        }
         for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
             if (
-                _AGY_TOOL_PRIORITY_TIERS[tier_index].core is not target_core
+                not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
                 or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
             ):
                 continue
-            tier_items = [
-                (idx, pat_idx)
-                for idx, t_idx, pat_idx in ranked
+            tier_tools = [
+                compacted[idx]
+                for idx, t_idx, _ in ranked
                 if t_idx == tier_index and idx not in dropped
             ]
-            if not tier_items:
-                continue
-            size, remaining = _compact_tier(
-                compacted,
-                tier_items,
-                current_size=size,
-                dropped=dropped,
-                remaining=remaining,
+            if tier_tools:
+                size = _trim_tier_descriptions(tier_tools, size)
+
+        if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+            core_drop_order = sorted(
+                (
+                    (t_idx, pat_idx, idx)
+                    for idx, t_idx, pat_idx in ranked
+                    if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
+                ),
+                reverse=True,
             )
+            for _, _, idx in core_drop_order:
+                if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+                    break
+                tool_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                dropped.add(idx)
+                size -= tool_bytes + (1 if remaining > 1 else 0)
+                remaining -= 1
+
+            # Restore surviving core tools' original descriptions and refit if needed.
+            for idx, original in core_originals.items():
+                if idx in dropped:
+                    continue
+                old_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                compacted[idx] = original
+                new_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                size += new_bytes - old_bytes
+            if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+                for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+                    if (
+                        not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
+                        or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
+                    ):
+                        continue
+                    tier_tools = [
+                        compacted[idx]
+                        for idx, t_idx, _ in ranked
+                        if t_idx == tier_index and idx not in dropped
+                    ]
+                    if tier_tools:
+                        size = _trim_tier_descriptions(tier_tools, size)
 
     kept_indexed = [(idx, tool) for idx, tool in enumerate(compacted) if idx not in dropped]
     kept = [tool for _, tool in kept_indexed]

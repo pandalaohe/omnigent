@@ -3089,26 +3089,75 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
     finally:
         manager.shutdown()
 
-    # Non-secret snapshot of the current registry MCP servers (imagegen + trilium).
+    # Non-secret snapshot matching the realistic byte footprint of the current
+    # registry MCP servers (imagegen ~15 KB across 4 tools + trilium ~3 KB across 6 tools).
+    imagegen_common_props: dict[str, object] = {
+        "aspect": {
+            "type": "string",
+            "description": "Aspect ratio preset (e.g. 1:1, 16:9, 4:3, 3:2, 9:16) or auto.",
+        },
+        "background": {
+            "type": "string",
+            "description": "Background mode: opaque, transparent, or auto when supported.",
+        },
+        "google_search": {
+            "anyOf": [{"type": "boolean"}, {"type": "null"}],
+            "description": "Enable grounded search lookup for factual visual subjects.",
+        },
+        "quality": {
+            "type": "string",
+            "description": "Quality tier: fast, standard, or high; routes pick matching defaults.",
+        },
+        "route": {
+            "type": "string",
+            "description": "Explicit gateway route id; omit to let the router select by intent.",
+        },
+        "size": {
+            "type": "string",
+            "description": "Output resolution tier (1K, 2K, 4K, or WxH pixel dimensions).",
+        },
+        "thinking_level": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "Optional reasoning depth hint for thinking-capable image routes.",
+        },
+        "timeout_s": {
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+            "description": "Per-request timeout override in seconds for slow high-res renders.",
+        },
+    }
     registry_mcp_tools = [
         {
             "name": "imagegen__generate_image",
-            "description": "Generate images from a text prompt through the image gateway.",
+            "description": (
+                "Generate images from a text prompt through the image gateway. "
+                "Supports aspect ratio, quality tier, transparent backgrounds, route selection, "
+                "intent-based routing, multiple candidates, and optional grounding. " * 14
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "aspect": {"type": "string"},
-                    "background": {"type": "string"},
-                    "format": {"type": "string"},
-                    "google_search": {},
-                    "intent": {"type": "string"},
-                    "n": {"type": "integer"},
-                    "prompt": {"type": "string"},
-                    "quality": {"type": "string"},
-                    "route": {"type": "string"},
-                    "size": {"type": "string"},
-                    "thinking_level": {},
-                    "timeout_s": {},
+                    **imagegen_common_props,
+                    "format": {
+                        "type": "string",
+                        "description": "Output raster format: png, jpeg, or webp.",
+                    },
+                    "intent": {
+                        "type": "string",
+                        "description": (
+                            "Task intent hint such as photo, illustration, diagram, ui-mockup, "
+                            "or typography to pick a specialized route."
+                        ),
+                    },
+                    "n": {
+                        "type": "integer",
+                        "description": "Number of candidate images to generate (1-4).",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": (
+                            "Detailed visual prompt describing subject, framing, and style."
+                        ),
+                    },
                 },
                 "required": ["prompt"],
             },
@@ -3120,42 +3169,65 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         },
         {
             "name": "imagegen__compare_image",
-            "description": "Render the same prompt across routes at a matching tier side by side.",
+            "description": (
+                "Render the same prompt across multiple routes at a matching tier and return "
+                "labeled images side by side for visual comparison. " * 18
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "aspect": {"type": "string"},
-                    "background": {"type": "string"},
-                    "google_search": {},
-                    "intent": {"type": "string"},
-                    "prompt": {"type": "string"},
-                    "providers": {},
-                    "quality": {"type": "string"},
-                    "routes": {},
-                    "size": {"type": "string"},
-                    "thinking_level": {},
-                    "timeout_s": {},
+                    **imagegen_common_props,
+                    "intent": {
+                        "type": "string",
+                        "description": "Intent category used to pick default comparison routes.",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Shared prompt sent identically to every compared route.",
+                    },
+                    "providers": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "Optional subset of provider families to compare.",
+                    },
+                    "routes": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "Explicit route list to compare side by side.",
+                    },
                 },
                 "required": ["prompt"],
             },
         },
         {
             "name": "imagegen__img2img",
-            "description": "Edit using one or more base64 raster references and return PNG.",
+            "description": (
+                "Edit an image using one or more base64 raster references and return PNG output. "
+                "Pass ref_image for a single input or ref_images for multi-reference edits. " * 18
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "aspect": {"type": "string"},
-                    "background": {"type": "string"},
-                    "google_search": {},
-                    "prompt": {"type": "string"},
-                    "quality": {"type": "string"},
-                    "ref_image": {},
-                    "ref_images": {},
-                    "route": {"type": "string"},
-                    "size": {"type": "string"},
-                    "thinking_level": {},
-                    "timeout_s": {},
+                    **imagegen_common_props,
+                    "prompt": {
+                        "type": "string",
+                        "description": "Editing instructions referencing the supplied image(s).",
+                    },
+                    "ref_image": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "description": "Single base64-encoded raster image reference.",
+                    },
+                    "ref_images": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "List of base64-encoded raster image references.",
+                    },
                 },
                 "required": ["prompt"],
             },
@@ -3338,7 +3410,8 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         assert low_value in source_by_name
         assert low_value not in fitted_by_name
 
-    # Child headless session: core + high-value non-core + registry MCP all stay whole.
+    # Child headless session: core + high-value non-core stay whole; realistic
+    # ~15 KB imagegen registry tools survive (trimmed as needed) while low-value tools drop.
     child_headless = [
         tool
         for tool in full_tools
@@ -3367,12 +3440,12 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         "sys_terminal_launch",
         "load_skill",
         "read_skill_file",
-        "imagegen__generate_image",
-        "trilium__search_notes",
         "sys_agent_list",
     ):
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
         assert child_by_name[name]["parameters"] == source_by_name[name]["parameters"]
+    for mcp_name in ("imagegen__generate_image", "imagegen__check", "trilium__search_notes"):
+        assert mcp_name in child_by_name
     assert "sys_os_read" not in child_by_name
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
@@ -3475,9 +3548,36 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
     assert fitted[0]["description"] == "Load a skill."
     assert fitted[1]["description"] == "Navigate to URL."
 
-    # A single tool whose schema alone exceeds 52 KB is dropped (never published over
-    # budget) and logs a warning.
-    single_huge = [
+    # Core-only description overflow trims higher core tiers (load_skill at skill-name
+    # boundary) before evicting any core tool like browser_navigate.
+    desc_overflow = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill. Available skills: "
+            + ", ".join(f"example-skill-{i:04d}" for i in range(3000)),
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate to URL.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    desc_fitted = _fit_agy_mcp_catalog(desc_overflow)
+    assert (
+        len(
+            json.dumps(
+                {"tools": [_mcp_tool_schema_from_spec(tool) for tool in desc_fitted]},
+                separators=(",", ":"),
+            )
+        )
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    assert [tool["name"] for tool in desc_fitted] == ["load_skill", "browser_navigate"]
+
+    # An individually-unfit >52 KB core tool is dropped before eviction touches smaller
+    # usable tools, so browser_navigate survives with its original description.
+    mixed_unfit = [
         {
             "name": "load_skill",
             "description": "Load a skill.",
@@ -3485,8 +3585,20 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
                 "type": "object",
                 "properties": {f"field_{i:04d}": {"type": "string"} for i in range(2500)},
             },
-        }
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate to URL.",
+            "parameters": {"type": "object", "properties": {}},
+        },
     ]
+    mixed_fitted = _fit_agy_mcp_catalog(mixed_unfit)
+    assert [tool["name"] for tool in mixed_fitted] == ["browser_navigate"]
+    assert mixed_fitted[0]["description"] == "Navigate to URL."
+
+    # A single tool whose schema alone exceeds 52 KB is dropped (never published over
+    # budget) and logs a warning.
+    single_huge = [mixed_unfit[0]]
     with caplog.at_level("WARNING"):
         single_fitted = _fit_agy_mcp_catalog(single_huge)
     assert single_fitted == []
