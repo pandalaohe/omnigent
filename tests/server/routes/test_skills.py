@@ -484,3 +484,116 @@ async def test_managed_host_bundle_token_is_bound_to_session_host(
         assert response.headers["X-Agent-Id"] == agent.id
         assert response.headers["X-Agent-Version"] == str(agent.version)
         assert response.headers["Cache-Control"] == "no-store"
+
+
+async def test_session_skills_returns_live_acp_agent_commands(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /v1/skills?session_id=... attaches live ACP agent_commands from the bound runner."""
+    registry = HostRegistry()
+    hosts = HostStore(db_uri)
+    agents = SqlAlchemyAgentStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put(
+        "bundle-ag",
+        build_agent_bundle(
+            "ag-acp-menu",
+            executor={"type": "omnigent", "config": {"harness": "ag-acp"}},
+            include_llm=False,
+        ),
+    )
+    agent = agents.create(
+        "735f0aa173274531aaf7eb203ca4aa32", name="ag-acp-menu", bundle_location="bundle-ag"
+    )
+    conv = conversations.create_conversation(
+        agent_id=agent.id,
+        host_id="a828988dc0b441fb8d04dad3761773b8",
+        workspace="/opt/work/project",
+    )
+    permissions.ensure_user("owner")
+    permissions.grant("owner", conv.id, LEVEL_OWNER)
+    conn = registry.register(
+        "a828988dc0b441fb8d04dad3761773b8",
+        AsyncMock(),
+        HostHelloFrame(version="test", frame_protocol_version=1, name="host"),
+        owner="owner",
+    )
+
+    def _runner_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sessions/{conv.id}/available-commands":
+            return httpx.Response(
+                200,
+                json={
+                    "commands": [
+                        {"name": "compact", "description": "Compact now"},
+                        {"name": "plan", "description": "Plan work", "input_hint": "<goal>"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner_handler), base_url="http://runner"
+    )
+    fake_runner_router = SimpleNamespace()
+    from omnigent.server.routes import sessions as sessions_facade
+
+    monkeypatch.setattr(
+        sessions_facade,
+        "_get_runner_client",
+        AsyncMock(return_value=runner_client),
+    )
+
+    app = FastAPI()
+    app.include_router(
+        create_skills_router(
+            registry,
+            hosts,
+            conversations,
+            agent_store=agents,
+            agent_cache=AgentCache(artifacts, tmp_path / "cache"),
+            auth_provider=_Auth(),
+            permission_store=permissions,
+            runner_router=fake_runner_router,
+        ),
+        prefix="/v1",
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            task = asyncio.create_task(
+                client.get(
+                    "/v1/skills",
+                    params={"session_id": conv.id},
+                    headers={"x-test-user": "owner"},
+                )
+            )
+            frame = decode_host_frame(
+                (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            )
+            assert isinstance(frame, HostSkillsFrame)
+            conn.pending_skills[frame.request_id].set_result(
+                HostSkillsResultFrame(
+                    frame.request_id,
+                    "ok",
+                    skills=[{"name": "audit", "description": "Audit a doc"}],
+                    session_id=conv.id,
+                    agent_id=agent.id,
+                )
+            )
+            response = await task
+    finally:
+        await runner_client.aclose()
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "skills": [{"name": "audit", "description": "Audit a doc", "display_name": None}],
+        "warnings": [],
+        "agent_commands": [
+            {"name": "compact", "description": "Compact now", "input_hint": None},
+            {"name": "plan", "description": "Plan work", "input_hint": "<goal>"},
+        ],
+    }

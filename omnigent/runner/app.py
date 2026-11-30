@@ -15075,24 +15075,36 @@ def create_runner_app(
             return codex_goal_response
 
         if body_type == "compact":
-            if _session_harness_name(conversation_id) == "claude-native":
+            harness_name = _session_harness_name(conversation_id)
+            if harness_name == "claude-native":
                 return await _handle_claude_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "codex-native":
+            if harness_name == "codex-native":
                 return await _handle_codex_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "opencode-native":
+            if harness_name == "opencode-native":
                 return await _handle_opencode_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "cursor-native":
+            if harness_name == "cursor-native":
                 return await _handle_cursor_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "pi-native":
+            if harness_name == "pi-native":
                 return await _handle_pi_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "hermes-native":
+            if harness_name == "hermes-native":
                 return await _handle_hermes_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "qwen-native":
+            if harness_name == "qwen-native":
                 return await _handle_qwen_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "devin-native":
+            if harness_name == "devin-native":
                 return await _handle_devin_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) in ("claude-sdk", "pi"):
+            if harness_name in ("claude-sdk", "pi"):
                 return await _handle_claude_sdk_compact(conversation_id)
+            if is_acp_harness(harness_name):
+                try:
+                    live_commands = await _runtime_available_commands(conversation_id)
+                except (httpx.HTTPError, RuntimeError):
+                    live_commands = []
+                if live_commands:
+                    if any(cmd.get("name") == "compact" for cmd in live_commands):
+                        return await _handle_claude_sdk_compact(conversation_id)
+                    return Response(status_code=204)
+                if harness_name == "ag-acp":
+                    return await _handle_claude_sdk_compact(conversation_id)
             return Response(status_code=204)
 
         if body_type == "clear":
@@ -15824,6 +15836,19 @@ def create_runner_app(
         rows = response.json().get("models", [])
         return [row for row in rows if isinstance(row, dict)]
 
+    async def _runtime_available_commands(session_id: str) -> list[_JsonObject]:
+        if process_manager is None:
+            return []
+        try:
+            client = await process_manager.get_client(session_id, "any")
+        except NoLiveHarnessError:
+            return []
+        response = await client.get("/v1/available-commands", timeout=5.0)
+        if response.status_code != 200:
+            return []
+        rows = response.json().get("commands", [])
+        return [row for row in rows if isinstance(row, dict)]
+
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(
         app,
@@ -15831,6 +15856,7 @@ def create_runner_app(
         _codex_native_model_options=_codex_native_model_options,
         _opencode_native_model_options=_opencode_native_model_options,
         _runtime_model_options=_runtime_model_options,
+        _runtime_available_commands=_runtime_available_commands,
         _resolve_session_agent_spec=_resolve_session_agent_spec,
         _resolve_session_claude_launch_config=_resolve_session_claude_launch_config,
         _resolve_session_skills=_resolve_session_skills,

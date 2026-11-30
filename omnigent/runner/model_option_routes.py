@@ -63,6 +63,8 @@ def register_model_option_routes(
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
     _runtime_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]] | None = None,
+    _runtime_available_commands: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
+    | None = None,
 ) -> None:
     """Register the ``/models``, ``/*-model-options``, and ``/skills/resolve`` routes on *app*.
 
@@ -414,6 +416,20 @@ def register_model_option_routes(
         if harness == "antigravity-native":
             return await get_session_antigravity_model_options(session_id)
         return JSONResponse(status_code=200, content={"models": []})
+
+    @app.get("/v1/sessions/{session_id}/available-commands")
+    async def get_session_available_commands(session_id: str) -> JSONResponse:
+        harness = _session_harness_name(session_id)
+        from omnigent.acp_cli_harnesses import is_acp_harness
+
+        if is_acp_harness(harness) and _runtime_available_commands is not None:
+            try:
+                return JSONResponse(
+                    content={"commands": await _runtime_available_commands(session_id)}
+                )
+            except (httpx.HTTPError, RuntimeError):
+                return JSONResponse(status_code=200, content={"commands": []})
+        return JSONResponse(status_code=200, content={"commands": []})
 
     @app.post("/v1/sessions/{session_id}/skills/resolve")
     async def resolve_session_skill(session_id: str, request: Request) -> JSONResponse:

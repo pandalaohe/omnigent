@@ -793,11 +793,20 @@ export interface SkillSummary {
   display_name?: string | null;
 }
 
+/** Live slash command advertised by an ACP agent via ``available_commands_update``. */
+export interface AgentCommandSummary {
+  name: string;
+  description: string;
+  input_hint?: string | null;
+}
+
 /** A host's discovered catalog plus the sources it could not read. */
 export interface SkillsCatalog {
   skills: SkillSummary[];
   /** User-facing notes, e.g. a failed `codex plugin list`; empty when complete. */
   warnings: string[];
+  /** Live agent-advertised slash commands (e.g. ACP); empty for other harnesses. */
+  agentCommands?: AgentCommandSummary[];
 }
 
 export type SkillsStatus = "loading" | "ready" | "error" | "unavailable";

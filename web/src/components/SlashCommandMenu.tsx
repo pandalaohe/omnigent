@@ -44,6 +44,7 @@ export const BUILTIN_SLASH_COMMANDS: Record<string, string> = {
 };
 
 const DEFAULT_BUILTIN_NAMES = new Set(Object.keys(BUILTIN_SLASH_COMMANDS));
+const NO_AGENT_COMMANDS: ReadonlySet<string> = new Set();
 const NO_SKILLS_WARNINGS: readonly string[] = [];
 // First token must read as a command name (`/cross-review`,
 // `/dev-productivity:simplify`) — letters/digits then word chars, `:`, `-`.
@@ -147,12 +148,14 @@ export function rankedSlashCommandNames(
   query: string,
   builtinNames: ReadonlySet<string> = DEFAULT_BUILTIN_NAMES,
   labels: Readonly<Record<string, string>> = {},
+  agentCommandNames: ReadonlySet<string> = NO_AGENT_COMMANDS,
 ): string[] {
   const q = query.toLowerCase();
-  // Built-ins rank before skills; within each, name prefix, then name
-  // substring, then label-only matches, so Tab never prefers a label hit.
+  // Built-ins rank before agent commands, which rank before skills; within
+  // each, name prefix, then name substring, then label-only matches, so Tab
+  // never prefers a label hit.
   const rank = (name: string): number => {
-    const group = builtinNames.has(name) ? 0 : 3;
+    const group = builtinNames.has(name) ? 0 : agentCommandNames.has(name) ? 3 : 6;
     const body = name.slice(1).toLowerCase();
     return group + (body.startsWith(q) ? 0 : body.includes(q) ? 1 : 2);
   };
@@ -250,6 +253,8 @@ interface SlashCommandMenuProps {
    */
   commands: Record<string, string>;
   builtinNames?: ReadonlySet<string>;
+  /** Agent-advertised command names (e.g. ACP) rendered between built-ins and skills. */
+  agentCommandNames?: ReadonlySet<string>;
   /** Skill display names by prefixed command; matched alongside the name. */
   labels?: Readonly<Record<string, string>>;
   /** Absent for menus without asynchronous skill discovery. */
@@ -566,6 +571,7 @@ interface MenuRow {
   /** Index into the flat ``matches`` list — the caller's keyboard index. */
   flatIndex: number;
   isBuiltin: boolean;
+  isAgentCommand?: boolean;
 }
 
 function RetrySkillsButton({ onClick }: { onClick: () => void }) {
@@ -610,7 +616,8 @@ function MenuRowButton({
   /** Selection callback, called with the slash-prefixed name. */
   onSelect: (cmd: string) => void;
 }) {
-  const { name, isBuiltin } = row;
+  const { name, isBuiltin, isAgentCommand = false } = row;
+  const isCommand = isBuiltin || isAgentCommand;
   const descriptionRef = useRef<HTMLSpanElement>(null);
   const hoverTimerRef = useRef<number | undefined>(undefined);
   const mobileViewport = useIsMobileViewport();
@@ -651,8 +658,8 @@ function MenuRowButton({
   }, [tooltipOpen]);
   // Wand in pink for skills (per design feedback — distinct from the
   // info-blue slash-command tint, and from plain Sparkles which marks
-  // thinking/reasoning blocks), the ⌘ glyph in slate for built-ins.
-  const Icon = isBuiltin ? CommandIcon : WandSparklesIcon;
+  // thinking/reasoning blocks), the ⌘ glyph in slate for commands.
+  const Icon = isCommand ? CommandIcon : WandSparklesIcon;
   return (
     <Tooltip
       open={tooltipOpen}
@@ -690,7 +697,7 @@ function MenuRowButton({
             <Icon
               className={cn(
                 "size-3.5",
-                isBuiltin
+                isCommand
                   ? "text-slate-500 dark:text-slate-400"
                   : "text-pink-500 dark:text-pink-400",
               )}
@@ -748,6 +755,7 @@ export function SlashCommandMenu({
   onSelect,
   commands,
   builtinNames = DEFAULT_BUILTIN_NAMES,
+  agentCommandNames = NO_AGENT_COMMANDS,
   labels,
   skillsStatus,
   skillsWarnings = NO_SKILLS_WARNINGS,
@@ -764,7 +772,13 @@ export function SlashCommandMenu({
   mcpReconnectingName,
   mcpReconnectError,
 }: SlashCommandMenuProps) {
-  const matchedNames = rankedSlashCommandNames(commands, query, builtinNames, labels);
+  const matchedNames = rankedSlashCommandNames(
+    commands,
+    query,
+    builtinNames,
+    labels,
+    agentCommandNames,
+  );
   const listRef = useRef<HTMLDivElement>(null);
   // One description tooltip at a time, so a hover never leaves one beside the highlighted row's.
   const [tooltipRow, setTooltipRow] = useState<string | null>(null);
@@ -804,9 +818,11 @@ export function SlashCommandMenu({
     description: commands[name] ?? "",
     flatIndex,
     isBuiltin: builtinNames.has(name),
+    isAgentCommand: !builtinNames.has(name) && agentCommandNames.has(name),
   }));
   const builtinRows = rows.filter((r) => r.isBuiltin);
-  const skillRows = rows.filter((r) => !r.isBuiltin);
+  const agentCommandRows = rows.filter((r) => r.isAgentCommand);
+  const skillRows = rows.filter((r) => !r.isBuiltin && !r.isAgentCommand);
 
   const sectionHeader = (label: string) => (
     <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">{label}</div>
@@ -831,6 +847,18 @@ export function SlashCommandMenu({
         <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
           {builtinRows.length > 0 && sectionHeader("Commands")}
           {builtinRows.map((row) => (
+            <MenuRowButton
+              key={row.name}
+              row={row}
+              active={row.flatIndex === activeIndex}
+              activeIndex={activeIndex}
+              tooltipOpen={tooltipRow === row.name}
+              onTooltipOpenChange={setRowTooltipOpen}
+              onSelect={onSelect}
+            />
+          ))}
+          {agentCommandRows.length > 0 && sectionHeader("Agent commands")}
+          {agentCommandRows.map((row) => (
             <MenuRowButton
               key={row.name}
               row={row}

@@ -325,7 +325,7 @@ class CompactionComplete(ExecutorEvent):
     """
 
     summary: str
-    token_count: int
+    token_count: int | None = None
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
 

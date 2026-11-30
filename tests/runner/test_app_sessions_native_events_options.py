@@ -4026,7 +4026,7 @@ def _body_carries_text(body: dict[str, Any], needle: str) -> bool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["claude-sdk", "pi"])
+@pytest.mark.parametrize("harness", ["claude-sdk", "pi", "ag-acp"])
 async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn(harness: str) -> None:
     """
     POST ``/events`` with ``{"type":"compact"}`` on a claude-sdk session
@@ -4105,6 +4105,78 @@ async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn(harn
         f"The forwarded turn must carry the literal '/compact' slash command "
         f"so the SDK runs native compaction; got {hc.posted_bodies[0]}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commands", "expected_status", "expected_turns"),
+    [
+        ([{"name": "plan", "description": "Plan only"}], 204, 0),
+        ([{"name": "compact", "description": "Compact now"}], 200, 1),
+    ],
+)
+async def test_events_compact_and_available_commands_on_generic_acp_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    commands: list[dict[str, str]],
+    expected_status: int,
+    expected_turns: int,
+) -> None:
+    """Generic acp:<slug> exposes /available-commands and gates /compact on advertisement."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(
+        "acp:\n  agents:\n    - name: Custom\n      command: custom acp\n",
+        encoding="utf-8",
+    )
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    hc = _ScriptedHarnessClient(sse_frames)
+
+    async def _get(path: str, **kwargs: object) -> httpx.Response:
+        del kwargs
+        if path == "/v1/available-commands":
+            return httpx.Response(200, json={"commands": commands})
+        return httpx.Response(404)
+
+    hc.get = _get  # type: ignore[attr-defined]
+    pm = _FakeProcessManager(hc)
+    acp_spec = _harness_spec("acp:custom")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return acp_spec
+
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    sid = "b1d0f6a2c3e14f5a9b8c7d6e5f403199"
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+
+        cmd_resp = await client.get(f"/v1/sessions/{sid}/available-commands")
+        assert cmd_resp.status_code == 200
+        assert cmd_resp.json() == {"commands": commands}
+
+        resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+        if expected_turns:
+            for _ in range(100):
+                if hc.posted_bodies:
+                    break
+                await asyncio.sleep(0.02)
+
+    assert resp.status_code == expected_status
+    assert len(hc.posted_bodies) == expected_turns
+    if expected_turns:
+        assert _body_carries_text(hc.posted_bodies[0], "/compact")
 
 
 @pytest.mark.asyncio

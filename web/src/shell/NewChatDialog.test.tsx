@@ -1541,6 +1541,7 @@ function setupLandingMocks() {
             (agent: AvailableAgent) => agent.id === target?.agentId,
           )?.skills ?? [],
         skillsWarnings: [],
+        agentCommands: [],
         skillsStatus: target && enabled ? "ready" : starting ? "loading" : "unavailable",
         refetch: vi.fn(),
       }) as ReturnType<typeof useSkills>,

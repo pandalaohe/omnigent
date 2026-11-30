@@ -23,6 +23,7 @@ function commandContinuationLength(token: string | undefined, tokenSuffix: strin
 }
 
 const NO_LABELS: Readonly<Record<string, string>> = {};
+const NO_AGENT_COMMANDS: ReadonlySet<string> = new Set();
 
 /** The slice of a textarea keydown the menu reads. */
 export interface SlashCompletionKeyEvent {
@@ -54,6 +55,8 @@ export interface UseSlashCompletionOptions {
   skills: Record<string, string>;
   /** Built-in names that also occur in the leading skill inventory. */
   builtinNames?: ReadonlySet<string>;
+  /** Agent-advertised command names (e.g. ACP) rendered between built-ins and skills. */
+  agentCommandNames?: ReadonlySet<string>;
   /** Skill display names by prefixed command; a query may match either. */
   labels?: Readonly<Record<string, string>>;
   textareaRef?: RefObject<ComposerTextTarget | null>;
@@ -92,6 +95,7 @@ export interface UseSlashCompletionResult {
   /** Inventory for this token; inline suggestions contain only skills. */
   commands: Record<string, string>;
   builtinNames: ReadonlySet<string>;
+  agentCommandNames: ReadonlySet<string>;
   /** Display names the ranking matched against, for the menu to reuse. */
   labels: Readonly<Record<string, string>>;
   inline: boolean;
@@ -124,6 +128,7 @@ export function useSlashCompletion({
   commands,
   skills,
   builtinNames: leadingBuiltinNames,
+  agentCommandNames: leadingAgentCommandNames = NO_AGENT_COMMANDS,
   labels = NO_LABELS,
   textareaRef,
   prefix,
@@ -152,14 +157,21 @@ export function useSlashCompletion({
   const tokenSuffix = text.slice(caret).match(/^\S*/)?.[0] ?? "";
   const end = caret + tokenSuffix.length;
   const inline = text.slice(0, start).trim().length > 0 || text.slice(end).trim().length > 0;
+  const activeAgentCommandNames = inline ? NO_AGENT_COMMANDS : leadingAgentCommandNames;
   const builtinNames = new Set(
-    Object.keys(commands).filter((name) => !Object.hasOwn(skills, name)),
+    Object.keys(commands).filter(
+      (name) => !Object.hasOwn(skills, name) && !activeAgentCommandNames.has(name),
+    ),
   );
   if (!inline) leadingBuiltinNames?.forEach((name) => builtinNames.add(name));
   const menuCommands = inline ? skills : commands;
   const menuLabels = inline
     ? labels
-    : Object.fromEntries(Object.entries(labels).filter(([name]) => !builtinNames.has(name)));
+    : Object.fromEntries(
+        Object.entries(labels).filter(
+          ([name]) => !builtinNames.has(name) && !activeAgentCommandNames.has(name),
+        ),
+      );
   const baseOpen = Boolean(hasPrefix) && caret === selectionEnd && /^[\w:-]*$/.test(tokenSuffix);
   const isDismissed =
     dismissed?.text === text && dismissed.start === start && dismissed.end === end;
@@ -176,7 +188,13 @@ export function useSlashCompletion({
   // Kept in sync with what the menu renders so keyboard nav indexes into
   // the same list.
   const baseMatches = baseOpen
-    ? rankedSlashCommandNames(menuCommands, baseQuery, builtinNames, menuLabels)
+    ? rankedSlashCommandNames(
+        menuCommands,
+        baseQuery,
+        builtinNames,
+        menuLabels,
+        activeAgentCommandNames,
+      )
     : [];
   const query = open ? baseQuery : "";
   const matches = open ? baseMatches : [];
@@ -301,6 +319,7 @@ export function useSlashCompletion({
     commands: menuCommands,
     inline,
     builtinNames,
+    agentCommandNames: activeAgentCommandNames,
     labels: menuLabels,
     onSelectionChange,
     complete: (cmd) => {

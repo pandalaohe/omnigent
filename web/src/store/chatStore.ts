@@ -5037,7 +5037,10 @@ export function isCompactControl(
   files?: File[],
 ): boolean {
   return (
-    (harness === "codex-native" || harness === "claude-sdk" || harness === "pi-native") &&
+    (harness === "codex-native" ||
+      harness === "claude-sdk" ||
+      harness === "pi-native" ||
+      harness === "ag-acp") &&
     !files?.length &&
     text.trim() === "/compact"
   );
@@ -5045,7 +5048,12 @@ export function isCompactControl(
 
 export function rejectBusyCompact(conversationId: string | null): boolean {
   const state = conversationId === null ? undefined : setterForState(conversationId);
-  if (state?.sessionHarness === "claude-sdk" || state?.sessionHarness === "pi-native") return false;
+  if (
+    state?.sessionHarness === "claude-sdk" ||
+    state?.sessionHarness === "pi-native" ||
+    state?.sessionHarness === "ag-acp"
+  )
+    return false;
   if (state?.status !== "streaming" && state?.sessionStatus !== "running") return false;
   toast.error("Compact is disabled while a chat is in progress", { richColors: true });
   return true;
