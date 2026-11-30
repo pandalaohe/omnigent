@@ -22,6 +22,7 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from packaging.version import Version
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -102,6 +103,8 @@ def test_joined_heads_preserve_existing_project_assignments(
                 created_at=1,
             )
             conn.execute(row.values(workflow_id=workflow_id) if workflow_id is not None else row)
+        expected_heads = tuple(ScriptDirectory.from_config(config).get_heads())
+        assert len(expected_heads) == 1
         for target in ("head", starting_head, "head"):
             if target == "head":
                 command.upgrade(config, target)
@@ -111,9 +114,7 @@ def test_joined_heads_preserve_existing_project_assignments(
             assert columns.count("project_id") == 1
             with engine.connect() as conn:
                 if target == "head":
-                    assert MigrationContext.configure(conn).get_current_heads() == (
-                        _FORK_SCHEDULED_JOIN,
-                    )
+                    assert MigrationContext.configure(conn).get_current_heads() == expected_heads
                 assert (
                     conn.execute(sa.text("SELECT project_id FROM scheduled_tasks")).scalar_one()
                     == project_id

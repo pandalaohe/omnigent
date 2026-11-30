@@ -561,8 +561,9 @@ def _ensure_conversation_tables(engine: Engine) -> None:
                 connection.commit()
         else:
             ConversationBase.metadata.create_all(bind=engine, checkfirst=True)
-            with engine.begin() as connection:
-                _ensure_split_conversation_columns(connection)
+            if hasattr(engine, "begin"):
+                with engine.begin() as connection:
+                    _ensure_split_conversation_columns(connection)
         ensure_fts_table(engine)
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
 
 from sqlalchemy import select
@@ -126,6 +126,36 @@ def _control(row: SqlRetryControl) -> RetryControl:
     return RetryControl.model_validate(
         {field: getattr(row, field) for field in RetryControl.model_fields}
     )
+
+
+def _ap_conversation_lock_order(
+    ap: Session,
+    target_ids: Iterable[str],
+    *,
+    include_ancestors: bool,
+) -> list[tuple[str, str | None]]:
+    """Order AP conversation rows by ``(depth, id)`` to match subtree-cancel and execution."""
+    ws = current_workspace_id()
+    wanted = set(target_ids)
+    depths: dict[str, int] = {}
+    parents: dict[str, str | None] = {}
+    for start_id in sorted(wanted):
+        lineage: list[tuple[str, str | None]] = []
+        target: str | None = start_id
+        walk_seen: set[str] = set()
+        while target is not None and target not in walk_seen and len(walk_seen) < 256:
+            walk_seen.add(target)
+            conv_row = ap.get(SqlConversation, (ws, target))
+            if conv_row is None:
+                break
+            lineage.append((conv_row.id, conv_row.parent_conversation_id))
+            target = conv_row.parent_conversation_id
+        for depth, (sid, parent_id) in enumerate(reversed(lineage)):
+            depths[sid] = depth
+            parents[sid] = parent_id
+    selected = list(depths) if include_ancestors else [sid for sid in wanted if sid in depths]
+    selected.sort(key=lambda sid: (depths[sid], sid))
+    return [(sid, parents[sid]) for sid in selected]
 
 
 class SqlAlchemySubagentRetryStore(SubagentRetryStore):
@@ -1240,41 +1270,20 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             return RetryMutation(chain=_chain(row), duplicate=False)
 
         def locked(ap: Session) -> RetryMutation | None:
-            # Lock conversation lineage root-first so subtree_cancel cannot race open_chain.
-            chains: list[list[tuple[str, str | None]]] = []
-            visited: set[str] = set()
-            for start_id in (terminal.child_id, owner.parent_id):
-                if start_id in visited:
+            # Lock conversation lineage in global (depth, id) order matching install_subtree_cancel
+            # and adopt_parent so concurrent fencing or succession cannot race or deadlock.
+            lock_plan = _ap_conversation_lock_order(
+                ap, (terminal.child_id, owner.parent_id), include_ancestors=True
+            )
+            for sid, expected_parent in lock_plan:
+                conv_row = _current(ap, SqlConversation, (current_workspace_id(), sid))
+                if conv_row is None:
                     continue
-                lineage: list[tuple[str, str | None]] = []
-                target: str | None = start_id
-                walk_seen: set[str] = set()
-                while target is not None and target not in walk_seen and len(walk_seen) < 256:
-                    walk_seen.add(target)
-                    conv_row = ap.get(SqlConversation, (current_workspace_id(), target))
-                    if conv_row is None:
-                        break
-                    lineage.append((conv_row.id, conv_row.parent_conversation_id))
-                    target = conv_row.parent_conversation_id
-                if lineage:
-                    ordered = list(reversed(lineage))
-                    chains.append(ordered)
-                    visited.update(sid for sid, _ in ordered)
-            chains.sort(key=lambda chain: chain[0][0])
-            locked_ids: set[str] = set()
-            for chain in chains:
-                for sid, expected_parent in chain:
-                    if sid in locked_ids:
-                        continue
-                    locked_ids.add(sid)
-                    conv_row = _current(ap, SqlConversation, (current_workspace_id(), sid))
-                    if conv_row is None:
-                        continue
-                    if (
-                        conv_row.parent_conversation_id != expected_parent
-                        or conv_row.cancel_fenced_generation is not None
-                    ):
-                        return None
+                if (
+                    conv_row.parent_conversation_id != expected_parent
+                    or conv_row.cancel_fenced_generation is not None
+                ):
+                    return None
             if self._conversation_session.engine is self._session.engine:
                 return write(ap)
             return run_write_transaction(self._session, "open_failed_turn_chain", write)
@@ -2081,8 +2090,13 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             return _chain(chain)
 
         def lock_succession(ap: Session) -> RetryChain | None:
-            for session_id in sorted({original.parent_id, successor.parent_id, original.child_id}):
-                if _current(ap, SqlConversation, (current_workspace_id(), session_id)) is None:
+            targets = {original.parent_id, successor.parent_id, original.child_id}
+            lock_plan = _ap_conversation_lock_order(ap, targets, include_ancestors=False)
+            if {sid for sid, _ in lock_plan} != targets:
+                return None
+            for session_id, expected_parent in lock_plan:
+                locked_row = _current(ap, SqlConversation, (current_workspace_id(), session_id))
+                if locked_row is None or locked_row.parent_conversation_id != expected_parent:
                     return None
             child = _current(ap, SqlConversation, (current_workspace_id(), original.child_id))
             current = original.parent_id

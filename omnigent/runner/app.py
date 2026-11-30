@@ -13477,6 +13477,11 @@ def create_runner_app(
 
                                     _rpc_message = exc.message or str(exc)
                                     _rpc_fold = _rpc_message.casefold()
+                                    _is_superseded = (
+                                        exc.code == -32600
+                                        and "expected active turn id" in _rpc_fold
+                                        and "but found" in _rpc_fold
+                                    )
                                     if (
                                         not is_stale_active_turn_error(exc)
                                         and "thread not found" not in _rpc_fold
@@ -13498,37 +13503,58 @@ def create_runner_app(
                                         ) = await _codex_native_bridge_state_and_dir_for_session(
                                             conversation_id, action="side chat subtree_cancel"
                                         )
+                                    _fresh_turn_id: str | None = None
                                     if _side_bridge_dir is not None:
                                         from omnigent.harnesses.codex_native.bridge import (
                                             read_active_child_turns,
                                         )
 
-                                        _fresh_turn_id = (
+                                        _raw_fresh = (
                                             read_active_child_turns(_side_bridge_dir)
                                             .get(str(_side_thread_id), {})
                                             .get("turn_id")
                                         )
                                         if (
-                                            isinstance(_fresh_turn_id, str)
-                                            and _fresh_turn_id
-                                            and _fresh_turn_id != _side_turn_id
+                                            isinstance(_raw_fresh, str)
+                                            and _raw_fresh
+                                            and _raw_fresh != _side_turn_id
                                         ):
-                                            await side_chat.interrupt_side_turn(
-                                                _side_client,
-                                                str(_side_thread_id),
-                                                _fresh_turn_id,
-                                            )
+                                            _fresh_turn_id = _raw_fresh
+                                    if _fresh_turn_id is not None:
+                                        await side_chat.interrupt_side_turn(
+                                            _side_client,
+                                            str(_side_thread_id),
+                                            _fresh_turn_id,
+                                            raise_on_stale=True,
+                                        )
+                                    elif _is_superseded:
+                                        # Codex confirmed a replacement turn is still live, but
+                                        # bridge inventory has not published its id yet; retry.
+                                        return JSONResponse(
+                                            status_code=503,
+                                            content={
+                                                "error": "codex_side_chat_turn_superseded",
+                                                "detail": _rpc_message,
+                                            },
+                                        )
                                 _active_side_turns.pop(_side_turn_key, None)
                             except CodexAppServerResponseError as exc:
-                                from omnigent.harnesses.codex_native.app_server import (
-                                    is_stale_active_turn_error,
-                                )
-
                                 _rpc_message = exc.message or str(exc)
                                 _rpc_fold = _rpc_message.casefold()
                                 if (
-                                    not is_stale_active_turn_error(exc)
-                                    and "thread not found" not in _rpc_fold
+                                    exc.code == -32600
+                                    and "expected active turn id" in _rpc_fold
+                                    and "but found" in _rpc_fold
+                                ):
+                                    return JSONResponse(
+                                        status_code=503,
+                                        content={
+                                            "error": "codex_side_chat_turn_superseded",
+                                            "detail": _rpc_message,
+                                        },
+                                    )
+                                if (
+                                    "thread not found" not in _rpc_fold
                                     and "no active turn" not in _rpc_fold
                                     and "not active" not in _rpc_fold
                                 ):
