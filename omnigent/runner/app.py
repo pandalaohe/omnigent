@@ -13433,12 +13433,12 @@ def create_runner_app(
                         )
                     _side_turn_id = body.get("codex_side_turn_id")
                     _side_turn_key = (conversation_id, str(_side_thread_id))
-                    if not isinstance(_side_turn_id, str) or not _side_turn_id:
-                        _side_turn_id = _active_side_turns.get(_side_turn_key)
+                    _used_cached_turn_id = False
                     _side_state = await _codex_native_bridge_state_for_session(
                         conversation_id, action="side chat subtree_cancel"
                     )
                     if _side_state is not None:
+                        _side_bridge_dir: Path | None = None
                         if not isinstance(_side_turn_id, str) or not _side_turn_id:
                             from omnigent.harnesses.codex_native.bridge import (
                                 read_active_child_turns,
@@ -13455,6 +13455,11 @@ def create_runner_app(
                                 .get(str(_side_thread_id), {})
                                 .get("turn_id")
                             )
+                        if not isinstance(_side_turn_id, str) or not _side_turn_id:
+                            _side_turn_id = _active_side_turns.get(_side_turn_key)
+                            _used_cached_turn_id = isinstance(_side_turn_id, str) and bool(
+                                _side_turn_id
+                            )
                         if isinstance(_side_turn_id, str) and _side_turn_id:
                             _side_client = client_for_transport(
                                 _side_state.socket_path,
@@ -13462,9 +13467,46 @@ def create_runner_app(
                             )
                             try:
                                 await _side_client.connect()
-                                await side_chat.interrupt_side_turn(
-                                    _side_client, str(_side_thread_id), _side_turn_id
-                                )
+                                try:
+                                    await side_chat.interrupt_side_turn(
+                                        _side_client, str(_side_thread_id), _side_turn_id
+                                    )
+                                except CodexAppServerResponseError as exc:
+                                    _rpc_message = exc.message or str(exc)
+                                    _rpc_fold = _rpc_message.casefold()
+                                    if (
+                                        "thread not found" not in _rpc_fold
+                                        and "no active turn" not in _rpc_fold
+                                        and "not active" not in _rpc_fold
+                                    ):
+                                        return JSONResponse(
+                                            status_code=409,
+                                            content={
+                                                "error": "codex_side_chat_rejected",
+                                                "detail": _rpc_message,
+                                            },
+                                        )
+                                    # On a stale cached turn id, recheck live bridge once.
+                                    if _used_cached_turn_id and _side_bridge_dir is not None:
+                                        from omnigent.harnesses.codex_native.bridge import (
+                                            read_active_child_turns,
+                                        )
+
+                                        _fresh_turn_id = (
+                                            read_active_child_turns(_side_bridge_dir)
+                                            .get(str(_side_thread_id), {})
+                                            .get("turn_id")
+                                        )
+                                        if (
+                                            isinstance(_fresh_turn_id, str)
+                                            and _fresh_turn_id
+                                            and _fresh_turn_id != _side_turn_id
+                                        ):
+                                            await side_chat.interrupt_side_turn(
+                                                _side_client,
+                                                str(_side_thread_id),
+                                                _fresh_turn_id,
+                                            )
                                 _active_side_turns.pop(_side_turn_key, None)
                             except CodexAppServerResponseError as exc:
                                 _rpc_message = exc.message or str(exc)

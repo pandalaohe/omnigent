@@ -519,20 +519,31 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
 
 def _ensure_split_conversation_columns(connection: Any) -> None:
     """Add additive subtree-cancel columns to an existing split AP conversations table."""
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
     inspector = inspect(connection)
     if not inspector.has_table("conversations"):
         return
+    dialect = connection.dialect.name
     existing_cols = {col["name"] for col in inspector.get_columns("conversations")}
-    if "cancel_generation" not in existing_cols:
-        connection.execute(
-            text(
-                "ALTER TABLE conversations ADD COLUMN cancel_generation INTEGER NOT NULL DEFAULT 0"
-            )
-        )
-    if "cancel_fenced_generation" not in existing_cols:
-        connection.execute(
-            text("ALTER TABLE conversations ADD COLUMN cancel_fenced_generation INTEGER NULL")
-        )
+    columns_to_add = (
+        ("cancel_generation", "INTEGER NOT NULL DEFAULT 0"),
+        ("cancel_fenced_generation", "INTEGER NULL"),
+    )
+    for col_name, col_ddl in columns_to_add:
+        if col_name in existing_cols:
+            continue
+        if dialect in ("postgresql", "cockroachdb"):
+            ddl = f"ALTER TABLE conversations ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}"
+        else:
+            ddl = f"ALTER TABLE conversations ADD COLUMN {col_name} {col_ddl}"
+        try:
+            with connection.begin_nested():
+                connection.execute(text(ddl))
+        except (OperationalError, ProgrammingError):
+            rechecked = {col["name"] for col in inspect(connection).get_columns("conversations")}
+            if col_name not in rechecked:
+                raise
 
 
 def _ensure_conversation_tables(engine: Engine) -> None:

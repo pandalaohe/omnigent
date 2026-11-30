@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import secrets
 import time
@@ -416,13 +417,26 @@ class SubtreeCancelCoordinator:
         while True:
             await asyncio.sleep(_LEASE_HEARTBEAT_S)
             with workspace_scope(workspace_id):
-                ok = await asyncio.to_thread(
-                    self._conversation_store.renew_subtree_cancel_claim,
-                    root_id,
-                    root_generation,
-                    claim_token,
-                    claimed_at=int(time.time()),
-                )
+                try:
+                    ok = await asyncio.to_thread(
+                        self._conversation_store.renew_subtree_cancel_claim,
+                        root_id,
+                        root_generation,
+                        claim_token,
+                        claimed_at=int(time.time()),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.warning(
+                        "Subtree cancel lease renewal failed for root=%s gen=%d; aborting drive",
+                        root_id,
+                        root_generation,
+                        exc_info=True,
+                    )
+                    if not drive_task.done():
+                        drive_task.cancel()
+                    return
                 if not ok:
                     if not drive_task.done():
                         drive_task.cancel()
@@ -1120,18 +1134,13 @@ class SubtreeCancelCoordinator:
                 {_SUBAGENT_TERMINAL_STATUS_LABEL_KEY: "stopped"},
             )
 
-        notice_response_id = f"subtree_cancel_{op.root_id}_{op.root_generation}_{tid}"
-        existing_items = await asyncio.to_thread(
-            self._conversation_store.list_items,
-            tid,
-            order="desc",
-            limit=20,
-        )
-        if any(item.response_id == notice_response_id for item in existing_items.data):
-            return
+        notice_digest = hashlib.sha256(
+            f"subtree-cancel:{op.root_id}:{op.root_generation}:{tid}".encode()
+        ).hexdigest()[:32]
         notice_item = NewConversationItem(
             type="message",
-            response_id=notice_response_id,
+            stable_id=notice_digest,
+            response_id=f"sc_{notice_digest}",
             data=MessageData(
                 role="assistant",
                 agent=conv.agent_id or "system",

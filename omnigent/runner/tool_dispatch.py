@@ -15662,10 +15662,8 @@ _SESSION_CREATE_ASYNC_TOOLS = frozenset({"sys_session_create"})
 def _extract_async_target_session_id(
     target_tool: str,
     target_args: str,
-    *,
-    parent_session_id: str | None = None,
 ) -> str | None:
-    """Extract a target session id from async tool arguments when targeting a session."""
+    """Extract an explicit target session id from async tool arguments."""
     if target_tool not in _SESSION_TARGET_ASYNC_TOOLS:
         return None
     try:
@@ -15678,16 +15676,6 @@ def _extract_async_target_session_id(
         val = parsed.get(key)
         if isinstance(val, str) and val:
             return val
-    # Named sys_session_send calls identify an existing child by (agent, title).
-    if target_tool == "sys_session_send" and parent_session_id:
-        agent = parsed.get("agent")
-        title = parsed.get("title")
-        if isinstance(agent, str) and isinstance(title, str) and agent and title:
-            from omnigent.runner.subagent_work import list_subagent_work
-
-            for entry in list_subagent_work(parent_session_id):
-                if entry.agent == agent and entry.title == title:
-                    return entry.child_session_id
     return None
 
 
@@ -15831,11 +15819,7 @@ def _spawn_async_tool(
         "dispatch_generation": dispatch_generation,
         "target_tool": target_tool,
         "target_args": target_args,
-        "target_session_id": _extract_async_target_session_id(
-            target_tool,
-            target_args,
-            parent_session_id=conversation_id,
-        ),
+        "target_session_id": _extract_async_target_session_id(target_tool, target_args),
         "cascade_on_complete": False,
     }
 
@@ -15939,11 +15923,11 @@ def _spawn_async_tool(
                     if isinstance(meta.get("target_session_id"), str)
                     else None
                 )
-                if (
-                    created_sid is not None
-                    and server_client is not None
-                    and conversation_id is not None
-                ):
+                if created_sid is None:
+                    # Preserve tool errors or unknown targets rather than masking as cancelled.
+                    _report("failed", result)
+                    return result
+                if server_client is not None and conversation_id is not None:
                     try:
                         cascade_resp = await _post_subtree_cancel(
                             server_client,

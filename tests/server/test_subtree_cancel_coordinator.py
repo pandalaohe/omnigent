@@ -873,14 +873,55 @@ async def test_s2_settlement_before_confirmed_and_sp3_dispatching_wake_closed(
     wake_after = retry_store.get_input(final.notice_id)
     assert wake_after is not None and wake_after.state == "closed"
 
-    # Retry succeeds and appends the deterministic notice exactly once.
+    # Retry succeeds and appends the deterministic bounded notice exactly once.
     second = await coord.request_cancel(root.id)
     assert second["state"] == "completed"
     items = conv_store.list_items(child.id).data
-    notice_items = [
-        it for it in items if (it.response_id or "").startswith(f"subtree_cancel_{root.id}_")
-    ]
+    notice_items = [it for it in items if (it.response_id or "").startswith("sc_")]
     assert len(notice_items) == 1
+    assert len(notice_items[0].response_id or "") <= 64
+
+    # Spec #3: cancelling ONLY a child must NOT close a wake addressed to its uncancelled parent.
+    child_only = conv_store.create_conversation(
+        title="child-only", parent_conversation_id=root.id, kind="sub_agent"
+    )
+    inp_id_2 = uuid4().hex
+    ctrl_2 = retry_store.record_input(
+        child_only.id,
+        input_id=inp_id_2,
+        turn_id="turn_s2_2",
+        expected_generation=0,
+        payload={"text": "work2"},
+    )
+    assert ctrl_2 is not None
+    term_2 = TerminalEnvelope.from_data(
+        child_only.id,
+        parent_id=root.id,
+        status="failed",
+        data={"turn_id": "turn_s2_2", "input_id": inp_id_2, "input_generation": ctrl_2.generation},
+        error={"code": "transient", "message": "503"},
+    )
+    opened_2 = retry_store.open_chain(term_2, owner=owner, limit=2, observed_at=200.0)
+    assert opened_2 is not None and opened_2.chain is not None
+    final_2 = retry_store.finalize(
+        opened_2.chain.chain_id,
+        owner=owner,
+        expected_version=opened_2.chain.version,
+        outcome=RetryOutcome(
+            status="failed",
+            reason="exhausted",
+            output="",
+            error={"code": "transient"},
+        ),
+        wake_payload={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "parent wake"}]},
+        },
+    )
+    assert final_2 is not None
+    retry_store.close_for_subtree_cancel({child_only.id}, reason={"code": "subtree_cancelled"})
+    parent_wake = retry_store.get_input(final_2.notice_id)
+    assert parent_wake is not None and parent_wake.state == "prepared"
 
 
 @pytest.mark.asyncio

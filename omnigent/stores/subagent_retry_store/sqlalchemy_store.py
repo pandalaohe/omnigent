@@ -1182,6 +1182,11 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         chain_id = retry_identity("subagent-chain", terminal.child_id, terminal.turn_id)
 
         def write(db: Session) -> RetryMutation | None:
+            with self._conversation_read("read_open_chain_cancel_fence") as ap:
+                for sid in (owner.parent_id, terminal.child_id):
+                    conv_row = ap.get(SqlConversation, (current_workspace_id(), sid))
+                    if conv_row is not None and conv_row.cancel_fenced_generation is not None:
+                        return None
             bindings = self._bindings(db, {owner.parent_id, terminal.child_id})
             if terminal.child_id not in bindings or not self._owner(db, owner, bindings):
                 return None
@@ -1636,9 +1641,14 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                     chain.version += 1
                     closed_chains += 1
 
+            # Close wake receipts ONLY when their recipient (target_id) is in S so an
+            # uncancelled parent outside S still receives its child's final wake; close
+            # retry inputs targeting S or belonging to any chain closed above.
             input_match = SqlRetryInput.target_id.in_(ids)
             if chain_ids:
-                input_match = input_match | SqlRetryInput.chain_id.in_(chain_ids)
+                input_match = input_match | (
+                    (SqlRetryInput.kind == "retry") & SqlRetryInput.chain_id.in_(chain_ids)
+                )
             inputs = list(
                 db.scalars(
                     select(SqlRetryInput)

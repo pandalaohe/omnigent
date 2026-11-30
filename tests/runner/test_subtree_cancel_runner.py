@@ -1156,7 +1156,6 @@ async def test_sp2_claude_sdk_compact_refuses_stale_stamp_after_history_await() 
             return httpx.Response(200, json={"data": [], "has_more": False})
         return httpx.Response(200, json={})
 
-    server.on_get = on_get
     pm = _FakeProcessManager(_ScriptedHarnessClient([]))
     app = create_runner_app(
         process_manager=pm,  # type: ignore[arg-type]
@@ -1167,6 +1166,7 @@ async def test_sp2_claude_sdk_compact_refuses_stale_stamp_after_history_await() 
     async with _runner_client(app) as client:
         await client.post("/v1/sessions", json=_init_body("s-compact", cancel_generation=0))
         app.state.session_histories.pop("s-compact", None)
+        server.on_get = on_get
 
         compact_task = asyncio.create_task(
             client.post(

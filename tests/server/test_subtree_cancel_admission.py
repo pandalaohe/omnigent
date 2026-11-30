@@ -572,6 +572,7 @@ async def test_sp2_startup_input_preserves_cancel_generation_and_drops_stale(
     )
     assert outcome == "not_dispatched"
     assert dispatched == []
+    assert store.list_pending_inputs(conv.id) == []
 
 
 def test_s3_client_codex_side_keys_stripped_at_ingress() -> None:

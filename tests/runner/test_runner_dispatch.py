@@ -8079,52 +8079,90 @@ async def test_sys_cancel_task_handles_async_session_send_and_session_create() -
             create_reports = [i for i in inbox_items if i.get("handle_id") == create_handle]
             assert create_reports and create_reports[-1]["status"] == "cancelled"
 
-            # 3. Named sys_session_send (no explicit session_id) resolves child via subagent work.
-            from omnigent.runner.subagent_work import forget_subagent_work, register_subagent_work
-
+            # 3. Named sys_session_send defers cascade until server resolves target id.
+            named_send_gate = asyncio.Event()
             named_child_id = "conv_named_child_1"
-            register_subagent_work(
-                parent_session_id=parent_id,
-                child_session_id=named_child_id,
-                agent="researcher",
-                title="named-job",
+
+            async def _fake_execute_tool_named(
+                tool_name: str, arguments: str, **_kwargs: Any
+            ) -> str:
+                del arguments
+                if tool_name == "sys_session_send":
+                    await named_send_gate.wait()
+                    return json.dumps({"session_id": named_child_id})
+                if tool_name == "sys_session_create":
+                    return "Error: create failed"
+                return "{}"
+
+            tool_dispatch.execute_tool = _fake_execute_tool_named  # type: ignore[assignment]
+            named_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_send",
+                        "args": json.dumps(
+                            {"agent": "researcher", "title": "named-job", "args": "go"}
+                        ),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
+                )
             )
-            try:
-                named_handle_json = json.loads(
-                    tool_dispatch._spawn_async_tool(
-                        {
-                            "tool": "sys_session_send",
-                            "args": json.dumps(
-                                {"agent": "researcher", "title": "named-job", "args": "go"}
-                            ),
-                        },
-                        session_inbox=session_inbox,
-                        session_async_tasks=session_async_tasks,
-                        server_client=server_client,
-                        terminal_registry=None,
-                        resource_registry=None,
-                        agent_spec=None,
-                        conversation_id=parent_id,
-                        task_id=None,
-                        agent_id=None,
-                        agent_name=None,
-                        runner_workspace=None,
-                        mcp_manager=None,
-                    )
+            named_handle = named_handle_json["handle_id"]
+            named_task, _ = session_async_tasks[named_handle]
+            named_cancel = json.loads(
+                await tool_dispatch._execute_task_lifecycle_tool(
+                    {"task_id": named_handle},
+                    session_async_tasks=session_async_tasks,
+                    conversation_id=parent_id,
+                    server_client=server_client,
                 )
-                named_handle = named_handle_json["handle_id"]
-                named_cancel = json.loads(
-                    await tool_dispatch._execute_task_lifecycle_tool(
-                        {"task_id": named_handle},
-                        session_async_tasks=session_async_tasks,
-                        conversation_id=parent_id,
-                        server_client=server_client,
-                    )
+            )
+            assert named_cancel["cascade_on_complete"] is True
+            named_send_gate.set()
+            await asyncio.wait_for(named_task, timeout=5.0)
+            assert named_child_id in cascaded_ids
+
+            # 4. Failed sys_session_create under cascade_on_complete preserves its error.
+            err_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_create",
+                        "args": json.dumps({"agent": "worker", "title": "err"}),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
                 )
-                assert named_cancel["cancelled"] is True
-                assert named_child_id in cascaded_ids
-            finally:
-                forget_subagent_work(parent_id)
+            )
+            err_handle = err_handle_json["handle_id"]
+            err_task, _ = session_async_tasks[err_handle]
+            tool_dispatch._async_handle_metadata[err_handle]["cascade_on_complete"] = True
+            await asyncio.wait_for(err_task, timeout=5.0)
+            err_items: list[dict[str, Any]] = []
+            while not session_inbox.empty():
+                err_items.append(session_inbox.get_nowait())
+            err_reports = [i for i in err_items if i.get("handle_id") == err_handle]
+            assert err_reports and err_reports[-1]["status"] == "failed"
+            assert "create failed" in err_reports[-1]["output"]
     finally:
         tool_dispatch.execute_tool = orig_execute  # type: ignore[assignment]
         for task, _ in list(session_async_tasks.values()):

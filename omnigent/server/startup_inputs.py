@@ -1136,7 +1136,10 @@ class ManagedStartupInputs:
                     session_id,
                     item.id,
                     expected="in_progress",
-                    status="interrupted",
+                    status=None,
+                )
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
                 )
                 return "not_dispatched"
             log_delivery(
