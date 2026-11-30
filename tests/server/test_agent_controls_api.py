@@ -1,0 +1,555 @@
+"""Server integration tests for agent_controls API, preferences isolation, and AG Omni auto."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import update
+
+from omnigent.agent_controls import (
+    AGY_STAMPED_SETTING_LABEL_KEY,
+    PERMISSION_ENTRY_LABEL_KEY,
+    decode_permission_entry_label,
+)
+from omnigent.db.db_models import SqlPreference
+from omnigent.db.utils import builtin_agent_id
+from omnigent.runtime import pending_elicitations
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.routes._antigravity_elicitation import to_elicitation_params
+from omnigent.server.routes._sessions.common import set_server_runner_router
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+pytestmark = pytest.mark.usefixtures("runtime_init")
+
+
+def _make_app(
+    tmp_path: Path,
+    db_uri: str | None = None,
+) -> tuple[Any, SqlAlchemyUserPreferencesStore, SqlAlchemyConversationStore]:
+    uri = db_uri or f"sqlite:///{tmp_path / 'test.db'}"
+    conv_store = SqlAlchemyConversationStore(uri)
+    agent_store = SqlAlchemyAgentStore(uri)
+    file_store = SqlAlchemyFileStore(uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    prefs_store = SqlAlchemyUserPreferencesStore(uri)
+    app = create_app(
+        conversation_store=conv_store,
+        agent_store=agent_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        user_preferences_store=prefs_store,
+    )
+    return app, prefs_store, conv_store
+
+
+def test_agent_controls_endpoint_patch_and_reset(tmp_path: Path, db_uri: str) -> None:
+    app, _prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        resp = client.get("/v1/agent-controls")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["unreadable"] is False
+        assert "omni-auto" in body["tiers"]
+        ag_entries = {e["id"]: e for e in body["agents"]["antigravity-native"]["entries"]}
+        assert ag_entries["auto"]["label"] == "Auto"
+        assert ag_entries["omni-auto"]["label"] == "Omni auto"
+        assert ag_entries["omni-auto"]["base"] == "accept-edits"
+        pi_entries = {e["id"]: e for e in body["agents"]["pi-native"]["entries"]}
+        assert pi_entries["auto"]["label"] == "Omni auto"
+        assert "omni-auto" not in pi_entries
+        claude_entries = {e["id"]: e for e in body["agents"]["claude-native"]["entries"]}
+        assert "auto" in claude_entries
+        assert "omni-auto" not in claude_entries
+
+        # Edit AG auto mode and hide plan
+        patch_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "antigravity-native": {
+                            "permission": {
+                                "entries": {"auto": {"native": {"mode": "custom-auto"}}},
+                                "hidden": ["plan"],
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        assert patch_resp.status_code == 200
+
+        updated = client.get("/v1/agent-controls").json()
+        ag_after = {e["id"]: e for e in updated["agents"]["antigravity-native"]["entries"]}
+        assert updated["agents"]["antigravity-native"]["customized"] is True
+        assert ag_after["auto"]["mode"] == "custom-auto"
+        assert ag_after["auto"]["source"] == "custom"
+        assert "unverified" in ag_after["auto"]["marks"]
+        assert "start_only" in ag_after["auto"]["marks"]
+        assert ag_after["plan"]["hidden"] is True
+
+        # Reject invalid Codex mode id with helpful error
+        bad = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "codex-native": {
+                            "permission": {
+                                "entries": {"approve-for-me": {"native": {"mode": "unknown"}}}
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        assert bad.status_code == 422
+        assert "use Launch arguments" in bad.json()["detail"]
+
+        # Reset via null restores defaults
+        reset = client.patch("/v1/me/preferences/agent_controls", json={"value": None})
+        assert reset.status_code == 200
+        restored = client.get("/v1/agent-controls").json()
+        assert restored["agents"]["antigravity-native"]["customized"] is False
+
+
+def test_corrupt_agent_controls_row_isolated_and_resettable(tmp_path: Path, db_uri: str) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        # Save another namespace + valid agent_controls
+        r1 = client.patch("/v1/me/preferences/context_indicator", json={"value": "always"})
+        assert r1.status_code == 200
+        r2 = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}}},
+        )
+        assert r2.status_code == 200
+
+        # Corrupt the stored bytes for settings.agent_controls directly in DB
+        with prefs._write_session("corrupt_test_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(value="{not-valid-json")
+            )
+
+        # Other preferences still read and patch normally
+        me = client.get("/v1/me")
+        assert me.status_code == 200
+        assert me.json()["preferences"]["settings"]["context_indicator"] == "always"
+        assert "agent_controls" not in me.json()["preferences"]["settings"]
+
+        # /v1/agent-controls reports unreadable=True and serves built-ins
+        controls = client.get("/v1/agent-controls").json()
+        assert controls["unreadable"] is True
+        assert any(
+            e["id"] == "omni-auto" for e in controls["agents"]["antigravity-native"]["entries"]
+        )
+
+        # Reset (value=null) deletes the corrupt row without decoding
+        reset = client.patch("/v1/me/preferences/agent_controls", json={"value": None})
+        assert reset.status_code == 200
+        after_reset = client.get("/v1/agent-controls").json()
+        assert after_reset["unreadable"] is False
+
+        # Valid JSON with malformed fields in DB still keeps /v1/me & sibling writes healthy
+        with prefs._write_session("malformed_field_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.context_indicator",
+                )
+                .values(value='"always"')
+            )
+        client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1}},
+        )
+        with prefs._write_session("malformed_field_row_write") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(value='{"version":1,"tiers":{"omni-auto":{"answerer":["bad"]}}}')
+            )
+        assert client.get("/v1/me").status_code == 200
+        assert (
+            client.patch(
+                "/v1/me/preferences/context_indicator", json={"value": "auto"}
+            ).status_code
+            == 200
+        )
+        lenient_snap = client.get("/v1/agent-controls").json()
+        assert lenient_snap["unreadable"] is False
+        assert any("answerer" in w for w in lenient_snap["warnings"])
+
+
+def test_session_create_permission_mode_and_ag_omni_auto(tmp_path: Path, db_uri: str) -> None:
+    app, _prefs, convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        # Override claude-native "auto" -> custom mode "my-auto"
+        client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "claude-native": {
+                            "permission": {"entries": {"auto": {"native": {"mode": "my-auto"}}}}
+                        }
+                    },
+                }
+            },
+        )
+        claude_id = builtin_agent_id("claude-native-ui")
+        created_claude = client.post(
+            "/v1/sessions",
+            json={"agent_id": claude_id, "permission_mode": "auto"},
+        )
+        assert created_claude.status_code == 201, created_claude.text
+        c_conv = convs.get_conversation(created_claude.json()["id"])
+        assert c_conv is not None
+        assert c_conv.terminal_launch_args == ["--permission-mode", "my-auto"]
+
+        # Create AG session at omni-auto via permission_tier
+        ag_id = builtin_agent_id("antigravity-native-ui")
+        created_ag = client.post(
+            "/v1/sessions",
+            json={"agent_id": ag_id, "permission_tier": "omni-auto"},
+        )
+        assert created_ag.status_code == 201, created_ag.text
+        ag_json = created_ag.json()
+        assert ag_json["permission_tier"] == "accept-edits"
+        assert ag_json["permission_entry"] == "omni-auto"
+        ag_conv = convs.get_conversation(ag_json["id"])
+        assert ag_conv is not None
+        assert PERMISSION_ENTRY_LABEL_KEY in ag_conv.labels
+        assert AGY_STAMPED_SETTING_LABEL_KEY in ag_conv.labels
+        decoded = decode_permission_entry_label(ag_conv.labels[PERMISSION_ENTRY_LABEL_KEY])
+        assert decoded is not None and decoded["tier"] == "omni-auto"
+
+        # Create Pi session at omni-auto -> maps to Pi's internal "auto"
+        pi_id = builtin_agent_id("pi-native-ui")
+        created_pi = client.post(
+            "/v1/sessions",
+            json={"agent_id": pi_id, "permission_tier": "omni-auto"},
+        )
+        assert created_pi.status_code == 201, created_pi.text
+        assert created_pi.json()["permission_tier"] == "auto"
+
+        # Agent-originated create resolving to bypassPermissions is refused (Scenario 9)
+        client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "claude-native": {
+                            "permission": {
+                                "entries": {"default": {"native": {"mode": "bypassPermissions"}}}
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        refused = client.post(
+            "/v1/sessions",
+            headers={"X-Omnigent-Create-Origin": "agent"},
+            json={"agent_id": claude_id, "permission_mode": "default"},
+        )
+        assert refused.status_code == 400
+        assert "skips approval" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_ag_omni_auto_elicitation_hook_allows_benign_and_escalates_severe(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, _prefs, _convs = _make_app(tmp_path, db_uri)
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        ag_id = builtin_agent_id("antigravity-native-ui")
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": ag_id, "permission_tier": "omni-auto"},
+        )
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        # 0. Before runner launch-confirm, benign command MUST park (not auto-accept)
+        benign_params = to_elicitation_params(
+            {
+                "kind": "permission",
+                "trajectory_id": "traj-1",
+                "step_index": 1,
+                "spec": {
+                    "resource": {"action": "command", "target": "pwd"},
+                    "actionDescription": "Running pwd",
+                },
+            }
+        )
+        unconfirmed_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+                json={
+                    "elicitation_id": "elicit_agy_before_confirm",
+                    "params": benign_params.model_dump(mode="json"),
+                },
+            )
+        )
+        deadline_pre = time.monotonic() + 3.0
+        while (
+            not any(
+                ev.get("elicitation_id") == "elicit_agy_before_confirm"
+                for ev in pending_elicitations.snapshot_for(session_id)
+            )
+            and time.monotonic() < deadline_pre
+        ):
+            await asyncio.sleep(0.02)
+        assert any(
+            ev.get("elicitation_id") == "elicit_agy_before_confirm"
+            for ev in pending_elicitations.snapshot_for(session_id)
+        )
+        await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "approval",
+                "data": {"elicitation_id": "elicit_agy_before_confirm", "action": "accept"},
+            },
+        )
+        pre_resp = await asyncio.wait_for(unconfirmed_task, timeout=5.0)
+        assert pre_resp.status_code == 200
+
+        # Confirm AG's launched base tier as ready
+        confirm = await client.post(
+            f"/v1/sessions/{session_id}/hooks/agent-control-launch-confirm",
+            json={"tier": "accept-edits"},
+        )
+        assert confirm.status_code == 200, confirm.text
+
+        # 1. After confirmation, benign command is answered once immediately by rules
+        res = await client.post(
+            f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+            json={
+                "elicitation_id": "elicit_agy_benign_1",
+                "params": benign_params.model_dump(mode="json"),
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["action"] == "accept"
+        assert res.json().get("_meta") is None
+
+        # 2. Severe command (rm -rf /) parks as a pending elicitation for the user
+        severe_params = to_elicitation_params(
+            {
+                "kind": "permission",
+                "trajectory_id": "traj-1",
+                "step_index": 2,
+                "spec": {
+                    "resource": {"action": "command", "target": "rm -rf /"},
+                    "actionDescription": "Deleting root",
+                },
+            }
+        )
+        hook_task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+                json={
+                    "elicitation_id": "elicit_agy_severe_2",
+                    "params": severe_params.model_dump(mode="json"),
+                },
+            )
+        )
+        deadline = time.monotonic() + 5.0
+        while (
+            not any(
+                ev.get("elicitation_id") == "elicit_agy_severe_2"
+                for ev in pending_elicitations.snapshot_for(session_id)
+            )
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.02)
+        pending = pending_elicitations.snapshot_for(session_id)
+        assert any(ev.get("elicitation_id") == "elicit_agy_severe_2" for ev in pending)
+
+        verdict = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "approval",
+                "data": {
+                    "elicitation_id": "elicit_agy_severe_2",
+                    "action": "decline",
+                },
+            },
+        )
+        assert verdict.status_code == 202, verdict.text
+        severe_resp = await asyncio.wait_for(hook_task, timeout=5.0)
+        assert severe_resp.status_code == 200
+        assert severe_resp.json()["action"] == "decline"
+
+
+def test_ag_live_switch_to_and_from_omni_auto(
+    tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+
+    app, _prefs, convs = _make_app(tmp_path, db_uri)
+    forwarded: list[dict[str, Any]] = []
+
+    async def _fake_forward(
+        session_id: str,
+        runner_router: Any,
+        payload: dict[str, Any],
+        timeout_s: float = 5.0,
+        **_kwargs: Any,
+    ) -> _RunnerForwardResult:
+        del session_id, runner_router, timeout_s
+        forwarded.append(payload)
+        return _RunnerForwardResult(
+            status_code=200,
+            body=json.dumps(
+                {
+                    "committed": True,
+                    "transaction_id": payload["transaction_id"],
+                    "permission_tier": payload["permission_mode"],
+                    "tier_revision": payload["revision"],
+                    "permission_tiers_capability": "permission_tiers_v1",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", _fake_forward)
+
+    with TestClient(app) as client:
+        set_server_runner_router(object())
+        try:
+            ag_id = builtin_agent_id("antigravity-native-ui")
+            created = client.post(
+                "/v1/sessions",
+                json={"agent_id": ag_id, "permission_tier": "ask"},
+            )
+            assert created.status_code == 201
+            session_id = created.json()["id"]
+            rev = created.json()["permission_tier_revision"]
+
+            # Switch ask -> omni-auto (runner receives base tier accept-edits)
+            sw1 = client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"permission_mode": "omni-auto", "expected_permission_tier_revision": rev},
+            )
+            assert sw1.status_code == 200, sw1.text
+            assert sw1.json()["permission_tier"] == "accept-edits"
+            assert sw1.json()["permission_entry"] == "omni-auto"
+            assert forwarded[-1]["permission_mode"] == "accept-edits"
+            rev2 = sw1.json()["permission_tier_revision"]
+
+            # Switch omni-auto -> plan (runner receives plan, composite label cleared)
+            sw2 = client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"permission_mode": "plan", "expected_permission_tier_revision": rev2},
+            )
+            assert sw2.status_code == 200, sw2.text
+            assert sw2.json()["permission_tier"] == "plan"
+            assert sw2.json()["permission_entry"] is None
+            assert forwarded[-1]["permission_mode"] == "plan"
+            conv = convs.get_conversation(session_id)
+            assert conv is not None
+            assert conv.labels.get(PERMISSION_ENTRY_LABEL_KEY, "") == ""
+        finally:
+            set_server_runner_router(None)
+
+
+def test_agent_control_fallback_hook_records_failure_and_notice(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, _prefs, convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        ag_id = builtin_agent_id("antigravity-native-ui")
+
+        # Unstamped built-in session cannot record a fallback failure (tampering boundary)
+        unstamped = client.post(
+            "/v1/sessions",
+            json={"agent_id": ag_id, "permission_tier": "auto"},
+        )
+        assert unstamped.status_code == 201
+        rejected = client.post(
+            f"/v1/sessions/{unstamped.json()['id']}/hooks/agent-control-fallback",
+            json={"host": "workstation-01", "message": "spoofed"},
+        )
+        assert rejected.status_code == 400
+
+        # Customised entry stamps a fallback plan -> fallback hook derives entry from stamp
+        patch_r = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {
+                        "antigravity-native": {
+                            "permission": {
+                                "entries": {"auto": {"native": {"mode": "future-auto"}}}
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        assert patch_r.status_code == 200
+        created = client.post(
+            "/v1/sessions",
+            json={"agent_id": ag_id, "permission_tier": "auto"},
+        )
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        hook = client.post(
+            f"/v1/sessions/{session_id}/hooks/agent-control-fallback",
+            json={
+                "host": "workstation-01",
+                "message": "unknown mode 'future-auto'",
+                "retry_succeeded": True,
+            },
+        )
+        assert hook.status_code == 200, hook.text
+        assert hook.json()["recorded"] is True
+        assert "workstation-01" in hook.json()["notice"]
+
+        snap = client.get("/v1/agent-controls").json()
+        ag_auto = next(
+            e for e in snap["agents"]["antigravity-native"]["entries"] if e["id"] == "auto"
+        )
+        assert "failed" in ag_auto["marks"]
+        assert ag_auto["failure"]["host"] == "workstation-01"
+        assert "future-auto" in ag_auto["failure"]["message"]
+
+        items = convs.list_items(session_id).data
+        assert any(
+            "future-auto" in json.dumps(getattr(item, "data", {}), default=str) for item in items
+        )

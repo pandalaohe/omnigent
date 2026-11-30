@@ -67,7 +67,8 @@ def test_harness_without_modes_is_refused(harness: str | None) -> None:
         # No mode of the child's harness has the same meaning.
         ("claude-native", "acceptEdits", "codex-native", None),
         ("codex-native", "ask-for-approval", "claude-native", None),
-        ("claude-native", "auto", "antigravity-native", None),
+        # Antigravity official auto matches automatic concept (D3).
+        ("claude-native", "auto", "antigravity-native", "auto"),
         ("claude-native", "auto", "claude-sdk", None),
         ("claude-native", "auto", None, None),
         # A child starts at its own default rather than a parent's.

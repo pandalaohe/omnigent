@@ -351,6 +351,7 @@ export interface Session {
   id: string;
   /** Server-confirmed tier state; absent on older servers and unrelated harnesses. */
   permissionTier?: string | null;
+  permissionEntry?: string | null;
   permissionTierRevision?: number | null;
   permissionTierState?: "ready" | "switching" | "blocked" | null;
   permissionTiersCapability?: boolean;

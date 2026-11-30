@@ -1,6 +1,6 @@
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import { CODEX_APPROVAL_PRESETS } from "@/lib/codexApprovalMode";
-import { AGY_NATIVE_PERMISSION_TIERS } from "@/lib/nativeHarnessModes";
+import { AGY_NATIVE_PERMISSION_TIERS, PI_PERMISSION_TIERS } from "@/lib/nativeHarnessModes";
 import { speedOptionsForModel } from "@/lib/speedTiers";
 import type { HarnessCapability, SessionModeSet } from "@/lib/agentLabels";
 import { isAcpHarness } from "@/lib/agentLabels";
@@ -22,8 +22,8 @@ export const PERMISSION_DEFAULT_OPTIONS: Record<
   readonly { value: string; label: string }[]
 > = {
   "antigravity-native": AGY_NATIVE_PERMISSION_TIERS,
-  pi: AGY_NATIVE_PERMISSION_TIERS,
-  "pi-native": AGY_NATIVE_PERMISSION_TIERS,
+  pi: PI_PERMISSION_TIERS,
+  "pi-native": PI_PERMISSION_TIERS,
   codex: CODEX_APPROVAL_PRESETS,
   "codex-native": CODEX_APPROVAL_PRESETS,
   "claude-native": CLAUDE_PERMISSION_OPTIONS,

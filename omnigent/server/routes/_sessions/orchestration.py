@@ -3528,6 +3528,14 @@ def _build_session_response(
         harness=harness,
     )
 
+    from omnigent.agent_controls import (
+        PERMISSION_ENTRY_LABEL_KEY,
+        decode_permission_entry_label,
+    )
+
+    entry_binding = decode_permission_entry_label(conv.labels.get(PERMISSION_ENTRY_LABEL_KEY))
+    permission_entry = entry_binding["tier"] if entry_binding is not None else None
+
     return SessionResponse(
         id=conv.id,
         session_prompt=conv.session_prompt,
@@ -3576,6 +3584,7 @@ def _build_session_response(
             else None
         ),
         permission_tier=permission_tier,
+        permission_entry=permission_entry,
         permission_tier_revision=permission_tier_revision,
         permission_tier_state=permission_tier_state,
         permission_tiers_capability=permission_tiers_capability,
@@ -17944,6 +17953,13 @@ async def _create_session_from_existing_agent_impl(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    owner_controls_doc: dict[str, Any] | None = None
+    _prefs_store_for_create = getattr(request.app.state, "user_preferences_store", None)
+    if _prefs_store_for_create is not None:
+        owner_controls_doc, _ = await asyncio.to_thread(
+            _prefs_store_for_create.read_agent_controls, user_id or RESERVED_USER_LOCAL
+        )
+
     sdk_permission_labels: dict[str, str] = {}
     permission_host_id = body.host_id or parent_host_id
     explicit_permission_application = None
@@ -17972,7 +17988,12 @@ async def _create_session_from_existing_agent_impl(
                     body.permission_mode, acp_options, resolved_harness, permission_host_id
                 )
             if not valid_mode(
-                body.permission_mode, resolved_harness, "permission", "create", acp_options
+                body.permission_mode,
+                resolved_harness,
+                "permission",
+                "create",
+                acp_options,
+                controls_doc=owner_controls_doc,
             ):
                 raise OmnigentError(
                     f"permission_mode {body.permission_mode!r} is not supported "
@@ -17980,7 +18001,11 @@ async def _create_session_from_existing_agent_impl(
                     code=ErrorCode.INVALID_INPUT,
                 )
             explicit_permission_application = apply_mode(
-                resolved_harness, "permission", body.permission_mode, acp_options=acp_options
+                resolved_harness,
+                "permission",
+                body.permission_mode,
+                acp_options=acp_options,
+                controls_doc=owner_controls_doc,
             )
             if (
                 explicit_permission_application.tier is not None
@@ -18354,14 +18379,64 @@ async def _create_session_from_existing_agent_impl(
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     permission_launch_args: list[str] | None = None
     if delegated_permission_mode is not None:
+        from omnigent.agent_controls import (
+            effective_controls as _del_eff_controls,
+        )
+        from omnigent.agent_controls import (
+            is_approval_skipping_entry as _del_is_skipping,
+        )
         from omnigent.native.permission_modes import created_session_launch_args
 
-        try:
-            permission_launch_args = created_session_launch_args(
-                selected_harness, delegated_permission_mode
+        if selected_harness in {"pi", "pi-native"}:
+            if not valid_mode(
+                delegated_permission_mode,
+                selected_harness,
+                "permission",
+                "create",
+                controls_doc=owner_controls_doc,
+            ):
+                raise OmnigentError(
+                    f"permission_mode {delegated_permission_mode!r} is not a mode of "
+                    f"{selected_harness!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            pi_entry = _del_eff_controls(selected_harness, owner_controls_doc).entry_for(
+                delegated_permission_mode
             )
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            if pi_entry is not None and _del_is_skipping(pi_entry):
+                raise OmnigentError(
+                    f"permission_mode {delegated_permission_mode!r} skips approval, which a "
+                    "created session can't use; choose a mode that asks for approval",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            explicit_permission_application = apply_mode(
+                selected_harness,
+                "permission",
+                delegated_permission_mode,
+                controls_doc=owner_controls_doc,
+            )
+            sdk_permission_labels.update(explicit_permission_application.labels)
+        else:
+            try:
+                permission_launch_args = created_session_launch_args(
+                    selected_harness, delegated_permission_mode, controls_doc=owner_controls_doc
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            if selected_harness == "antigravity-native" and valid_mode(
+                delegated_permission_mode,
+                selected_harness,
+                "permission",
+                "create",
+                controls_doc=owner_controls_doc,
+            ):
+                explicit_permission_application = apply_mode(
+                    selected_harness,
+                    "permission",
+                    delegated_permission_mode,
+                    controls_doc=owner_controls_doc,
+                )
+                sdk_permission_labels.update(explicit_permission_application.labels)
 
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored
@@ -18685,18 +18760,20 @@ async def _create_session_from_existing_agent_impl(
             _parent_for_routing,
             selected_harness,
             own_spec,
+            controls_doc=owner_controls_doc,
         )
 
     if explicit_permission_application is not None and explicit_permission_application.args:
-        try:
-            validated_launch_args = _validate_terminal_launch_args(
-                [*(validated_launch_args or []), *explicit_permission_application.args]
-            )
-        except ValueError as exc:
-            raise OmnigentError(
-                f"invalid terminal_launch_args with permission mode: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
+        if selected_harness != "antigravity-native":
+            try:
+                validated_launch_args = _validate_terminal_launch_args(
+                    [*(validated_launch_args or []), *explicit_permission_application.args]
+                )
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"invalid terminal_launch_args with permission mode: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
 
     if body.sub_agent_name is None and (
         project_resolution.speed is not None or project_resolution.permission is not None
@@ -18714,7 +18791,11 @@ async def _create_session_from_existing_agent_impl(
                 request, permission_host_id, resolved_harness
             )
             if permission not in mode_values(
-                resolved_harness, "permission", "default", acp_options
+                resolved_harness,
+                "permission",
+                "default",
+                acp_options,
+                controls_doc=owner_controls_doc,
             ):
                 _logger.warning(
                     "Ignoring unsupported permission default %r for %s",
@@ -18727,15 +18808,34 @@ async def _create_session_from_existing_agent_impl(
                 and CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in (body.labels or {})
                 and not _launch_args_set_permission(validated_launch_args, resolved_harness)
             ):
+                if agent_create and resolved_harness is not None:
+                    from omnigent.agent_controls import (
+                        effective_controls as _proj_effective_controls,
+                    )
+                    from omnigent.agent_controls import (
+                        is_approval_skipping_entry as _proj_is_skipping,
+                    )
+
+                    proj_entry = _proj_effective_controls(
+                        resolved_harness, owner_controls_doc, acp_options=acp_options
+                    ).entry_for(permission)
+                    if proj_entry is not None and _proj_is_skipping(proj_entry):
+                        raise OmnigentError(
+                            f"project permission default {permission!r} skips approval, which a "
+                            "created session can't use; choose a mode that asks for approval "
+                            "or uses the harness's reviewer",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
                 application = apply_mode(
                     resolved_harness,
                     "permission",
                     permission,
                     context="default",
                     acp_options=acp_options,
+                    controls_doc=owner_controls_doc,
                 )
                 sdk_permission_labels.update(application.labels)
-                if application.args:
+                if application.args and resolved_harness != "antigravity-native":
                     try:
                         validated_launch_args = _validate_terminal_launch_args(
                             [*(validated_launch_args or []), *application.args]
@@ -18956,6 +19056,12 @@ async def _create_session_from_existing_agent_impl(
         or acp_tier_enabled
     ):
         assert create_harness is not None
+        from omnigent.agent_controls import (
+            effective_controls as _effective_controls,
+        )
+        from omnigent.agent_controls import (
+            is_approval_skipping_entry as _is_approval_skipping_entry,
+        )
         from omnigent.server.permission_tiers import (
             ConfirmedPermissionState,
             creation_permission_tier,
@@ -18966,20 +19072,86 @@ async def _create_session_from_existing_agent_impl(
             if permission_source is not None
             else None
         )
-        tier = creation_permission_tier(
-            harness=create_harness,
-            explicit=(
+        raw_explicit_tier = (
+            body.permission_tier
+            if body.permission_tier is not None
+            else explicit_permission_application.tier
+            if explicit_permission_application is not None
+            else None
+        )
+        controls_app: Any | None = None
+        selected_tier_entry_id: str | None = None
+        if create_harness in TIER_HARNESSES or create_harness == "antigravity-native":
+            candidate_entry_id = (
                 body.permission_tier
                 if body.permission_tier is not None
-                else explicit_permission_application.tier
-                if explicit_permission_application is not None
+                else body.permission_mode
+                if body.permission_mode is not None
+                else default_tier
+                if isinstance(default_tier, str)
                 else None
-            ),
+            )
+            if candidate_entry_id is not None:
+                entry = _effective_controls(create_harness, owner_controls_doc).entry_for(
+                    candidate_entry_id
+                )
+                if entry is not None:
+                    if (
+                        agent_create
+                        and entry.source in {"custom", "composite"}
+                        and _is_approval_skipping_entry(entry)
+                    ):
+                        raise OmnigentError(
+                            f"permission_tier {candidate_entry_id!r} skips approval, which a "
+                            "created session can't use; choose a mode that asks for approval "
+                            "or uses the harness's reviewer",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    selected_tier_entry_id = entry.id
+                    controls_app = apply_mode(
+                        create_harness,
+                        "permission",
+                        entry.id,
+                        context="create",
+                        controls_doc=owner_controls_doc,
+                    )
+                    if body.permission_tier is not None:
+                        raw_explicit_tier = controls_app.tier
+                    elif default_tier == candidate_entry_id:
+                        default_tier = controls_app.tier
+
+        tier = creation_permission_tier(
+            harness=create_harness,
+            explicit=raw_explicit_tier,
             default=default_tier,
             inherited=inherited_tier,
         )
         resolved_permission_tier = tier
         if create_harness == "antigravity-native":
+            final_ag_id = selected_tier_entry_id or tier
+            final_ag_entry = _effective_controls(create_harness, owner_controls_doc).entry_for(
+                final_ag_id
+            )
+            if (
+                agent_create
+                and final_ag_entry is not None
+                and final_ag_entry.source in {"custom", "composite"}
+                and _is_approval_skipping_entry(final_ag_entry)
+            ):
+                raise OmnigentError(
+                    f"permission_tier {final_ag_id!r} skips approval, which a created session "
+                    "can't use; choose a mode that asks for approval or uses the harness reviewer",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if controls_app is None:
+                controls_app = apply_mode(
+                    create_harness,
+                    "permission",
+                    final_ag_id,
+                    context="create",
+                    controls_doc=owner_controls_doc,
+                )
+            initial_labels.update(controls_app.labels)
             validated_launch_args = _stamp_antigravity_permission_tier(
                 initial_labels, validated_launch_args, tier=tier
             )
@@ -18987,6 +19159,10 @@ async def _create_session_from_existing_agent_impl(
             initial_labels.update(
                 ConfirmedPermissionState(tier, 1, "ready").labels(create_harness)
             )
+            if controls_app is not None:
+                for label_key, label_val in controls_app.labels.items():
+                    if label_key not in initial_labels:
+                        initial_labels[label_key] = label_val
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
         if (

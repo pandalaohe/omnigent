@@ -441,6 +441,11 @@ def create_calling_defaults_router(
 
         warnings: list[str] = []
         master = await load_master(owner, user_preferences_store, warnings=warnings)
+        controls_doc: dict[str, Any] | None = None
+        if user_preferences_store is not None:
+            controls_doc, _ = await asyncio.to_thread(
+                user_preferences_store.read_agent_controls, owner
+            )
         resolved_host_id = host.host_id if host is not None else None
         records = (
             await asyncio.to_thread(catalog_store.list, [resolved_host_id])
@@ -463,6 +468,7 @@ def create_calling_defaults_router(
             host_id=resolved_host_id,
             agent_harness=agent_harness,
             model_resolver=model_context.resolve,
+            agent_controls=controls_doc,
             permission_options=lambda host_id, harness: next(
                 (
                     row.get("permission_options", [])

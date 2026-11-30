@@ -68,6 +68,10 @@ vi.mock("@/lib/sandboxProfilesApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SandboxProfilesModule>()),
   fetchSandboxProfiles: vi.fn(),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: vi.fn(),
   prefetchAvailableAgentDetails: vi.fn(),
@@ -1114,7 +1118,7 @@ describe("ForkSessionDialog", () => {
       title: undefined,
       agentId: "ag_claude_native",
       upToResponseId: undefined,
-      config: { terminalLaunchArgs: ["--permission-mode", "plan"] },
+      config: { permissionMode: "plan" },
       sandbox: undefined,
     });
   });
@@ -3591,7 +3595,7 @@ describe("ForkSessionDialog", () => {
 
         await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
         expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({
-          terminalLaunchArgs: ["--permission-mode", "plan"],
+          permissionMode: "plan",
         });
       });
 

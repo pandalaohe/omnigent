@@ -10903,6 +10903,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             permissionTierState: event.permissionTierState ?? session.permissionTierState,
             permissionTiersCapability:
               event.permissionTiersCapability ?? session.permissionTiersCapability,
+            ...(event.permissionEntry !== undefined
+              ? { permissionEntry: event.permissionEntry }
+              : {}),
           };
         });
         return;

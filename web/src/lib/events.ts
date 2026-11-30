@@ -730,6 +730,7 @@ export interface SessionPermissionModeEvent {
   permissionTierRevision?: number;
   permissionTierState?: "ready" | "switching" | "blocked";
   permissionTiersCapability?: boolean;
+  permissionEntry?: string | null;
 }
 
 /**

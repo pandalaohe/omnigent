@@ -9,6 +9,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from omnigent.agent_controls import (
+    AGY_STAMPED_SETTING_LABEL_KEY,
+    PERMISSION_ENTRY_LABEL_KEY,
+    PERMISSION_FALLBACK_LABEL_KEY,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.permission_tiers import (
     AGY_PERMISSION_TIER_LABEL_KEY,
@@ -48,6 +53,9 @@ PERMISSION_LABEL_KEYS = frozenset(
         PERMISSION_MIGRATION_LABEL_KEY,
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_RUNTIME_ID_LABEL_KEY,
+        PERMISSION_ENTRY_LABEL_KEY,
+        AGY_STAMPED_SETTING_LABEL_KEY,
+        PERMISSION_FALLBACK_LABEL_KEY,
     }
 )
 
@@ -161,19 +169,24 @@ class ConfirmedPermissionState:
         }
 
 
-def publish_permission_tier_state(session_id: str, state: ConfirmedPermissionState) -> None:
+def publish_permission_tier_state(
+    session_id: str,
+    state: ConfirmedPermissionState,
+    *,
+    permission_entry: str | None = None,
+) -> None:
     from omnigent.runtime import session_stream
 
-    session_stream.publish(
-        session_id,
-        {
-            "type": "session.permission_mode",
-            "conversation_id": session_id,
-            "permission_mode": state.tier,
-            "permission_tier_revision": state.revision,
-            "permission_tier_state": state.status,
-        },
-    )
+    event: dict[str, object] = {
+        "type": "session.permission_mode",
+        "conversation_id": session_id,
+        "permission_mode": state.tier,
+        "permission_tier_revision": state.revision,
+        "permission_tier_state": state.status,
+    }
+    if permission_entry is not None:
+        event["permission_entry"] = permission_entry
+    session_stream.publish(session_id, event)
 
 
 def pending_permission_switch(raw: str | None) -> dict[str, object] | None:

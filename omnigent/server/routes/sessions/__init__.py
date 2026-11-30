@@ -997,6 +997,7 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         user_preferences_store=user_preferences_store,
+        runner_tunnel_tokens=runner_tunnel_tokens,
     )
 
     from omnigent.server.routes.sessions.routes_collab_settings import (

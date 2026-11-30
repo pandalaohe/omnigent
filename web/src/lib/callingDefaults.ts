@@ -14,6 +14,7 @@
 import { useEffect, useState } from "react";
 import { isAcpHarness } from "./agentLabels";
 import type { ProjectConfig } from "./projectsApi";
+import { effectivePermissionOptions, type AgentControlsSnapshot } from "./agentControlsApi";
 import { normalizeAgyPermissionTier, permissionModeConcept } from "./nativeHarnessModes";
 import {
   resolveField,
@@ -171,27 +172,45 @@ export function callingPermissionOptions(
   harness: string,
   capabilities?: HarnessCapabilityMap,
   acpOptions?: readonly PermissionOption[],
+  agentControls?: AgentControlsSnapshot | null,
 ): PermissionOption[] {
   if (isAcpHarness(harness, capabilities)) return [...(acpOptions ?? []), ...ACP_HOST_TIER_OPTIONS];
   const declared = capabilities?.[harness]?.session_modes?.permission?.options;
-  if (declared && declared !== "per-model")
-    return declared.filter((row) => row.contexts.includes("default"));
-  return sessionDefaultModeOptions(harness, "permission", [], null, "default", capabilities).map(
-    (row) => ({
-      ...row,
-      concept: permissionModeConcept(
-        harness === "codex" ? "codex-native" : harness === "claude-sdk" ? "claude-native" : harness,
-        row.value,
-      ),
-    }),
-  );
+  const fallback =
+    declared && declared !== "per-model"
+      ? declared.filter((row) => row.contexts.includes("default"))
+      : sessionDefaultModeOptions(harness, "permission", [], null, "default", capabilities).map(
+          (row) => ({
+            ...row,
+            concept: permissionModeConcept(
+              harness === "codex"
+                ? "codex-native"
+                : harness === "claude-sdk"
+                  ? "claude-native"
+                  : harness,
+              row.value,
+            ),
+          }),
+        );
+  if (agentControls) {
+    return effectivePermissionOptions(harness, agentControls, fallback, "default");
+  }
+  if (harness === "pi" || harness === "pi-native" || harness === "antigravity-native") {
+    return effectivePermissionOptions(harness, null, fallback, "default");
+  }
+  return fallback;
 }
 
 export function modeForConcept(
   options: readonly PermissionOption[],
   concept: string,
 ): string | undefined {
-  return options.find((row) => row.concept === concept)?.value;
+  const direct = options.find((row) => row.concept === concept)?.value;
+  if (direct !== undefined) return direct;
+  if (concept === "automatic") {
+    return options.find((row) => row.concept === "omni-automatic")?.value;
+  }
+  return undefined;
 }
 
 /** Columns carry tagged concepts so an own mode with the same spelling stays distinct. */

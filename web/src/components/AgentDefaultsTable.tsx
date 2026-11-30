@@ -3,7 +3,10 @@ import { useState, type ReactElement, type ReactNode } from "react";
 import { HelpTip } from "@/components/HelpTip";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
 import { ClaudeFastModeHelp } from "@/components/SessionDefaultModeSelect";
-import { ArrowRightIcon } from "lucide-react";
+import { ArrowRightIcon, SlidersHorizontalIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import type { AgentControlsSnapshot } from "@/lib/agentControlsApi";
+import { interfaceText } from "@/lib/interfaceText";
 import { Link } from "@/lib/routing";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
@@ -110,6 +113,7 @@ export interface AgentDefaultsTableProps {
   master: CallingDefaultsTable;
   catalogs: readonly CallingDefaultsCatalogRow[];
   capabilities?: HarnessCapabilityMap;
+  agentControls?: AgentControlsSnapshot | null;
   field?: AgentField;
   harnesses?: readonly string[];
   names?: Readonly<Record<string, string>>;
@@ -118,6 +122,7 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
+  onEditAgentPermissions?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
   onLoadCatalog?: (host: string, harness: string) => void;
 }
@@ -348,6 +353,7 @@ export function AgentDefaultsTable({
   master,
   catalogs,
   capabilities,
+  agentControls,
   field: fixedField,
   harnesses: suppliedHarnesses,
   names,
@@ -356,6 +362,7 @@ export function AgentDefaultsTable({
   linkToDetails = false,
   visibleHostId,
   foldUnavailable,
+  onEditAgentPermissions,
   onChange,
   onLoadCatalog,
 }: AgentDefaultsTableProps) {
@@ -383,7 +390,12 @@ export function AgentDefaultsTable({
   const catalog = (row: string, col?: string) =>
     catalogs.filter((item) => item.harness === row && (!col || item.host_id === col));
   const permissions = (row: string, col?: string) =>
-    callingPermissionOptions(row, capabilities, catalog(row, col)[0]?.permission_options);
+    callingPermissionOptions(
+      row,
+      capabilities,
+      catalog(row, col)[0]?.permission_options,
+      agentControls,
+    );
   const models = (row: string, col?: string) => [
     ...new Map(
       catalog(row, col)
@@ -672,11 +684,14 @@ export function AgentDefaultsTable({
         }
         rows={harnesses.map((row) => {
           const kind = nonNativeAgentKind(row, capabilities?.[row]?.integration_mode);
+          const agentControl = agentControls?.agents?.[row];
+          const canEditPermissions =
+            field === "permission" && Boolean(onEditAgentPermissions) && Boolean(agentControl);
           return {
             id: row,
             label: label(row),
             content: (
-              <span className="block whitespace-normal">
+              <span className="flex flex-wrap items-center gap-1.5 whitespace-normal">
                 <AgentNameTag
                   agentId={agentIds?.[row] ?? null}
                   name={label(row)}
@@ -684,19 +699,52 @@ export function AgentDefaultsTable({
                   kindTag={kind}
                   className="max-w-full"
                 />
+                {field === "permission" && agentControl?.customized && (
+                  <Badge
+                    variant="secondary"
+                    className="h-5 px-1.5 text-[10px]"
+                    data-testid={`agent-permissions-customised-${row}`}
+                  >
+                    {interfaceText("agentControlsCustomisedMark")}
+                  </Badge>
+                )}
               </span>
             ),
-            action: linkToDetails ? (
-              <Link
-                to={agentSettingsPath(row, agentSettingsHost(row, hostList, visibleHostId))}
-                aria-label={`${label(row)} details`}
-                aria-description={kind ?? undefined}
-                className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                componentId="settings.agents.detail"
-              >
-                <ArrowRightIcon className="size-4" aria-hidden />
-              </Link>
-            ) : undefined,
+            action:
+              canEditPermissions || linkToDetails ? (
+                <div className="flex shrink-0 items-center">
+                  {canEditPermissions && (
+                    <button
+                      type="button"
+                      aria-label={interfaceText("agentControlsEditAgentPermissions", {
+                        agent: label(row),
+                      })}
+                      title={interfaceText("agentControlsEditAgentPermissions", {
+                        agent: label(row),
+                      })}
+                      data-testid={`edit-agent-permissions-${row}`}
+                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onEditAgentPermissions?.(row);
+                      }}
+                    >
+                      <SlidersHorizontalIcon className="size-4" aria-hidden />
+                    </button>
+                  )}
+                  {linkToDetails && (
+                    <Link
+                      to={agentSettingsPath(row, agentSettingsHost(row, hostList, visibleHostId))}
+                      aria-label={`${label(row)} details`}
+                      aria-description={kind ?? undefined}
+                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                      componentId="settings.agents.detail"
+                    >
+                      <ArrowRightIcon className="size-4" aria-hidden />
+                    </Link>
+                  )}
+                </div>
+              ) : undefined,
             detail: master["*"]?.[row]?.[field]
               ? displayValue(master["*"][row][field], row)
               : undefined,

@@ -18,7 +18,9 @@ import {
   LaptopIcon,
   Loader2Icon,
   MonitorCloudIcon,
+  ShieldCheckIcon,
   ShieldOffIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   ZapIcon,
   ZapOffIcon,
@@ -30,13 +32,16 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { LevelGlyph } from "@/components/ui/level-meter";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
+import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
 import { permissionModeConcept, type PermissionModeConcept } from "@/lib/nativeHarnessModes";
 import type { CodexPermissionReadback } from "@/lib/codexApprovalMode";
@@ -61,6 +66,7 @@ const PERMISSION_HARNESS_ALIASES: Record<string, string> = {
 const PERMISSION_CONCEPT_ICONS: Record<PermissionModeConcept, LucideIcon> = {
   manual: HandIcon,
   automatic: SparklesIcon,
+  "omni-automatic": ShieldCheckIcon,
   "edit-automatic": FilePenIcon,
   "read-only": EyeIcon,
   deny: BanIcon,
@@ -283,6 +289,7 @@ export function ComposerPermissionPicker({
   interactiveWhileLoading = false,
   shortcut,
   onSelect,
+  onEditTiers,
   readback,
   testIdPrefix = "composer",
   openNonce = 0,
@@ -303,6 +310,7 @@ export function ComposerPermissionPicker({
   /** Key chord shown in the hover tooltip; omit when the chord is unbound. */
   shortcut?: readonly string[];
   onSelect: (value: string) => void;
+  onEditTiers?: () => void;
   readback?: CodexPermissionReadback;
   testIdPrefix?: string;
   /** Opens the menu each time this changes to a new nonzero value. */
@@ -310,11 +318,12 @@ export function ComposerPermissionPicker({
 }) {
   const writeDisabled = disabled || (loading && !interactiveWhileLoading);
   const optionConcept = (mode: string | null | undefined): PermissionModeConcept => {
+    const declaredConcept = options.find((option) => option.value === mode)?.concept;
+    if (declaredConcept && declaredConcept in PERMISSION_CONCEPT_ICONS) {
+      return declaredConcept as PermissionModeConcept;
+    }
     if (harness === "acp" || harness?.startsWith("acp:")) {
-      const concept = options.find((option) => option.value === mode)?.concept;
-      return concept && concept in PERMISSION_CONCEPT_ICONS
-        ? (concept as PermissionModeConcept)
-        : "default";
+      return "default";
     }
     return permissionConceptFor(harness, mode);
   };
@@ -451,6 +460,21 @@ export function ComposerPermissionPicker({
             );
           })}
         </DropdownMenuRadioGroup>
+        {onEditTiers && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onSelect={onEditTiers}
+              data-testid={`${testIdPrefix}-permission-edit-tiers`}
+            >
+              <SlidersHorizontalIcon
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground"
+              />
+              <span>{interfaceText("agentControlsEditTiersLink")}</span>
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

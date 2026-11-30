@@ -90,16 +90,7 @@ MCP_REGISTRY_SERVICE_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,39}$"
 # Most registry services one session (or automation) can select.
 MAX_MCP_REGISTRY_SERVICES = 40
 McpRegistryServiceId = Annotated[str, Field(pattern=MCP_REGISTRY_SERVICE_ID_PATTERN)]
-PermissionTierRequest = Literal[
-    "ask",
-    "plan",
-    "accept-edits",
-    "auto",
-    "full",
-    "auto-strict",
-    "auto-standard",
-    "auto-relaxed",
-]
+PermissionTierRequest = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 
 
 class PaginatedList(BaseModel):
@@ -167,6 +158,7 @@ UserPreferenceNamespace = Literal[
     "voice_input",
     "model_provider_aliases",
     "mobile_menu_pins",
+    "agent_controls",
 ]
 
 
@@ -3108,6 +3100,7 @@ class SessionResponse(BaseModel):
     llm_model: str | None = None
     harness: str | None = None
     permission_tier: Literal["ask", "plan", "accept-edits", "auto", "full"] | None = None
+    permission_entry: str | None = None
     permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     harness_namespace: str | None = None
     permission_tier_revision: int | None = None

@@ -5,14 +5,18 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRightIcon } from "lucide-react";
+import { ArrowRightIcon, LayersIcon } from "lucide-react";
 
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
 import { AgentContextTable } from "@/components/AgentContextTable";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
+import { AgentPermissionEditorSheet } from "@/components/AgentPermissionEditorSheet";
+import { CompositeTiersEditorSheet } from "@/components/CompositeTiersEditorSheet";
 import { SettingsPager } from "@/components/SettingsPager";
 import { Segmented } from "@/components/ui/segmented";
 import { HelpTip } from "@/components/HelpTip";
+import { useAgentControls, useAgentControlsMutations } from "@/lib/agentControlsApi";
+import { interfaceText } from "@/lib/interfaceText";
 import { sessionDefaultModeOptions } from "@/lib/sessionDefaultModes";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
@@ -38,7 +42,7 @@ import {
 } from "@/lib/agentSettings";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { customAgentsSettingsEnabled } from "@/lib/capabilities";
-import { Link } from "@/lib/routing";
+import { Link, useLocation } from "@/lib/routing";
 import {
   callingDefaultHarnesses,
   patchCallingDefaults,
@@ -100,7 +104,34 @@ export function CallingDefaultsSection() {
     agentDetailsAvailable,
   );
   const mobile = useIsMobileViewport();
-  const [field, setField] = useState<AgentField | "prompt" | "provider">("model");
+  const location = useLocation();
+  const tabFromSearch = (search: string): AgentField | "prompt" | "provider" | null => {
+    const tab = new URLSearchParams(search).get("tab");
+    if (
+      tab === "permission" ||
+      tab === "model" ||
+      tab === "effort" ||
+      tab === "speed" ||
+      tab === "prompt" ||
+      tab === "provider"
+    ) {
+      return tab;
+    }
+    return null;
+  };
+  const [field, setField] = useState<AgentField | "prompt" | "provider">(
+    () => tabFromSearch(location.search) ?? "model",
+  );
+  useEffect(() => {
+    const nextTab = tabFromSearch(location.search);
+    if (nextTab) setField(nextTab);
+  }, [location.search]);
+  const agentControlsQuery = useAgentControls();
+  const agentControls = agentControlsQuery.data ?? null;
+  const { save: saveAgentControlsDoc, reset: resetAgentControlsDoc } = useAgentControlsMutations();
+  const [editingPermissionHarness, setEditingPermissionHarness] = useState<string | null>(null);
+  const [tiersEditorOpen, setTiersEditorOpen] = useState(false);
+  const [resettingUnreadable, setResettingUnreadable] = useState(false);
   const master = useCallingDefaults();
   const carryOver = useCallingLastEnabled();
   const { data: agents } = useAvailableAgents();
@@ -292,13 +323,53 @@ export function CallingDefaultsSection() {
         >
           Sync models
         </Button>
+        {field === "permission" && agentControls && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setTiersEditorOpen(true)}
+            data-testid="agent-controls-tiers-button"
+          >
+            <LayersIcon className="mr-1.5 size-3.5" aria-hidden />
+            {interfaceText("agentControlsTiersButton")}
+          </Button>
+        )}
         <span className="min-w-0 truncate text-sm text-muted-foreground">
           {lastSyncLabel(lastFetchedAt)}
         </span>
       </div>
-      {(error !== null || catalogQuery.error) && (
+      {field === "permission" && agentControls?.unreadable && (
+        <div
+          role="alert"
+          data-testid="agent-controls-unreadable-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          <span>{interfaceText("agentControlsUnreadableBanner")}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            loading={resettingUnreadable}
+            data-testid="agent-controls-reset-unreadable"
+            onClick={() => {
+              setResettingUnreadable(true);
+              void resetAgentControlsDoc()
+                .catch((err: unknown) => {
+                  if (alive.current) setError(errorText(err));
+                })
+                .finally(() => {
+                  if (alive.current) setResettingUnreadable(false);
+                });
+            }}
+          >
+            {interfaceText("agentControlsResetAll")}
+          </Button>
+        </div>
+      )}
+      {(error !== null || catalogQuery.error || agentControlsQuery.error) && (
         <p role="alert" className="text-sm text-destructive">
-          {error ?? errorText(catalogQuery.error)}
+          {error ?? errorText(catalogQuery.error ?? agentControlsQuery.error)}
         </p>
       )}
       {(hostList.length > 0 || detailRows.length > 0) && (
@@ -334,6 +405,7 @@ export function CallingDefaultsSection() {
               master={master}
               catalogs={catalogs}
               capabilities={capabilities}
+              agentControls={agentControls}
               field={field}
               harnesses={harnesses}
               names={names}
@@ -342,10 +414,37 @@ export function CallingDefaultsSection() {
               detailRows={detailRows}
               foldUnavailable
               onLoadCatalog={loadCatalog}
+              onEditAgentPermissions={
+                field === "permission" && agentControls
+                  ? (harness) => setEditingPermissionHarness(harness)
+                  : undefined
+              }
               onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
             />
           )}
         </>
+      )}
+      {agentControls && editingPermissionHarness !== null && (
+        <AgentPermissionEditorSheet
+          open={editingPermissionHarness !== null}
+          onOpenChange={(open) => {
+            if (!open) setEditingPermissionHarness(null);
+          }}
+          harness={editingPermissionHarness}
+          agentName={names[editingPermissionHarness] ?? editingPermissionHarness}
+          agent={agentControls.agents[editingPermissionHarness] ?? null}
+          document={agentControls.document}
+          onSaveDocument={saveAgentControlsDoc}
+        />
+      )}
+      {agentControls && (
+        <CompositeTiersEditorSheet
+          open={tiersEditorOpen}
+          onOpenChange={setTiersEditorOpen}
+          tiers={agentControls.tiers}
+          document={agentControls.document}
+          onSaveDocument={saveAgentControlsDoc}
+        />
       )}
       {agentDetailsAvailable && (
         <SettingsPager label="Installed agents pages" {...installedPager} />

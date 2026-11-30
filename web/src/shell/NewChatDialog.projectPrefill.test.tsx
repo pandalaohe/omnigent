@@ -50,6 +50,10 @@ vi.mock("@/lib/callingDefaultsApi", async (importOriginal) => ({
   resolveCallingDefaults: vi.fn(),
   listCallingDefaultCatalogs: vi.fn(),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 // The collaboration read behind the base-branch fallback; cases that care set
 // a code repository, the default is a project with none.
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({

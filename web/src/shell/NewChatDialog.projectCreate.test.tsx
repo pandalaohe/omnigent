@@ -57,6 +57,10 @@ vi.mock("@/lib/callingDefaultsApi", async (importOriginal) => ({
   resolveCallingDefaults: vi.fn(),
   listCallingDefaultCatalogs: vi.fn(),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 // The base-branch fallback reads the project's collaboration config; stub it
 // so a project-scoped case doesn't fire an authenticatedFetch of its own.
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({

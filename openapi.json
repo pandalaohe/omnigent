@@ -3196,55 +3196,6 @@
         "title": "ChildSessionSummary",
         "type": "object"
       },
-      "ChoiceConversionProof": {
-        "additionalProperties": false,
-        "properties": {
-          "mapping_fingerprint": {
-            "minLength": 1,
-            "title": "Mapping Fingerprint",
-            "type": "string"
-          },
-          "new_rule_ids": {
-            "items": {
-              "type": "string"
-            },
-            "minItems": 1,
-            "title": "New Rule Ids",
-            "type": "array"
-          },
-          "replaced_paths": {
-            "items": {
-              "items": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "format": "int64",
-                    "type": "integer"
-                  }
-                ]
-              },
-              "type": "array"
-            },
-            "minItems": 1,
-            "title": "Replaced Paths",
-            "type": "array"
-          },
-          "source_revision": {
-            "title": "Source Revision",
-            "type": "string"
-          }
-        },
-        "required": [
-          "source_revision",
-          "mapping_fingerprint",
-          "replaced_paths",
-          "new_rule_ids"
-        ],
-        "title": "ChoiceConversionProof",
-        "type": "object"
-      },
       "ChoicePreview": {
         "additionalProperties": false,
         "properties": {
@@ -10797,16 +10748,7 @@
           "permission_tier": {
             "anyOf": [
               {
-                "enum": [
-                  "ask",
-                  "plan",
-                  "accept-edits",
-                  "auto",
-                  "full",
-                  "auto-strict",
-                  "auto-standard",
-                  "auto-relaxed"
-                ],
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
                 "type": "string"
               },
               {
@@ -13750,43 +13692,6 @@
         "title": "SessionChildSessionUpdatedEvent",
         "type": "object"
       },
-      "SessionChoiceUpdate": {
-        "additionalProperties": false,
-        "properties": {
-          "conversion_proof": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ChoiceConversionProof"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "expected_revision": {
-            "title": "Expected Revision",
-            "type": "string"
-          },
-          "settings": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Settings"
-          }
-        },
-        "required": [
-          "settings",
-          "expected_revision"
-        ],
-        "title": "SessionChoiceUpdate",
-        "type": "object"
-      },
       "SessionCodexApprovalModeEvent": {
         "description": "Permission readback or a legacy scalar selection for a Codex session.\n\nNative settings reports retain their observed axes. A successful control\nresponse is only an application receipt with unknown axes. SDK and older\nproducers can still emit the existing scalar selection without an observation.",
         "properties": {
@@ -14155,16 +14060,7 @@
           "permission_tier": {
             "anyOf": [
               {
-                "enum": [
-                  "ask",
-                  "plan",
-                  "accept-edits",
-                  "auto",
-                  "full",
-                  "auto-strict",
-                  "auto-standard",
-                  "auto-relaxed"
-                ],
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
                 "type": "string"
               },
               {
@@ -14520,16 +14416,7 @@
           "permission_tier": {
             "anyOf": [
               {
-                "enum": [
-                  "ask",
-                  "plan",
-                  "accept-edits",
-                  "auto",
-                  "full",
-                  "auto-strict",
-                  "auto-standard",
-                  "auto-relaxed"
-                ],
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
                 "type": "string"
               },
               {
@@ -15165,16 +15052,7 @@
           "permission_tier": {
             "anyOf": [
               {
-                "enum": [
-                  "ask",
-                  "plan",
-                  "accept-edits",
-                  "auto",
-                  "full",
-                  "auto-strict",
-                  "auto-standard",
-                  "auto-relaxed"
-                ],
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
                 "type": "string"
               },
               {
@@ -19013,6 +18891,17 @@
             },
             "title": "Pending Inputs",
             "type": "array"
+          },
+          "permission_entry": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permission Entry"
           },
           "permission_level": {
             "anyOf": [
@@ -25073,7 +24962,8 @@
                 "builtin_agent_prompts",
                 "voice_input",
                 "model_provider_aliases",
-                "mobile_menu_pins"
+                "mobile_menu_pins",
+                "agent_controls"
               ]
             },
             "title": "Settings",
@@ -26199,12 +26089,12 @@
             "anyOf": [
               {
                 "items": {
-                  "maxLength": 120,
+                  "maxLength": 240,
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": "string"
                 },
-                "maxItems": 5,
+                "maxItems": 32,
                 "type": "array"
               },
               {
@@ -26217,7 +26107,7 @@
             "anyOf": [
               {
                 "items": {
-                  "maxLength": 120,
+                  "maxLength": 240,
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": "string"
@@ -26414,6 +26304,29 @@
         "summary": "Health",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/agent-controls": {
+      "get": {
+        "operationId": "get_agent_controls_v1_agent_controls_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Agent Controls V1 Agent Controls Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Agent Controls",
+        "tags": [
+          "agent_controls"
         ]
       }
     },
@@ -31114,6 +31027,7 @@
                     "propertyNames": {
                       "enum": [
                         "agent_badges",
+                        "agent_controls",
                         "agent_pins",
                         "approval_timeout",
                         "builtin_agent_prompts",
@@ -31312,7 +31226,8 @@
                 "builtin_agent_prompts",
                 "voice_input",
                 "model_provider_aliases",
-                "mobile_menu_pins"
+                "mobile_menu_pins",
+                "agent_controls"
               ],
               "title": "Namespace",
               "type": "string"
@@ -31480,16 +31395,6 @@
       },
       "put": {
         "operationId": "update_v1_me_session_choice_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SessionChoiceUpdate"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
             "content": {
@@ -31502,16 +31407,6 @@
               }
             },
             "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
           }
         },
         "summary": "Update",

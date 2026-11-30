@@ -165,6 +165,11 @@ import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
+  effectivePermissionOptions,
+  sessionActivePermissionEntry,
+  useAgentControls,
+} from "@/lib/agentControlsApi";
+import {
   AGY_NATIVE_PERMISSION_TIERS,
   DEVIN_NATIVE_PERMISSION_MODES,
   agyPermissionTierFromSession,
@@ -3182,10 +3187,14 @@ function ComposerImpl(
     acpCatalog !== null && acpCatalog.host_id === acpHostId && acpCatalog.harness === acpHarnessId
       ? (acpCatalog.permission_options ?? [])
       : [];
+  const navigate = useNavigate();
+  const agentControlsQuery = useAgentControls();
+  const agentControls = agentControlsQuery.data ?? null;
+  const activePermissionEntry = sessionActivePermissionEntry(composerSession);
   const claudePermissionMode = tierPermissionControl
-    ? (composerSession?.permissionTier ?? "")
+    ? (activePermissionEntry ?? composerSession?.permissionTier ?? "")
     : agyNativePermissionControl
-      ? agyPermissionTierFromSession(composerSession)
+      ? (activePermissionEntry ?? agyPermissionTierFromSession(composerSession))
       : storedPermissionMode;
   const tierDisabledReason = tierPermissionControl
     ? permissionTierSwitchDisabledReason(composerSession)
@@ -3321,7 +3330,7 @@ function ComposerImpl(
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   const devinPermissionControl = modelPickerKind === "devin";
   const sdkPermissionControl = modelPickerKind === "sdk";
-  const permissionOptions =
+  const basePermissionOptions =
     (acpPermissionControl
       ? acpOptions.map((option) => ({
           ...option,
@@ -3337,21 +3346,30 @@ function ComposerImpl(
           ? DEVIN_NATIVE_PERMISSION_MODES
           : CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES
       : CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS);
+  const permissionOptions = acpPermissionControl
+    ? basePermissionOptions
+    : effectivePermissionOptions(sessionHarness, agentControls, basePermissionOptions, "create");
   const permissionLabel = acpPermissionControl
     ? (acpOptions.find((option) => option.value === acpMode)?.label ?? acpMode)
     : hostPermissionControl
       ? tierPermissionControl
         ? composerSession?.permissionTierState === "blocked"
           ? PERMISSION_TIER_BLOCKED
-          : (AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
-              ?.label ?? "Permission state unconfirmed")
+          : (permissionOptions.find((tier) => tier.value === claudePermissionMode)?.label ??
+            AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
+              ?.label ??
+            "Permission state unconfirmed")
         : agyNativePermissionControl
-          ? (AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
-              ?.label ?? claudePermissionMode)
+          ? (permissionOptions.find((tier) => tier.value === claudePermissionMode)?.label ??
+            AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
+              ?.label ??
+            claudePermissionMode)
           : devinPermissionControl
-            ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === claudePermissionMode)?.label ??
+            ? (permissionOptions.find((m) => m.value === claudePermissionMode)?.label ??
+              DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === claudePermissionMode)?.label ??
               claudePermissionMode)
-            : claudePermissionModeLabel(claudePermissionMode)
+            : (permissionOptions.find((m) => m.value === claudePermissionMode)?.label ??
+              claudePermissionModeLabel(claudePermissionMode))
       : sdkPermissionControl
         ? (permissionOptions.find((mode) => mode.value === codexApprovalMode)?.label ??
           codexApprovalMode)
@@ -3368,8 +3386,13 @@ function ComposerImpl(
     !tierPickerDisabledReason &&
     (!nativePermissionControl || Boolean(nativePermissionReadback)) &&
     isOwnerLevel(permissionLevel);
-  const permissionOptionDisabled = (mode: string) =>
-    sessionHarness === "codex-native" && (mode === "read-only" || mode === "configured");
+  const permissionOptionDisabled = (mode: string) => {
+    if (sessionHarness === "codex-native" && (mode === "read-only" || mode === "configured")) {
+      return true;
+    }
+    const found = permissionOptions.find((option) => option.value === mode);
+    return found != null && "liveSwitch" in found && found.liveSwitch === false;
+  };
   const cyclePermissionOptions = permissionOptions.filter(
     (option) => !permissionOptionDisabled(option.value),
   );
@@ -3381,16 +3404,14 @@ function ComposerImpl(
   const currentPermissionMode = (): string => {
     const state = useChatStore.getState();
     if (tierPermissionControl) {
-      return (
-        chatQueryClient()?.getQueryData<Session>(["session", state.conversationId])
-          ?.permissionTier ?? claudePermissionMode
-      );
+      const latest = chatQueryClient()?.getQueryData<Session>(["session", state.conversationId]);
+      return sessionActivePermissionEntry(latest) ?? latest?.permissionTier ?? claudePermissionMode;
     }
     if (agyNativePermissionControl) {
       const latest =
         chatQueryClient()?.getQueryData<Session>(["session", state.conversationId]) ??
         composerSession;
-      return agyPermissionTierFromSession(latest);
+      return sessionActivePermissionEntry(latest) ?? agyPermissionTierFromSession(latest);
     }
     return acpPermissionControl
       ? acpMode
@@ -5823,6 +5844,7 @@ function ComposerImpl(
                 (!nativePermissionControl || nativePermissionReadback) && (
                   <ComposerPermissionPicker
                     openNonce={permissionPickerOpenNonce}
+                    onEditTiers={() => navigate("/settings/agents?tab=permission")}
                     shortcut={
                       nextFromSelected === null || inputDisabled
                         ? undefined

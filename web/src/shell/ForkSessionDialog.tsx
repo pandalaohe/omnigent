@@ -79,6 +79,7 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
   claudePermissionModeFromSession,
 } from "@/lib/claudePermissionMode";
+import { effectivePermissionOptions, useAgentControls } from "@/lib/agentControlsApi";
 import {
   agyPermissionTierFromSession,
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
@@ -576,6 +577,8 @@ export function ForkRunConfig({
   // `model_override: "default"` — so a fast clone can't silently reset the
   // source's model. Only a deliberate pick emits an explicit value (including
   // an explicit "Default", which then means clear-to-agent-default).
+  const agentControlsQuery = useAgentControls();
+  const agentControls = agentControlsQuery.data ?? null;
   const [touched, setTouched] = useState({
     model: false,
     effort: false,
@@ -645,23 +648,17 @@ export function ForkRunConfig({
     }
     if (hasPermission) {
       if (touched.permission || reportAll) {
-        value.terminalLaunchArgs =
-          permission === CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-            ? []
-            : ["--permission-mode", permission];
+        value.permissionMode = permission;
       }
     } else if (hasApproval && (touched.mode || reportAll)) {
       if (isCodex && mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE) {
-        // Bypass is a LABEL, not launch args: clear any preset flags and set
-        // the dedicated opt-in the server turns into the bypass label.
         value.terminalLaunchArgs = [];
         value.codexBypassSandbox = true;
       } else {
-        value.terminalLaunchArgs =
-          CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === mode)?.args ?? [];
+        value.permissionMode = mode;
       }
     } else if (hasCursor && (touched.mode || reportAll)) {
-      value.terminalLaunchArgs = CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === mode)?.args ?? [];
+      value.permissionMode = mode;
     }
     if (hasAgyPermissionTier && (touched.mode || reportAll || sourceSession !== null))
       value.permissionTier = mode;
@@ -853,11 +850,12 @@ export function ForkRunConfig({
             <DescribedSelect
               value={mode}
               onValueChange={changeMode}
-              options={
-                permissionOptions.length > 0
-                  ? permissionOptions.map((option) => ({ ...option, description: "" }))
-                  : AGY_NATIVE_PERMISSION_TIERS
-              }
+              options={effectivePermissionOptions(
+                targetHarness,
+                agentControls,
+                permissionOptions.length > 0 ? permissionOptions : AGY_NATIVE_PERMISSION_TIERS,
+                "create",
+              ).map((option) => ({ ...option, description: "" }))}
               testId="fork-session-config-agy-skip"
               ariaLabel="Permissions"
               triggerClassName="text-sm"

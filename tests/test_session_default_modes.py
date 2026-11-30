@@ -43,7 +43,7 @@ def test_acp_concepts_only_use_declared_meanings_and_option_order() -> None:
 
 
 def test_builtin_permission_contexts_and_application() -> None:
-    for harness in ("pi", "pi-native", "antigravity-native"):
+    for harness in ("pi", "pi-native"):
         assert mode_values(harness, "permission", "default") == {
             "ask",
             "plan",
@@ -60,6 +60,24 @@ def test_builtin_permission_contexts_and_application() -> None:
         }
         assert valid_mode("full", harness, "permission", "default")
         assert apply_mode(harness, "permission", "full", context="default").tier == "full"
+    assert mode_values("antigravity-native", "permission", "default") == {
+        "ask",
+        "plan",
+        "accept-edits",
+        "auto",
+        "omni-auto",
+        "full",
+    }
+    assert mode_values("antigravity-native", "permission", "create") == {
+        "ask",
+        "plan",
+        "accept-edits",
+        "auto",
+        "omni-auto",
+        "full",
+    }
+    assert valid_mode("omni-auto", "antigravity-native", "permission", "default")
+    assert apply_mode("antigravity-native", "permission", "full", context="default").tier == "full"
     for harness in ("claude-native", "claude-sdk"):
         assert "default" in mode_values(harness, "permission", "default")
         assert "default" in mode_values(harness, "permission", "create")

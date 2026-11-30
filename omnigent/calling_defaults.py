@@ -208,6 +208,7 @@ def resolve_calling(
     agent_harness: Callable[[str], str | None],
     permission_options: Callable[[str | None, str], Sequence[Mapping[str, str]]] | None = None,
     model_resolver: Callable[[str | None, str, str], ModelResolution] | None = None,
+    agent_controls: Mapping[str, Any] | None = None,
 ) -> CallingResolution:
     """Resolve agent / harness / model / effort for one create.
 
@@ -278,7 +279,9 @@ def resolve_calling(
     def resolve(field: str, request_key: str, target: str | None) -> tuple[str | None, str]:
         if request_key in explicit_fields:
             return _explicit(explicit.get(request_key)), "explicit"
-        normalize = _field_normalizer(field, target, host_id, permission_options)
+        normalize = _field_normalizer(
+            field, target, host_id, permission_options, agent_controls=agent_controls
+        )
         native = sdk_native_parent(target)
         for candidate_harness, suffix in ((target, ""), (native, "_native")):
             if (
@@ -313,6 +316,7 @@ def resolve_calling(
                     target or "",
                     concept,
                     permission_options(host_id, target) if permission_options and target else None,
+                    controls_doc=agent_controls,
                 ),
             )
             if value is not None:
@@ -370,6 +374,8 @@ def _field_normalizer(
     harness: str | None,
     host_id: str | None,
     permission_options: Callable[[str | None, str], Sequence[Mapping[str, str]]] | None,
+    *,
+    agent_controls: Mapping[str, Any] | None = None,
 ) -> Callable[[str | None], str | None]:
     def normalize(value: str | None) -> str | None:
         if value is None:
@@ -378,14 +384,25 @@ def _field_normalizer(
             from omnigent.acp_cli_harnesses import is_acp_harness
 
             if harness in {"pi", "pi-native", "antigravity-native"}:
+                allowed = mode_values(harness, field, "default", controls_doc=agent_controls)
+                if value in allowed:
+                    return value
+                if harness in {"pi", "pi-native"} and value == "omni-auto":
+                    return "auto"
                 try:
                     return normalize_permission_tier(value, harness=harness, legacy=True)
                 except ValueError:
                     return None
             values = (
-                mode_values(harness, field, "default", permission_options(host_id, harness))
+                mode_values(
+                    harness,
+                    field,
+                    "default",
+                    permission_options(host_id, harness),
+                    controls_doc=agent_controls,
+                )
                 if permission_options and harness is not None and is_acp_harness(harness)
-                else mode_values(harness, field, "default")
+                else mode_values(harness, field, "default", controls_doc=agent_controls)
             )
             return value if value in values else None
         if field == "speed":

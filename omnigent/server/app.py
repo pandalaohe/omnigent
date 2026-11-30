@@ -140,6 +140,7 @@ from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvi
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.agent_controls import create_agent_controls_router
 from omnigent.server.routes.artifacts import set_local_artifact_browser_cookie
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.calling_defaults import create_calling_defaults_router
@@ -5805,6 +5806,11 @@ def create_app(
         create_harnesses_router(auth_provider=auth_provider),
         prefix="/v1",
         tags=["harnesses"],
+    )
+    app.include_router(
+        create_agent_controls_router(user_preferences_store, auth_provider=auth_provider),
+        prefix="/v1",
+        tags=["agent_controls"],
     )
     app.include_router(
         create_extensions_router(

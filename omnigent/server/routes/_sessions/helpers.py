@@ -14164,7 +14164,11 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
 
 
 def _inherited_parent_permission_launch_args(
-    parent: Conversation | None, harness: str | None, spec: AgentSpec | None
+    parent: Conversation | None,
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    controls_doc: dict[str, object] | None = None,
 ) -> list[str] | None:
     """
     Launch args that start a sub-agent in the closest match to its parent's mode.
@@ -14175,6 +14179,7 @@ def _inherited_parent_permission_launch_args(
     :param parent: The child's parent session, or ``None``.
     :param harness: The child's canonical harness, e.g. ``"codex-native"``.
     :param spec: The child's own agent spec, when it loaded.
+    :param controls_doc: Optional owner ``agent_controls`` override document.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     if parent is None or harness is None:
@@ -14185,11 +14190,11 @@ def _inherited_parent_permission_launch_args(
     live = _session_live_permission_mode(parent)
     if live is None:
         return None
-    mode = inherited_permission_mode(live[0], live[1], harness)
+    mode = inherited_permission_mode(live[0], live[1], harness, controls_doc=controls_doc)
     if mode is None:
         return None
     try:
-        return created_session_launch_args(harness, mode)
+        return created_session_launch_args(harness, mode, controls_doc=controls_doc)
     except ValueError:
         return None
 
