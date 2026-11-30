@@ -1635,6 +1635,54 @@ async def test_model_only_usage_reports_model_without_creating_a_usage_bucket(cl
     assert not saved.session_usage
 
 
+async def test_acp_relay_persists_reported_session_model_before_turn_end(stores, monkeypatch):
+    from omnigent.inner.executor import SessionModelChanged
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.routes._sessions import orchestration as orch
+
+    store = SqlAlchemyConversationStore(stores.agent_store.storage_location)
+    conv = store.create_conversation(harness_override="ag-acp")
+
+    event_queue: asyncio.Queue = asyncio.Queue()
+    adapter = ExecutorAdapter.__new__(ExecutorAdapter)
+    adapter._session_key = conv.id
+    ctx = TurnContext(
+        response_id="resp_1",
+        event_queue=event_queue,
+        cancelled=asyncio.Event(),
+        session_id=conv.id,
+    )
+    adapter._translate_event(SessionModelChanged(model="gemini-4-neon"), ctx)
+    emitted: list[dict] = []
+    while not event_queue.empty():
+        ev = event_queue.get_nowait()
+        assert ev is not None
+        emitted.append(ev.model_dump(exclude_none=True))
+    assert emitted == [
+        {
+            "type": "session.model",
+            "conversation_id": conv.id,
+            "model": "gemini-4-neon",
+            "reported": True,
+        }
+    ]
+
+    published: list[dict] = []
+    monkeypatch.setattr(
+        "omnigent.runtime.session_stream.publish",
+        lambda sid, payload: published.append(payload),
+    )
+    stream = "data: " + json.dumps(emitted[0]) + "\n\ndata: [DONE]\n\n"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text=stream)),
+        base_url="http://runner",
+    ) as runner:
+        await orch._relay_runner_stream_once(conv.id, runner, store)
+    assert store.get_conversation(conv.id).reported_model == "gemini-4-neon"
+    assert published == [emitted[0]]
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_acp_readback_selection_accepts_repeated_reports_and_fences_new_choice(
     stores, monkeypatch, legacy

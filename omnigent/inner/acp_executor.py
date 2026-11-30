@@ -46,11 +46,15 @@ tool calls as Omnigent tool cards (``tool_call`` → ``ToolCallRequest``,
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
+import ctypes
+import hashlib
 import json
 import logging
 import math
+import mimetypes
 import operator
 import os
 import re
@@ -64,7 +68,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 if TYPE_CHECKING:
     from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
@@ -89,6 +93,8 @@ from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_s
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
+    CompactionComplete,
+    CompactionStarted,
     Executor,
     ExecutorConfig,
     ExecutorError,
@@ -96,6 +102,7 @@ from omnigent.inner.executor import (
     Message,
     ReasoningChunk,
     SessionModeChanged,
+    SessionModelChanged,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -118,6 +125,7 @@ from omnigent.models.model_catalog_store import (
 )
 from omnigent.onboarding.acp_auth import classify_permission_options
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
 from omnigent.startup_evidence import claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import ContextEvidenceV2
@@ -267,6 +275,51 @@ _UPDATE_TOOL_CALL = "tool_call"
 _UPDATE_TOOL_CALL_UPDATE = "tool_call_update"
 _UPDATE_USAGE = "usage_update"
 _UPDATE_CONFIG_OPTION = "config_option_update"
+_UPDATE_AVAILABLE_COMMANDS = "available_commands_update"
+_UPDATE_COMPACTION = "compaction_update"
+_UPDATE_COMPACTION_SUMMARY_CHUNK = "compaction_summary_chunk"
+
+# Hybrid ACP file delivery threshold (matches agent-shell): small UTF-8 text files
+# under 100 KiB embed as ``resource`` when ``promptCapabilities.embeddedContext`` is
+# true; larger, binary, or non-embedded files send ``resource_link``.
+_EMBEDDED_RESOURCE_MAX_BYTES = 100 * 1024
+_COMPACT_COMMANDS_WAIT_SECONDS = 0.25
+_ATTACHED_FILE_MARKER_RE = re.compile(r"\[Attached(?: file)?:\s*([^\]\r\n]+?)\]")
+_ATTACHED_LINE_RANGE_RE = re.compile(r"^(.*):(\d+)-(\d+)$")
+_TEXT_APPLICATION_MIME_TYPES = frozenset(
+    {
+        "application/graphql",
+        "application/javascript",
+        "application/json",
+        "application/ld+json",
+        "application/sql",
+        "application/toml",
+        "application/typescript",
+        "application/x-javascript",
+        "application/x-sh",
+        "application/x-yaml",
+        "application/xhtml+xml",
+        "application/xml",
+        "application/yaml",
+    }
+)
+_EXTRA_TEXT_MIME_BY_SUFFIX: dict[str, str] = {
+    ".cjs": "text/javascript",
+    ".go": "text/x-go",
+    ".jsx": "text/javascript",
+    ".log": "text/plain",
+    ".md": "text/markdown",
+    ".mjs": "text/javascript",
+    ".py": "text/x-python",
+    ".rs": "text/x-rust",
+    ".sh": "text/x-shellscript",
+    ".sql": "text/x-sql",
+    ".toml": "application/toml",
+    ".ts": "text/typescript",
+    ".tsx": "text/typescript",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+}
 
 # ACP ``session/set_config_option`` — the standard warm-switch method. The
 # option id for the model, and the param name the agent expects (``configId``,
@@ -1032,6 +1085,78 @@ def _windows_workspace_root_norm(cwd: str) -> str | None:
         _close_windows_handle(handle)
 
 
+class _WinByHandleFileInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", ctypes.c_uint32),
+        ("ftCreationTimeLow", ctypes.c_uint32),
+        ("ftCreationTimeHigh", ctypes.c_uint32),
+        ("ftLastAccessTimeLow", ctypes.c_uint32),
+        ("ftLastAccessTimeHigh", ctypes.c_uint32),
+        ("ftLastWriteTimeLow", ctypes.c_uint32),
+        ("ftLastWriteTimeHigh", ctypes.c_uint32),
+        ("dwVolumeSerialNumber", ctypes.c_uint32),
+        ("nFileSizeHigh", ctypes.c_uint32),
+        ("nFileSizeLow", ctypes.c_uint32),
+        ("nNumberOfLinks", ctypes.c_uint32),
+        ("nFileIndexHigh", ctypes.c_uint32),
+        ("nFileIndexLow", ctypes.c_uint32),
+    ]
+
+
+_WIN_BY_HANDLE_FILE_INFO_PTR = ctypes.POINTER(_WinByHandleFileInfo)
+_WIN_DIR_PIN_ACCESS = 0x00000001 | 0x00000080  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+
+
+def _open_windows_pinned_dir_handle(path: str) -> int | None:
+    """Open a non-reparse Windows directory handle that blocks concurrent delete/rename."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        create_file = windll.kernel32.CreateFileW
+        create_file.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        create_file.restype = ctypes.c_void_p
+        invalid_handle = ctypes.c_void_p(-1).value
+        # Request share-checked FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES without
+        # FILE_SHARE_DELETE (dwShareMode=3) so NTFS blocks concurrent rename/delete while open;
+        # FILE_FLAG_OPEN_REPARSE_POINT avoids traversing junctions or directory symlinks.
+        flags = 0x02000000 | 0x00200000
+        handle = create_file(path, _WIN_DIR_PIN_ACCESS, 3, None, 3, flags, None)
+        if not handle or handle == invalid_handle:
+            return None
+        handle_int = int(handle)
+
+        try:
+            get_info = windll.kernel32.GetFileInformationByHandle
+            get_info.argtypes = [ctypes.c_void_p, _WIN_BY_HANDLE_FILE_INFO_PTR]
+            get_info.restype = ctypes.c_int
+            info = _WinByHandleFileInfo()
+            if not get_info(handle_int, ctypes.byref(info)):
+                _close_windows_handle(handle_int)
+                return None
+            attrs = info.dwFileAttributes
+            # Require FILE_ATTRIBUTE_DIRECTORY (0x10) and reject FILE_ATTRIBUTE_REPARSE_POINT.
+            if not (attrs & 0x10) or (attrs & 0x400):
+                _close_windows_handle(handle_int)
+                return None
+            return handle_int
+        except Exception:
+            _close_windows_handle(handle_int)
+            raise
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 @dataclass(frozen=True)
 class _AgyReadSpec:
     perm_name: str
@@ -1134,7 +1259,7 @@ def _extract_agy_read_spec(raw_input: _AcpJsonObject, locations: object) -> _Agy
     )
 
 
-def _open_workspace_regular_file(
+def _open_workspace_regular_file_with_path(
     cwd: str,
     norm_path: str,
     *,
@@ -1142,8 +1267,8 @@ def _open_workspace_regular_file(
     workspace_win_handle: int | None = None,
     workspace_real: str | None = None,
     require_anchor: bool = False,
-) -> int | None:
-    """Open a workspace-contained regular file anchored to the workspace directory."""
+) -> tuple[int, Path] | None:
+    """Open a workspace-contained regular file once and return ``(fd, resolved_path)``."""
     if "\x00" in norm_path or "\x00" in cwd:
         return None
     try:
@@ -1164,6 +1289,7 @@ def _open_workspace_regular_file(
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
 
     if o_nofollow and o_directory and os.open in os.supports_dir_fd:
         if workspace_fd is None and require_anchor:
@@ -1183,7 +1309,9 @@ def _open_workspace_regular_file(
                     os.close(dir_fd)
                 dir_fd = next_fd
             fd = os.open(
-                rel_parts[-1], os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec, dir_fd=dir_fd
+                rel_parts[-1],
+                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary,
+                dir_fd=dir_fd,
             )
         except (OSError, ValueError):
             return None
@@ -1195,7 +1323,7 @@ def _open_workspace_regular_file(
         if IS_WINDOWS and workspace_win_handle is None and require_anchor:
             return None
         try:
-            fd = os.open(target_real, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec)
+            fd = os.open(target_real, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary)
         except (OSError, ValueError):
             return None
         if IS_WINDOWS:
@@ -1223,7 +1351,28 @@ def _open_workspace_regular_file(
         with contextlib.suppress(OSError):
             os.close(fd)
         return None
-    return fd
+    return fd, target_real
+
+
+def _open_workspace_regular_file(
+    cwd: str,
+    norm_path: str,
+    *,
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+    require_anchor: bool = False,
+) -> int | None:
+    """Open a workspace-contained regular file anchored to the workspace directory."""
+    opened = _open_workspace_regular_file_with_path(
+        cwd,
+        norm_path,
+        workspace_fd=workspace_fd,
+        workspace_win_handle=workspace_win_handle,
+        workspace_real=workspace_real,
+        require_anchor=require_anchor,
+    )
+    return opened[0] if opened is not None else None
 
 
 def _read_agy_file_body(
@@ -1342,17 +1491,14 @@ def _inline_text_file_data(file_data: object) -> str:
     if not isinstance(file_data, str) or not file_data:
         return ""
     if not file_data.startswith("data:"):
-        return file_data
-    try:
-        import base64
-
-        meta, b64 = file_data.split(",", 1)
-        mime = meta.split(";")[0].replace("data:", "")
-        if not mime.startswith("text/"):
-            return ""
-        return base64.b64decode(b64).decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
+        return file_data if len(file_data.encode("utf-8")) < _EMBEDDED_RESOURCE_MAX_BYTES else ""
+    parsed = _parse_file_data_uri(file_data, max_bytes=_EMBEDDED_RESOURCE_MAX_BYTES)
+    if parsed is None:
         return ""
+    mime, raw = parsed
+    if not mime.startswith("text/"):
+        return ""
+    return raw.decode("utf-8", errors="replace")
 
 
 def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
@@ -1371,6 +1517,748 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     if not mime.startswith("image/") or not payload:
         return None
     return mime, payload
+
+
+def _parse_file_data_uri(
+    data_uri: object, *, max_bytes: int | None = None
+) -> tuple[str, bytes] | None:
+    """Decode a ``data:<mime>;base64,<payload>`` URI, checking *max_bytes* before decoding."""
+    if not isinstance(data_uri, str) or not data_uri.startswith("data:"):
+        return None
+    try:
+        meta, payload = data_uri.split(",", 1)
+    except ValueError:
+        return None
+    meta_parts = meta[len("data:") :].split(";")
+    mime = (meta_parts[0] or "application/octet-stream").strip().lower()
+    is_base64 = any(part.strip().lower() == "base64" for part in meta_parts[1:])
+    if max_bytes is not None:
+        if is_base64:
+            if len(payload) > max_bytes * 2 + 64:
+                return None
+            compact = "".join(payload.split())
+            pad = 2 if compact.endswith("==") else 1 if compact.endswith("=") else 0
+            estimated = (len(compact) // 4) * 3 - pad
+            if estimated >= max_bytes:
+                return None
+            payload = compact
+        elif len(payload) > max_bytes * 3:
+            return None
+    try:
+        raw = base64.b64decode(payload) if is_base64 else unquote(payload).encode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+    if max_bytes is not None and len(raw) >= max_bytes:
+        return None
+    return mime, raw
+
+
+def _is_text_mime_candidate(mime_type: str | None) -> bool:
+    """True when *mime_type* is text-like or unknown (subject to UTF-8/NUL validation)."""
+    if not mime_type:
+        return True
+    normalized = mime_type.split(";", 1)[0].strip().lower()
+    if normalized.startswith("text/"):
+        return True
+    if normalized in _TEXT_APPLICATION_MIME_TYPES:
+        return True
+    return normalized.endswith(("+json", "+xml"))
+
+
+def _guess_file_mime(path: Path) -> str:
+    """Guess a file's MIME type with common source-code suffix fallbacks."""
+    suffix = path.suffix.lower()
+    if suffix in _EXTRA_TEXT_MIME_BY_SUFFIX:
+        return _EXTRA_TEXT_MIME_BY_SUFFIX[suffix]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def _decode_text_bytes(raw: bytes) -> str | None:
+    """Decode *raw* strictly as UTF-8 text without NUL bytes, else ``None``."""
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _slice_line_range(text: str, start: int, end: int) -> str:
+    """Return 1-indexed inclusive lines ``start..end`` from *text*."""
+    if start < 1 or end < start:
+        return text
+    lines = text.splitlines(keepends=True)
+    return "".join(lines[start - 1 : end])
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes | None:
+    """Read up to *max_bytes* bytes from an already-opened regular-file descriptor."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    return b"".join(chunks)
+
+
+_INLINE_LINK_MATERIALIZE_MAX_BYTES = MAX_ATTACHMENT_UPLOAD_BYTES
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True when *path* is a symlink or Windows reparse point (fails closed on errors)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def _require_non_reparse_dir(path: Path) -> bool:
+    """Return True only when *path* is an existing real directory (not a symlink/reparse point)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag):
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int, Path] | None:
+    """Open an already-materialized session attachment anchored to ``attachments_root()``."""
+    if not session_key or not raw_path or "\x00" in raw_path:
+        return None
+    from omnigent.inner.native_attachments import attachments_root, session_attachment_dir
+
+    root = attachments_root()
+    session_dir = session_attachment_dir(session_key)
+    try:
+        rel = Path(raw_path).relative_to(session_dir)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if len(parts) != 2 or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return None
+    file_id, local_name = parts
+    validated_path = session_dir / file_id / local_name
+
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
+
+    if o_nofollow and o_directory and os.open in os.supports_dir_fd:
+        root_fd = session_fd = target_fd = -1
+        try:
+            root_fd = os.open(root, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+            session_fd = os.open(
+                session_dir.name,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=root_fd,
+            )
+            target_fd = os.open(
+                file_id,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=session_fd,
+            )
+            fd = os.open(
+                local_name,
+                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary,
+                dir_fd=target_fd,
+            )
+        except OSError:
+            return None
+        finally:
+            for dir_fd in (target_fd, session_fd, root_fd):
+                if dir_fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(dir_fd)
+    else:
+        win_handles: list[int] = []
+        root_norm: str | None = None
+        try:
+            if IS_WINDOWS:
+                root_handle = _open_windows_pinned_dir_handle(str(root))
+                if root_handle is None:
+                    return None
+                win_handles.append(root_handle)
+                root_norm = _windows_final_handle_path_raw(root_handle)
+                if root_norm is None:
+                    return None
+                session_handle = _open_windows_pinned_dir_handle(str(session_dir))
+                if session_handle is None:
+                    return None
+                win_handles.append(session_handle)
+                if _windows_final_handle_path_raw(session_handle) != os.path.normcase(
+                    os.path.join(root_norm, session_dir.name)
+                ):
+                    return None
+                target_dir_handle = _open_windows_pinned_dir_handle(str(session_dir / file_id))
+                if target_dir_handle is None:
+                    return None
+                win_handles.append(target_dir_handle)
+                if _windows_final_handle_path_raw(target_dir_handle) != os.path.normcase(
+                    os.path.join(root_norm, session_dir.name, file_id)
+                ):
+                    return None
+                if _is_reparse_or_symlink(validated_path):
+                    return None
+            elif (
+                not _require_non_reparse_dir(root)
+                or not _require_non_reparse_dir(session_dir)
+                or not _require_non_reparse_dir(session_dir / file_id)
+                or _is_reparse_or_symlink(validated_path)
+            ):
+                return None
+            try:
+                fd = os.open(
+                    validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary
+                )
+            except OSError:
+                return None
+            if IS_WINDOWS and root_norm is not None:
+                final_norm = _windows_final_handle_path(fd)
+                expected_norm = os.path.normcase(
+                    os.path.join(root_norm, session_dir.name, file_id, local_name)
+                )
+                if final_norm is None or final_norm != expected_norm:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    return None
+        finally:
+            for handle in reversed(win_handles):
+                _close_windows_handle(handle)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+    return fd, validated_path
+
+
+def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> Path | None:
+    """Write an inline upload into session attachments anchored to ``attachments_root()``."""
+    if not session_key or not raw or len(raw) > _INLINE_LINK_MATERIALIZE_MAX_BYTES:
+        return None
+    from omnigent.inner.native_attachments import (
+        attachments_root,
+        session_attachment_dir,
+    )
+
+    raw_base = Path(filename or "file").name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_base).strip(".") or "file"
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    file_id = f"acp-{digest}"
+    root = attachments_root()
+    session_dir = session_attachment_dir(session_key)
+    target_path = session_dir / file_id / safe_name
+
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
+
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return None
+
+    if o_nofollow and o_directory and os.open in os.supports_dir_fd:
+        root_fd = session_fd = target_fd = -1
+        try:
+            root_fd = os.open(root, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(session_dir.name, mode=0o700, dir_fd=root_fd)
+            session_fd = os.open(
+                session_dir.name,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=root_fd,
+            )
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(file_id, mode=0o700, dir_fd=session_fd)
+            target_fd = os.open(
+                file_id,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=session_fd,
+            )
+            try:
+                existing = os.stat(safe_name, dir_fd=target_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                if not stat.S_ISREG(existing.st_mode):
+                    return None
+                if existing.st_size == len(raw):
+                    return target_path
+            tmp_name = f".{safe_name}.{secrets.token_hex(4)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec | o_binary
+            created = False
+            published = False
+            try:
+                out_fd = os.open(tmp_name, flags, 0o600, dir_fd=target_fd)
+                created = True
+                try:
+                    view = memoryview(raw)
+                    written = 0
+                    while written < len(raw):
+                        written += os.write(out_fd, view[written:])
+                finally:
+                    os.close(out_fd)
+                os.replace(tmp_name, safe_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                published = True
+                return target_path
+            finally:
+                if created and not published:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name, dir_fd=target_fd)
+        except OSError:
+            return None
+        finally:
+            for dir_fd in (target_fd, session_fd, root_fd):
+                if dir_fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(dir_fd)
+    win_handles: list[int] = []
+    try:
+        root_norm: str | None = None
+        if IS_WINDOWS:
+            root_handle = _open_windows_pinned_dir_handle(str(root))
+            if root_handle is None:
+                return None
+            win_handles.append(root_handle)
+            root_norm = _windows_final_handle_path_raw(root_handle)
+            if root_norm is None:
+                return None
+        elif not _require_non_reparse_dir(root):
+            return None
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(session_dir, 0o700)
+        if IS_WINDOWS and root_norm is not None:
+            session_handle = _open_windows_pinned_dir_handle(str(session_dir))
+            if session_handle is None:
+                return None
+            win_handles.append(session_handle)
+            if _windows_final_handle_path_raw(session_handle) != os.path.normcase(
+                os.path.join(root_norm, session_dir.name)
+            ):
+                return None
+        elif not _require_non_reparse_dir(session_dir):
+            return None
+        target_dir = session_dir / file_id
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(target_dir, 0o700)
+        if IS_WINDOWS and root_norm is not None:
+            target_dir_handle = _open_windows_pinned_dir_handle(str(target_dir))
+            if target_dir_handle is None:
+                return None
+            win_handles.append(target_dir_handle)
+            if _windows_final_handle_path_raw(target_dir_handle) != os.path.normcase(
+                os.path.join(root_norm, session_dir.name, file_id)
+            ):
+                return None
+        elif not _require_non_reparse_dir(target_dir):
+            return None
+        try:
+            existing = os.lstat(target_path)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if _is_reparse_or_symlink(target_path) or not stat.S_ISREG(existing.st_mode):
+                return None
+            if existing.st_size == len(raw):
+                return target_path
+        tmp_path = target_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec | o_binary
+        created = False
+        published = False
+        try:
+            out_fd = os.open(tmp_path, flags, 0o600)
+            created = True
+            try:
+                if IS_WINDOWS and root_norm is not None:
+                    tmp_final = _windows_final_handle_path(out_fd)
+                    expected_tmp = os.path.normcase(
+                        os.path.join(root_norm, session_dir.name, file_id, tmp_path.name)
+                    )
+                    if tmp_final != expected_tmp:
+                        return None
+                view = memoryview(raw)
+                written = 0
+                while written < len(raw):
+                    written += os.write(out_fd, view[written:])
+            finally:
+                os.close(out_fd)
+            if _is_reparse_or_symlink(target_path):
+                return None
+            os.replace(tmp_path, target_path)
+            published = True
+            return target_path
+        finally:
+            if created and not published:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+    except OSError:
+        return None
+    finally:
+        for handle in reversed(win_handles):
+            _close_windows_handle(handle)
+
+
+def _build_resource_or_link_from_fd(
+    fd: int,
+    validated_path: Path,
+    *,
+    line_range: tuple[int, int] | None,
+    embedded_context: bool,
+    seen: set[tuple[Path, tuple[int, int] | None]] | None = None,
+) -> _AcpJsonObject | None:
+    """Build an ACP ``resource`` or ``resource_link`` from an already-validated regular fd."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    dedupe_key = (validated_path, line_range)
+    if seen is not None:
+        if dedupe_key in seen:
+            return None
+        seen.add(dedupe_key)
+    size = int(st.st_size)
+    mime_type = _guess_file_mime(validated_path)
+    uri = validated_path.as_uri()
+    if (
+        embedded_context
+        and size < _EMBEDDED_RESOURCE_MAX_BYTES
+        and (_is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream")
+    ):
+        raw = _read_fd_bounded(fd, _EMBEDDED_RESOURCE_MAX_BYTES)
+        if raw is not None and len(raw) < _EMBEDDED_RESOURCE_MAX_BYTES:
+            decoded = _decode_text_bytes(raw)
+            if decoded is not None:
+                text = (
+                    _slice_line_range(decoded, line_range[0], line_range[1])
+                    if line_range is not None
+                    else decoded
+                )
+                return {
+                    "type": "resource",
+                    "resource": {
+                        "uri": uri,
+                        "mimeType": (
+                            "text/plain" if mime_type == "application/octet-stream" else mime_type
+                        ),
+                        "text": text,
+                    },
+                }
+    return {
+        "type": "resource_link",
+        "uri": uri,
+        "name": validated_path.name,
+        "mimeType": mime_type,
+        "size": size,
+    }
+
+
+def _open_and_build_file_block(
+    root_dir: str,
+    raw_path: str,
+    *,
+    embedded_context: bool,
+    seen: set[tuple[Path, tuple[int, int] | None]] | None = None,
+    allow_line_range: bool = True,
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+) -> _AcpJsonObject | None:
+    """Atomically open a root-contained regular file and build an ACP resource block."""
+    cleaned = raw_path.strip()
+    if not cleaned or cleaned.endswith(("/", "\\")):
+        return None
+    try:
+        root_real = (
+            Path(workspace_real)
+            if workspace_real is not None
+            else Path(os.path.realpath(root_dir))
+        )
+    except OSError:
+        return None
+
+    candidates: list[tuple[str, tuple[int, int] | None]] = [(cleaned, None)]
+    if allow_line_range:
+        match = _ATTACHED_LINE_RANGE_RE.match(cleaned)
+        if match:
+            path_part = match.group(1)
+            start_line, end_line = int(match.group(2)), int(match.group(3))
+            if path_part and start_line >= 1 and end_line >= start_line:
+                candidates.append((path_part, (start_line, end_line)))
+
+    for rel_str, line_range in candidates:
+        opened = _open_workspace_regular_file_with_path(
+            root_dir,
+            rel_str,
+            workspace_fd=workspace_fd,
+            workspace_win_handle=workspace_win_handle,
+            workspace_real=str(root_real),
+        )
+        if opened is None:
+            continue
+        fd, validated_path = opened
+        try:
+            return _build_resource_or_link_from_fd(
+                fd,
+                validated_path,
+                line_range=line_range,
+                embedded_context=embedded_context,
+                seen=seen,
+            )
+        except OSError:
+            continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return None
+
+
+def _build_attached_marker_block(
+    raw_path: str,
+    *,
+    cwd: str | None,
+    allow_workspace_mentions: bool,
+    session_key: str | None,
+    embedded_context: bool,
+    seen: set[tuple[Path, tuple[int, int] | None]] | None = None,
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+) -> _AcpJsonObject | None:
+    """Resolve an ``[Attached: <path>]`` marker against session uploads or workspace."""
+    cleaned = raw_path.strip()
+    if session_key and cleaned and os.path.isabs(cleaned):
+        opened = _open_session_attachment_file(session_key, cleaned)
+        if opened is not None:
+            fd, validated_path = opened
+            try:
+                return _build_resource_or_link_from_fd(
+                    fd,
+                    validated_path,
+                    line_range=None,
+                    embedded_context=embedded_context,
+                    seen=seen,
+                )
+            except OSError:
+                return None
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+    if allow_workspace_mentions and cwd:
+        return _open_and_build_file_block(
+            cwd,
+            cleaned,
+            embedded_context=embedded_context,
+            seen=seen,
+            allow_line_range=True,
+            workspace_fd=workspace_fd,
+            workspace_win_handle=workspace_win_handle,
+            workspace_real=workspace_real,
+        )
+    return None
+
+
+def _extract_attached_file_blocks(
+    text: str,
+    *,
+    cwd: str | None,
+    allow_workspace_mentions: bool,
+    session_key: str | None,
+    embedded_context: bool,
+    seen: set[tuple[Path, tuple[int, int] | None]],
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+) -> list[_AcpJsonObject]:
+    """Turn ``[Attached: <path>]`` markers inside *text* into ACP resource blocks."""
+    if not text or (not allow_workspace_mentions and not session_key):
+        return []
+    blocks: list[_AcpJsonObject] = []
+    for match in _ATTACHED_FILE_MARKER_RE.finditer(text):
+        block = _build_attached_marker_block(
+            match.group(1),
+            cwd=cwd,
+            allow_workspace_mentions=allow_workspace_mentions,
+            session_key=session_key,
+            embedded_context=embedded_context,
+            seen=seen,
+            workspace_fd=workspace_fd,
+            workspace_win_handle=workspace_win_handle,
+            workspace_real=workspace_real,
+        )
+        if block is not None:
+            blocks.append(block)
+    return blocks
+
+
+def _build_input_file_block(
+    block: Mapping[str, object],
+    *,
+    embedded_context: bool,
+    cwd: str | None,
+    allow_workspace_mentions: bool,
+    session_key: str | None,
+    seen: set[tuple[Path, tuple[int, int] | None]],
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+) -> _AcpJsonObject | None:
+    """Convert a Responses-API ``input_file`` block into an ACP resource or resource_link."""
+    for path_key in ("file_path", "path"):
+        raw_path = block.get(path_key)
+        if isinstance(raw_path, str) and raw_path.strip():
+            built = _build_attached_marker_block(
+                raw_path,
+                cwd=cwd,
+                allow_workspace_mentions=allow_workspace_mentions or bool(cwd),
+                session_key=session_key,
+                embedded_context=embedded_context,
+                seen=seen,
+                workspace_fd=workspace_fd,
+                workspace_win_handle=workspace_win_handle,
+                workspace_real=workspace_real,
+            )
+            if built is not None:
+                return built
+
+    file_data = block.get("file_data")
+    if not file_data:
+        return None
+    filename = block.get("filename") or block.get("file_id") or "file"
+    name = str(filename)
+
+    if embedded_context:
+        parsed_small = _parse_file_data_uri(file_data, max_bytes=_EMBEDDED_RESOURCE_MAX_BYTES)
+        if parsed_small is not None:
+            mime_type, raw = parsed_small
+            if mime_type == "application/octet-stream":
+                guessed = _guess_file_mime(Path(name))
+                if guessed != "application/octet-stream":
+                    mime_type = guessed
+            if _is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream":
+                decoded = _decode_text_bytes(raw)
+                if decoded is not None:
+                    return {
+                        "type": "resource",
+                        "resource": {
+                            "uri": f"attachment:///{quote(Path(name).name)}",
+                            "mimeType": (
+                                "text/plain"
+                                if mime_type == "application/octet-stream"
+                                else mime_type
+                            ),
+                            "text": decoded,
+                        },
+                    }
+
+    if session_key:
+        parsed_link = _parse_file_data_uri(
+            file_data, max_bytes=_INLINE_LINK_MATERIALIZE_MAX_BYTES + 1
+        )
+        if parsed_link is not None:
+            mime_type, raw = parsed_link
+            if mime_type == "application/octet-stream":
+                guessed = _guess_file_mime(Path(name))
+                if guessed != "application/octet-stream":
+                    mime_type = guessed
+            materialized = _materialize_inline_upload(session_key, name, raw)
+            if materialized is not None:
+                return {
+                    "type": "resource_link",
+                    "uri": materialized.as_uri(),
+                    "name": materialized.name,
+                    "mimeType": mime_type,
+                    "size": len(raw),
+                }
+    return None
+
+
+def _extract_compaction_text(value: object, *, strip: bool = True) -> str:
+    """Extract text from an ACP v1 compaction summary (string, block, or block array)."""
+    if isinstance(value, str):
+        return value.strip() if strip else value
+    if isinstance(value, dict):
+        text = value.get("text")
+        if not isinstance(text, str):
+            return ""
+        return text.strip() if strip else text
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+        joined = "".join(parts)
+        return joined.strip() if strip else joined
+    return ""
+
+
+def _extract_leading_slash_command(text: str) -> str | None:
+    """Return the normalized leading slash command name (without ``/``), else ``None``."""
+    stripped = text.lstrip()
+    if not stripped.startswith("/"):
+        return None
+    token = stripped.split(None, 1)[0][1:].lower()
+    return token or None
+
+
+@dataclass
+class _CompactionTrack:
+    """Per-``compactionId`` state accumulated during a turn."""
+
+    started: bool = False
+    completed: bool = False
+    failed: bool = False
+    summary_parts: list[str] = field(default_factory=list)
+
+
+def _extract_compact_command(
+    messages: Sequence[object],
+    latest_user_idx: int | None,
+    latest_text: str,
+) -> str | None:
+    """Return the trimmed ``/compact`` prompt when the latest user turn is a bare command."""
+    stripped = latest_text.strip()
+    if not stripped:
+        return None
+    first_token = stripped.split(None, 1)[0].lower()
+    if first_token != "/compact":
+        return None
+    if latest_user_idx is not None and 0 <= latest_user_idx < len(messages):
+        msg = messages[latest_user_idx]
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            for block in msg["content"]:
+                if isinstance(block, dict) and block.get("type") in ("input_image", "input_file"):
+                    return None
+    return stripped
 
 
 def _is_auth_required_error(error: object) -> bool:
@@ -1596,6 +2484,7 @@ class AcpExecutor(Executor):
         self._session_close_supported: bool = False
         self._keep_warm_active: bool = False
         self._keep_warm_tool_attempted: bool = False
+        self._embedded_context_supported: bool = False
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
         self._authenticated: bool = False
@@ -1630,9 +2519,21 @@ class AcpExecutor(Executor):
         self._workspace_real_path: str | None = None
         self._windows_reap_task: asyncio.Task[None] | None = None
 
-        # Context-window size (tokens) reported via ``usage_update``; surfaced by
-        # :meth:`max_context_tokens` so the UI context meter fills.
+        # Context-window size and fill (tokens) reported via ``usage_update``;
+        # surfaced via :meth:`max_context_tokens` and ``TurnComplete.usage`` so
+        # the UI context meter and session info fill.
         self._context_window: int | None = None
+        self._context_tokens: int | None = None
+        self._turn_context_tokens: int | None = None
+        # Slash commands advertised via ``available_commands_update``; exposed
+        # to the web ``/`` menu and used to gate ACP ``/compact`` routing.
+        self._available_commands: list[dict[str, Any]] = []
+        self._available_commands_received: bool = False
+        self._available_commands_event: asyncio.Event | None = None
+        # Buffered startup updates received before session/new assigns _session_id.
+        self._startup_session_updates: list[tuple[object, _AcpJsonObject]] = []
+        # Per-compactionId signal tracking for ``compaction_update`` / ``/compact``.
+        self._turn_compactions: dict[str, _CompactionTrack] = {}
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -1688,6 +2589,7 @@ class AcpExecutor(Executor):
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
         self._image_supported = False
+        self._embedded_context_supported = False
         self._authenticated = False
         self._auth_advertisement = {}
         self._reset_session_state()
@@ -2142,11 +3044,31 @@ class AcpExecutor(Executor):
                         if self._is_agy_acp and isinstance(params, dict):
                             self._note_agy_interaction_activity(params.get("sessionId"), update)
                         if update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION:
+                            previous_model = self._active_model
                             self._note_config_options(update.get("configOptions"))
+                            if self._active_model and self._active_model != previous_model:
+                                await self._queue.put(
+                                    {"_omnigent_model_changed": self._active_model}
+                                )
                             continue
                         if update.get("sessionUpdate") == "current_mode_update":
                             self._note_session_modes(update)
                             continue
+                        if update.get("sessionUpdate") == _UPDATE_AVAILABLE_COMMANDS:
+                            upd_sid = params.get("sessionId") if isinstance(params, dict) else None
+                            if self._session_id is None:
+                                if len(self._startup_session_updates) < 64:
+                                    self._startup_session_updates.append((upd_sid, update))
+                            elif upd_sid == self._session_id:
+                                self._note_available_commands(update.get("availableCommands"))
+                            continue
+                        if update.get("sessionUpdate") == _UPDATE_USAGE:
+                            upd_sid = params.get("sessionId") if isinstance(params, dict) else None
+                            if self._session_id is None:
+                                if len(self._startup_session_updates) < 64:
+                                    self._startup_session_updates.append((upd_sid, update))
+                            elif upd_sid == self._session_id:
+                                self._note_usage_update(update, in_turn=False)
                     await self._queue.put(msg)
         except (asyncio.CancelledError, EOFError):
             # Expected during shutdown / after the subprocess closes stdout.
@@ -2315,6 +3237,7 @@ class AcpExecutor(Executor):
                             "writeTextFile": self._fs_delegation,
                         },
                         "terminal": False,
+                        "session": {"compaction": {}},
                     },
                     **(
                         {"_meta": {"omnigent": {"start_effort": self._start_effort}}}
@@ -2338,7 +3261,8 @@ class AcpExecutor(Executor):
             if isinstance(result, dict)
             else {}
         )
-        self._image_supported = bool(prompt_caps.get("image"))
+        self._image_supported = prompt_caps.get("image") is True
+        self._embedded_context_supported = prompt_caps.get("embeddedContext") is True
         session_caps = (
             result.get("agentCapabilities", {}).get("sessionCapabilities", {})
             if isinstance(result, dict)
@@ -2470,6 +3394,16 @@ class AcpExecutor(Executor):
             raise RuntimeError("ACP session/new crossed process generation")
         self._context_source.bind(attempt, server_session_id)
         self._session_id = session_id
+        if self._startup_session_updates:
+            buffered = list(self._startup_session_updates)
+            self._startup_session_updates.clear()
+            for upd_sid, upd in buffered:
+                if upd_sid != session_id:
+                    continue
+                if upd.get("sessionUpdate") == _UPDATE_AVAILABLE_COMMANDS:
+                    self._note_available_commands(upd.get("availableCommands"))
+                elif upd.get("sessionUpdate") == _UPDATE_USAGE:
+                    self._note_usage_update(upd, in_turn=False)
         # Capture the agent's advertised model from session/new's config options, so a
         # turn's usage can name it. Agents that report the model here (e.g. jcode) would
         # otherwise leave it unknown until a later config_option_update, leaving the
@@ -3805,20 +4739,62 @@ class AcpExecutor(Executor):
         blocks: list[object],
         *,
         image_supported: bool,
+        embedded_context_supported: bool = False,
+        cwd: str | None = None,
+        allow_workspace_mentions: bool = False,
+        session_key: str | None = None,
+        workspace_fd: int | None = None,
+        workspace_win_handle: int | None = None,
+        workspace_real: str | None = None,
     ) -> list[_AcpJsonObject]:
         """Translate message blocks to ACP blocks without changing their order."""
         out: list[_AcpJsonObject] = []
+        seen_files: set[tuple[Path, tuple[int, int] | None]] = set()
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "input_image" and image_supported:
+            btype = block.get("type")
+            if btype == "input_image" and image_supported:
                 images = cls._image_blocks_from_content([block])
                 if images:
                     out.extend(images)
                     continue
+            if btype == "input_file" and (
+                embedded_context_supported or allow_workspace_mentions or session_key or cwd
+            ):
+                file_block = _build_input_file_block(
+                    block,
+                    embedded_context=embedded_context_supported,
+                    cwd=cwd,
+                    allow_workspace_mentions=allow_workspace_mentions,
+                    session_key=session_key,
+                    seen=seen_files,
+                    workspace_fd=workspace_fd,
+                    workspace_win_handle=workspace_win_handle,
+                    workspace_real=workspace_real,
+                )
+                if file_block is not None:
+                    out.append(file_block)
+                    continue
             text = cls._text_from_blocks([block], emit_image_marker=not image_supported)
             if text:
                 out.append({"type": "text", "text": text})
+                if btype in ("input_text", "output_text", "text") and (
+                    allow_workspace_mentions or session_key
+                ):
+                    out.extend(
+                        _extract_attached_file_blocks(
+                            text,
+                            cwd=cwd,
+                            allow_workspace_mentions=allow_workspace_mentions,
+                            session_key=session_key,
+                            embedded_context=embedded_context_supported,
+                            seen=seen_files,
+                            workspace_fd=workspace_fd,
+                            workspace_win_handle=workspace_win_handle,
+                            workspace_real=workspace_real,
+                        )
+                    )
         return out
 
     @classmethod
@@ -3876,6 +4852,66 @@ class AcpExecutor(Executor):
         """Return the agent's reported context-window size, if observed yet."""
         return self._context_window
 
+    def available_commands(self) -> list[dict[str, Any]]:
+        """Return the slash commands advertised by ``available_commands_update``."""
+        return [dict(cmd) for cmd in self._available_commands]
+
+    def available_commands_known(self) -> bool:
+        """Return whether an ``available_commands_update`` has been observed for this session."""
+        return self._available_commands_received
+
+    def has_live_session(self) -> bool:
+        """Return whether a live ACP session with prior context is ready for controls."""
+        return (
+            self._session_id is not None
+            and self._system_prompt_sent
+            and self._proc is not None
+            and self._proc.returncode is None
+        )
+
+    def supports_compact_command(self) -> bool:
+        """Return whether the live session advertised a ``compact`` command."""
+        return any(cmd.get("name") == "compact" for cmd in self._available_commands)
+
+    def _note_available_commands(self, raw_commands: object) -> None:
+        """Cache slash commands from an ACP ``available_commands_update``."""
+        if not isinstance(raw_commands, list):
+            return
+        parsed: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in raw_commands:
+            if not isinstance(entry, dict):
+                continue
+            raw_name = entry.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.strip().lstrip("/")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            description = entry.get("description")
+            parsed.append(
+                {
+                    "name": name,
+                    "description": description.strip() if isinstance(description, str) else "",
+                }
+            )
+        self._available_commands = parsed
+        self._available_commands_received = True
+        if self._available_commands_event is not None:
+            self._available_commands_event.set()
+
+    def _note_usage_update(self, update: _AcpJsonObject, *, in_turn: bool = False) -> None:
+        """Record ``size`` (context window) and ``used`` (context fill) from ``usage_update``."""
+        size = update.get("size")
+        if type(size) is int and size > 0:
+            self._context_window = size
+        used = update.get("used")
+        if type(used) is int and used >= 0:
+            self._context_tokens = used
+            if in_turn:
+                self._turn_context_tokens = used
+
     @staticmethod
     def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
         """Map an agent's final ``result.usage`` to Omnigent's usage keys.
@@ -3928,6 +4964,38 @@ class AcpExecutor(Executor):
         if self._active_model:
             usage = {"model": self._active_model, **(usage or {})}
         return usage
+
+    def _resolve_context_tokens(self, usage: Mapping[str, Any] | None) -> int | None:
+        """Resolve context-window fill from ``usage_update.used`` or ``result.usage``."""
+        if self._turn_context_tokens is not None:
+            return self._turn_context_tokens
+        if usage:
+            total = usage.get("total_tokens")
+            if type(total) is int and total >= 0:
+                return total
+            input_tok = usage.get("input_tokens")
+            if type(input_tok) is int and input_tok >= 0:
+                cache_read = usage.get("cache_read_input_tokens")
+                cache_create = usage.get("cache_creation_input_tokens")
+                return (
+                    input_tok
+                    + (cache_read if type(cache_read) is int and cache_read >= 0 else 0)
+                    + (cache_create if type(cache_create) is int and cache_create >= 0 else 0)
+                )
+        return self._context_tokens
+
+    def _turn_usage(self, result: _AcpJsonObject) -> dict[str, Any] | None:
+        """Build final ``TurnComplete.usage`` with context fill and window readings."""
+        base = self._usage_with_active_model(result)
+        context_tokens = self._resolve_context_tokens(base)
+        out: dict[str, Any] = dict(base) if base else {}
+        if context_tokens is not None:
+            out["context_tokens"] = context_tokens
+        if self._context_window is not None and self._context_window > 0:
+            out["context_window"] = self._context_window
+            if self._active_model:
+                out["context_model"] = self._active_model
+        return out or None
 
     def _is_bridge_tool_call(self, name: str, update: _AcpJsonObject) -> bool:
         """True when this tool call reaches Omnigent through the MCP bridge.
@@ -3996,6 +5064,14 @@ class AcpExecutor(Executor):
         self._reader_agy_bg_work = None
         self._denied_turn_tools.clear()
         self._bridge_tool_aliases = frozenset()
+        self._context_window = None
+        self._context_tokens = None
+        self._turn_context_tokens = None
+        self._available_commands = []
+        self._available_commands_received = False
+        self._available_commands_event = None
+        self._startup_session_updates.clear()
+        self._turn_compactions.clear()
 
     def _handle_session_update(
         self,
@@ -4213,9 +5289,78 @@ class AcpExecutor(Executor):
                     ):
                         self._tainted_interaction_calls.add(call_id)
         elif update_type == _UPDATE_USAGE:
-            size = update.get("size")
-            if isinstance(size, int) and size > 0:
-                self._context_window = size
+            if self._session_id is None or update_session_id == self._session_id:
+                self._note_usage_update(update, in_turn=True)
+        elif update_type == _UPDATE_AVAILABLE_COMMANDS:
+            if self._session_id is None or update_session_id == self._session_id:
+                self._note_available_commands(update.get("availableCommands"))
+        elif update_type == _UPDATE_COMPACTION_SUMMARY_CHUNK:
+            if self._session_id is None or update_session_id == self._session_id:
+                raw_cid = update.get("compactionId")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid else "__default__"
+                track = self._turn_compactions.setdefault(cid, _CompactionTrack())
+                if not track.completed and not track.failed:
+                    chunk = _extract_compaction_text(update.get("content"), strip=False) or (
+                        update.get("text", "") if isinstance(update.get("text"), str) else ""
+                    )
+                    if chunk:
+                        track.summary_parts.append(chunk)
+        elif update_type == _UPDATE_COMPACTION:
+            if self._session_id is None or update_session_id == self._session_id:
+                raw_cid = update.get("compactionId")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid else "__default__"
+                track = self._turn_compactions.setdefault(cid, _CompactionTrack())
+                if not track.completed and not track.failed:
+                    raw_status = update.get("status") or update.get("state") or ""
+                    status_str = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+                    summary_from_frame = _extract_compaction_text(
+                        update.get("summary")
+                    ) or _extract_compaction_text(update.get("content"))
+                    post_tokens: int | None = None
+                    for tok_key in (
+                        "tokensAfter",
+                        "postTokens",
+                        "tokenCount",
+                        "used",
+                        "afterTokens",
+                    ):
+                        val = update.get(tok_key)
+                        if type(val) is int and val >= 0:
+                            post_tokens = val
+                            break
+                    if post_tokens is None and isinstance(update.get("usage"), dict):
+                        used_val = update["usage"].get("used")
+                        if type(used_val) is int and used_val >= 0:
+                            post_tokens = used_val
+                    if status_str in ("in_progress", "started", "starting", "running", "pending"):
+                        if not track.started:
+                            already_started = any(
+                                t.started for t in self._turn_compactions.values()
+                            )
+                            track.started = True
+                            if not already_started:
+                                events.append(CompactionStarted())
+                    elif status_str in ("failed", "error", "cancelled", "canceled"):
+                        track.failed = True
+                    elif status_str in (
+                        "completed",
+                        "complete",
+                        "done",
+                        "finished",
+                        "succeeded",
+                    ) or (not status_str and (summary_from_frame or track.summary_parts)):
+                        track.completed = True
+                        if post_tokens is not None:
+                            self._context_tokens = post_tokens
+                            self._turn_context_tokens = post_tokens
+                        summary_text = summary_from_frame or "".join(track.summary_parts).strip()
+                        events.append(
+                            CompactionComplete(
+                                summary=summary_text,
+                                token_count=post_tokens,
+                                model=self._active_model,
+                            )
+                        )
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -5235,6 +6380,17 @@ class AcpExecutor(Executor):
                     and update.get("sessionUpdate") == "current_mode_update"
                 ):
                     self._note_session_modes(update)
+                elif (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") == _UPDATE_AVAILABLE_COMMANDS
+                ):
+                    upd_sid = params.get("sessionId") if isinstance(params, dict) else None
+                    if self._session_id is None or upd_sid == self._session_id:
+                        self._note_available_commands(update.get("availableCommands"))
+                elif isinstance(update, dict) and update.get("sessionUpdate") == _UPDATE_USAGE:
+                    upd_sid = params.get("sessionId") if isinstance(params, dict) else None
+                    if self._session_id is None or upd_sid == self._session_id:
+                        self._note_usage_update(update, in_turn=False)
             elif stale.get("id") is not None and stale.get("method"):
                 await self._respond_to_agent_request(stale)
 
@@ -5380,8 +6536,22 @@ class AcpExecutor(Executor):
         image_blocks: list[_AcpJsonObject] = []
         ordered_prompt_blocks: list[_AcpJsonObject] | None = None
         latest_user_idx: int | None = None
+        raw_conv_id = config.extra.get("conversation_id") if config is not None else None
+        omnigent_session_id: str | None = (
+            raw_conv_id if isinstance(raw_conv_id, str) and raw_conv_id else None
+        )
+        if omnigent_session_id is None:
+            for msg in reversed(messages):
+                if (
+                    isinstance(msg, dict)
+                    and isinstance(msg.get("session_id"), str)
+                    and msg["session_id"]
+                ):
+                    omnigent_session_id = msg["session_id"]
+                    break
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None
+        allow_workspace_mentions = self._is_agy_acp
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
             role = msg.get("role", "") if isinstance(msg, dict) else ""
@@ -5396,6 +6566,13 @@ class AcpExecutor(Executor):
                     ordered_prompt_blocks = self._ordered_prompt_blocks(
                         content,
                         image_supported=self._image_supported,
+                        embedded_context_supported=self._embedded_context_supported,
+                        cwd=self._cwd,
+                        allow_workspace_mentions=allow_workspace_mentions,
+                        session_key=omnigent_session_id,
+                        workspace_fd=self._workspace_dir_fd,
+                        workspace_win_handle=self._workspace_win_handle,
+                        workspace_real=self._workspace_real_path,
                     )
                     user_text = self._text_from_blocks(
                         content, emit_image_marker=not self._image_supported
@@ -5403,14 +6580,59 @@ class AcpExecutor(Executor):
                 break
 
         latest_text = user_text
+        compact_command = _extract_compact_command(messages, latest_user_idx, latest_text)
+        is_compact_turn = False
+        if compact_command is not None:
+            if (
+                self._is_agy_acp
+                and not self._available_commands_received
+                and self._proc is not None
+            ):
+                if self._available_commands_event is None:
+                    self._available_commands_event = _AsyncioEvent()
+                if not self._available_commands_received:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self._available_commands_event.wait(),
+                            timeout=_COMPACT_COMMANDS_WAIT_SECONDS,
+                        )
+                await self._drain_stale_queue()
+            if self.supports_compact_command():
+                if fresh_session:
+                    yield ExecutorError(
+                        message="Nothing to compact in a fresh ACP session yet.",
+                        retryable=False,
+                        preserve_session=True,
+                    )
+                    return
+                is_compact_turn = True
+            elif self._is_agy_acp:
+                yield ExecutorError(
+                    message="This ACP session does not advertise /compact.",
+                    retryable=False,
+                    preserve_session=True,
+                )
+                return
+
+        leading_cmd = _extract_leading_slash_command(latest_text)
+        is_advertised_command = leading_cmd is not None and any(
+            cmd.get("name", "").lower() == leading_cmd for cmd in self._available_commands
+        )
 
         # On a fresh session, replay prior conversation so a subprocess restart
         # (after the agent process exits) or a session reset doesn't drop the
         # thread. A ``/model`` switch no longer respawns — it reconfigures the
         # live session (see ``_apply_model_override``) — so it never reaches here.
-        if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
+        fresh_context_parts: list[str] = []
+        if (
+            not is_compact_turn
+            and fresh_session
+            and latest_user_idx is not None
+            and latest_user_idx > 0
+        ):
             history_prefix = self._history_prefix(messages[:latest_user_idx])
-            user_text = f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
+            if history_prefix:
+                fresh_context_parts.append(history_prefix)
 
         # ACP has no system-prompt field. When inject_system_prompt is enabled
         # (the default), fold the Omnigent system prompt into the first turn so
@@ -5418,30 +6640,76 @@ class AcpExecutor(Executor):
         # Pi forks like omp that fully own their own system prompt), skip the
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
-        if fresh_session:
+        if not is_compact_turn and fresh_session:
             if system_prompt and self._config.inject_system_prompt:
-                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
+                fresh_context_parts.insert(0, system_prompt)
             self._system_prompt_sent = True
 
-        if ordered_prompt_blocks is None:
-            prompt_blocks: list[_AcpJsonObject] = []
+        if not is_compact_turn and fresh_context_parts and not is_advertised_command:
+            if len(fresh_context_parts) == 2:
+                joined_prefix = f"{fresh_context_parts[0]}\n\n{fresh_context_parts[1]}"
+                user_text = f"{joined_prefix}\n\nuser: {user_text}" if user_text else joined_prefix
+            elif (
+                latest_user_idx is not None
+                and latest_user_idx > 0
+                and not (system_prompt and self._config.inject_system_prompt)
+            ):
+                user_text = (
+                    f"{fresh_context_parts[0]}\n\nuser: {user_text}"
+                    if user_text
+                    else fresh_context_parts[0]
+                )
+            else:
+                user_text = (
+                    f"{fresh_context_parts[0]}\n\n{user_text}"
+                    if user_text
+                    else fresh_context_parts[0]
+                )
+
+        if is_compact_turn:
+            prompt_blocks = [{"type": "text", "text": compact_command or "/compact"}]
+        elif ordered_prompt_blocks is None:
+            prompt_blocks = []
             if user_text or not image_blocks:
                 prompt_blocks.append({"type": "text", "text": user_text})
+            prompt_blocks.extend(
+                _extract_attached_file_blocks(
+                    latest_text,
+                    cwd=self._cwd,
+                    allow_workspace_mentions=allow_workspace_mentions,
+                    session_key=omnigent_session_id,
+                    embedded_context=self._embedded_context_supported,
+                    seen=set(),
+                    workspace_fd=self._workspace_dir_fd,
+                    workspace_win_handle=self._workspace_win_handle,
+                    workspace_real=self._workspace_real_path,
+                )
+            )
             prompt_blocks.extend(image_blocks)
+            if is_advertised_command and fresh_context_parts:
+                prompt_blocks.append({"type": "text", "text": "\n\n".join(fresh_context_parts)})
         else:
             prefix = (
-                user_text[: -len(latest_text)]
-                if latest_text and user_text.endswith(latest_text)
-                else user_text
+                ""
+                if is_advertised_command
+                else (
+                    user_text[: -len(latest_text)]
+                    if latest_text and user_text.endswith(latest_text)
+                    else user_text
+                )
             )
             prompt_blocks = (
                 [{"type": "text", "text": prefix}] if prefix else []
             ) + ordered_prompt_blocks
+            if is_advertised_command and fresh_context_parts:
+                prompt_blocks.append({"type": "text", "text": "\n\n".join(fresh_context_parts)})
             if not prompt_blocks:
                 prompt_blocks = [{"type": "text", "text": ""}]
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
+        self._turn_context_tokens = None
+        self._turn_compactions.clear()
         self._tool_raw_meta.clear()
         self._permission_calls.clear()
         self._answered_permission_calls.clear()
@@ -5456,6 +6724,12 @@ class AcpExecutor(Executor):
             yield SessionModeChanged(
                 mode=reported_mode, requested_mode=requested_mode, selection_id=mode_selection
             )
+        reported_model = self._active_model
+        if reported_model:
+            yield SessionModelChanged(model=reported_model)
+        if is_compact_turn:
+            self._turn_compactions["__default__"] = _CompactionTrack(started=True)
+            yield CompactionStarted()
 
         self._rpc_id += 1
         req_id = self._rpc_id
@@ -5580,14 +6854,31 @@ class AcpExecutor(Executor):
                     if marker_triggered and not self._queue.empty():
                         prompt_wait_declined = True
                         continue
-                    usage = (
-                        self._usage_with_active_model(result) if isinstance(result, dict) else None
-                    )
+                    usage = self._turn_usage(result) if isinstance(result, dict) else None
                     if self._active_mode and self._active_mode != reported_mode:
                         yield SessionModeChanged(
                             mode=self._active_mode,
                             requested_mode=requested_mode,
                             selection_id=mode_selection,
+                        )
+                    if self._active_model and self._active_model != reported_model:
+                        yield SessionModelChanged(model=self._active_model)
+                    if (
+                        is_compact_turn
+                        and self._is_agy_acp
+                        and stop_reason == "end_turn"
+                        and not any(
+                            t.completed or t.failed for t in self._turn_compactions.values()
+                        )
+                    ):
+                        track = self._turn_compactions.setdefault(
+                            "__default__", _CompactionTrack()
+                        )
+                        track.completed = True
+                        yield CompactionComplete(
+                            summary="",
+                            token_count=None,
+                            model=self._active_model,
                         )
                     yield TurnComplete(response="".join(accumulated_text), usage=usage)
                     return
@@ -5691,6 +6982,13 @@ class AcpExecutor(Executor):
 
                 if notification.get("_omnigent_prompt_done") == req_id:
                     prompt_marker_seen = True
+                    continue
+
+                changed_model = notification.get("_omnigent_model_changed")
+                if isinstance(changed_model, str) and changed_model:
+                    if changed_model != reported_model:
+                        reported_model = changed_model
+                        yield SessionModelChanged(model=reported_model)
                     continue
 
                 if notification.get("type") == "error":
@@ -5858,12 +7156,30 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
 
-            usage = self._usage_with_active_model(prompt_result)
+            usage = self._turn_usage(prompt_result)
             if self._active_mode and self._active_mode != reported_mode:
                 yield SessionModeChanged(
                     mode=self._active_mode,
                     requested_mode=requested_mode,
                     selection_id=mode_selection,
+                )
+            if self._active_model and self._active_model != reported_model:
+                yield SessionModelChanged(model=self._active_model)
+            prompt_stop_reason = (
+                prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
+            )
+            if (
+                is_compact_turn
+                and self._is_agy_acp
+                and prompt_stop_reason == "end_turn"
+                and not any(t.completed or t.failed for t in self._turn_compactions.values())
+            ):
+                track = self._turn_compactions.setdefault("__default__", _CompactionTrack())
+                track.completed = True
+                yield CompactionComplete(
+                    summary="",
+                    token_count=None,
+                    model=self._active_model,
                 )
             yield TurnComplete(response="".join(accumulated_text), usage=usage)
         finally:

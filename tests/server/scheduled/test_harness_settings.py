@@ -623,6 +623,43 @@ def test_codex_session_info_requires_the_observed_runner(runner_id: str | None) 
     assert session_permission_mode(session, "codex-native") == expected
 
 
+@pytest.mark.parametrize(
+    ("harness", "labels", "expected"),
+    [
+        (
+            "ag-acp",
+            {"omnigent.acp.permission_tier": "auto", "omnigent.acp.session_mode": "default"},
+            "auto",
+        ),
+        ("ag-acp", {"omnigent.acp.permission_tier": "full"}, "full"),
+        (
+            "ag-acp",
+            {
+                "omnigent.acp.permission_tier": "full",
+                "omnigent.permission_tier.state": (
+                    '{"revision":2,"status":"switching","transaction_id":"live-1"}'
+                ),
+            },
+            "unknown",
+        ),
+        ("ag-acp", {"omnigent.acp.session_mode": "auto_edit"}, "auto_edit"),
+        ("acp:neutral", {"omnigent.acp.session_mode": "review"}, "review"),
+        ("ag-acp", {}, None),
+    ],
+)
+def test_acp_session_permission_mode_reports_tier_or_vendor_mode(
+    harness: str, labels: dict[str, str], expected: str | None
+) -> None:
+    session = SimpleNamespace(labels=labels, terminal_launch_args=None)
+    assert session_permission_mode(session, harness) == expected
+    assert (
+        creator_session_launch_options(
+            session, harness=harness, creator_harness=harness, on_creator_host=True
+        )
+        is None
+    )
+
+
 _CUSTOM_HANDLER_CONFIG = yaml.dump(
     {
         "spec_version": 1,

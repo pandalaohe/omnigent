@@ -3976,16 +3976,12 @@ def _accumulate_session_usage(
     return _priced_cost_for_display(new_current)
 
 
-async def _persist_relay_reported_model(
-    resp_obj: dict[str, Any],
+async def _persist_reported_model_value(
+    raw_model: object,
     session_id: str,
     conversation_store: ConversationStore,
 ) -> None:
-    """Persist the concrete model reported by an SDK harness response."""
-    usage_obj = resp_obj.get("usage")
-    if not isinstance(usage_obj, dict):
-        return
-    raw_model = usage_obj.get("model")
+    """Persist and broadcast a concrete harness-reported model id."""
     model = concrete_reported_model(raw_model)
     if model is None:
         return
@@ -4006,6 +4002,18 @@ async def _persist_relay_reported_model(
             reported=True,
         ).model_dump(exclude_none=True),
     )
+
+
+async def _persist_relay_reported_model(
+    resp_obj: dict[str, Any],
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """Persist the concrete model reported by an SDK harness response."""
+    usage_obj = resp_obj.get("usage")
+    if not isinstance(usage_obj, dict):
+        return
+    await _persist_reported_model_value(usage_obj.get("model"), session_id, conversation_store)
 
 
 # Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
@@ -14363,6 +14371,13 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    if evt_type == "session.model" and event.get("reported") is True:
+                        await _persist_reported_model_value(
+                            event.get("model"),
+                            session_id,
+                            conversation_store,
+                        )
+                        continue
                     if evt_type == "session.permission_mode" and event.get("harness") == "acp":
                         from omnigent.sdk_permission_modes import (
                             ACP_SESSION_MODE_LABEL_KEY,

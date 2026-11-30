@@ -362,6 +362,11 @@ class _ScriptedHarnessClient:
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
 
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        """Default GET stub returning 404 for optional harness endpoints."""
+        del url, kwargs
+        return httpx.Response(404)
+
     def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout

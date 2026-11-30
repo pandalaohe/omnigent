@@ -4056,13 +4056,20 @@ def _persist_external_model_options(
             continue
         seen.add(model_id)
         display = raw.get("displayName") if isinstance(raw, dict) else None
-        options.append(
-            {
-                "id": model_id,
-                "displayName": display if isinstance(display, str) and display else model_id,
-                "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
-            }
+        raw_efforts = raw.get("efforts") if isinstance(raw, dict) else None
+        efforts = (
+            [e for e in raw_efforts if isinstance(e, str) and e]
+            if isinstance(raw_efforts, list)
+            else None
         )
+        option: dict[str, Any] = {
+            "id": model_id,
+            "displayName": display if isinstance(display, str) and display else model_id,
+            "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
+        }
+        if efforts is not None:
+            option["efforts"] = efforts
+        options.append(option)
     _pushed_model_options_cache[session_id] = options
     _publish_model_options(session_id)
 

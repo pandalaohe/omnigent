@@ -345,4 +345,29 @@ describe("useSkills", () => {
     const { result } = renderHook(() => useSkills({ target }), { wrapper });
     await waitFor(() => expect(result.current.skillsStatus).toBe("error"));
   });
+
+  it("exposes live ACP agent_commands alongside discovered skills", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          skills,
+          agent_commands: [
+            { name: "compact", description: "Compact the conversation now." },
+            { name: "plan", description: "Plan carefully." },
+            { name: "   ", description: "ignored blank" },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const { result } = renderHook(() => useSkills({ target: { sessionId: "session-acp" } }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.skillsStatus).toBe("ready"));
+    expect(result.current.skills).toEqual(skills);
+    expect(result.current.agentCommands).toEqual([
+      { name: "compact", description: "Compact the conversation now." },
+      { name: "plan", description: "Plan carefully." },
+    ]);
+  });
 });

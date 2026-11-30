@@ -7530,6 +7530,7 @@ def create_app(
                 agent_cache=agent_cache,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                runner_router=runner_router,
             ),
             prefix="/v1",
             tags=["skills"],

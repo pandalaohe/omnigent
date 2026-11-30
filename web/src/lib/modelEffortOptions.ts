@@ -87,8 +87,13 @@ export function effortLevelsFor(
         [];
       return ["low", "medium", "high", "xhigh"].filter((effort) => efforts.includes(effort));
     }
-    case "pi-native":
-      return PI_NATIVE_EFFORT_LEVELS;
+    case "pi-native": {
+      const selected = findPiModelRow(rows, model);
+      const efforts =
+        selected?.efforts ??
+        selected?.supportedReasoningEfforts?.map((option) => option.reasoningEffort);
+      return efforts ?? PI_NATIVE_EFFORT_LEVELS;
+    }
     case "pi": {
       const selected = findPiModelRow(rows, model);
       return (
@@ -127,6 +132,7 @@ export function reconcileEffortOnModelChange(
     (harness === "codex-native" ||
       harness === "codex" ||
       harness === "antigravity-native" ||
+      harness === "pi-native" ||
       harness === "pi" ||
       isAcpHarness(harness)) &&
     effort !== null

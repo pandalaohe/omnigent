@@ -13,6 +13,7 @@ import {
 import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
 import {
   consumePendingInitialPrompt,
+  isCompactControl,
   isListeningForInitialPrompt,
   setPendingInitialPrompt,
   type PendingInitialPrompt,
@@ -20,6 +21,8 @@ import {
 import {
   buildPendingBubbles,
   buildSlashCommandMap,
+  mergeSlashCommandCatalog,
+  matchesAdvertisedAgentCommand,
   composerOffersClear,
   composerOffersRewind,
   buildSlashCommandWithArgsSet,
@@ -2330,5 +2333,70 @@ describe("initialPromptAgentId", () => {
     expect(
       initialPromptAgentId({ urlConvId: "conv_1", boundAgentId: null, agentId: "agent_selected" }),
     ).toBe("agent_selected");
+  });
+});
+
+describe("mergeSlashCommandCatalog", () => {
+  it("keeps Omnigent built-ins first, gives advertised ACP commands precedence over skills, and retains other skills", () => {
+    const builtins = buildSlashCommandMap([], true, true, true, false, false, "/", false, true);
+    const skills = [
+      { name: "audit", description: "Host-discovered audit skill" },
+      { name: "review-doc", description: "Host-only review skill" },
+    ];
+    const agentCommands = [
+      { name: "compact", description: "Agent compact should not override Omnigent /compact" },
+      { name: "plan", description: "Plan carefully before executing a task." },
+      { name: "grill-me", description: "Interview me to align on a plan." },
+      { name: "audit", description: "Agent-advertised audit command" },
+    ];
+
+    const merged = mergeSlashCommandCatalog(builtins, skills, agentCommands, "/");
+
+    // Omnigent's own /compact stays owned by Omnigent (not in agentCommandNames or skillCommandNames).
+    expect(merged.commands["/compact"]).toBe(BUILTIN_SLASH_COMMANDS["/compact"]);
+    expect(merged.agentCommandNames.has("/compact")).toBe(false);
+    expect(merged.skillCommandNames).not.toContain("/compact");
+
+    // Live advertised ACP commands take precedence over colliding host skills (like /audit)
+    // and stay out of skillCommandNames so submit passes them through verbatim.
+    expect(merged.commands["/plan"]).toBe("Plan carefully before executing a task.");
+    expect(merged.commands["/grill-me"]).toBe("Interview me to align on a plan.");
+    expect(merged.commands["/audit"]).toBe("Agent-advertised audit command");
+    expect(Array.from(merged.agentCommandNames)).toEqual(["/plan", "/grill-me", "/audit"]);
+    expect(merged.skillCommandNames).toEqual(["/review-doc"]);
+
+    // Selecting an agent command fills `/name ` instead of running locally.
+    const withArgs = buildSlashCommandWithArgsSet(
+      skills,
+      true,
+      true,
+      false,
+      false,
+      "/",
+      merged.agentCommandNames,
+    );
+    expect(withArgs.has("/plan")).toBe(true);
+    expect(withArgs.has("/grill-me")).toBe(true);
+    expect(withArgs.has("/audit")).toBe(true);
+    expect(withArgs.has("/review-doc")).toBe(true);
+    expect(withArgs.has("/compact")).toBe(false);
+  });
+
+  it("gives leading advertised agent commands submit-time precedence over multi-word host skills", () => {
+    const builtins = buildSlashCommandMap([], true, true, true, false, false, "/", false, true);
+    const skills = [{ name: "audit design", description: "Multi-word host skill" }];
+    const agentCommands = [{ name: "audit", description: "Agent audit command" }];
+    const merged = mergeSlashCommandCatalog(builtins, skills, agentCommands, "/");
+    expect(matchesAdvertisedAgentCommand("/audit design notes", merged.agentCommandNames)).toBe(
+      true,
+    );
+    expect(matchesAdvertisedAgentCommand("/AUDIT design", merged.agentCommandNames)).toBe(true);
+    expect(matchesAdvertisedAgentCommand("/review-doc foo", merged.agentCommandNames)).toBe(false);
+  });
+
+  it("treats /compact as a compact control for ag-acp but leaves generic acp:<slug> untouched", () => {
+    expect(isCompactControl("ag-acp", "/compact")).toBe(true);
+    expect(isCompactControl("ag-acp", "/plan build")).toBe(false);
+    expect(isCompactControl("acp:custom", "/compact")).toBe(false);
   });
 });

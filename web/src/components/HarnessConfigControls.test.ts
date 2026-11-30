@@ -19,9 +19,27 @@ describe("nativeEffortOptions", () => {
     { id: "gpt-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
   ];
 
-  it("returns the fixed Claude Code and Pi ladders", () => {
+  it("returns the fixed Claude Code ladder and falls back to the Pi ladder without metadata", () => {
     expect(nativeEffortOptions("claude-native", [], null)).toBe(CLAUDE_NATIVE_EFFORTS);
-    expect(nativeEffortOptions("pi-native", [], "any")).toBe(PI_NATIVE_EFFORTS);
+    expect(nativeEffortOptions("pi-native", [], "any")).toEqual(PI_NATIVE_EFFORTS);
+  });
+
+  it("filters pi-native efforts per model when catalog metadata is present", () => {
+    const piCatalog = [
+      { id: "prov/reasoning", isDefault: true, efforts: ["low", "high"] },
+      { id: "prov/plain", efforts: ["none"] },
+    ];
+    expect(nativeEffortOptions("pi-native", piCatalog, "prov/reasoning")).toEqual([
+      { value: "low", label: "Low" },
+      { value: "high", label: "High" },
+    ]);
+    expect(nativeEffortOptions("pi-native", piCatalog, "prov/plain")).toEqual([
+      { value: "none", label: "None" },
+    ]);
+    expect(nativeEffortOptions("pi-native", piCatalog, null)).toEqual([
+      { value: "low", label: "Low" },
+      { value: "high", label: "High" },
+    ]);
   });
 
   it("reads Codex levels from the pinned model, else the catalog default", () => {

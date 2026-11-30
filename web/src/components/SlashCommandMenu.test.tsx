@@ -674,3 +674,42 @@ describe("placement", () => {
     expect(menu.className).not.toContain("overflow-y-auto");
   });
 });
+
+describe("agent commands section", () => {
+  it("ranks built-ins, agent commands, and skills in matching visual and keyboard order", () => {
+    const commands = {
+      "/compact": "Compact conversation context to free up space",
+      "/plan": "Plan carefully before executing a task.",
+      "/grill-me": "Interview me to align on a plan.",
+      "/audit": "Audit a design doc",
+    };
+    const builtinNames = new Set(["/compact"]);
+    const agentCommandNames = new Set(["/plan", "/grill-me"]);
+
+    expect(rankedSlashCommandNames(commands, "", builtinNames, {}, agentCommandNames)).toEqual([
+      "/compact",
+      "/plan",
+      "/grill-me",
+      "/audit",
+    ]);
+
+    const onSelect = vi.fn();
+    render(
+      <SlashCommandMenu
+        query=""
+        activeIndex={1}
+        onSelect={onSelect}
+        commands={commands}
+        builtinNames={builtinNames}
+        agentCommandNames={agentCommandNames}
+        skillsStatus="ready"
+      />,
+    );
+    expect(screen.getByText("Commands")).toBeVisible();
+    expect(screen.getByText("Agent commands")).toBeVisible();
+    expect(screen.getByText("Skills")).toBeVisible();
+    expect(screen.getByTestId("slash-menu-item-plan")).toHaveAttribute("data-active", "true");
+    fireEvent.click(screen.getByTestId("slash-menu-item-grill-me"));
+    expect(onSelect).toHaveBeenCalledWith("/grill-me");
+  });
+});

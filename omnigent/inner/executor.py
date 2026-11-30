@@ -152,6 +152,13 @@ class SessionModeChanged(ExecutorEvent):
 
 
 @dataclass
+class SessionModelChanged(ExecutorEvent):
+    """Active model readback reported by the executor before or during a turn."""
+
+    model: str
+
+
+@dataclass
 class ExecutorWait(ExecutorEvent):
     """A checked external prerequisite is still pending before input delivery.
 
@@ -318,7 +325,7 @@ class CompactionComplete(ExecutorEvent):
     """
 
     summary: str
-    token_count: int
+    token_count: int | None = None
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
 

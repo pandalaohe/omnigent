@@ -438,6 +438,13 @@ class SkillSummary(BaseModel):
     display_name: str | None = None
 
 
+class AgentCommandSummary(BaseModel):
+    """Slash command advertised dynamically by a live agent (for example ACP)."""
+
+    name: str
+    description: str = ""
+
+
 class NativeReasoningEffortOption(BaseModel):
     """Reasoning-effort metadata advertised by a native model catalog."""
 

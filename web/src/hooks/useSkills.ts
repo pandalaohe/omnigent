@@ -2,7 +2,13 @@ import { skipToken, useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { withHostRequestTimeout } from "@/lib/hostRequestTimeout";
 import { ApiError } from "@/lib/sessionsApi";
-import type { Session, SkillsCatalog, SkillSummary, SkillsStatus } from "@/lib/types";
+import type {
+  AgentCommandSummary,
+  Session,
+  SkillsCatalog,
+  SkillSummary,
+  SkillsStatus,
+} from "@/lib/types";
 
 export type SkillsTarget =
   | {
@@ -40,7 +46,11 @@ export async function fetchSkills(
     if (!response.ok) {
       throw new ApiError(`${response.status} ${response.statusText}`, response.status, null);
     }
-    const body = (await response.json()) as { skills?: SkillSummary[]; warnings?: unknown };
+    const body = (await response.json()) as {
+      skills?: SkillSummary[];
+      warnings?: unknown;
+      agent_commands?: unknown;
+    };
     if (!Array.isArray(body.skills)) throw new Error("Invalid host skills response");
     // Older servers omit warnings; their catalogs were always presented as complete.
     // Deduplicated so each warning is a unique row (and React key) in the menu.
@@ -51,7 +61,21 @@ export async function fetchSkills(
           ),
         )
       : [];
-    return { skills: body.skills, warnings };
+    const agentCommands: AgentCommandSummary[] = Array.isArray(body.agent_commands)
+      ? body.agent_commands
+          .filter(
+            (entry): entry is Record<string, unknown> =>
+              typeof entry === "object" &&
+              entry !== null &&
+              typeof (entry as Record<string, unknown>).name === "string" &&
+              Boolean(((entry as Record<string, unknown>).name as string).trim()),
+          )
+          .map((entry) => ({
+            name: (entry.name as string).trim(),
+            description: typeof entry.description === "string" ? entry.description : "",
+          }))
+      : [];
+    return { skills: body.skills, warnings, agentCommands };
   };
   return allowPending ? withHostRequestTimeout(request, signal) : request(signal);
 }
@@ -101,6 +125,7 @@ export function useSkills({
   return {
     skills: available ? (query.data?.skills ?? []) : [],
     skillsWarnings: available ? (query.data?.warnings ?? []) : [],
+    agentCommands: available ? (query.data?.agentCommands ?? []) : [],
     skillsStatus,
     refetch: query.refetch,
   };

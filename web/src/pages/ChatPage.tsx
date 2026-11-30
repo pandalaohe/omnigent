@@ -100,6 +100,7 @@ import {
   type NativeModelOption,
   type Session,
   type SessionStatus,
+  type AgentCommandSummary,
   type SkillSummary,
 } from "@/lib/types";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
@@ -2410,6 +2411,77 @@ function buildSkillCommandMap(
   );
 }
 
+const EMPTY_AGENT_COMMANDS: readonly AgentCommandSummary[] = [];
+
+/**
+ * Merge Omnigent's offered built-in commands with live ACP agent commands and
+ * host-discovered skills for the composer ``/`` menu.
+ *
+ * Omnigent's own built-ins always win (Omnigent intercepts them locally).
+ * Live ACP agent commands take precedence over host-discovered skills on the
+ * ``/`` menu so advertised agent commands pass through verbatim as
+ * ``/name args`` prompt text. Non-colliding skills stay in the skill set
+ * (invoked via ``slash_command``).
+ */
+export function mergeSlashCommandCatalog(
+  offeredBuiltinCommands: Readonly<Record<string, string>>,
+  commandSkills: readonly SkillSummary[],
+  agentCommands: readonly AgentCommandSummary[],
+  skillPrefix: "/" | "$",
+): {
+  commands: Record<string, string>;
+  agentCommandNames: Set<string>;
+  skillCommandNames: string[];
+} {
+  const agentCommandMap: Record<string, string> = {};
+  const agentCommandNames = new Set<string>();
+  for (const entry of agentCommands) {
+    const name = entry.name.trim().replace(/^\/+/, "");
+    if (!name) continue;
+    const key = `/${name}`;
+    if (
+      Object.hasOwn(offeredBuiltinCommands, key.toLowerCase()) ||
+      Object.hasOwn(agentCommandMap, key)
+    ) {
+      continue;
+    }
+    agentCommandMap[key] = entry.description;
+    agentCommandNames.add(key);
+  }
+  const filteredSkills = commandSkills.filter(
+    (skill) => !agentCommandNames.has(`${skillPrefix}${skill.name}`),
+  );
+  const skillMap = buildSkillCommandMap(filteredSkills, skillPrefix);
+  return {
+    commands: {
+      ...offeredBuiltinCommands,
+      ...agentCommandMap,
+      ...skillMap,
+    },
+    agentCommandNames,
+    skillCommandNames: Object.keys(skillMap),
+  };
+}
+
+/**
+ * True when *text* starts with a live advertised ACP agent command (e.g.
+ * ``/audit`` or ``/audit design notes``), so submit-time skill matching yields
+ * to the agent command even when a multi-word host skill shares the prefix.
+ */
+export function matchesAdvertisedAgentCommand(
+  text: string,
+  agentCommandNames: ReadonlySet<string>,
+): boolean {
+  if (agentCommandNames.size === 0) return false;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/")) return false;
+  const token = trimmed.split(/\s+/, 1)[0].toLowerCase();
+  for (const name of agentCommandNames) {
+    if (name.toLowerCase() === token) return true;
+  }
+  return false;
+}
+
 /**
  * Whether the composer offers ``/clear`` for a session on *harness*.
  *
@@ -2460,6 +2532,7 @@ export function buildSlashCommandWithArgsSet(
   showBtw = false,
   showSide = false,
   skillPrefix: "/" | "$" = "/",
+  agentCommandNames?: ReadonlySet<string>,
 ): Set<string> {
   const s = new Set<string>();
   if (showEffort) s.add("/effort");
@@ -2468,6 +2541,9 @@ export function buildSlashCommandWithArgsSet(
   if (showBtw) s.add("/btw");
   // Selecting /side fills "/side " so the user types the side question after it.
   if (showSide) s.add("/side");
+  if (agentCommandNames) {
+    for (const name of agentCommandNames) s.add(name);
+  }
   for (const skill of skills) s.add(`${skillPrefix}${skill.name}`);
   return s;
 }
@@ -3719,6 +3795,7 @@ function ComposerImpl(
   const {
     skills: discoveredSkills,
     skillsWarnings,
+    agentCommands = EMPTY_AGENT_COMMANDS,
     skillsStatus,
     refetch: refreshSkills,
   } = useSkills({
@@ -3738,17 +3815,38 @@ function ComposerImpl(
     enabled: !isReadOnly && hostOnline !== false,
     starting: !isReadOnly && (runnerStarting || terminalPending),
   });
+  // Refresh ACP advertised commands right after the first turn completes so
+  // `/` shows commands emitted on session/new without waiting for the poll TTL.
+  const prevSessionStatusRef = useRef(sessionStatus);
+  useEffect(() => {
+    const previous = prevSessionStatusRef.current;
+    prevSessionStatusRef.current = sessionStatus;
+    if (
+      acpSession &&
+      previous === "running" &&
+      sessionStatus === "idle" &&
+      agentCommands.length === 0
+    ) {
+      void refreshSkills();
+    }
+  }, [acpSession, sessionStatus, agentCommands.length, refreshSkills]);
   // ``/model`` writes ``conv.model_override`` (the same column the REPL's
   // ``/model`` and native pickers write). In-process harnesses re-resolve
   // it each turn; native wrappers expose it only when they have a picker
   // path that the runner can propagate without blocking the vendor TUI.
   const showModel = !isNativeWrapper || showModels;
   const { supportsModelReset } = sessionHarnessPicker;
+  const hasAgentCompactCommand = useMemo(
+    () => agentCommands.some((cmd) => cmd.name.toLowerCase() === "compact"),
+    [agentCommands],
+  );
   // /compact is functional for native wrappers (claude-native,
-  // codex-native), which inject the slash command into the terminal, and
-  // for claude-sdk, whose runner sends /compact to the live SDK client to
-  // trigger native compaction. Other SDK harnesses don't support it yet.
-  const showCompact = isNativeWrapper || sessionHarness === "claude-sdk";
+  // codex-native), claude-sdk, ag-acp, and ACP agents advertising `compact`.
+  const showCompact =
+    isNativeWrapper ||
+    sessionHarness === "claude-sdk" ||
+    sessionHarness === "ag-acp" ||
+    hasAgentCompactCommand;
   const composerServerInfo = useServerInfo();
   const workflowsEnabled = isFeatureEnabled(composerServerInfo, "workflows");
   const skills = useMemo(
@@ -3869,12 +3967,14 @@ function ComposerImpl(
     () => buildSkillCommandMap(skills, skillPrefix),
     [skills, skillPrefix],
   );
-  const slashCommands = useMemo(
-    () => ({
-      ...offeredBuiltinCommands,
-      ...buildSkillCommandMap(commandSkills, skillPrefix),
-    }),
-    [offeredBuiltinCommands, commandSkills, skillPrefix],
+  const {
+    commands: slashCommands,
+    agentCommandNames,
+    skillCommandNames,
+  } = useMemo(
+    () =>
+      mergeSlashCommandCatalog(offeredBuiltinCommands, commandSkills, agentCommands, skillPrefix),
+    [offeredBuiltinCommands, commandSkills, agentCommands, skillPrefix],
   );
   const slashCommandNames = useMemo(() => Object.keys(slashCommands), [slashCommands]);
   // Submission lowercases the first word before matching a built-in, so `/Goal` runs too. Not
@@ -3886,9 +3986,8 @@ function ComposerImpl(
       ),
     [offeredBuiltinCommands, sessionHarness],
   );
-  // Skills always need an optional argument fill-in so the user can
-  // type extra context after the name; built-in commands keep their
-  // existing fill/execute split.
+  // Skills and ACP agent commands fill `/name ` so the user can add optional
+  // arguments; built-in commands keep their existing fill/execute split.
   const slashCommandsWithArgs = useMemo(
     () =>
       buildSlashCommandWithArgsSet(
@@ -3898,8 +3997,9 @@ function ComposerImpl(
         showBtw,
         showSide,
         skillPrefix,
+        agentCommandNames,
       ),
-    [commandSkills, showEffort, showModel, showBtw, showSide, skillPrefix],
+    [commandSkills, showEffort, showModel, showBtw, showSide, skillPrefix, agentCommandNames],
   );
 
   const nativeShell = permissionPending
@@ -4250,14 +4350,21 @@ function ComposerImpl(
         if (
           (sessionHarness === "codex-native" ||
             sessionHarness === "claude-sdk" ||
-            sessionHarness === "pi-native") &&
+            sessionHarness === "pi-native" ||
+            sessionHarness === "ag-acp" ||
+            hasAgentCompactCommand) &&
           arg
         ) {
-          const harnessName = {
-            "codex-native": "Codex",
-            "pi-native": "Pi",
-            "claude-sdk": "Claude SDK",
-          }[sessionHarness];
+          const harnessName =
+            sessionHarness === "codex-native"
+              ? "Codex"
+              : sessionHarness === "pi-native"
+                ? "Pi"
+                : sessionHarness === "claude-sdk"
+                  ? "Claude SDK"
+                  : sessionHarness === "ag-acp"
+                    ? "AG ACP"
+                    : "this ACP agent";
           setCommandError(`/compact does not accept arguments for ${harnessName}`);
           return true;
         }
@@ -4283,9 +4390,10 @@ function ComposerImpl(
           sessionHarness === "claude-native" ||
           sessionHarness === "claude-sdk" ||
           sessionHarness === "codex-native" ||
-          sessionHarness === "pi-native"
+          sessionHarness === "pi-native" ||
+          sessionHarness === "ag-acp"
         ) {
-          // Use the message queue; the store dispatches SDK, Codex and Pi as controls.
+          // Use the message queue; the store dispatches SDK, Codex, Pi and AG ACP as controls.
           const command = arg ? `/compact ${arg}` : "/compact";
           appendEntry(command);
           onSend(command);
@@ -4594,6 +4702,7 @@ function ComposerImpl(
     commands: slashCompletionCommands,
     skills: skillCommands,
     builtinNames: goalBuiltinNames,
+    agentCommandNames: mcpPanelRequested ? undefined : agentCommandNames,
     labels: skillLabels,
     textareaRef,
     prefix: skillPrefix,
@@ -4875,9 +4984,11 @@ function ComposerImpl(
       return;
     }
 
-    const skill = onSendSlashCommand
-      ? matchSlashCommandInvocation(trimmed, slashCommandNames)
-      : null;
+    const skill =
+      onSendSlashCommand &&
+      (mcpPanelRequested || !matchesAdvertisedAgentCommand(trimmed, agentCommandNames))
+        ? matchSlashCommandInvocation(trimmed, skillCommandNames)
+        : null;
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const opensGenericSideChat =
@@ -5053,9 +5164,10 @@ function ComposerImpl(
 
   // The workflow dialogs send straight to the chat and leave the draft alone.
   const sendWorkflowMessage = (message: string) => {
-    const skill = onSendSlashCommand
-      ? matchSlashCommandInvocation(message, slashCommandNames)
-      : null;
+    const skill =
+      onSendSlashCommand && !matchesAdvertisedAgentCommand(message, agentCommandNames)
+        ? matchSlashCommandInvocation(message, skillCommandNames)
+        : null;
     setCommandError(null);
     appendEntry(message);
     if (skill !== null) onSendSlashCommand?.(skill.command.slice(1), skill.args);
@@ -5667,6 +5779,7 @@ function ComposerImpl(
                   onSelect={applyMenuSelection}
                   commands={slashCompletion.commands}
                   builtinNames={slashCompletion.builtinNames}
+                  agentCommandNames={slashCompletion.agentCommandNames}
                   labels={slashCompletion.labels}
                   skillsStatus={skillsStatus}
                   skillsWarnings={skillsWarnings}

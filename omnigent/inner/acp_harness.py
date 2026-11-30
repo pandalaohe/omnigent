@@ -542,6 +542,20 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
                 return JSONResponse({"detail": str(exc)}, status_code=409)
             return JSONResponse({"cleared": True}) if cleared else Response(status_code=204)
 
+    @app.get("/v1/available-commands")
+    async def available_commands(request: Request) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        if executor is None:
+            return JSONResponse({"commands": [], "known": False, "ready": False})
+        return JSONResponse(
+            {
+                "commands": executor.available_commands(),
+                "known": executor.available_commands_known(),
+                "ready": executor.has_live_session(),
+            }
+        )
+
     @app.post("/v1/sessions/{conversation_id}/acp-settings")
     async def apply_settings(conversation_id: str, request: Request) -> Response:
         if (denied := adapter._check_auth(request)) is not None:

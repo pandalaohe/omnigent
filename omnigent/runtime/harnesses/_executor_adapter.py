@@ -45,6 +45,7 @@ from omnigent.inner.executor import (
     Message,
     ReasoningChunk,
     SessionModeChanged,
+    SessionModelChanged,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -89,6 +90,7 @@ from omnigent.server.schemas import (
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
     SDKPeerReceiptEvent,
+    SessionModelEvent,
     SessionPermissionModeEvent,
     StartupProofEvent,
 )
@@ -381,6 +383,11 @@ class ExecutorAdapter(HarnessApp):
             extra["delivery_mode"] = request.delivery_mode
         elif request.strict_native_steer:
             extra["delivery_mode"] = "steer"
+        from omnigent.runtime.telemetry import current_session_id as _current_session_id
+
+        authoritative_session_id = ctx.session_id or _current_session_id()
+        if authoritative_session_id:
+            extra["conversation_id"] = authoritative_session_id
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,
@@ -1723,6 +1730,15 @@ class ExecutorAdapter(HarnessApp):
                     selection_id=event.selection_id,
                 )
             )
+        elif isinstance(event, SessionModelChanged):
+            ctx.emit(
+                SessionModelEvent(
+                    type="session.model",
+                    conversation_id=ctx.session_id or self._session_key,
+                    model=event.model,
+                    reported=True,
+                )
+            )
         elif isinstance(event, TextChunk):
             ctx.emit(
                 OutputTextDeltaEvent(
@@ -1881,7 +1897,7 @@ class ExecutorAdapter(HarnessApp):
                 CompactionCompletedEvent(
                     type="response.compaction.completed",
                     total_tokens=event.token_count,
-                    summary=event.summary,
+                    summary=event.summary or None,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
                 )

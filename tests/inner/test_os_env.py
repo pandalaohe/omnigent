@@ -842,6 +842,28 @@ def test_child_shell_env_noop_without_pythonpath(
     assert env["PATH"] == "/usr/bin"
 
 
+def test_child_shell_env_synthesizes_tmpdir_from_temp_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import os_env as os_env_mod
+
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setenv("TEMP", r"C:\Temp\omnigent-temp")
+    monkeypatch.setenv("TMP", r"C:\Temp\fallback")
+
+    monkeypatch.setattr(os_env_mod, "IS_WINDOWS", False)
+    assert "TMPDIR" not in _child_shell_env()
+
+    monkeypatch.setattr(os_env_mod, "IS_WINDOWS", True)
+    assert _child_shell_env()["TMPDIR"] == r"C:\Temp\omnigent-temp"
+
+    monkeypatch.delenv("TEMP", raising=False)
+    assert _child_shell_env()["TMPDIR"] == r"C:\Temp\fallback"
+
+    monkeypatch.setenv("TMPDIR", r"C:\CustomTmp")
+    assert _child_shell_env()["TMPDIR"] == r"C:\CustomTmp"
+
+
 # ---------------------------------------------------------------------------
 # End-to-end: the real helper must not leak omnigent's package root into a
 # sys_os_shell command's PYTHONPATH. Guards the wiring in _shell_impl, not

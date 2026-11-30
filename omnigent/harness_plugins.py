@@ -417,7 +417,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
     # flip was wrong for it. The rest stay True until live-verified.
     "pi-native": _C(
         _IM.NATIVE_TUI,
-        _EL.NONE,
+        _EL.HOOK,
         _RS.WARM_REATTACH,
         _EF.PI,
         _MF.MULTI,
@@ -653,7 +653,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
     ),
     "pi": _C(
         _IM.CLI_SUBPROCESS,
-        _EL.NONE,
+        _EL.HOOK,
         _RS.COLD_ONLY,
         _EF.PI,
         _MF.MULTI,
@@ -663,6 +663,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
         keep_warm_family="pi",
+        workspace_file_mentions=True,
     ),
     "openai-agents": _C(
         _IM.SDK_IN_PROCESS,
@@ -798,8 +799,15 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
 
 # Builtin ACP CLI harnesses (omnigent/acp_cli_harnesses.py) run through the
 # same generic wrap as the "acp" harness, so they share its declared profile.
-for _acp_cli_name in ACP_CLI_HARNESSES:
-    _BUILTIN_CAPABILITIES[_acp_cli_name] = _BUILTIN_CAPABILITIES["acp"]
+for _acp_cli_name, _acp_cli in ACP_CLI_HARNESSES.items():
+    _BUILTIN_CAPABILITIES[_acp_cli_name] = (
+        replace(
+            _BUILTIN_CAPABILITIES["acp"],
+            workspace_file_mentions=_acp_cli.workspace_file_mentions,
+        )
+        if _acp_cli.workspace_file_mentions is not None
+        else _BUILTIN_CAPABILITIES["acp"]
+    )
 _BUILTIN_CAPABILITIES["ag-acp"] = replace(
     _BUILTIN_CAPABILITIES["ag-acp"],
     keep_warm_family="antigravity",

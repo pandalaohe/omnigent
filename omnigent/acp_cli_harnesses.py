@@ -92,6 +92,9 @@ class AcpCliHarness:
         initialization/session setup; ``None`` leaves the wrap's default.
     :param permission_concepts: Optional owner-declared mapping from vendor ACP
         mode ids to Omnigent permission concepts (e.g. ``{"default": "manual"}``).
+    :param workspace_file_mentions: Whether the vendor CLI opens workspace-relative
+        ``[Attached: <path>]`` markers with its own file tools. ``None`` leaves
+        the capability unset (matching generic ``acp``).
     """
 
     install: HarnessInstallSpec
@@ -102,6 +105,7 @@ class AcpCliHarness:
     spawn: bool = False
     init_timeout_s: float | None = None
     permission_concepts: Mapping[str, str] = field(default_factory=dict)
+    workspace_file_mentions: bool | None = None
 
     @property
     def label(self) -> str:
@@ -142,6 +146,7 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         spawn=True,
         init_timeout_s=120.0,
         permission_concepts={"default": "manual", "auto_edit": "edit-automatic"},
+        workspace_file_mentions=True,
     ),
     # Grok Build (xAI's ``grok`` CLI) drives ``grok agent stdio``. Ships via a
     # curl installer (not npm) and authenticates through its own ``grok login``
