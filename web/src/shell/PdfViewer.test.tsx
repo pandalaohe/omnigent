@@ -588,4 +588,20 @@ describe("PdfViewer virtualization and range streaming", () => {
     ).toBeInTheDocument();
     expect(pdfjsSpy.tasks).toHaveLength(0);
   });
+
+  it("reports page-1 natural width (points * 96/72 + 48) via onContentFitWidth", async () => {
+    const onContentFitWidth = vi.fn();
+    pdfjsSpy.pageViewportByNumber.set(1, { width: 612, height: 792 });
+    render(
+      <PdfViewer
+        blob={new Blob(["%PDF-1.4"], { type: "application/pdf" })}
+        conversationId="conv_1"
+        onContentFitWidth={onContentFitWidth}
+      />,
+    );
+    await waitFor(() => {
+      // Letter: 612 pt * 96 / 72 + 48 = 864 px.
+      expect(onContentFitWidth).toHaveBeenCalledWith(864);
+    });
+  });
 });

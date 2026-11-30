@@ -908,7 +908,7 @@ describe("SettingsPage", () => {
   });
 
   it("offers the right sidebar window setting in Desktop app only on shells that have it", async () => {
-    const name = { name: "Widen window when opening the right sidebar" };
+    const name = { name: "Fit the window to the right panel" };
     const newAgent = { name: "Open New Agent from anywhere" };
     renderPage("/settings/general");
     expect(screen.queryByTestId("settings-group-desktop-app")).toBeNull();
@@ -1859,14 +1859,22 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:ui-font-family")).toBeNull();
   });
 
-  it("resets device theme, layout and typography without clearing harness or panel widths", () => {
+  it("resets device theme, layout, right-panel widths and typography without clearing sidebar width or harness prefs", () => {
     localStorage.clear();
     localStorage.setItem(
       "omnigent:panel-size-preferences",
-      JSON.stringify({ inlinePanelWidthPx: 640, inlinePanelChatReserveWidthPx: 720 }),
+      JSON.stringify({
+        sidebarWidthPx: 300,
+        inlinePanelWidthPx: 640,
+        inlinePanelKindWidthsPx: { subagents: 700 },
+        inlinePanelChatReserveWidthPx: 720,
+        chatPreferredWidthPx: 1200,
+      }),
     );
     renderPage("/settings/appearance");
-    expect(screen.getByRole("spinbutton", { name: "Chat reserve width" })).toHaveValue(720);
+    expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(720);
+    expect(screen.getByRole("spinbutton", { name: "Chat preferred width" })).toHaveValue(1200);
+    expect(screen.getByTestId("remembered-panel-widths-trigger")).toHaveTextContent("1 kind");
 
     // Tweak a representative set of appearance preferences.
     mocks.theme = "dark";
@@ -1976,9 +1984,11 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:default-workspace-tab")).toBeNull();
     expect(localStorage.getItem("omnigent:new-session-inherit-right-rail-tab")).toBeNull();
     expect(JSON.parse(localStorage.getItem("omnigent:panel-size-preferences") ?? "{}")).toEqual({
-      inlinePanelWidthPx: 640,
+      sidebarWidthPx: 300,
     });
-    expect(screen.getByRole("spinbutton", { name: "Chat reserve width" })).toHaveValue(600);
+    expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(600);
+    expect(screen.getByRole("spinbutton", { name: "Chat preferred width" })).toHaveValue(900);
+    expect(screen.getByTestId("remembered-panel-widths-trigger")).toHaveTextContent("0 kinds");
     expect(
       screen.getByRole("switch", {
         name: "Use last explicitly selected right rail tab for new sessions",

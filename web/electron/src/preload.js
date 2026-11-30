@@ -301,6 +301,10 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     closed: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { open: false }),
     /** Forget the previous session's growth without resizing the window. */
     reset: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { reset: true }),
+    /** Grow/shrink the window to fit `need` CSS px of content width inside the work area. */
+    fit: (need) => ipcRenderer.send("omnigent:right-sidebar-visibility", { fit: Number(need) }),
+    /** Return a grown window to its pre-growth base width when the right panel closes. */
+    release: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { release: true }),
   },
   /** The runner picked during onboarding for this server ("local" |
    *  "remote"), returned once, else null. */
@@ -811,6 +815,19 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     ipcRenderer.on("browser-nav-state", listener);
     return () => ipcRenderer.removeListener("browser-nav-state", listener);
   },
+  /**
+   * Subscribe to natural content-width measurements pushed when a browser view finishes loading.
+   * @param {(payload: { conversationId: string, width: number | null }) => void} callback
+   * @returns {() => void}
+   */
+  onBrowserContentWidth: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("browser-content-width", listener);
+    return () => ipcRenderer.removeListener("browser-content-width", listener);
+  },
+  /** Measure a browser view's current natural content width on demand (e.g. handle double-click). */
+  measureBrowserContentWidth: (conversationId) =>
+    ipcRenderer.invoke("omnigent:browser-measure-content-width", { conversationId }),
 
   ...designTools,
 

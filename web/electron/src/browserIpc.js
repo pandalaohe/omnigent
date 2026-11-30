@@ -234,6 +234,91 @@ function goForward(wc) {
   return false;
 }
 
+const BROWSER_CONTENT_WIDTH_WORLD_ID = 998;
+
+const BROWSER_CONTENT_WIDTH_SCRIPT = `(() => {
+  try {
+    var meta = document.querySelector('meta[name="viewport" i]');
+    if (meta) {
+      var metaContent = meta.getAttribute("content") || "";
+      var match = /(?:^|[,\\s;])width\\s*=\\s*(\\d+(?:\\.\\d+)?)(?=$|[,\\s;])/i.exec(metaContent);
+      if (match) {
+        var declared = Number(match[1]);
+        if (Number.isFinite(declared) && declared > 0) return Math.round(declared + 16);
+      }
+    }
+    var body = document.body;
+    if (!body) return null;
+    var bodyStyle = window.getComputedStyle(body);
+    var bodyHasMaxWidth = bodyStyle.maxWidth && bodyStyle.maxWidth.endsWith("px");
+    var bodyPadding =
+      (parseFloat(bodyStyle.paddingLeft) || 0) + (parseFloat(bodyStyle.paddingRight) || 0);
+    var bodyMargin = bodyHasMaxWidth
+      ? 0
+      : (parseFloat(bodyStyle.marginLeft) || 0) + (parseFloat(bodyStyle.marginRight) || 0);
+    var bodyExtra = bodyPadding + bodyMargin;
+    var maxCap = 0;
+    var checkEl = function (el) {
+      if (!el || el.nodeType !== 1) return;
+      var cs = window.getComputedStyle(el);
+      var mw = cs.maxWidth;
+      if (mw && mw.endsWith("px")) {
+        var n = parseFloat(mw);
+        if (Number.isFinite(n) && n > 0) {
+          var total =
+            el === body
+              ? n + (cs.boxSizing === "border-box" ? 0 : bodyPadding)
+              : n + (bodyHasMaxWidth ? 0 : bodyExtra);
+          if (total > maxCap) maxCap = total;
+        }
+      }
+    };
+    checkEl(body);
+    var children = body.children;
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i];
+      checkEl(child);
+      var grand = child.children;
+      for (var j = 0; j < grand.length; j++) {
+        checkEl(grand[j]);
+      }
+    }
+    var docEl = document.documentElement;
+    var scrollW = Math.max(docEl ? docEl.scrollWidth : 0, body.scrollWidth || 0);
+    var clientW = docEl ? docEl.clientWidth : window.innerWidth;
+    var overflowW = scrollW > clientW + 1 ? scrollW : 0;
+    var best = Math.max(maxCap, overflowW);
+    return best > 0 ? Math.round(best + 16) : null;
+  } catch (_e) {
+    return null;
+  }
+})()`;
+
+/**
+ * Measure a browser page's natural content width in an isolated world.
+ * Returns `undefined` when the view has no real committed URL (`""` / `about:blank`).
+ * @param {Electron.WebContents} webContents
+ * @returns {Promise<number | null | undefined>}
+ */
+async function measureWebContentsContentWidth(webContents) {
+  try {
+    if (webContents.isDestroyed?.()) return undefined;
+    const url = webContents.getURL?.() ?? "";
+    if (!url || url === "about:blank") return undefined;
+    const raw =
+      typeof webContents.executeJavaScriptInIsolatedWorld === "function"
+        ? await webContents.executeJavaScriptInIsolatedWorld(BROWSER_CONTENT_WIDTH_WORLD_ID, [
+            { code: BROWSER_CONTENT_WIDTH_SCRIPT },
+          ])
+        : typeof webContents.executeJavaScript === "function"
+          ? await webContents.executeJavaScript(BROWSER_CONTENT_WIDTH_SCRIPT, false)
+          : null;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Track URL, title and history changes for the owning renderer, including
  * detached views. Attached once at create time.
@@ -261,7 +346,15 @@ function attachNavListeners({ conversationId, webContents, send }) {
   webContents.on("page-title-updated", (_e, title) => {
     emitPageMetadata(webContents.getURL(), title);
   });
-  webContents.on("did-finish-load", () => emitPageMetadata(webContents.getURL()));
+  webContents.on("did-finish-load", () => {
+    const url = webContents.getURL();
+    emitPageMetadata(url);
+    if (!url || url === "about:blank") return;
+    void measureWebContentsContentWidth(webContents).then((width) => {
+      if (width === undefined || webContents.isDestroyed?.()) return;
+      send("browser-content-width", { conversationId, width });
+    });
+  });
 }
 
 // ── Design mode (point-and-prompt) ─────────────────────────────────────────
@@ -1117,6 +1210,15 @@ function registerBrowserIpc({
     }
   });
 
+  ipcMain.handle("omnigent:browser-measure-content-width", async (event, args) => {
+    const g = gateRegistry(event);
+    if (g.error) return { ok: false, width: null };
+    const entry = g.registry.get(args?.conversationId);
+    if (!entry) return { ok: false, width: null };
+    const width = await measureWebContentsContentWidth(entry.view.webContents);
+    return { ok: true, width: width ?? null };
+  });
+
   registerDesignToolsIpc({ ipcMain, gateRegistry });
 
   // ── Design mode (point-and-prompt) ───────────────────────────────────────
@@ -1378,6 +1480,8 @@ module.exports = {
   askToImportChromeCookies,
   // Exported for unit tests (drive nav-state / listener logic without Electron).
   attachNavListeners,
+  BROWSER_CONTENT_WIDTH_SCRIPT,
+  measureWebContentsContentWidth,
   readNavState,
   goBack,
   goForward,

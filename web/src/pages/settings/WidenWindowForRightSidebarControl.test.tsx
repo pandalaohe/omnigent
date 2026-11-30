@@ -7,7 +7,7 @@ import { WidenWindowForRightSidebarControl } from "./WidenWindowForRightSidebarC
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock("sonner", () => ({ toast: { error: toastError } }));
 
-const SWITCH_NAME = "Widen window when opening the right sidebar";
+const SWITCH_NAME = "Fit the window to the right panel";
 
 function installBridge(saved: boolean) {
   const rightSidebarWindow = {

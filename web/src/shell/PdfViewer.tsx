@@ -108,6 +108,8 @@ export interface PdfViewerProps {
   onSetActiveSelection?: (sel: ActiveSelection | null) => void;
   /** Re-probe when a ranged PDF's `ETag` changes on disk mid-read. */
   onRangeStale?: () => Promise<unknown> | void;
+  /** Reports page-1 natural width (points * 96/72 + 48) for right-panel auto-fit. */
+  onContentFitWidth?: (width: number | null) => void;
 }
 
 function centered(message: string, tone: "muted" | "error" = "muted") {
@@ -171,6 +173,7 @@ export function PdfViewer({
   activeSelection = null,
   onSetActiveSelection,
   onRangeStale,
+  onContentFitWidth,
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const truncated = data?.truncated ?? false;
@@ -223,6 +226,8 @@ export function PdfViewer({
   onSetActiveSelectionRef.current = onSetActiveSelection;
   const onRangeStaleRef = useRef(onRangeStale);
   onRangeStaleRef.current = onRangeStale;
+  const onContentFitWidthRef = useRef(onContentFitWidth);
+  onContentFitWidthRef.current = onContentFitWidth;
   const numPagesRef = useRef(numPages);
   numPagesRef.current = numPages;
 
@@ -373,6 +378,7 @@ export function PdfViewer({
               if (cancelled) return;
               const viewport = page.getViewport({ scale: 1 });
               if (viewport.width > 0 && viewport.height > 0) {
+                onContentFitWidthRef.current?.(Math.round((viewport.width * 96) / 72) + 48);
                 const ratio = viewport.height / viewport.width;
                 pageRatiosRef.current.set(1, ratio);
                 setLoadState((prev) =>

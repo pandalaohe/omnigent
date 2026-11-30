@@ -2635,7 +2635,7 @@ function trackWindowBounds(win) {
   const persist = () => {
     if (win.isDestroyed()) return;
     const settings = loadSettings();
-    settings.window_bounds = { ...win.getNormalBounds(), maximized: win.isMaximized() };
+    settings.window_bounds = rightSidebarWindow.savedBoundsFor(win);
     saveSettings(settings);
   };
   const debounced = () => {
@@ -3228,9 +3228,12 @@ function createWindow(targetUrl, opts = {}) {
   win.on("leave-full-screen", restoreRightSidebarWindow);
   win.on("unmaximize", restoreRightSidebarWindow);
   win.on("resize", restoreRightSidebarWindow);
-  // A new page doesn't know about the window's growth, so it mustn't shrink by it later.
-  win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) rightSidebarWindow.forget(win);
+  // Same-origin reloads keep fit-protocol growth so the restored page can re-request;
+  // leaving the server origin (setup page, SSO, another server) or a crash drops growth.
+  win.webContents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      rightSidebarWindow.onMainFrameNavigation(win, url, windows.get(win)?.serverUrl ?? null);
+    }
   });
   win.webContents.on("render-process-gone", () => rightSidebarWindow.forget(win));
   const explicit =
@@ -5933,6 +5936,8 @@ function registerIpc() {
     // Only the window's own page speaks for its sidebar, not a frame inside it.
     if (event.senderFrame !== event.sender.mainFrame) return;
     if (report?.reset === true) rightSidebarWindow.forget(win);
+    else if (report?.release === true) rightSidebarWindow.release(win);
+    else if (typeof report?.fit === "number") rightSidebarWindow.fit(win, report.fit);
     else if (report?.open === true) rightSidebarWindow.opened(win, report.width);
     else if (report?.open === false) rightSidebarWindow.closed(win);
   });

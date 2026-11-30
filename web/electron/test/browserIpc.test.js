@@ -15,6 +15,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  attachNavListeners,
   registerBrowserIpc,
   readNavState,
   goBack,
@@ -3348,5 +3349,71 @@ describe("browserIpc — extended agent browser actions", () => {
     });
     assert.equal(remoteHost.ok, false);
     assert.match(remoteHost.error, /run on this desktop machine/);
+  });
+
+  it("measures browser content width on real loads, skips about:blank, and supports on-demand measure", async () => {
+    const { EventEmitter } = require("node:events");
+    const sent = [];
+    let currentUrl = "about:blank";
+    let measuredCalls = 0;
+    const wc = new EventEmitter();
+    wc.getURL = () => currentUrl;
+    wc.getTitle = () => "Example";
+    wc.isDestroyed = () => false;
+    wc.executeJavaScriptInIsolatedWorld = async () => {
+      measuredCalls += 1;
+      return 1132;
+    };
+
+    attachNavListeners({
+      conversationId: "browser-tab:conv_1:b1",
+      webContents: wc,
+      send: (channel, payload) => sent.push({ channel, payload }),
+    });
+
+    // about:blank must not trigger measurement or emit browser-content-width.
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 0);
+    assert.equal(
+      sent.some((m) => m.channel === "browser-content-width"),
+      false,
+    );
+
+    // Real URL triggers isolated-world measurement and emits browser-content-width.
+    currentUrl = "https://example.com/report";
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 1);
+    assert.deepEqual(
+      sent.find((m) => m.channel === "browser-content-width"),
+      {
+        channel: "browser-content-width",
+        payload: { conversationId: "browser-tab:conv_1:b1", width: 1132 },
+      },
+    );
+
+    // On-demand IPC measurement (double-click re-fit).
+    const ipcMain = makeIpcMain();
+    const registry = {
+      get: (id) => (id === "browser-tab:conv_1:b1" ? { view: { webContents: wc } } : null),
+    };
+    registerBrowserIpc({
+      ipcMain,
+      isPinnedOriginSender: () => true,
+      getRegistryForEvent: () => registry,
+    });
+    const res = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      {
+        conversationId: "browser-tab:conv_1:b1",
+      },
+    );
+    assert.deepEqual(res, { ok: true, width: 1132 });
   });
 });

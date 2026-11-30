@@ -471,6 +471,14 @@ interface ElectronDesktopApi extends NativeShellApi, BrowserSettingsBridge {
   cancelGlobalShortcutRecording?: () => Promise<boolean>;
   /** The attached browser page's view id if it has keyboard focus; absent on older shells. */
   browserFocusedView?: () => Promise<string | null>;
+  /** Subscribe to browser content-width measurements; absent on older shells. */
+  onBrowserContentWidth?: (
+    callback: (payload: { conversationId: string; width: number | null }) => void,
+  ) => () => void;
+  /** Measure a browser view's natural content width on demand; absent on older shells. */
+  measureBrowserContentWidth?: (
+    conversationId: string,
+  ) => Promise<{ ok: boolean; width: number | null }>;
   /** "Widen window when opening the right sidebar"; absent on shells predating it. */
   rightSidebarWindow?: RightSidebarWindowBridge;
   /** The floating New Agent panel; absent on shells predating it. */
@@ -488,6 +496,10 @@ export interface RightSidebarWindowBridge {
   closed: () => void;
   /** Forget the previous session's growth without resizing; absent on older shells. */
   reset?: () => void;
+  /** Fit the window to `need` CSS px of content width; absent on older shells. */
+  fit?: (need: number) => void;
+  /** Return a grown window to its pre-growth width; absent on older shells. */
+  release?: () => void;
 }
 
 /** Why the shell didn't open a path from the floating panel in a main window. */
@@ -1397,10 +1409,68 @@ export function reportRightSidebarVisibility(open: boolean, width: number): void
   }
 }
 
+/** Whether the desktop shell supports content-driven window fitting (`fit` / `release`). */
+export function supportsFitWindowToRightSidebar(): boolean {
+  const bridge = electronApi()?.rightSidebarWindow;
+  return (
+    supportsWidenWindowForRightSidebar() &&
+    typeof bridge?.fit === "function" &&
+    typeof bridge?.release === "function"
+  );
+}
+
+/** Ask a supporting shell to fit the window to `need` CSS px of content width. */
+export function fitWindowToRightSidebar(need: number): void {
+  if (!supportsFitWindowToRightSidebar()) return;
+  try {
+    electronApi()?.rightSidebarWindow?.fit?.(need);
+  } catch (err) {
+    console.warn("[nativeBridge] electron right sidebar fit failed:", err);
+  }
+}
+
+/** Ask a supporting shell to return a grown window to its pre-growth width. */
+export function releaseWindowFromRightSidebar(): void {
+  if (!supportsFitWindowToRightSidebar()) return;
+  try {
+    electronApi()?.rightSidebarWindow?.release?.();
+  } catch (err) {
+    console.warn("[nativeBridge] electron right sidebar release failed:", err);
+  }
+}
+
 /** The browser page (its view id) that has keyboard focus in this window, if any. */
 export async function focusedBrowserView(): Promise<string | null> {
   try {
     return (await electronApi()?.browserFocusedView?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Subscribe to content-width measurements pushed by the desktop shell for browser views. */
+export function onBrowserContentWidth(
+  callback: (payload: { conversationId: string; width: number | null }) => void,
+): () => void {
+  const subscribe = electronApi()?.onBrowserContentWidth;
+  if (typeof subscribe !== "function") return () => {};
+  try {
+    return subscribe(callback);
+  } catch {
+    return () => {};
+  }
+}
+
+/** Re-measure a browser view's natural content width on demand (e.g. handle double-click). */
+export async function measureBrowserContentWidth(viewId: string): Promise<number | null> {
+  const measure = electronApi()?.measureBrowserContentWidth;
+  if (typeof measure !== "function") return null;
+  try {
+    const result = await measure(viewId);
+    if (!result?.ok) return null;
+    return typeof result.width === "number" && Number.isFinite(result.width) && result.width > 0
+      ? Math.round(result.width)
+      : null;
   } catch {
     return null;
   }

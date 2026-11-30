@@ -31,8 +31,12 @@ import { BrowserSection } from "./settings/browser/BrowserSection";
  *   Unarchive opens the restored session.
  */
 
-import { ChatReserveWidthSetting } from "@/components/ChatReserveWidthSetting";
-import { writePanelSizePreference } from "@/lib/panelSizePreferences";
+import {
+  ChatPreferredWidthSetting,
+  ChatReserveWidthSetting,
+  RememberedPanelWidthsSetting,
+} from "@/components/ChatReserveWidthSetting";
+import { resetInlinePanelWidths, writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { toast } from "sonner";
 import {
@@ -1154,7 +1158,7 @@ function WidenWorkspaceForContentControl() {
         label="Widen Workspace for browser and files"
         note={null}
         labelId={labelId}
-        description="While Workspace shows a browser tab or an open file, it uses its own width, taken from the chat column. Drag it once to set that width; other tabs keep your usual width."
+        description="Size the right panel per content kind and fit wide files or web pages automatically. Turn off to use one shared panel width."
       />
       <Switch
         aria-labelledby={labelId}
@@ -1534,6 +1538,8 @@ function AppearanceSection() {
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
     writeInheritLastRightRailTab(true);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", null);
+    writePanelSizePreference("chatPreferredWidthPx", null);
+    resetInlinePanelWidths();
     writePinnedWorkspaceTabs(defaultWorkspaceTabs);
 
     writeWidenWorkspaceForContent(true);
@@ -1711,11 +1717,15 @@ function AppearanceSection() {
           </SettingsGroup>
 
           <SettingsGroup title="Workspace layout" testId="settings-group-workspace-layout">
-            <div className="mt-4 border-t border-border pt-4">
-              <WidenWorkspaceForContentControl />
-            </div>
+            <WidenWorkspaceForContentControl />
             <div className="mt-4 border-t border-border pt-4">
               <ChatReserveWidthSetting />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <ChatPreferredWidthSetting />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <RememberedPanelWidthsSetting />
             </div>
             <div className="mt-4 border-t border-border pt-4">
               <InheritLastRightRailTabSetting />

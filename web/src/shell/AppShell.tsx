@@ -87,13 +87,16 @@ import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
+  fitWindowToRightSidebar,
   isAndroidShell,
   isIOSShell,
   isMacElectronShell,
   onNativeSidebarDrag,
+  releaseWindowFromRightSidebar,
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
   supportsBrowser,
+  supportsFitWindowToRightSidebar,
   updateBridge,
 } from "@/lib/nativeBridge";
 import { onBrowserActionClaimed } from "@/lib/browserActionBus";
@@ -177,7 +180,7 @@ import {
   livenessRowFromSession,
   useSessionLiveness,
 } from "@/hooks/useSessionLiveness";
-import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
+import { type InlinePanelContent, useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import type { ChildSessionLike } from "./subagentRailGroups";
@@ -758,17 +761,19 @@ function AppShellImpl() {
     },
     [cancelRightPanelVisibilityMotion],
   );
-  // Whether the rail can show here and how far it widens the window, for the shell's setting.
+  // Whether the rail can show here and how far it widens the window, for legacy desktop shells.
   const rightSidebarWindowRef = useRef({ canShow: false, width: (): number => 0 });
   useEffect(() => {
-    resetRightSidebarWindowTracking();
+    if (!supportsFitWindowToRightSidebar()) resetRightSidebarWindowTracking();
   }, [conversationId]);
   const setRightPanelOpenAnimated = useCallback((open: boolean) => {
     if (rightPanelOpenRef.current === open) return;
     rightPanelOpenRef.current = open;
-    // Only in-session opens and closes resize the window; a session switch restores its rail.
+    // Legacy desktop shells only track open/close; newer shells use the fit/release effect below.
     const rail = rightSidebarWindowRef.current;
-    if (rail.canShow) reportRightSidebarVisibility(open, open ? rail.width() : 0);
+    if (rail.canShow && !supportsFitWindowToRightSidebar()) {
+      reportRightSidebarVisibility(open, open ? rail.width() : 0);
+    }
     if (rightPanelMotionTimerRef.current !== null) {
       window.clearTimeout(rightPanelMotionTimerRef.current);
     }
@@ -1404,33 +1409,49 @@ function AppShellImpl() {
   useEffect(() => {
     if (rootSessionResolved) stickyRootRef.current = rootSessionId;
   }, [rootSessionId, rootSessionResolved]);
-  // The desktop rail takes its own width while WorkspacePanel reports a browser tab or an opened file.
-  const [railShowsWideContent, setRailShowsWideContent] = useState(false);
-  const [railBrowser, setRailBrowser] = useState<{
-    viewId: string | null;
-    open: boolean;
-    ownerId: string | null;
-    viewIds: readonly string[];
-  }>({
-    viewId: null,
-    open: rightPanelOpen,
-    ownerId: null,
-    viewIds: [],
-  });
+  // The desktop rail sizes per content kind and content fit while WorkspacePanel reports its view.
+  const [railContent, setRailContent] = useState<InlinePanelContent | null>(null);
+  const handleRailContentChange = useCallback((next: InlinePanelContent) => {
+    setRailContent((prev) => {
+      if (
+        prev &&
+        prev.ownerId === next.ownerId &&
+        prev.kind === next.kind &&
+        prev.itemId === next.itemId &&
+        prev.fitWidth === next.fitWidth &&
+        prev.open === next.open &&
+        prev.maximized === next.maximized &&
+        prev.onRefit === next.onRefit &&
+        prev.openItemIds.length === next.openItemIds.length &&
+        prev.openItemIds.every((id, i) => id === next.openItemIds[i])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+  const inlinePanelContent = useMemo<InlinePanelContent | null>(() => {
+    if (mobileViewport || tabsSidebar || !railContent) return null;
+    return {
+      ...railContent,
+      maximized: rightPanelMaximized,
+    };
+  }, [mobileViewport, tabsSidebar, railContent, rightPanelMaximized]);
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
+    windowNeed: inlinePanelWindowNeed,
     preferredContentWidth: preferredConversationWidth,
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
   } = useResizableInlinePanel(
     rootSessionId,
+    inlinePanelContent,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
     rootSessionResolved,
-    !mobileViewport && railShowsWideContent,
-    { ...railBrowser, maximized: rightPanelMaximized },
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+    canvasMode,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -3602,6 +3623,74 @@ function AppShellImpl() {
     !filesPanelOpen &&
     !archivePanelOpen,
   );
+  // Desktop window follows right-panel content transitions (fit / release), coalesced to
+  // one message per frame and skipped when unchanged. Drags, resizes, sidebar toggles, push
+  // panels, full screen, Settings, Canvas, and pending sessions hold the window as-is.
+  const inlinePanelWindowNeedRef = useRef(inlinePanelWindowNeed);
+  inlinePanelWindowNeedRef.current = inlinePanelWindowNeed;
+  const lastWindowFitSentRef = useRef<{ kind: "fit"; need: number } | { kind: "release" } | null>(
+    null,
+  );
+  const windowFitFrameRef = useRef<number | null>(null);
+  const canFitWindow = Boolean(
+    workspacePanelVisible &&
+    !mobileViewport &&
+    !rightPanelMaximized &&
+    !canvasMode &&
+    !pendingConversation &&
+    !inSettings,
+  );
+  const shouldReleaseWindow = Boolean(
+    conversationId &&
+    !rightPanelOpen &&
+    !mobileViewport &&
+    !rightPanelMaximized &&
+    !canvasMode &&
+    !pendingConversation &&
+    !inSettings &&
+    (terminalFirst || !panelOpen) &&
+    !executionLogsOpen &&
+    !filesPanelOpen &&
+    !archivePanelOpen,
+  );
+  const windowFitTransitionKey = canFitWindow
+    ? `${conversationId ?? ""}|${inlinePanelContent?.kind ?? ""}|${inlinePanelContent?.itemId ?? ""}|${inlinePanelContent?.fitWidth ?? ""}|${inlinePanelMinWidth ?? ""}`
+    : shouldReleaseWindow
+      ? `release|${conversationId ?? ""}`
+      : null;
+  useEffect(() => {
+    if (!supportsFitWindowToRightSidebar()) return;
+    if (windowFitTransitionKey === null) return;
+    if (windowFitFrameRef.current !== null) {
+      cancelAnimationFrame(windowFitFrameRef.current);
+      windowFitFrameRef.current = null;
+    }
+    const isRelease = windowFitTransitionKey.startsWith("release|");
+    windowFitFrameRef.current = requestAnimationFrame(() => {
+      windowFitFrameRef.current = null;
+      if (isRelease) {
+        if (lastWindowFitSentRef.current?.kind === "release") return;
+        lastWindowFitSentRef.current = { kind: "release" };
+        releaseWindowFromRightSidebar();
+        return;
+      }
+      const need = inlinePanelWindowNeedRef.current;
+      if (
+        lastWindowFitSentRef.current?.kind === "fit" &&
+        lastWindowFitSentRef.current.need === need
+      ) {
+        return;
+      }
+      lastWindowFitSentRef.current = { kind: "fit", need };
+      fitWindowToRightSidebar(need);
+    });
+    return () => {
+      if (windowFitFrameRef.current !== null) {
+        cancelAnimationFrame(windowFitFrameRef.current);
+        windowFitFrameRef.current = null;
+      }
+    };
+  }, [windowFitTransitionKey]);
   // WIP(session_overview): docks beside chat when a wide window leaves the right side
   // free; otherwise it opens as a popover from the header cost.
   const sessionOverviewEnabled =
@@ -4097,8 +4186,7 @@ function AppShellImpl() {
                     onMobileSideChatsOpenChange={setSideChatsPanelOpen}
                     onHasSideChatTabsChange={setHasSideChatTabs}
                     subagentPanelOpener={openSubagentInPanel}
-                    onWideContentChange={setRailShowsWideContent}
-                    onBrowserContentChange={setRailBrowser}
+                    onContentChange={handleRailContentChange}
                   />
                 )}
                 {(goalFrameState === "active" || goalFrameState === "paused") && (

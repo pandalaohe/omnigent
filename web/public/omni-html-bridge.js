@@ -783,6 +783,65 @@
     send({ type: T.zoom, action: action });
   }
 
+  /** Measure the document's natural reading width (CSS px + scrollbar), or null if responsive/uncapped. */
+  function measureContentWidth() {
+    try {
+      var meta = document.querySelector('meta[name="viewport" i]');
+      if (meta) {
+        var metaContent = meta.getAttribute("content") || "";
+        var match = /(?:^|[,\s;])width\s*=\s*(\d+(?:\.\d+)?)(?=$|[,\s;])/i.exec(metaContent);
+        if (match) {
+          var declared = Number(match[1]);
+          if (Number.isFinite(declared) && declared > 0) return Math.round(declared + 16);
+        }
+      }
+      var body = document.body;
+      if (!body) return null;
+      var bodyStyle = window.getComputedStyle(body);
+      var bodyHasMaxWidth = bodyStyle.maxWidth && bodyStyle.maxWidth.endsWith("px");
+      var bodyPadding =
+        (parseFloat(bodyStyle.paddingLeft) || 0) + (parseFloat(bodyStyle.paddingRight) || 0);
+      var bodyMargin = bodyHasMaxWidth
+        ? 0
+        : (parseFloat(bodyStyle.marginLeft) || 0) + (parseFloat(bodyStyle.marginRight) || 0);
+      var bodyExtra = bodyPadding + bodyMargin;
+      var maxCap = 0;
+      var checkEl = function (el) {
+        if (!el || el.nodeType !== 1) return;
+        var cs = window.getComputedStyle(el);
+        var mw = cs.maxWidth;
+        if (mw && mw.endsWith("px")) {
+          var n = parseFloat(mw);
+          if (Number.isFinite(n) && n > 0) {
+            var total =
+              el === body
+                ? n + (cs.boxSizing === "border-box" ? 0 : bodyPadding)
+                : n + (bodyHasMaxWidth ? 0 : bodyExtra);
+            if (total > maxCap) maxCap = total;
+          }
+        }
+      };
+      checkEl(body);
+      var children = body.children;
+      for (var i = 0; i < children.length; i++) {
+        var child = children[i];
+        checkEl(child);
+        var grand = child.children;
+        for (var j = 0; j < grand.length; j++) {
+          checkEl(grand[j]);
+        }
+      }
+      var docEl = document.documentElement;
+      var scrollW = Math.max(docEl ? docEl.scrollWidth : 0, body.scrollWidth || 0);
+      var clientW = docEl ? docEl.clientWidth : window.innerWidth;
+      var overflowW = scrollW > clientW + 1 ? scrollW : 0;
+      var best = Math.max(maxCap, overflowW);
+      return best > 0 ? Math.round(best + 16) : null;
+    } catch {
+      return null;
+    }
+  }
+
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (!d || d.source !== SRC || d.nonce !== NONCE) return;
@@ -825,7 +884,7 @@
         }
       };
       if (e.data.restoreScroll && !scrollRestore) startScrollRestore(e.data.restoreScroll);
-      send({ type: T.ready, pathname: documentUrl.pathname });
+      send({ type: T.ready, pathname: documentUrl.pathname, contentWidth: measureContentWidth() });
       if (scrollReportMissed) onScroll();
     }
   });
