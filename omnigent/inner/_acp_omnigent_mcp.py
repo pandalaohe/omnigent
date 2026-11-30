@@ -49,6 +49,12 @@ _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 _AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
 _MCP_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _REQUIRED_CONDITION = re.compile(r"[.;]\s+(required for [^.\n]+\.)", re.IGNORECASE)
+# Tool descriptions carrying enumerated catalogs (e.g. load_skill's skill list)
+# are trimmed only after all other descriptions have been exhausted.
+_PRIORITY_TOOL_DESCRIPTIONS = frozenset({"load_skill"})
+# Trim verbose non-required parameter prose down to this floor before shortening
+# tool-level descriptions and required-input clauses.
+_LOW_PRIORITY_PARAM_FLOOR = 48
 
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -111,8 +117,44 @@ def _required_condition_first(description: str) -> str:
     return f"{match[1]}{separator}{opening}{description[match.end() :]}"
 
 
+def _trim_descriptions_to_budget(
+    entries: list[tuple[_JsonObject, str]],
+    current_size: int,
+    *,
+    floor: int = 0,
+) -> int:
+    """Shorten the longest descriptions in *entries* down to *floor* to fit the budget."""
+    if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES or not entries:
+        return current_size
+    group_size = sum(_json_size(node["description"]) for node, _ in entries)
+    other_size = current_size - group_size
+    longest = max(len(text) for _, text in entries)
+    if longest <= floor:
+        return current_size
+
+    def size_at_limit(limit: int) -> int:
+        return other_size + sum(
+            _json_size(text[:limit] if len(text) > limit else node["description"])
+            for node, text in entries
+        )
+
+    idx = (
+        bisect_right(range(floor, longest + 1), _AGY_MCP_CATALOG_BUDGET_BYTES, key=size_at_limit)
+        - 1
+    )
+    limit = floor if idx < 0 else floor + idx
+    new_group_size = 0
+    for i, (node, text) in enumerate(entries):
+        if len(text) > limit:
+            trimmed = text[:limit].rstrip()
+            node["description"] = trimmed
+            entries[i] = (node, trimmed)
+        new_group_size += _json_size(node["description"])
+    return other_size + new_group_size
+
+
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
-    """Fit the advertisement by shortening the longest descriptions first."""
+    """Fit the advertisement by trimming low-value descriptions before priority ones."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
 
     size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
@@ -120,30 +162,34 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
         return tools
 
     compacted = copy.deepcopy(tools)
-    nodes: list[_JsonObject] = []
+    low_params: list[tuple[_JsonObject, str]] = []
+    regular: list[tuple[_JsonObject, str]] = []
+    priority: list[tuple[_JsonObject, str]] = []
     for tool in compacted:
         if isinstance(tool.get("description"), str):
-            nodes.append(tool)
-        nodes.extend(_schema_description_nodes(tool.get("parameters")))
+            entry = (tool, _required_condition_first(tool["description"]))
+            if tool.get("name") in _PRIORITY_TOOL_DESCRIPTIONS:
+                priority.append(entry)
+            else:
+                regular.append(entry)
+        for node in _schema_description_nodes(tool.get("parameters")):
+            text = _required_condition_first(node["description"])
+            if text.lower().startswith("required for "):
+                regular.append((node, text))
+            else:
+                low_params.append((node, text))
 
-    descriptions = [(node, _required_condition_first(node["description"])) for node in nodes]
-    fixed_size = size - sum(_json_size(description) for _, description in descriptions)
-
-    def size_at_limit(limit: int) -> int:
-        return fixed_size + sum(_json_size(description[:limit]) for _, description in descriptions)
-
-    # Find the largest prefix length that fits. Shorter descriptions stay intact.
-    longest = max((len(description) for _, description in descriptions), default=0)
-    limit = bisect_right(range(longest + 1), _AGY_MCP_CATALOG_BUDGET_BYTES, key=size_at_limit) - 1
-    if limit < 0:
+    # Trim verbose non-required parameter prose first, then all non-priority
+    # descriptions together, and priority tool catalogs (load_skill) only last.
+    size = _trim_descriptions_to_budget(low_params, size, floor=_LOW_PRIORITY_PARAM_FLOOR)
+    size = _trim_descriptions_to_budget(regular + low_params, size, floor=0)
+    size = _trim_descriptions_to_budget(priority, size, floor=0)
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
         logger.warning(
             "agy MCP catalog exceeds the %d-byte budget even with empty descriptions (%d bytes)",
             _AGY_MCP_CATALOG_BUDGET_BYTES,
-            size_at_limit(0),
+            size,
         )
-    for node, prefix in descriptions:
-        if len(prefix) > limit:
-            node["description"] = prefix[: max(0, limit)].rstrip()
     return compacted
 
 

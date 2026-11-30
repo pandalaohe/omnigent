@@ -48,6 +48,8 @@ _SKILL_FAMILIES = frozenset({"claude", "codex", "cursor", "pi", "antigravity", "
 # agy CLI. It never launches agy, so ~/.gemini plugin/builtin skills are not its
 # skills — it keeps the generic walk, whose skills omnigent resolves+injects.
 _ANTIGRAVITY_SDK_HARNESS = "antigravity"
+# Builtin ACP harnesses backed by a CLI that owns one of ``_SKILL_FAMILIES``.
+_SKILL_FAMILY_ALIASES = {"ag-acp": "antigravity"}
 
 
 def _harness_family(harness: str | None) -> str | None:
@@ -55,14 +57,15 @@ def _harness_family(harness: str | None) -> str | None:
     Map any harness spelling to its vendor family, or ``None``.
 
     Collapses variant suffixes/prefixes — ``claude-sdk``,
-    ``claude-native`` and ``native-claude`` all map to ``"claude"`` —
-    so the provider registry can be keyed by family rather than by every
-    canonical variant.
+    ``claude-native`` and ``native-claude`` all map to ``"claude"``;
+    ``ag-acp`` maps to ``"antigravity"`` — so the provider registry can
+    be keyed by family rather than by every canonical variant.
 
     :param harness: A harness id (canonical or alias), e.g.
         ``"codex-native"``; ``None`` or ``""`` returns ``None``.
     :returns: One of ``"claude"``, ``"codex"``, ``"cursor"``, ``"pi"``,
-        or ``None`` for unknown/other harnesses.
+        ``"antigravity"``, ``"devin"``, or ``None`` for unknown/other
+        harnesses.
     """
     if not harness:
         return None
@@ -72,11 +75,13 @@ def _harness_family(harness: str | None) -> str | None:
     # unchanged), and without this it would miss the ``claude`` family and
     # silently lose plugin slash-commands.
     normalized = harness.replace("_", "-")
+    if normalized in _SKILL_FAMILY_ALIASES:
+        return _SKILL_FAMILY_ALIASES[normalized]
     parts = normalized.split("-")
     base = parts[1] if parts[0] == "native" and len(parts) > 1 else parts[0]
     if base not in _SKILL_FAMILIES:
         return None
-    # Unlike claude (where SDK and native share ~/.claude), antigravity's two
+    # Unlike claude (where SDK and native share ~/.claude), antigravity's
     # harnesses are different runtimes: only the agy CLI reads ~/.gemini.
     if base == _ANTIGRAVITY_SDK_HARNESS and normalized == _ANTIGRAVITY_SDK_HARNESS:
         return None
@@ -473,8 +478,9 @@ def resolve_session_skill_registry(
 
     Claude and Codex use the menu's host skill sources without the
     user-invocable filter. Other harnesses use the generic walk at the first
-    root, with native Antigravity preferring the portable mount within each
-    scope. Bundled skills take precedence in both cases.
+    root, with Antigravity CLI harnesses (``antigravity-native``, ``ag-acp``)
+    preferring the portable mount within each scope. Bundled skills take
+    precedence in both cases.
 
     :param harness: The harness whose sources to use; ``None`` means the
         spec's declared harness.

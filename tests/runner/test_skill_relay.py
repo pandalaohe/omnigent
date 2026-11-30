@@ -209,6 +209,7 @@ def test_execute_skill_tool_effective_harness_wins(
     ("harness", "expected"),
     [
         ("antigravity-native", "shared"),
+        ("ag-acp", "shared"),
         ("claude-native", "claude"),
         ("codex-native", "shared"),
         ("pi-native", "claude"),
@@ -249,9 +250,10 @@ def test_skill_tools_select_the_session_harness_entry(
     assert notes == f"{expected} notes"
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("filter_name", ["example", "example-label"])
 def test_antigravity_skill_tools_keep_scope_and_directory_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filter_name: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, filter_name: str
 ) -> None:
     """Starting below the mount retains ancestor and home skills and their aliases."""
     home = tmp_path / "home"
@@ -267,7 +269,7 @@ def test_antigravity_skill_tools_keep_scope_and_directory_names(
         "---\nname: example-label\ndescription: An example skill.\n---\nshared instructions\n"
     )
     (skill_dir / "NOTES.md").write_text("shared notes")
-    spec = _agent_spec("antigravity-native")
+    spec = _agent_spec(harness)
     spec.skills_filter = [filter_name, "home-skill"]
 
     loaded = _execute_skill_tool(
