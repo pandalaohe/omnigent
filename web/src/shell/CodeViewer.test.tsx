@@ -83,16 +83,22 @@ vi.mock("./PdfViewer", () => ({
     comments,
     blob,
     pdfRange,
+    searchOpen,
+    searchFocusNonce,
   }: {
     comments: Comment[];
     blob?: Blob;
     pdfRange?: unknown;
+    searchOpen?: boolean;
+    searchFocusNonce?: number;
   }) => (
     <div
       data-testid="pdf-viewer-stub"
       data-comment-ids={comments.map((c) => c.id).join(",")}
       data-has-blob={String(blob instanceof Blob)}
       data-has-pdf-range={String(Boolean(pdfRange))}
+      data-search-open={String(Boolean(searchOpen))}
+      data-search-focus-nonce={String(searchFocusNonce ?? 0)}
     />
   ),
 }));
@@ -1270,9 +1276,50 @@ describe("CodeViewer PDF routing", () => {
 
   it("routes a .pdf to the PDF viewer, not the binary placeholder", async () => {
     renderPdf();
-    expect(await screen.findByTestId("pdf-viewer-stub")).toBeDefined();
+    const stub = await screen.findByTestId("pdf-viewer-stub");
+    expect(stub).toBeDefined();
+    expect(stub).toHaveAttribute("data-search-open", "false");
     expect(screen.queryByText(/binary file/i)).toBeNull();
     expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("forwards searchOpen and searchFocusNonce to PdfViewer", async () => {
+    render(
+      <CodeViewer
+        conversationId="conv_1"
+        path="docs/report.pdf"
+        fileQuery={makeFileQuery("")}
+        binaryQuery={
+          {
+            data: {
+              blob: new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+                type: "application/pdf",
+              }),
+              contentType: "application/pdf",
+              bytes: 4,
+              fingerprint: "4:application/pdf:1:2",
+            },
+            isLoading: false,
+            isLoadingError: false,
+            error: null,
+            refetch: vi.fn(),
+          } as unknown as NonNullable<React.ComponentProps<typeof CodeViewer>["binaryQuery"]>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen={true}
+        searchOpen={true}
+        setSearchOpen={() => {}}
+        searchFocusNonce={3}
+        searchInputRef={noopRef}
+        viewMode="source"
+        markdownSourceFallback={false}
+      />,
+    );
+    const stub = await screen.findByTestId("pdf-viewer-stub");
+    expect(stub).toHaveAttribute("data-search-open", "true");
+    expect(stub).toHaveAttribute("data-search-focus-nonce", "3");
   });
 
   it("routes by content_type over extension (pdf MIME on a .bin name)", async () => {

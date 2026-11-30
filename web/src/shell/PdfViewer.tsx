@@ -14,7 +14,7 @@
 
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { PDFDocumentProxy, PDFWorker } from "pdfjs-dist";
 import { Page, PasswordResponses, pdfjs } from "react-pdf";
@@ -22,12 +22,15 @@ import DocumentContext from "react-pdf/dist/esm/DocumentContext.js";
 import LinkService from "react-pdf/dist/esm/LinkService.js";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
-import { MessageSquarePlusIcon, MinusIcon, PlusIcon } from "lucide-react";
+import { MessageSquarePlusIcon, MinusIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { fileContentToBlob, type FileContentResponse } from "@/hooks/useFileContent";
 import type { Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
+import { DEFAULT_FIND_OPTIONS, FindBar, type FindOptions } from "@/components/FindBar";
 import { Button } from "@/components/ui/button";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { getEmbedRoot } from "@/lib/host";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen, isMacPlatform } from "@/lib/hotkeys";
 import { cn } from "@/lib/utils";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import {
@@ -39,6 +42,18 @@ import {
   getSelectionNormalizedRects,
   highlightRectsForPage,
 } from "./pdfCommentHelpers";
+import {
+  compilePdfFindQuery,
+  extractPdfPageText,
+  findInitialMatchIndex,
+  formatPdfFindStatus,
+  measurePageMatchRects,
+  stepPdfFindIndex,
+  type PdfFindMatch,
+  type PdfMeasuredPageMatch,
+  type PdfPageTextMatch,
+  type PdfTextContentLike,
+} from "./pdfFind";
 import type { PdfRangeSource } from "./pdfRangeHelpers";
 import { AuthenticatedPdfRangeTransport } from "./pdfRangeTransport";
 import { TruncatedBanner } from "./TruncatedBanner";
@@ -78,7 +93,12 @@ const DEFAULT_PAGE_ASPECT_RATIO = 792 / 612;
 const DEFAULT_PAGE_WIDTH_PX = 612;
 const PAGE_GAP_PX = 16;
 const VIRTUAL_OVERSCAN = 2;
+const FIND_SCAN_CONCURRENCY = 4;
+const FIND_SCAN_SNAPSHOT_INTERVAL_MS = 150;
 const EMPTY_COMMENTS: Comment[] = [];
+const EMPTY_FIND_MATCHES: PdfFindMatch[] = [];
+const EMPTY_MEASURED_MATCHES: PdfMeasuredPageMatch[] = [];
+const EMPTY_MEASURED_BY_PAGE: Record<number, PdfMeasuredPageMatch[]> = {};
 
 interface FloatingAnchor {
   x: number;
@@ -89,6 +109,34 @@ interface FloatingAnchor {
 interface ZoomScrollAnchor {
   pageIndex: number;
   fraction: number;
+}
+
+interface PendingFindJump {
+  searchKey: string;
+  pageNumber: number;
+  matchIndexInPage: number;
+  fineCentered: boolean;
+}
+
+interface FindMatchesState {
+  searchKey: string;
+  matches: PdfFindMatch[];
+}
+
+interface MeasuredHighlightsState {
+  searchKey: string;
+  byPage: Record<number, PdfMeasuredPageMatch[]>;
+}
+
+interface PageTextExtractor {
+  active: number;
+  cache: Map<number, string>;
+  inFlight: Map<number, Promise<string | null>>;
+  waiters: (() => void)[];
+}
+
+function createPageTextExtractor(): PageTextExtractor {
+  return { active: 0, cache: new Map(), inFlight: new Map(), waiters: [] };
 }
 
 interface DocumentLoadState {
@@ -108,6 +156,14 @@ export interface PdfViewerProps {
   onSetActiveSelection?: (sel: ActiveSelection | null) => void;
   /** Re-probe when a ranged PDF's `ETag` changes on disk mid-read. */
   onRangeStale?: () => Promise<unknown> | void;
+  /** Controlled find-bar visibility lifted from FileViewer (optional for standalone use). */
+  searchOpen?: boolean;
+  /** Bumped on each Cmd/Ctrl+F so an already-open find bar refocuses its query input. */
+  searchFocusNonce?: number;
+  /** Notifies parent when the user opens or closes the PDF find bar. */
+  onSearchOpenChange?: (open: boolean) => void;
+  /** Whether the enclosing file viewer currently owns keyboard shortcuts over chat. */
+  ownsFindShortcut?: () => boolean;
 }
 
 function centered(message: string, tone: "muted" | "error" = "muted") {
@@ -162,6 +218,133 @@ function PdfCommentHighlights({
   );
 }
 
+function PdfFindHighlights({
+  pageNumber,
+  matches,
+  activeMatchIndexInPage,
+}: {
+  pageNumber: number;
+  matches: readonly PdfMeasuredPageMatch[];
+  activeMatchIndexInPage: number | null;
+}) {
+  if (matches.length === 0) return null;
+
+  return (
+    <div className="pdf-find-layer" data-testid={`pdf-find-layer-${pageNumber}`} aria-hidden="true">
+      {matches.map((match) => {
+        const isActive = activeMatchIndexInPage === match.matchIndexInPage;
+        return match.rects.map((rect) => (
+          <div
+            key={`${match.matchIndexInPage}-${rect.x}-${rect.y}-${rect.w}-${rect.h}`}
+            data-pdf-find-match=""
+            data-pdf-find-active={isActive ? "true" : undefined}
+            className={cn("pdf-find-match", isActive && "pdf-find-match-active")}
+            style={{
+              left: `${rect.x * 100}%`,
+              top: `${rect.y * 100}%`,
+              width: `${rect.w * 100}%`,
+              height: `${rect.h * 100}%`,
+            }}
+          />
+        ));
+      })}
+    </div>
+  );
+}
+
+interface PdfPageLoadInfo {
+  getViewport?: (params: { scale: number }) => { width: number; height: number };
+  originalWidth?: number;
+  originalHeight?: number;
+  width?: number;
+  height?: number;
+}
+
+const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
+  pageIndex,
+  pageNumber,
+  pageWidth,
+  pageHeight,
+  start,
+  comments,
+  activeSelection,
+  findMatches,
+  activeFindMatchIndexInPage,
+  onPageLoadSuccess,
+  onPageTextSuccess,
+  onTextLayerRenderSuccess,
+  onCommentClick,
+}: {
+  pageIndex: number;
+  pageNumber: number;
+  pageWidth: number | undefined;
+  pageHeight: number;
+  start: number;
+  comments: Comment[];
+  activeSelection: ActiveSelection | null;
+  findMatches: readonly PdfMeasuredPageMatch[];
+  activeFindMatchIndexInPage: number | null;
+  onPageLoadSuccess: (pageNumber: number, page: PdfPageLoadInfo) => void;
+  onPageTextSuccess: (pageNumber: number, textContent: unknown) => void;
+  onTextLayerRenderSuccess: (pageNumber: number) => void;
+  onCommentClick: (comment: Comment) => void;
+}) {
+  // Stable per-page callbacks so react-pdf's TextLayer effect never tears down
+  // and re-renders the text layer when unrelated find/UI state updates.
+  const handleLoadSuccess = useCallback(
+    (page: PdfPageLoadInfo) => onPageLoadSuccess(pageNumber, page),
+    [onPageLoadSuccess, pageNumber],
+  );
+  const handleGetTextSuccess = useCallback(
+    (textContent: unknown) => onPageTextSuccess(pageNumber, textContent),
+    [onPageTextSuccess, pageNumber],
+  );
+  const handleRenderTextLayerSuccess = useCallback(
+    () => onTextLayerRenderSuccess(pageNumber),
+    [onTextLayerRenderSuccess, pageNumber],
+  );
+
+  return (
+    <div
+      data-index={pageIndex}
+      className="absolute top-0 left-0 flex w-full justify-center"
+      style={{
+        height: `${pageHeight}px`,
+        transform: `translateY(${start}px)`,
+      }}
+    >
+      <div
+        className="bg-background shadow-md"
+        style={{
+          width: pageWidth ? `${pageWidth}px` : undefined,
+          height: `${pageHeight}px`,
+        }}
+      >
+        <Page
+          pageNumber={pageNumber}
+          width={pageWidth}
+          loading=""
+          onLoadSuccess={handleLoadSuccess}
+          onGetTextSuccess={handleGetTextSuccess}
+          onRenderTextLayerSuccess={handleRenderTextLayerSuccess}
+        >
+          <PdfFindHighlights
+            pageNumber={pageNumber}
+            matches={findMatches}
+            activeMatchIndexInPage={activeFindMatchIndexInPage}
+          />
+          <PdfCommentHighlights
+            page={pageNumber}
+            comments={comments}
+            activeSelection={activeSelection}
+            onCommentClick={onCommentClick}
+          />
+        </Page>
+      </div>
+    </div>
+  );
+});
+
 export function PdfViewer({
   blob,
   pdfRange,
@@ -171,6 +354,10 @@ export function PdfViewer({
   activeSelection = null,
   onSetActiveSelection,
   onRangeStale,
+  searchOpen,
+  searchFocusNonce,
+  onSearchOpenChange,
+  ownsFindShortcut,
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const truncated = data?.truncated ?? false;
@@ -206,6 +393,40 @@ export function PdfViewer({
   const pagesRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [floating, setFloating] = useState<FloatingAnchor | null>(null);
+
+  // In-document find state: works across virtualized (unmounted) pages via
+  // pdf.js `getTextContent()` and overlays measured rects onto mounted TextLayers.
+  const [uncontrolledSearchOpen, setUncontrolledSearchOpen] = useState(false);
+  const isSearchControlled = searchOpen !== undefined;
+  const effectiveSearchOpen = isSearchControlled ? searchOpen : uncontrolledSearchOpen;
+  const [localFocusNonce, setLocalFocusNonce] = useState(0);
+  const findFocusRequest = `${searchFocusNonce ?? 0}:${localFocusNonce}`;
+  const [findQuery, setFindQuery] = useState("");
+  const [findOptions, setFindOptions] = useState<FindOptions>(DEFAULT_FIND_OPTIONS);
+  const searchKey = effectiveSearchOpen
+    ? `${docInstanceId}:${findQuery}:${findOptions.caseSensitive ? 1 : 0}${findOptions.wholeWord ? 1 : 0}${findOptions.regexp ? 1 : 0}`
+    : `${docInstanceId}:closed`;
+  const searchKeyRef = useRef(searchKey);
+  searchKeyRef.current = searchKey;
+  const [findMatchesState, setFindMatchesState] = useState<FindMatchesState>({
+    searchKey: "",
+    matches: EMPTY_FIND_MATCHES,
+  });
+  const [activeFindIndex, setActiveFindIndex] = useState(-1);
+  const [findScanning, setFindScanning] = useState(false);
+  const [findIncomplete, setFindIncomplete] = useState(false);
+  const [textLayerVersions, setTextLayerVersions] = useState<Record<number, number>>({});
+  const [measuredHighlights, setMeasuredHighlights] = useState<MeasuredHighlightsState>({
+    searchKey: "",
+    byPage: EMPTY_MEASURED_BY_PAGE,
+  });
+  const pageTextExtractorRef = useRef<PageTextExtractor>(createPageTextExtractor());
+  const selectedMatchKeyRef = useRef<{ pageNumber: number; matchIndexInPage: number } | null>(null);
+  const pendingFindJumpRef = useRef<PendingFindJump | null>(null);
+  const onSearchOpenChangeRef = useRef(onSearchOpenChange);
+  onSearchOpenChangeRef.current = onSearchOpenChange;
+  const ownsFindShortcutRef = useRef(ownsFindShortcut);
+  ownsFindShortcutRef.current = ownsFindShortcut;
 
   const loadedPdf =
     loadState.source === sourceIdentity && loadState.status === "ready" ? loadState.pdf : null;
@@ -432,6 +653,8 @@ export function PdfViewer({
 
   const estimatePageHeightRef = useRef(estimatePageHeight);
   estimatePageHeightRef.current = estimatePageHeight;
+  const pageWidthRef = useRef(pageWidth);
+  pageWidthRef.current = pageWidth;
 
   const handleItemClick = useCallback(
     ({ pageIndex }: { pageIndex: number }) => {
@@ -478,7 +701,7 @@ export function PdfViewer({
   );
 
   const scrollToHighlight = useCallback(
-    (pageIndex: number, rect?: { y: number; h: number }) => {
+    (pageIndex: number, rect?: { x?: number; y: number; w?: number; h: number }) => {
       const totalSize = virtualizer.getTotalSize();
       const scroller = containerRef.current;
       const item = virtualizer.measurementsCache[pageIndex];
@@ -492,6 +715,26 @@ export function PdfViewer({
         );
         expectedScrollTopRef.current = targetOffset;
         virtualizer.scrollToOffset(targetOffset);
+        if (
+          rect.x !== undefined &&
+          rect.w !== undefined &&
+          scroller.scrollWidth > scroller.clientWidth
+        ) {
+          const contentWidth = pageWidthRef.current ?? DEFAULT_PAGE_WIDTH_PX;
+          const horizontalOffset = Math.max(0, (scroller.scrollWidth - contentWidth) / 2);
+          const rectLeft = horizontalOffset + rect.x * contentWidth;
+          const rectRight = rectLeft + rect.w * contentWidth;
+          if (
+            rectLeft < scroller.scrollLeft ||
+            rectRight > scroller.scrollLeft + scroller.clientWidth
+          ) {
+            const targetLeft = Math.max(
+              0,
+              Math.round((rectLeft + rectRight) / 2 - scroller.clientWidth / 2),
+            );
+            scroller.scrollLeft = targetLeft;
+          }
+        }
       } else {
         const offsetInfo = virtualizer.getOffsetForIndex(pageIndex, "center");
         expectedScrollTopRef.current = offsetInfo ? offsetInfo[0] : (scroller?.scrollTop ?? null);
@@ -523,6 +766,7 @@ export function PdfViewer({
     // numPages is still 0) so old document keys do not accumulate.
     if (docChanged) {
       pendingSelectionRef.current = null;
+      pendingFindJumpRef.current = null;
       virtualizer.measure();
     }
     if (numPages <= 0) return;
@@ -591,6 +835,14 @@ export function PdfViewer({
             expectedScrollTopRef.current = containerRef.current.scrollTop;
           }
         }
+        const pendingFind = pendingFindJumpRef.current;
+        if (pendingFind && pendingFind.searchKey === searchKeyRef.current) {
+          if (pendingFind.pageNumber === pageNumber && !pendingFind.fineCentered) {
+            scrollToHighlight(pageNumber - 1);
+          } else if (containerRef.current) {
+            expectedScrollTopRef.current = containerRef.current.scrollTop;
+          }
+        }
       }
     },
     [defaultAspectRatio, estimatedPageWidth, scrollToHighlight, virtualizer],
@@ -599,6 +851,7 @@ export function PdfViewer({
   const applyScale = useCallback(
     (nextScale: (current: number) => number) => {
       pendingSelectionRef.current = null;
+      pendingFindJumpRef.current = null;
       const scroller = containerRef.current;
       if (scroller && numPages > 0) {
         const scrollTop = scroller.scrollTop;
@@ -656,14 +909,489 @@ export function PdfViewer({
   // error -> recovery remounts and handles async browser scroll event delivery.
   const handleScrollerScroll = useCallback(() => {
     const scroller = containerRef.current;
-    if (!scroller || !pendingSelectionRef.current) return;
+    if (!scroller) return;
+    if (!pendingSelectionRef.current && !pendingFindJumpRef.current) return;
     const expected = expectedScrollTopRef.current;
     if (expected !== null && Math.abs(scroller.scrollTop - expected) <= 2) {
       return;
     }
     expectedScrollTopRef.current = null;
     pendingSelectionRef.current = null;
+    pendingFindJumpRef.current = null;
   }, []);
+
+  const compiledFindQuery = useMemo(
+    () => compilePdfFindQuery(findQuery, findOptions),
+    [findQuery, findOptions],
+  );
+
+  const findMatches =
+    findMatchesState.searchKey === searchKey ? findMatchesState.matches : EMPTY_FIND_MATCHES;
+  const currentMeasuredByPage =
+    measuredHighlights.searchKey === searchKey ? measuredHighlights.byPage : EMPTY_MEASURED_BY_PAGE;
+
+  const findMatchesByPage = useMemo(() => {
+    const grouped = new Map<number, PdfPageTextMatch[]>();
+    for (const match of findMatches) {
+      let list = grouped.get(match.pageNumber);
+      if (!list) {
+        list = [];
+        grouped.set(match.pageNumber, list);
+      }
+      list.push({ start: match.start, end: match.end });
+    }
+    return grouped;
+  }, [findMatches]);
+
+  const activeFindMatch =
+    activeFindIndex >= 0 && activeFindIndex < findMatches.length
+      ? findMatches[activeFindIndex]!
+      : null;
+
+  const measuredHighlightsRef = useRef(measuredHighlights);
+  measuredHighlightsRef.current = measuredHighlights;
+
+  const clearFindState = useCallback(() => {
+    pendingFindJumpRef.current = null;
+    selectedMatchKeyRef.current = null;
+    const emptyMeasured: MeasuredHighlightsState = {
+      searchKey: "",
+      byPage: EMPTY_MEASURED_BY_PAGE,
+    };
+    measuredHighlightsRef.current = emptyMeasured;
+    setFindQuery("");
+    setFindMatchesState({ searchKey: "", matches: EMPTY_FIND_MATCHES });
+    setActiveFindIndex(-1);
+    setFindScanning(false);
+    setFindIncomplete(false);
+    setMeasuredHighlights(emptyMeasured);
+  }, []);
+
+  const openFind = useCallback(() => {
+    if (isSearchControlled) {
+      onSearchOpenChangeRef.current?.(true);
+    } else {
+      setUncontrolledSearchOpen(true);
+    }
+    setLocalFocusNonce((n) => n + 1);
+  }, [isSearchControlled]);
+
+  const closeFind = useCallback(() => {
+    clearFindState();
+    if (isSearchControlled) {
+      onSearchOpenChangeRef.current?.(false);
+    } else {
+      setUncontrolledSearchOpen(false);
+    }
+  }, [clearFindState, isSearchControlled]);
+
+  const toggleFind = useCallback(() => {
+    if (effectiveSearchOpen) {
+      closeFind();
+    } else {
+      openFind();
+    }
+  }, [closeFind, effectiveSearchOpen, openFind]);
+
+  // Keep every close path identical, including when the parent toggles searchOpen off.
+  useEffect(() => {
+    if (!effectiveSearchOpen) {
+      clearFindState();
+    }
+  }, [clearFindState, effectiveSearchOpen]);
+
+  // Clear cached/in-flight page text and search results whenever the PDF source switches.
+  useEffect(() => {
+    const prev = pageTextExtractorRef.current;
+    pageTextExtractorRef.current = createPageTextExtractor();
+    // Wake any queued waiters on the replaced document so they observe cancellation.
+    while (prev.waiters.length > 0) prev.waiters.shift()?.();
+    setTextLayerVersions({});
+    clearFindState();
+  }, [clearFindState, docInstanceId]);
+
+  const jumpToFindMatch = useCallback(
+    (match: PdfFindMatch) => {
+      if (match.pageNumber < 1 || match.pageNumber > numPagesRef.current) return;
+      const activeSearchKey = searchKeyRef.current;
+      const currentMeasured = measuredHighlightsRef.current;
+      const pageMeasured =
+        currentMeasured.searchKey === activeSearchKey
+          ? currentMeasured.byPage[match.pageNumber]
+          : undefined;
+      const measuredMatch = pageMeasured?.find(
+        (item) => item.matchIndexInPage === match.matchIndexInPage,
+      );
+      const firstRect = measuredMatch?.rects[0];
+      if (firstRect) {
+        pendingFindJumpRef.current = {
+          searchKey: activeSearchKey,
+          pageNumber: match.pageNumber,
+          matchIndexInPage: match.matchIndexInPage,
+          fineCentered: true,
+        };
+        scrollToHighlight(match.pageNumber - 1, firstRect);
+      } else {
+        pendingFindJumpRef.current = {
+          searchKey: activeSearchKey,
+          pageNumber: match.pageNumber,
+          matchIndexInPage: match.matchIndexInPage,
+          fineCentered: false,
+        };
+        scrollToHighlight(match.pageNumber - 1);
+      }
+    },
+    [scrollToHighlight],
+  );
+
+  const getVisiblePageNumber = useCallback(() => {
+    const items = virtualizer.getVirtualItems();
+    const scroller = containerRef.current;
+    if (items.length === 0) return 1;
+    if (!scroller) return items[0]!.index + 1;
+    const scrollTop = scroller.scrollTop;
+    const visible = items.find((item) => item.end > scrollTop) ?? items[0]!;
+    return visible.index + 1;
+  }, [virtualizer]);
+
+  // Document-wide cancellable scan across all pages (mounted and virtualized).
+  // Page text extraction is deduplicated and concurrency-bounded per loaded PDF
+  // so rapid retyping never multiplies concurrent Range requests.
+  useEffect(() => {
+    selectedMatchKeyRef.current = null;
+    pendingFindJumpRef.current = null;
+    const emptyMeasured: MeasuredHighlightsState = {
+      searchKey,
+      byPage: EMPTY_MEASURED_BY_PAGE,
+    };
+    measuredHighlightsRef.current = emptyMeasured;
+    setMeasuredHighlights(emptyMeasured);
+
+    if (
+      !effectiveSearchOpen ||
+      !loadedPdf ||
+      numPages <= 0 ||
+      compiledFindQuery.empty ||
+      !compiledFindQuery.valid
+    ) {
+      setFindMatchesState({ searchKey, matches: EMPTY_FIND_MATCHES });
+      setActiveFindIndex(-1);
+      setFindScanning(false);
+      setFindIncomplete(false);
+      return;
+    }
+
+    let cancelled = false;
+    const extractor = pageTextExtractorRef.current;
+    const pageMatchesByPage = new Map<number, PdfPageTextMatch[]>();
+    const missingPages: number[] = [];
+    let failedCount = 0;
+    let hasCommittedHit = false;
+    let lastSnapshotAt = 0;
+
+    const buildOrderedMatches = (): PdfFindMatch[] => {
+      const ordered: PdfFindMatch[] = [];
+      for (let pageNumber = 1; pageNumber <= numPages; pageNumber++) {
+        const hits = pageMatchesByPage.get(pageNumber);
+        if (!hits || hits.length === 0) continue;
+        for (let i = 0; i < hits.length; i++) {
+          const hit = hits[i]!;
+          ordered.push({
+            pageNumber,
+            matchIndexInPage: i,
+            start: hit.start,
+            end: hit.end,
+          });
+        }
+      }
+      return ordered;
+    };
+
+    const commitSnapshot = () => {
+      if (cancelled) return;
+      lastSnapshotAt = performance.now();
+      const ordered = buildOrderedMatches();
+      setFindMatchesState({ searchKey, matches: ordered });
+      setFindIncomplete(failedCount > 0);
+      if (ordered.length === 0) {
+        setActiveFindIndex(-1);
+        return;
+      }
+      hasCommittedHit = true;
+      const prevKey = selectedMatchKeyRef.current;
+      if (prevKey) {
+        const preservedIdx = ordered.findIndex(
+          (m) =>
+            m.pageNumber === prevKey.pageNumber && m.matchIndexInPage === prevKey.matchIndexInPage,
+        );
+        if (preservedIdx !== -1) {
+          setActiveFindIndex(preservedIdx);
+          return;
+        }
+      }
+      const initialIdx = findInitialMatchIndex(ordered, getVisiblePageNumber());
+      if (initialIdx !== -1) {
+        const chosen = ordered[initialIdx]!;
+        selectedMatchKeyRef.current = {
+          pageNumber: chosen.pageNumber,
+          matchIndexInPage: chosen.matchIndexInPage,
+        };
+        setActiveFindIndex(initialIdx);
+        jumpToFindMatch(chosen);
+      }
+    };
+
+    for (let pageNumber = 1; pageNumber <= numPages; pageNumber++) {
+      const cached = extractor.cache.get(pageNumber);
+      if (cached !== undefined) {
+        const hits = compiledFindQuery.matchPage(cached);
+        if (hits.length > 0) pageMatchesByPage.set(pageNumber, hits);
+      } else {
+        missingPages.push(pageNumber);
+      }
+    }
+
+    commitSnapshot();
+    if (missingPages.length === 0) {
+      setFindScanning(false);
+      return;
+    }
+
+    const extractPageTextOnce = async (pageNumber: number): Promise<string | null> => {
+      const cached = extractor.cache.get(pageNumber);
+      if (cached !== undefined) return cached;
+      const existing = extractor.inFlight.get(pageNumber);
+      if (existing) return existing;
+
+      // Wait for one of the document-wide extraction slots, aborting immediately if cancelled.
+      const acquire = async (): Promise<boolean> => {
+        if (cancelled) return false;
+        if (extractor.active < FIND_SCAN_CONCURRENCY) {
+          extractor.active += 1;
+          return true;
+        }
+        await new Promise<void>((resolve) => {
+          extractor.waiters.push(resolve);
+        });
+        return acquire();
+      };
+
+      const acquired = await acquire();
+      if (!acquired) return null;
+
+      // Re-check cache/inFlight after waiting for a slot.
+      const postWaitCached = extractor.cache.get(pageNumber);
+      if (postWaitCached !== undefined) {
+        extractor.active -= 1;
+        extractor.waiters.shift()?.();
+        return postWaitCached;
+      }
+      const postWaitInFlight = extractor.inFlight.get(pageNumber);
+      if (postWaitInFlight) {
+        extractor.active -= 1;
+        extractor.waiters.shift()?.();
+        return postWaitInFlight;
+      }
+
+      const task = (async (): Promise<string | null> => {
+        try {
+          const page = await loadedPdf.getPage(pageNumber);
+          if (typeof page.getTextContent !== "function") {
+            extractor.cache.set(pageNumber, "");
+            return "";
+          }
+          const content = await page.getTextContent();
+          const text = extractPdfPageText(content as PdfTextContentLike);
+          extractor.cache.set(pageNumber, text);
+          return text;
+        } catch {
+          // Never cache a rejected page read so transient getTextContent failures
+          // retry on later searches (pdf.js-cached getPage failures still surface
+          // as an incomplete scan until the PDF is reloaded).
+          return null;
+        } finally {
+          extractor.inFlight.delete(pageNumber);
+          extractor.active -= 1;
+          extractor.waiters.shift()?.();
+        }
+      })();
+
+      extractor.inFlight.set(pageNumber, task);
+      return task;
+    };
+
+    setFindScanning(true);
+    let cursor = 0;
+    const scanPage = async (pageNumber: number): Promise<void> => {
+      const text = await extractPageTextOnce(pageNumber);
+      if (cancelled) return;
+      if (text === null) {
+        failedCount += 1;
+        return;
+      }
+      const hits = compiledFindQuery.matchPage(text);
+      if (hits.length > 0) {
+        pageMatchesByPage.set(pageNumber, hits);
+        // Publish immediately on the first hit, then throttle intermediate
+        // rebuilds by wall clock so large matching PDFs stay responsive.
+        if (
+          !hasCommittedHit ||
+          performance.now() - lastSnapshotAt >= FIND_SCAN_SNAPSHOT_INTERVAL_MS
+        ) {
+          commitSnapshot();
+        }
+      }
+    };
+    const runNext = (): Promise<void> => {
+      if (cancelled || cursor >= missingPages.length) return Promise.resolve();
+      const pageNumber = missingPages[cursor++]!;
+      return scanPage(pageNumber).then(runNext);
+    };
+
+    void Promise.all(
+      Array.from({ length: Math.min(FIND_SCAN_CONCURRENCY, missingPages.length) }, () => runNext()),
+    ).then(() => {
+      if (cancelled) return;
+      commitSnapshot();
+      setFindScanning(false);
+    });
+
+    return () => {
+      cancelled = true;
+      // Wake any waiters queued by this scan so they drop out immediately.
+      while (extractor.waiters.length > 0) extractor.waiters.shift()?.();
+    };
+  }, [
+    compiledFindQuery,
+    docInstanceId,
+    effectiveSearchOpen,
+    getVisiblePageNumber,
+    jumpToFindMatch,
+    loadedPdf,
+    numPages,
+    searchKey,
+  ]);
+
+  const stepFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatches.length === 0) return;
+      const nextIdx = stepPdfFindIndex(activeFindIndex, findMatches.length, delta);
+      if (nextIdx === -1) return;
+      const nextMatch = findMatches[nextIdx]!;
+      selectedMatchKeyRef.current = {
+        pageNumber: nextMatch.pageNumber,
+        matchIndexInPage: nextMatch.matchIndexInPage,
+      };
+      setActiveFindIndex(nextIdx);
+      jumpToFindMatch(nextMatch);
+    },
+    [activeFindIndex, findMatches, jumpToFindMatch],
+  );
+
+  const handlePageTextSuccess = useCallback((pageNumber: number, textContent: unknown) => {
+    if (
+      textContent &&
+      typeof textContent === "object" &&
+      Array.isArray((textContent as PdfTextContentLike).items)
+    ) {
+      pageTextExtractorRef.current.cache.set(
+        pageNumber,
+        extractPdfPageText(textContent as PdfTextContentLike),
+      );
+    }
+  }, []);
+
+  const handleTextLayerRenderSuccess = useCallback((pageNumber: number) => {
+    setTextLayerVersions((prev) => ({ ...prev, [pageNumber]: (prev[pageNumber] ?? 0) + 1 }));
+  }, []);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const mountedPagesKey = virtualItems.map((item) => item.index + 1).join(",");
+
+  // Measure highlight rectangles on currently mounted pages whenever matches,
+  // mounted pages, scale, or TextLayer renders update, and fine-center any
+  // pending jump onto its exact rendered match rectangle.
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (pendingFindJumpRef.current && pendingFindJumpRef.current.searchKey !== searchKey) {
+      pendingFindJumpRef.current = null;
+    }
+    if (!effectiveSearchOpen || !container || findMatchesByPage.size === 0) {
+      const emptyMeasured: MeasuredHighlightsState = {
+        searchKey,
+        byPage: EMPTY_MEASURED_BY_PAGE,
+      };
+      measuredHighlightsRef.current = emptyMeasured;
+      setMeasuredHighlights((prev) =>
+        prev.searchKey === searchKey && Object.keys(prev.byPage).length === 0
+          ? prev
+          : emptyMeasured,
+      );
+      return;
+    }
+
+    const nextByPage: Record<number, PdfMeasuredPageMatch[]> = {};
+    const pageEls = container.querySelectorAll<HTMLElement>("[data-page-number]");
+    for (const pageEl of pageEls) {
+      const pageNumber = getPageNumber(pageEl);
+      const pageMatches = findMatchesByPage.get(pageNumber);
+      if (!pageMatches || pageMatches.length === 0) continue;
+      const rects = measurePageMatchRects(pageEl, compiledFindQuery, pageMatches);
+      if (rects.length > 0) {
+        nextByPage[pageNumber] = rects;
+      }
+    }
+    const nextState: MeasuredHighlightsState = { searchKey, byPage: nextByPage };
+    measuredHighlightsRef.current = nextState;
+    setMeasuredHighlights(nextState);
+
+    const pending = pendingFindJumpRef.current;
+    if (pending && pending.searchKey === searchKey && !pending.fineCentered) {
+      const targetMatch = nextByPage[pending.pageNumber]?.find(
+        (m) => m.matchIndexInPage === pending.matchIndexInPage,
+      );
+      const firstRect = targetMatch?.rects[0];
+      if (firstRect) {
+        pending.fineCentered = true;
+        scrollToHighlight(pending.pageNumber - 1, firstRect);
+      }
+    }
+  }, [
+    compiledFindQuery,
+    containerWidth,
+    effectiveSearchOpen,
+    findMatchesByPage,
+    mountedPagesKey,
+    scale,
+    scrollToHighlight,
+    searchKey,
+    textLayerVersions,
+  ]);
+
+  // Escape closes PDF find even when focus moved out of the find bar onto a PDF
+  // page, but only while this viewer owns shortcuts (never while chat is active).
+  useEffect(() => {
+    if (!effectiveSearchOpen) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.key !== "Escape") return;
+      if (ownsFindShortcutRef.current && !ownsFindShortcutRef.current()) return;
+      if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [closeFind, effectiveSearchOpen]);
+
+  const findStatus = formatPdfFindStatus({
+    query: findQuery,
+    activeIndex: activeFindIndex,
+    total: findMatches.length,
+    searching: findScanning,
+    invalid: !compiledFindQuery.valid,
+    incomplete: findIncomplete,
+  });
 
   // Drop the native selection once our overlay covers it — otherwise the app
   // theme's ::selection highlight stacks underneath and looks misaligned.
@@ -765,13 +1493,28 @@ export function PdfViewer({
   }
 
   return (
-    <div className="flex h-full flex-col">
-      {/* Toolbar: page count + zoom controls. */}
+    <div
+      className="flex h-full flex-col"
+      data-escape-owner={!isSearchControlled && effectiveSearchOpen ? "" : undefined}
+    >
+      {/* Toolbar: page count + find + zoom controls. */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1.5">
         <span className="text-sm text-muted-foreground tabular-nums">
           {numPages > 0 ? `${numPages} page${numPages === 1 ? "" : "s"}` : ""}
         </span>
         <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant={effectiveSearchOpen ? "secondary" : "ghost"}
+            size="icon-sm"
+            aria-label="Find in PDF"
+            aria-pressed={effectiveSearchOpen}
+            title={isMacPlatform() ? "Find in PDF (⌘F)" : "Find in PDF (Ctrl+F)"}
+            disabled={!loadedPdf || numPages === 0}
+            onClick={toggleFind}
+          >
+            <SearchIcon className="size-4" />
+          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -807,10 +1550,37 @@ export function PdfViewer({
         </div>
       </div>
 
+      {effectiveSearchOpen && (
+        <div
+          data-testid="pdf-find-bar"
+          className="shrink-0 border-b border-border bg-card/95 px-2 py-1"
+        >
+          <TooltipProvider>
+            <FindBar
+              label="Find in PDF"
+              query={findQuery}
+              onQueryChange={setFindQuery}
+              options={findOptions}
+              onOptionsChange={setFindOptions}
+              status={findStatus}
+              hasMatches={findMatches.length > 0}
+              searching={findScanning}
+              onNext={() => stepFindMatch(1)}
+              onPrevious={() => stepFindMatch(-1)}
+              onClose={closeFind}
+              focusRequest={findFocusRequest}
+              testIdPrefix="pdf-find"
+              className="w-full max-w-full rounded-md border-border/70 bg-background/80 shadow-none"
+            />
+          </TooltipProvider>
+        </div>
+      )}
+
       <div
         ref={containerRef}
+        tabIndex={-1}
         onScroll={handleScrollerScroll}
-        className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4"
+        className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4 outline-none"
       >
         <div className="react-pdf__Document w-full">
           {!loadedPdf ? (
@@ -826,41 +1596,29 @@ export function PdfViewer({
                     minWidth: pageWidth ? `${pageWidth}px` : undefined,
                   }}
                 >
-                  {virtualizer.getVirtualItems().map((virtualItem) => {
+                  {virtualItems.map((virtualItem) => {
                     const pageNumber = virtualItem.index + 1;
-                    const pageHeight = virtualItem.size;
                     return (
-                      <div
+                      <PdfVirtualPageRow
                         key={virtualItem.key}
-                        data-index={virtualItem.index}
-                        className="absolute top-0 left-0 flex w-full justify-center"
-                        style={{
-                          height: `${pageHeight}px`,
-                          transform: `translateY(${virtualItem.start}px)`,
-                        }}
-                      >
-                        <div
-                          className="bg-background shadow-md"
-                          style={{
-                            width: pageWidth ? `${pageWidth}px` : undefined,
-                            height: `${pageHeight}px`,
-                          }}
-                        >
-                          <Page
-                            pageNumber={pageNumber}
-                            width={pageWidth}
-                            loading=""
-                            onLoadSuccess={(page) => handlePageLoadSuccess(pageNumber, page)}
-                          >
-                            <PdfCommentHighlights
-                              page={pageNumber}
-                              comments={comments}
-                              activeSelection={activeSelection}
-                              onCommentClick={handleCommentClick}
-                            />
-                          </Page>
-                        </div>
-                      </div>
+                        pageIndex={virtualItem.index}
+                        pageNumber={pageNumber}
+                        pageWidth={pageWidth}
+                        pageHeight={virtualItem.size}
+                        start={virtualItem.start}
+                        comments={comments}
+                        activeSelection={activeSelection}
+                        findMatches={currentMeasuredByPage[pageNumber] ?? EMPTY_MEASURED_MATCHES}
+                        activeFindMatchIndexInPage={
+                          activeFindMatch?.pageNumber === pageNumber
+                            ? activeFindMatch.matchIndexInPage
+                            : null
+                        }
+                        onPageLoadSuccess={handlePageLoadSuccess}
+                        onPageTextSuccess={handlePageTextSuccess}
+                        onTextLayerRenderSuccess={handleTextLayerRenderSuccess}
+                        onCommentClick={handleCommentClick}
+                      />
                     );
                   })}
                 </div>
