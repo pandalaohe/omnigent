@@ -145,10 +145,8 @@ class SysSessionSendTool(Tool):
             "its next step boundary (so you can nudge a running sub-agent), "
             "but a turn wedged inside a single long-running step won't see it "
             "until it yields — cancel with sys_cancel_task if you need to "
-            "stop such a turn. Pass delivery='queue' to always run as the "
-            "next turn (never inject mid-turn), or delivery='steer' to inject "
-            "only into an active running turn (refused with a reason when it "
-            "cannot be honoured); omit delivery for default behaviour. "
+            "stop such a turn. Optional delivery='queue' runs as next turn "
+            "or 'steer' injects into an active running turn only; omit for default. "
             "Either way the reply arrives once via "
             "sys_read_inbox; don't resend to await it. "
             "To attach previously-uploaded files, "
@@ -414,13 +412,9 @@ def _build_sys_session_send_schema(
                         "type": "string",
                         "enum": ["queue", "steer"],
                         "description": (
-                            "Optional delivery mode. 'queue': run as the next "
-                            "turn (wait if a turn is running; never inject "
-                            "mid-turn). 'steer': inject into the currently "
-                            "running turn only — refused with a reason when "
-                            "no turn is running, the harness cannot steer, or "
-                            "input is blocked on a prompt/approval. Omit for "
-                            "default behaviour."
+                            "Optional: 'queue' runs as next turn; 'steer' "
+                            "injects into a running turn only (refuses if idle, "
+                            "unsupported, or blocked); omit for default."
                         ),
                     },
                     "args": {

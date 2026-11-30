@@ -221,6 +221,7 @@ async def test_agy_acp_concurrent_prompt_steer_handoff_matches_recorded_protocol
             "total_tokens": 23564 + 23819,
             "cache_read_input_tokens": 21372,
             "cache_creation_input_tokens": 0,
+            "context_tokens": 23564 + 23819,
         }
     finally:
         proc.close_stdout()

@@ -6338,7 +6338,7 @@ async def test_agy_model_not_found_warning_classifies_turn_failure(
         assert terminal.code == "server_error"
         assert terminal.retryable
         assert terminal.preserve_session == ("permission" not in chunks)
-        assert terminal.usage == {"input_tokens": 11}
+        assert terminal.usage == {"input_tokens": 11, "context_tokens": 11}
         assert streamed_text == "".join(chunk for chunk in content_chunks if chunk != "notice")
     else:
         assert isinstance(terminal, TurnComplete)
