@@ -29,14 +29,19 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.entities import Conversation
 from omnigent.runner import create_runner_app
 from omnigent.runner.app import get_session_agent_id
+from omnigent.runner.mcp_manager import McpSchemasResult
+from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import SessionResourceRegistry
-from omnigent.spec.types import AgentSpec, SkillSpec, ToolGroupsConfig
+from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.spec.types import AgentSpec, MCPServerConfig, SkillSpec, ToolGroupsConfig
 from tests.runner.conftest import (
     _FakeProcessManager,
     _runner_client,
     _ScriptedHarnessClient,
+    _sse,
 )
 from tests.runner.helpers import NullServerClient
 
@@ -861,3 +866,269 @@ async def test_session_init_fences_reset_during_harness_spawn() -> None:
         f"(resolver consulted {resolver_calls} time(s), expected 2)"
     )
     assert "marker-v2" in names, f"post-reset spec not served; skills = {sorted(names)}"
+
+
+def _advertised_tool_names(posted_body: dict[str, Any]) -> set[str]:
+    """Return all function/tool names sent to the harness on a turn."""
+    names: set[str] = set()
+    for entry in posted_body.get("tools", []):
+        if not isinstance(entry, dict):
+            continue
+        function = entry.get("function")
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            names.add(function["name"])
+        elif isinstance(entry.get("name"), str):
+            names.add(entry["name"])
+    return names
+
+
+async def _wait_for_turn_completion(
+    harness_client: _ScriptedHarnessClient,
+    session_id: str,
+    expected_turns: int,
+) -> set[str]:
+    """Await the background turn task for *session_id* and return its advertised tools."""
+    turn_task = next(
+        (t for t in asyncio.all_tasks() if t.get_name() == f"turn-{session_id}"),
+        None,
+    )
+    if turn_task is not None:
+        await asyncio.wait_for(asyncio.shield(turn_task), timeout=10.0)
+    assert len(harness_client.posted_bodies) >= expected_turns, (
+        f"turn {expected_turns} for {session_id} never posted to the harness"
+    )
+    return _advertised_tool_names(harness_client.posted_bodies[expected_turns - 1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("init_kind", ["envelope", "legacy"])
+async def test_session_init_during_mcp_discovery_keeps_builtin_and_mcp_tools(
+    init_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session init arriving during MCP discovery must not drop built-in tools.
+
+    Reproduces the message-before-init race: a turn starts before
+    ``POST /v1/sessions``, populates built-in tool schemas, then pauses inside
+    ``ProxyMcpManager.schemas_for``. While that await is open,
+    ``POST /v1/sessions`` invalidates the built-in tool surface. The turn must
+    still advertise built-in and MCP tools on both that turn and the next turn,
+    and an envelope init's newly enabled peer-messaging tools must take effect.
+    """
+    session_id = f"toolcacheinit_{init_kind}_8e4f9a21b3c64d7e9f01a2b3c4d5e6f7"
+    agent_id = f"agenttoolcache_{init_kind}_1a2b3c4d5e6f708192a3b4c5d6e7f809"
+    mcp_entered = asyncio.Event()
+    release_mcp = asyncio.Event()
+    paused_once = False
+
+    spec = AgentSpec(
+        spec_version=1,
+        name=f"tool-cache-race-{init_kind}",
+        spawn=True,
+        skills_filter="none",
+        mcp_servers=[MCPServerConfig(name="tracker", transport="registry")],
+    )
+
+    async def _resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return spec
+
+    async def _schemas_for(self: ProxyMcpManager, _spec: AgentSpec) -> McpSchemasResult:
+        nonlocal paused_once
+        del self, _spec
+        if not paused_once:
+            paused_once = True
+            mcp_entered.set()
+            await release_mcp.wait()
+        return McpSchemasResult(
+            schemas=[
+                {
+                    "type": "function",
+                    "name": "mcp__tracker__ping",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            tool_names={"mcp__tracker__ping"},
+            failures={},
+        )
+
+    monkeypatch.setattr(ProxyMcpManager, "schemas_for", _schemas_for)
+
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.output_text.delta", "delta": "ok"}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    harness_client = _ScriptedHarnessClient(sse_frames)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=_SwitchableSnapshotServerClient(session_id, agent_id),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(terminal_registry=None),
+    )
+
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": agent_id,
+        "harness": "openai-agents",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+    if init_kind == "envelope":
+        conv = Conversation(
+            id=session_id,
+            agent_id=agent_id,
+            runner_id="runner_test",
+            created_at=1234,
+            updated_at=1234,
+            root_conversation_id=session_id,
+        )
+        init_payload: dict[str, Any] = build_runner_session_init_payload(
+            conv,
+            server_version="0.24.0.dev0",
+            peer_messaging_enabled=True,
+        )
+    else:
+        init_payload = {"session_id": session_id, "agent_id": agent_id}
+
+    async with _runner_client(app) as client:
+        turn1_resp = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=false",
+            json=message,
+        )
+        assert turn1_resp.status_code == 202, turn1_resp.text
+        await asyncio.wait_for(mcp_entered.wait(), timeout=10)
+
+        init_resp = await client.post("/v1/sessions", json=init_payload)
+        assert init_resp.status_code == 201, init_resp.text
+
+        release_mcp.set()
+        turn1_tools = await _wait_for_turn_completion(harness_client, session_id, 1)
+
+        turn2_resp = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=false",
+            json=message,
+        )
+        assert turn2_resp.status_code == 202, turn2_resp.text
+        turn2_tools = await _wait_for_turn_completion(harness_client, session_id, 2)
+
+    for turn_label, tools in (("turn 1", turn1_tools), ("turn 2", turn2_tools)):
+        assert "sys_list_models" in tools, f"{turn_label} lost built-in tools: {sorted(tools)}"
+        assert "mcp__tracker__ping" in tools, f"{turn_label} lost MCP tools: {sorted(tools)}"
+        if init_kind == "envelope":
+            assert "sys_session_send" in tools, (
+                f"{turn_label} missed envelope peer-messaging tool: {sorted(tools)}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refreshes_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent-cache reset during MCP discovery keeps turn-1 built-ins and refreshes turn 2.
+
+    The in-flight turn must not drop built-in tools on turn 1, and it must not
+    cache the superseded v1 built-in or MCP schemas over the acknowledged reset,
+    so turn 2 picks up the v2 spec's built-ins and MCP tools.
+    """
+    session_id = "toolcachereset_3f7c8a12b4d54e6f8a90b1c2d3e4f5a6"
+    agent_id = "agentcachereset_9a8b7c6d5e4f30211223344556677889"
+    mcp_entered = asyncio.Event()
+    release_mcp = asyncio.Event()
+    resolver_version = "v1"
+
+    async def _resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        is_v2 = resolver_version == "v2"
+        return AgentSpec(
+            spec_version=1,
+            name=f"reset-race-{resolver_version}",
+            spawn=is_v2,
+            skills_filter="none",
+            tool_groups=ToolGroupsConfig(files=not is_v2),
+            mcp_servers=[
+                MCPServerConfig(name=f"tracker_{resolver_version}", transport="registry")
+            ],
+        )
+
+    async def _schemas_for(self: ProxyMcpManager, spec: AgentSpec) -> McpSchemasResult:
+        del self
+        if spec.name == "reset-race-v1" and not mcp_entered.is_set():
+            mcp_entered.set()
+            await release_mcp.wait()
+        tool_name = f"mcp__{spec.mcp_servers[0].name}__ping"
+        return McpSchemasResult(
+            schemas=[
+                {
+                    "type": "function",
+                    "name": tool_name,
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            tool_names={tool_name},
+            failures={},
+        )
+
+    monkeypatch.setattr(ProxyMcpManager, "schemas_for", _schemas_for)
+
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.output_text.delta", "delta": "ok"}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    harness_client = _ScriptedHarnessClient(sse_frames)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=_SwitchableSnapshotServerClient(session_id, agent_id),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(terminal_registry=None),
+    )
+
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": agent_id,
+        "harness": "openai-agents",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    async with _runner_client(app) as client:
+        turn1_resp = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=false",
+            json=message,
+        )
+        assert turn1_resp.status_code == 202, turn1_resp.text
+        await asyncio.wait_for(mcp_entered.wait(), timeout=10)
+
+        resolver_version = "v2"
+        reset_resp = await client.post(
+            f"/v1/sessions/{session_id}/agent-cache/reset",
+            json={"agent_id": agent_id},
+        )
+        assert reset_resp.status_code == 200, reset_resp.text
+
+        release_mcp.set()
+        turn1_tools = await _wait_for_turn_completion(harness_client, session_id, 1)
+
+        turn2_resp = await client.post(
+            f"/v1/sessions/{session_id}/events?stream=false",
+            json=message,
+        )
+        assert turn2_resp.status_code == 202, turn2_resp.text
+        turn2_tools = await _wait_for_turn_completion(harness_client, session_id, 2)
+
+    assert "sys_files_upload" in turn1_tools, (
+        f"turn 1 lost v1 built-in tools: {sorted(turn1_tools)}"
+    )
+    assert "sys_list_models" in turn2_tools, (
+        f"turn 2 lost v2 built-in tools: {sorted(turn2_tools)}"
+    )
+    assert "sys_files_upload" not in turn2_tools, (
+        f"turn 2 retained superseded v1 built-in tool: {sorted(turn2_tools)}"
+    )
+    assert "mcp__tracker_v2__ping" in turn2_tools, (
+        f"turn 2 did not refresh MCP tools after mid-discovery reset: {sorted(turn2_tools)}"
+    )
+    assert "mcp__tracker_v1__ping" not in turn2_tools, (
+        f"turn 2 retained superseded v1 MCP tool: {sorted(turn2_tools)}"
+    )

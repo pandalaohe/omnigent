@@ -1456,15 +1456,6 @@ def _response_failed_event(
     return f"event: response.failed\ndata: {payload}\n\n".encode()
 
 
-def _is_mcp_tool_schema(schema: object) -> bool:
-    """Whether *schema* is an MCP tool, whose name is namespaced ``server__tool``."""
-    return (
-        isinstance(schema, dict)
-        and isinstance(schema.get("name"), str)
-        and "__" in cast(str, schema.get("name"))
-    )
-
-
 def _inject_mcp_schemas(
     event_body: _JsonObject,
     mcp_schemas: list[_JsonObject],
@@ -2735,10 +2726,22 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
-    _session_tool_schemas: dict[str, list[_JsonObject]] = {}  # session_id → cached tool schemas
+    _session_builtin_tool_schemas: dict[str, list[_JsonObject]] = {}
     # session_id → the routing availability its built-in schemas were built under.
-    _session_tool_schemas_routing: dict[str, bool] = {}
+    _session_builtin_tool_schemas_routing: dict[str, bool] = {}
+    # Monotonic per-session invalidation counter (never popped) so an in-flight
+    # turn detects a mid-await init or cache reset and rebuilds its built-ins.
+    _session_builtin_tool_schemas_epoch: dict[str, int] = {}
+    _session_mcp_tool_schemas: dict[str, list[_JsonObject]] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+
+    def _invalidate_session_builtin_tool_schemas(session_id: str) -> None:
+        _session_builtin_tool_schemas.pop(session_id, None)
+        _session_builtin_tool_schemas_routing.pop(session_id, None)
+        _session_builtin_tool_schemas_epoch[session_id] = (
+            _session_builtin_tool_schemas_epoch.get(session_id, 0) + 1
+        )
+
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
     _pending_codex_releases: dict[str, _CodexReleaseSnapshot] = {}
     _active_codex_release_captures: set[int] = set()
@@ -4608,7 +4611,7 @@ def create_runner_app(
         # An envelope-free re-init (WS reconnect, resume) carries no snapshot:
         # keep this session's last known peer-messaging / session-open /
         # global-instructions values rather than silently reverting to defaults.
-        _session_tool_schemas.pop(session_id, None)
+        _invalidate_session_builtin_tool_schemas(session_id)
         return _SessionInitContext(envelope=None)
 
     async def _load_envelope_session_init_context(
@@ -4685,9 +4688,9 @@ def create_runner_app(
             await _ensure_comment_relay_started(
                 session_id, explicit_bridge_dir=_stale_relay.bridge_dir
             )
-        # A re-init may flip the flag: drop the cached tool surface so the
-        # next turn rebuilds it with the new value.
-        _session_tool_schemas.pop(session_id, None)
+        # A re-init may flip the flag: drop the cached built-in tool surface so
+        # the next turn (or an in-flight turn after MCP discovery) rebuilds it.
+        _invalidate_session_builtin_tool_schemas(session_id)
         if permission_mode := snapshot.labels.get(CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY):
             _session_permission_mode[session_id] = permission_mode
         if acp_mode := snapshot.labels.get(ACP_SESSION_MODE_LABEL_KEY):
@@ -6643,8 +6646,9 @@ def create_runner_app(
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
-        _session_tool_schemas.pop(session_id, None)
-        _session_tool_schemas_routing.pop(session_id, None)
+        _invalidate_session_builtin_tool_schemas(session_id)
+        _session_mcp_tool_schemas.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         _session_pi_bootstraps.pop(session_id, None)
@@ -11155,60 +11159,84 @@ def create_runner_app(
         if instructions:
             harness_body["instructions"] = instructions
 
-        # Built-in schemas depend on this process's routing answer, which a later
-        # session-init envelope can change. Rebuild only this session's built-ins
-        # when the answer it was built under has moved, keeping its MCP entries and
-        # hash so discovery is not repeated. Nothing shared is cleared, so another
-        # session's in-flight MCP discovery is never disturbed.
-        routing_now = routing_stamp()
-        routing_stale = (
-            conv in _session_tool_schemas
-            and _session_tool_schemas_routing.get(conv) != routing_now
+        async def _ensure_session_builtin_tool_schemas(
+            *,
+            check_routing: bool,
+        ) -> tuple[list[_JsonObject], int]:
+            # Built-in schemas depend on session init flags and this process's
+            # routing answer. Keeping them separate from MCP schemas and fencing
+            # writes by epoch + spec_cache_generation prevents a concurrent init
+            # or cache reset during an await from dropping built-ins or caching
+            # a superseded spec's surface.
+            builtin_tools: list[_JsonObject] = []
+            for _ in range(3):
+                epoch_before = _session_builtin_tool_schemas_epoch.get(conv, 0)
+                routing_now = routing_stamp()
+                cached_builtins = _session_builtin_tool_schemas.get(conv)
+                routing_stale = (
+                    check_routing
+                    and cached_builtins is not None
+                    and _session_builtin_tool_schemas_routing.get(conv) != routing_now
+                )
+                if cached_builtins is not None and not routing_stale:
+                    return list(cached_builtins), epoch_before
+
+                built: list[_JsonObject] = []
+                if cached_spec is not None:
+                    _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
+                    try:
+                        from omnigent.tools.manager import (
+                            ToolManager,
+                        )
+
+                        _tmgr = ToolManager(
+                            cached_spec,
+                            workdir=_resolved_workdir_for_spec(
+                                cached_spec_entry, runner_workspace
+                            ),
+                            peer_messaging_enabled=_session_peer_messaging_enabled.get(
+                                conv, False
+                            ),
+                            session_open_enabled=_session_open_enabled.get(conv, False),
+                            os_env_schema_only=True,
+                            skill_registry=_tmgr_registry,
+                            terminal_access_requests_enabled=server_client is not None,
+                        )
+                        built.extend(_tmgr.get_tool_schemas())
+                    except (
+                        ImportError,
+                        ValueError,
+                        RuntimeError,
+                    ):
+                        _logger.warning(
+                            "ToolManager schema build failed for %s",
+                            conv,
+                            exc_info=True,
+                            extra={"session_id": conv},
+                        )
+                builtin_tools = built
+                if _session_builtin_tool_schemas_epoch.get(conv, 0) == epoch_before:
+                    if _session_cache_generation_is_current(conv, spec_cache_generation):
+                        # Stamped before the MCP await below, so a cross-session routing
+                        # flip during discovery is seen on the next turn.
+                        _session_builtin_tool_schemas[conv] = list(builtin_tools)
+                        _session_builtin_tool_schemas_routing[conv] = routing_now
+                    return builtin_tools, epoch_before
+            return builtin_tools, _session_builtin_tool_schemas_epoch.get(conv, 0)
+
+        builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
+            check_routing=True
         )
-        if conv not in _session_tool_schemas or routing_stale:
-            kept_mcp = (
-                [t for t in _session_tool_schemas.get(conv, []) if _is_mcp_tool_schema(t)]
-                if routing_stale
-                else []
-            )
-            all_tools: list[_JsonObject] = []
-            if cached_spec is not None:
-                _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
-                try:
-                    from omnigent.tools.manager import (
-                        ToolManager,
-                    )
 
-                    _tmgr = ToolManager(
-                        cached_spec,
-                        workdir=_resolved_workdir_for_spec(cached_spec_entry, runner_workspace),
-                        peer_messaging_enabled=_session_peer_messaging_enabled.get(conv, False),
-                        session_open_enabled=_session_open_enabled.get(conv, False),
-                        os_env_schema_only=True,
-                        skill_registry=_tmgr_registry,
-                        terminal_access_requests_enabled=server_client is not None,
-                    )
-                    all_tools.extend(_tmgr.get_tool_schemas())
-                except (
-                    ImportError,
-                    ValueError,
-                    RuntimeError,
-                ):
-                    _logger.warning(
-                        "ToolManager schema build failed for %s",
-                        conv,
-                        exc_info=True,
-                        extra={"session_id": conv},
-                    )
-            # Stamped before the MCP await below, so a flip during discovery is seen next turn.
-            _session_tool_schemas[conv] = all_tools + kept_mcp
-            _session_tool_schemas_routing[conv] = routing_now
-
+        mcp_tools: list[_JsonObject] = []
         if cached_spec and cached_spec.mcp_servers:
             from omnigent.runner.mcp_manager import compute_spec_hash
 
             _mcp_hash = compute_spec_hash(list(cached_spec.mcp_servers))
-            if _mcp_hash != _session_mcp_spec_hash.get(conv):
+            if (
+                _mcp_hash != _session_mcp_spec_hash.get(conv)
+                or conv not in _session_mcp_tool_schemas
+            ):
                 _session_mcp_proxy = ProxyMcpManager(
                     conv,
                     server_client,
@@ -11219,13 +11247,10 @@ def create_runner_app(
                     mcp_result = await _session_mcp_proxy.schemas_for(
                         cached_spec,
                     )
-                    _builtin_tools = [
-                        t
-                        for t in _session_tool_schemas.get(conv, [])
-                        if not _is_mcp_tool_schema(t)
-                    ]
-                    _session_tool_schemas[conv] = _builtin_tools + list(mcp_result.schemas)
-                    _session_mcp_spec_hash[conv] = _mcp_hash
+                    mcp_tools = list(mcp_result.schemas)
+                    if _session_cache_generation_is_current(conv, spec_cache_generation):
+                        _session_mcp_tool_schemas[conv] = list(mcp_tools)
+                        _session_mcp_spec_hash[conv] = _mcp_hash
                 except (
                     httpx.HTTPError,
                     RuntimeError,
@@ -11237,11 +11262,17 @@ def create_runner_app(
                         exc_info=True,
                         extra={"session_id": conv},
                     )
+                if _session_builtin_tool_schemas_epoch.get(conv, 0) != builtin_epoch:
+                    builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
+                        check_routing=False
+                    )
+            else:
+                mcp_tools = list(_session_mcp_tool_schemas.get(conv, ()))
 
         from omnigent.runner.tool_dispatch import filter_workflow_tool_schemas
 
         _spec_tools = filter_workflow_tool_schemas(
-            _session_tool_schemas.get(conv) or [],
+            builtin_tools + mcp_tools,
             enabled=await server_workflows_enabled(server_client),
         )
         # Request-driven harnesses should not advertise browser tools when no
@@ -16775,8 +16806,8 @@ def create_runner_app(
         _session_skills_cache.pop(session_id, None)
         _session_cursor_model_names.pop(session_id, None)
         _drop_session_claude_launch_config(session_id)
-        _session_tool_schemas.pop(session_id, None)
-        _session_tool_schemas_routing.pop(session_id, None)
+        _invalidate_session_builtin_tool_schemas(session_id)
+        _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
