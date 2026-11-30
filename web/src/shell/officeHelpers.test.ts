@@ -3,6 +3,7 @@ import { FilePreviewTooLargeError } from "@/hooks/useFileContent";
 import {
   describeOfficeLoadError,
   formatOfficeByteSize,
+  formatTooLargeLimitClause,
   officeFormatLabel,
   officeFormatShortLabel,
   officeViewerDeskTheme,
@@ -38,6 +39,13 @@ describe("formatOfficeByteSize", () => {
     expect(formatOfficeByteSize(1536)).toBe("1.5 KiB");
     expect(formatOfficeByteSize(25 * 1024 * 1024)).toBe("25 MiB");
     expect(formatOfficeByteSize(Math.round(31.4 * 1024 * 1024))).toBe("31.4 MiB");
+  });
+
+  it("omits misleading rounded comparisons at the exact boundary in formatTooLargeLimitClause", () => {
+    const limit = 25 * 1024 * 1024;
+    expect(formatTooLargeLimitClause(limit, limit + 1024)).toBe("25 MiB limit");
+    expect(formatTooLargeLimitClause(limit, 26 * 1024 * 1024)).toBe("26 MiB exceeds 25 MiB limit");
+    expect(formatTooLargeLimitClause(limit, undefined)).toBe("25 MiB limit");
   });
 });
 

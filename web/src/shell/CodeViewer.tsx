@@ -86,7 +86,7 @@ import {
   lineOverlapsSelection,
   resolveBinaryPreviewKind,
 } from "./codeViewerHelpers";
-import { formatOfficeByteSize } from "./officeHelpers";
+import { formatTooLargeLimitClause } from "./officeHelpers";
 import { NotebookPreview } from "./NotebookPreview";
 import { DataTablePreview } from "./DataTablePreview";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
@@ -1068,19 +1068,16 @@ export function CodeViewer({
     }
     if (binaryQuery.isLoadingError) {
       if (binaryQuery.error instanceof FilePreviewTooLargeError) {
-        const isOfficeTooLarge = isOfficeFile(path);
-        const kind = isPdfFile(path)
-          ? "PDF"
-          : isModelFile(path)
-            ? "Model"
-            : isOfficeTooLarge
-              ? "Office document"
-              : "Image";
-        const limitLabel = formatOfficeByteSize(binaryQuery.error.limitBytes);
-        const sizeDetail =
-          binaryQuery.error.actualBytes !== undefined
-            ? ` (${formatOfficeByteSize(binaryQuery.error.actualBytes)} exceeds ${limitLabel} limit)`
-            : ` (${limitLabel} limit)`;
+        const resolvedKind = binaryQuery.error.previewKind ?? resolveBinaryPreviewKind(path);
+        const kind =
+          resolvedKind === "pdf"
+            ? "PDF"
+            : resolvedKind === "model"
+              ? "Model"
+              : resolvedKind === "office"
+                ? "Office document"
+                : "Image";
+        const sizeDetail = ` (${formatTooLargeLimitClause(binaryQuery.error.limitBytes, binaryQuery.error.actualBytes)})`;
         return (
           <div
             role="alert"

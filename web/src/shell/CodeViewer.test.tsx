@@ -1990,4 +1990,39 @@ describe("CodeViewer Office preview routing", () => {
     expect(alert).toHaveTextContent("42 MiB exceeds 25 MiB limit");
     expect(screen.getByRole("button", { name: "Download file" })).toBeInTheDocument();
   });
+
+  it("labels MIME-detected Office aliases as Office document and omits boundary rounding noise", () => {
+    const limit = 25 * 1024 * 1024;
+    render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path="uploads/alias.png"
+        fileQuery={
+          { data: undefined, isLoading: false, isLoadingError: false } as unknown as ReturnType<
+            typeof useFileContent
+          >
+        }
+        binaryQuery={
+          {
+            data: undefined,
+            isLoading: false,
+            isLoadingError: true,
+            error: new FilePreviewTooLargeError(limit, limit + 1024, "office"),
+          } as unknown as ReturnType<typeof useBinaryFilePreview>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="preview"
+      />,
+    );
+    const alert = screen.getByTestId("binary-preview-too-large");
+    expect(alert).toHaveTextContent("Office document is too large to preview (25 MiB limit).");
+    expect(alert).not.toHaveTextContent("25.0 MiB exceeds");
+  });
 });

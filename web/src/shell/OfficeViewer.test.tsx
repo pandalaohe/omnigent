@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as fileContentModule from "@/hooks/useFileContent";
 import { OfficeViewer } from "./OfficeViewer";
@@ -50,8 +50,9 @@ const mocks = vi.hoisted(() => {
       zoomOut: vi.fn(),
       fitWidth: vi.fn(),
       getScale: vi.fn(() => 1.25),
-      findText: vi.fn(async () => [{ matchIndex: 0 }, { matchIndex: 1 }]),
-      findNext: vi.fn(async () => ({ matchIndex: 1 })),
+      findText: vi.fn(async () => [{ matchIndex: 0 }, { matchIndex: 1 }, { matchIndex: 2 }]),
+      // Return index 2 (not 1) so the test proves reported matchIndex overrides +1 arithmetic.
+      findNext: vi.fn(async () => ({ matchIndex: 2 })),
       findPrev: vi.fn(async () => ({ matchIndex: 0 })),
       clearFind: vi.fn(),
       scrollToPage: kind === "docx" ? vi.fn() : undefined,
@@ -156,18 +157,32 @@ describe("OfficeViewer", () => {
 
     // Open in-document search and verify reported matchIndex + safe rejection handling.
     fireEvent.click(screen.getByRole("button", { name: "Find in document" }));
-    const input = screen.getByPlaceholderText("Find in document…");
+    const findBar = screen.getByTestId("office-find-bar");
+    const input = within(findBar).getByPlaceholderText("Find in document…");
     fireEvent.change(input, { target: { value: "预算" } });
     await waitFor(() => expect(viewer.findText).toHaveBeenCalledWith("预算"));
-    expect(screen.getByText("1 / 2")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+    expect(within(findBar).getByText("1 / 3")).toBeInTheDocument();
+    fireEvent.click(within(findBar).getByRole("button", { name: "Next match" }));
     await waitFor(() => expect(viewer.findNext).toHaveBeenCalledTimes(1));
-    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(within(findBar).getByText("3 / 3")).toBeInTheDocument();
 
     viewer.findPrev.mockRejectedValueOnce(new Error("cancelled"));
-    fireEvent.click(screen.getByRole("button", { name: "Previous match" }));
+    fireEvent.click(within(findBar).getByRole("button", { name: "Previous match" }));
     await waitFor(() => expect(viewer.findPrev).toHaveBeenCalledTimes(1));
-    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(within(findBar).getByText("3 / 3")).toBeInTheDocument();
+
+    // Deferred zero-match query disables navigation while pending and never leaves stale counts.
+    let resolvePending!: (matches: unknown[]) => void;
+    viewer.findText.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+    fireEvent.change(input, { target: { value: "不存在词" } });
+    expect(within(findBar).getByRole("button", { name: "Next match" })).toBeDisabled();
+    resolvePending([]);
+    await waitFor(() => expect(within(findBar).getByText("No results")).toBeInTheDocument());
 
     unmount();
     expect(viewer.destroy).toHaveBeenCalledTimes(1);
@@ -199,24 +214,39 @@ describe("OfficeViewer", () => {
     });
 
     render(<OfficeViewer conversationId="conv_1" path="sheets/sales.xlsx" blob={blob} />);
-    await waitFor(() =>
-      expect(screen.getByTestId("office-sheet-indicator")).toHaveTextContent("1 / 2"),
-    );
+    await waitFor(() => expect(mocks.instances).toHaveLength(1));
+    expect(screen.queryByTestId("office-sheet-indicator")).toBeNull();
     expect(mocks.lastOpts[0].showZoomSlider).toBe(false);
     expect(mocks.lastOpts[0].hiddenSheetMode).toBe("skip");
     expect(mocks.lastOpts[0].enableHyperlinks).toBe(false);
     expect(screen.queryByRole("button", { name: "Find in document" })).toBeNull();
 
-    // Toggle to upstream SpreadsheetPreview (Table view) — skips hidden Lookup sheet.
+    // Toggle to upstream SpreadsheetPreview (Table view) — skips hidden Lookup sheet
+    // and preserves scroll position across Table -> Sheet -> Table round-trip.
     fireEvent.click(screen.getByRole("button", { name: "Switch to table view" }));
     expect(await screen.findByRole("tab", { name: "Sales" })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Lookup" })).toBeNull();
     expect(screen.getByRole("button", { name: "Find in document" })).toBeInTheDocument();
     expect(mocks.instances[0].destroy).toHaveBeenCalledTimes(1);
 
-    // Toggle back to visual Sheet view.
+    const scroller = document.querySelector<HTMLElement>("[data-preview-scroll]");
+    expect(scroller).not.toBeNull();
+    Object.defineProperty(scroller!, "scrollTop", {
+      value: 220,
+      writable: true,
+      configurable: true,
+    });
+    fireEvent.scroll(scroller!);
+
+    // Toggle back to visual Sheet view, then return to Table and confirm scroll restores.
     fireEvent.click(screen.getByRole("button", { name: "Switch to sheet view" }));
     await waitFor(() => expect(mocks.instances).toHaveLength(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to table view" }));
+    expect(await screen.findByRole("tab", { name: "Sales" })).toBeInTheDocument();
+    const restoredScroller = document.querySelector<HTMLElement>("[data-preview-scroll]");
+    expect(restoredScroller).not.toBeNull();
+    await waitFor(() => expect(restoredScroller!.scrollTop).toBe(220));
   });
 
   it("keeps Table view reachable when visual XLSX loading fails", async () => {

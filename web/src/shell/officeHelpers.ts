@@ -83,6 +83,25 @@ export function formatOfficeByteSize(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
+/**
+ * Format the parenthetical size limit clause for an oversized preview notice.
+ * Omits the "X exceeds Y" prefix when rounding would obscure the difference
+ * (for example, 25 MiB + 1 KiB rounding to "25.0 MiB" against a "25 MiB" cap).
+ */
+export function formatTooLargeLimitClause(limitBytes: number, actualBytes?: number): string {
+  const limitLabel = formatOfficeByteSize(limitBytes);
+  if (actualBytes === undefined || !Number.isFinite(actualBytes) || actualBytes <= limitBytes) {
+    return `${limitLabel} limit`;
+  }
+  const actualLabel = formatOfficeByteSize(actualBytes);
+  const [actualNum, actualUnit] = actualLabel.split(" ");
+  const [limitNum, limitUnit] = limitLabel.split(" ");
+  if (actualUnit === limitUnit && Number(actualNum) <= Number(limitNum)) {
+    return `${limitLabel} limit`;
+  }
+  return `${actualLabel} exceeds ${limitLabel} limit`;
+}
+
 export function officeFormatLabel(format: OfficeFormat): string {
   switch (format) {
     case "docx":

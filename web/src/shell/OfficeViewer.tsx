@@ -177,7 +177,9 @@ export function OfficeViewer({
   const [searchQuery, setSearchQuery] = useState("");
   const [matchCount, setMatchCount] = useState(0);
   const [matchIndex, setMatchIndex] = useState(0);
-  const findGenRef = useRef(0);
+  const [findPending, setFindPending] = useState(false);
+  const findQueryGenRef = useRef(0);
+  const findStepGenRef = useRef(0);
   // Serialize in-flight async loads per component so a cancelled PPTX acquisition
   // cannot race a freshly started viewer mount.
   const activeLoadRef = useRef<Promise<void>>(Promise.resolve());
@@ -190,7 +192,10 @@ export function OfficeViewer({
   const supportsVisualFind = format === "docx" || format === "pptx";
   const canOpenFind = (supportsVisualFind && status === "ready") || showTableMode;
 
-  const tableScrollKey = conversationId && path ? `viewer-preview:${conversationId}:${path}` : null;
+  // Activate the scroll key only in Table mode so useScrollRestore rearms
+  // restoration whenever the user toggles Table -> Sheet -> Table.
+  const tableScrollKey =
+    showTableMode && conversationId && path ? `viewer-preview:${conversationId}:${path}` : null;
   const handleTableScroll = useScrollRestore(
     tablePreviewRef,
     tableScrollKey,
@@ -207,11 +212,13 @@ export function OfficeViewer({
 
   // Reset xlsx mode and find state when navigating to a different file.
   useEffect(() => {
-    findGenRef.current++;
+    findQueryGenRef.current++;
+    findStepGenRef.current++;
     setXlsxMode("visual");
     setSearchQuery("");
     setMatchCount(0);
     setMatchIndex(0);
+    setFindPending(false);
     setPartFailureCount(0);
     setTableScroller(false);
   }, [conversationId, path]);
@@ -221,10 +228,12 @@ export function OfficeViewer({
   }, [conversationId, path]);
 
   const handleToggleXlsxMode = useCallback(() => {
-    findGenRef.current++;
+    findQueryGenRef.current++;
+    findStepGenRef.current++;
     setSearchQuery("");
     setMatchCount(0);
     setMatchIndex(0);
+    setFindPending(false);
     setEffectiveSearchOpen(false);
     setXlsxMode((m) => (m === "visual" ? "table" : "visual"));
   }, [setEffectiveSearchOpen]);
@@ -232,7 +241,9 @@ export function OfficeViewer({
   // Mount and load the format-specific `@silurus/ooxml` viewer lazily.
   useEffect(() => {
     if (showTableMode) {
-      findGenRef.current++;
+      findQueryGenRef.current++;
+      findStepGenRef.current++;
+      setFindPending(false);
       try {
         viewerRef.current?.destroy();
       } catch {
@@ -279,7 +290,8 @@ export function OfficeViewer({
 
     const disposeInstance = () => {
       disposed = true;
-      findGenRef.current++;
+      findQueryGenRef.current++;
+      findStepGenRef.current++;
       if (instance) {
         try {
           instance.destroy();
@@ -481,12 +493,14 @@ export function OfficeViewer({
   // Run or clear `@silurus/ooxml` visual find for DOCX/PPTX whenever query,
   // mode, open state, or viewer readiness changes.
   useEffect(() => {
-    const gen = ++findGenRef.current;
+    const queryGen = ++findQueryGenRef.current;
+    findStepGenRef.current++;
     const viewer = viewerRef.current;
     if (!isSearchOpen || !supportsVisualFind || showTableMode) {
       setSearchQuery("");
       setMatchCount(0);
       setMatchIndex(0);
+      setFindPending(false);
       try {
         viewer?.clearFind();
       } catch {
@@ -494,9 +508,13 @@ export function OfficeViewer({
       }
       return;
     }
-    if (!viewer || status !== "ready") return;
+    if (!viewer || status !== "ready") {
+      setFindPending(false);
+      return;
+    }
     const trimmed = searchQuery.trim();
     if (!trimmed) {
+      setFindPending(false);
       try {
         viewer.clearFind();
       } catch {
@@ -506,15 +524,18 @@ export function OfficeViewer({
       setMatchIndex(0);
       return;
     }
+    setFindPending(true);
     viewer
       .findText(trimmed)
       .then((matches) => {
-        if (findGenRef.current !== gen || viewerRef.current !== viewer) return;
+        if (findQueryGenRef.current !== queryGen || viewerRef.current !== viewer) return;
+        setFindPending(false);
         setMatchCount(matches.length);
         setMatchIndex(matches.length > 0 ? 1 : 0);
       })
       .catch(() => {
-        if (findGenRef.current !== gen || viewerRef.current !== viewer) return;
+        if (findQueryGenRef.current !== queryGen || viewerRef.current !== viewer) return;
+        setFindPending(false);
         setMatchCount(0);
         setMatchIndex(0);
       });
@@ -523,12 +544,22 @@ export function OfficeViewer({
   const handleFindStep = useCallback(
     (direction: "next" | "prev") => {
       const viewer = viewerRef.current;
-      if (!viewer || !supportsVisualFind || showTableMode || matchCount === 0) return;
-      const gen = ++findGenRef.current;
+      if (!viewer || !supportsVisualFind || showTableMode || findPending || matchCount === 0) {
+        return;
+      }
+      const queryGen = findQueryGenRef.current;
+      const stepGen = ++findStepGenRef.current;
       const op = direction === "next" ? viewer.findNext() : viewer.findPrev();
       void op
         .then((match) => {
-          if (findGenRef.current !== gen || viewerRef.current !== viewer || match === null) return;
+          if (
+            findQueryGenRef.current !== queryGen ||
+            findStepGenRef.current !== stepGen ||
+            viewerRef.current !== viewer ||
+            match === null
+          ) {
+            return;
+          }
           const reportedIndex = extractMatchIndex(match);
           if (reportedIndex !== null) {
             setMatchIndex(reportedIndex + 1);
@@ -544,7 +575,7 @@ export function OfficeViewer({
           // Ignore navigation errors from a disposed or invalidated viewer.
         });
     },
-    [matchCount, showTableMode, supportsVisualFind],
+    [findPending, matchCount, showTableMode, supportsVisualFind],
   );
 
   const handlePageStep = useCallback(
@@ -609,14 +640,6 @@ export function OfficeViewer({
                   <ChevronRightIcon className="size-3.5" />
                 </Button>
               </div>
-            )}
-            {format === "xlsx" && !showTableMode && status !== "error" && totalCount > 0 && (
-              <span
-                data-testid="office-sheet-indicator"
-                className="truncate text-xs text-muted-foreground tabular-nums"
-              >
-                {currentIndex + 1} / {totalCount}
-              </span>
             )}
           </div>
 
@@ -720,7 +743,7 @@ export function OfficeViewer({
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
               if (isImeCompositionKeyEvent(e)) return;
-              if (e.key === "Enter" && matchCount > 0) {
+              if (e.key === "Enter" && !findPending && matchCount > 0) {
                 e.preventDefault();
                 handleFindStep(e.shiftKey ? "prev" : "next");
               } else if (e.key === "Escape") {
@@ -733,9 +756,11 @@ export function OfficeViewer({
           />
           <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
             {searchQuery.trim()
-              ? matchCount > 0
-                ? `${matchIndex} / ${matchCount}`
-                : "No results"
+              ? findPending
+                ? "Searching…"
+                : matchCount > 0
+                  ? `${matchIndex} / ${matchCount}`
+                  : "No results"
               : ""}
           </span>
           <Button
@@ -744,7 +769,7 @@ export function OfficeViewer({
             size="icon-sm"
             className="size-6"
             aria-label="Previous match"
-            disabled={matchCount === 0}
+            disabled={findPending || matchCount === 0}
             onClick={() => handleFindStep("prev")}
           >
             <ChevronUpIcon className="size-3.5" />
@@ -755,7 +780,7 @@ export function OfficeViewer({
             size="icon-sm"
             className="size-6"
             aria-label="Next match"
-            disabled={matchCount === 0}
+            disabled={findPending || matchCount === 0}
             onClick={() => handleFindStep("next")}
           >
             <ChevronDownIcon className="size-3.5" />
