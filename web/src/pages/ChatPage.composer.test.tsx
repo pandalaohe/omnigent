@@ -1883,7 +1883,7 @@ describe("Composer slash-command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it.each(["claude-native", "codex-native", "pi-native", "antigravity-native"])(
+  it.each(["claude-native", "codex-native", "pi-native", "antigravity-native", "ag-acp"])(
     "%s executes the native clear command from the composer",
     async (sessionHarness) => {
       useChatStore.setState({ sessionHarness });
@@ -1894,7 +1894,7 @@ describe("Composer slash-command menu", () => {
       onTestFinished(() => {
         vi.unstubAllGlobals();
       });
-      const props = composerProps({ isNativeWrapper: true });
+      const props = composerProps({ isNativeWrapper: sessionHarness !== "ag-acp" });
       render(
         <CapabilitiesProvider
           info={{ ...FALLBACK_SERVER_INFO, session_event_types: ["message", "clear"] }}

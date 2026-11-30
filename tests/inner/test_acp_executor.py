@@ -6900,3 +6900,119 @@ async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_she
     allow, _opt, _reason = await ex._decide_permission_detail(shell_req)
     assert allow is True
     ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_supported", [True, False])
+async def test_acp_clear_session_rotates_session_and_resets_prompt_state(
+    close_supported: bool,
+) -> None:
+    """clear_session closes (when advertised), opens a fresh session, and resets prompt state."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._session_close_supported = close_supported
+    ex._session_id = "sess-old"
+    ex._system_prompt_sent = True
+    ex._context_window = 200_000
+    ex._tool_names["c1"] = "read_file"
+
+    rpc_calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        del timeout
+        rpc_calls.append((method, params))
+        if method == "session/close":
+            return {"result": {}}
+        if method == "session/new":
+            return {"result": {"sessionId": "sess-new"}}
+        raise AssertionError(f"unexpected rpc {method}")
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    assert await ex.clear_session("conv-1") is True
+
+    expected_methods = ["session/close", "session/new"] if close_supported else ["session/new"]
+    assert [method for method, _ in rpc_calls] == expected_methods
+    if close_supported:
+        assert rpc_calls[0][1] == {"sessionId": "sess-old"}
+    assert ex._session_id == "sess-new"
+    assert ex._system_prompt_sent is False
+    assert ex._context_window is None
+    assert ex._tool_names == {}
+
+
+@pytest.mark.asyncio
+async def test_acp_clear_session_rejects_active_turn() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    ex._proc = Mock(returncode=None)
+    ex._active_prompt_request_id = 7
+    with pytest.raises(RuntimeError, match="running a turn"):
+        await ex.clear_session("conv-1")
+
+
+@pytest.mark.asyncio
+async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None:
+    """keep_warm reports no_live_client/busy, returns usage on ok, and vetoes tool attempts."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    no_client = await ex.keep_warm(attempt_id="a1", family="antigravity")
+    assert no_client["outcome"] == "skipped"
+    assert no_client["reason"] == "no_live_client"
+
+    ex._proc = Mock(returncode=None)
+    ex._session_id = "sess-1"
+    ex._active_prompt_request_id = 1
+    busy = await ex.keep_warm(attempt_id="a2", family="antigravity")
+    assert busy["outcome"] == "skipped"
+    assert busy["reason"] == "busy"
+    ex._active_prompt_request_id = None
+
+    sent: list[dict] = []
+
+    async def fake_send_ok(payload: dict) -> None:
+        sent.append(payload)
+        req_id = payload["id"]
+        ex._pending[req_id].set_result(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 12000, "cachedReadTokens": 9000},
+                },
+            }
+        )
+
+    ex._send = fake_send_ok  # type: ignore[assignment]
+    ok = await ex.keep_warm(attempt_id="a3", family="antigravity")
+    assert ok["outcome"] == "ok"
+    assert ok["input_total"] == 12000
+    assert ok["cache_read"] == 9000
+    assert sent[0]["method"] == "session/prompt"
+    assert sent[0]["params"]["sessionId"] == "sess-1"
+
+    responses: list[dict] = []
+
+    async def fake_send_tool_attempt(payload: dict) -> None:
+        responses.append(payload)
+        if payload.get("method") == "session/prompt":
+            req_id = payload["id"]
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "session/request_permission",
+                    "params": {"sessionId": "sess-1", "toolCall": {"title": "run_command"}},
+                }
+            )
+            asyncio.get_running_loop().call_soon(
+                lambda: ex._pending[req_id].set_result(
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+                )
+            )
+
+    ex._send = fake_send_tool_attempt  # type: ignore[assignment]
+    vetoed = await ex.keep_warm(attempt_id="a4", family="antigravity")
+    assert vetoed["outcome"] == "failed"
+    assert vetoed["reason"] == "tool_attempt"
+    perm_reply = next(r for r in responses if r.get("id") == 99)
+    assert perm_reply["result"] == {"outcome": {"outcome": "cancelled"}}

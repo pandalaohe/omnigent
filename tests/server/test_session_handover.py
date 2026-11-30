@@ -314,7 +314,7 @@ async def test_handover_non_native_session_refused(
     assert _handover_messages(store, session_id) == []
 
 
-@pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native"])
+@pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("rotate", [True, False])
 async def test_pi_handover_is_recorded_for_top_level_session(
     client: httpx.AsyncClient,
@@ -806,8 +806,9 @@ async def test_rotation_state_cannot_be_seeded_or_patched(client, store, key):
     assert labels == {"omnigent.auto_rotation": "on"}
 
 
-async def test_pi_claim_never_marks_terminal_draft(client, store):
-    conv = store.create_conversation(harness_override="pi")
+@pytest.mark.parametrize("harness", ["pi", "ag-acp"])
+async def test_pi_claim_never_marks_terminal_draft(client, store, harness):
+    conv = store.create_conversation(harness_override=harness)
     store.set_labels(
         conv.id,
         {ROTATE_REQUESTED_LABEL_KEY: "0", "omnigent.auto_rotation_state.attempt": "rpc-attempt"},

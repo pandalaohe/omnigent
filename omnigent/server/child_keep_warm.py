@@ -85,6 +85,7 @@ from omnigent.server.session_overrides import (
     harness_for_session,
 )
 from omnigent.server.user_preferences_store import (
+    KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S,
     KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S,
     KEEP_WARM_CODEX_DEFAULT_INTERVAL_S,
     KEEP_WARM_DEFAULT_MAX_S,
@@ -254,7 +255,7 @@ class _WarmState:
 
     s: str
     why: str | None = None
-    y: Literal["claude", "codex"] | None = None
+    y: Literal["claude", "codex", "antigravity"] | None = None
     t: int | None = None
     c: int | None = None
     u: int | None = None
@@ -337,8 +338,8 @@ class _WarmState:
             return None
         why = data.get("why")
         family = data.get("y")
-        parsed_family: Literal["claude", "codex"] | None = (
-            family if family == "claude" or family == "codex" else None
+        parsed_family: Literal["claude", "codex", "antigravity"] | None = (
+            family if family in ("claude", "codex", "antigravity") else None
         )
         baseline = data.get("b")
         if (
@@ -511,7 +512,7 @@ def warm_state_from_label(
     harness: str | None,
     busy: bool,
     now: int,
-    family: Literal["claude", "codex"] | None = None,
+    family: Literal["claude", "codex", "antigravity"] | None = None,
     codex_staleness_s: int = _CODEX_DEFAULT_STALENESS_S,
     cold_after_s: int | None = None,
 ) -> Literal["warm", "cold"] | None:
@@ -560,12 +561,19 @@ def warm_state_from_label(
         return "cold"
     if state is None:
         return None
-    if family == "codex":
+    if family in ("codex", "antigravity"):
         observation = state.o
         if observation is None:
-            # No observation this episode: a real turn that just settled put
-            # its prefix in the provider cache.
+            # No observation this episode: a real turn (or for ag-acp, an ok
+            # ping without cache metrics) inside the window keeps it warm.
             if state.c is not None and now - state.c < codex_staleness_s:
+                return "warm"
+            if (
+                family == "antigravity"
+                and state.s == "w"
+                and state.u is not None
+                and now - state.u < codex_staleness_s
+            ):
                 return "warm"
             return "cold"
         if observation[1] == 1 and now - observation[0] < codex_staleness_s:
@@ -612,29 +620,32 @@ def warm_state_reason_for_harness(harness: str | None) -> str | None:
     return None
 
 
-def keep_warm_family_for_harness(harness: str | None) -> Literal["claude", "codex", "pi"] | None:
+def keep_warm_family_for_harness(
+    harness: str | None,
+) -> Literal["claude", "codex", "pi", "antigravity"] | None:
     """
     Map a canonical harness onto the keep-warm family it belongs to.
 
     :param harness: Canonical harness id, e.g. ``"claude-native"``; ``None``
         for an unresolved session.
-    :returns: ``"claude"`` / ``"codex"`` for a server-ping channel,
-        ``"pi"`` for Pi's provider-aware native cache reporting, else ``None``.
+    :returns: ``"claude"`` / ``"codex"`` / ``"antigravity"`` for a server-ping
+        channel, ``"pi"`` for Pi's provider-aware native cache reporting,
+        else ``None``.
     """
     record = harness_capabilities().get(harness or "")
     family = record.keep_warm_family if record is not None else None
-    return family if family in ("claude", "codex", "pi") else None
+    return family if family in ("claude", "codex", "pi", "antigravity") else None
 
 
 def _server_keep_warm_family_for_harness(
     harness: str | None,
-) -> Literal["claude", "codex"] | None:
+) -> Literal["claude", "codex", "antigravity"] | None:
     """Pi reports its own cache state and never joins server control pings."""
     if harness is None:
         return None
     record = harness_capabilities().get(harness)
     family = record.keep_warm_family if record is not None else None
-    return family if family == "claude" or family == "codex" else None
+    return family if family in ("claude", "codex", "antigravity") else None
 
 
 def pi_cache_label(ttl_s: int, observed_at: int, cache_read: int, cache_write: int) -> str:
@@ -704,7 +715,7 @@ def pi_cache_warming_allowed(conv: Conversation, settings: KeepWarmSettings, now
 
 def keep_warm_family_from_labels(
     labels: Mapping[str, str] | None,
-) -> Literal["claude", "codex"] | None:
+) -> Literal["claude", "codex", "antigravity"] | None:
     """
     Return the family the sweeper stamped on a session's keep-warm label.
 
@@ -724,7 +735,7 @@ def warm_state_for_labels(
     archived: bool,
     busy: bool,
     now: int,
-    family: Literal["claude", "codex", "pi"] | None = None,
+    family: Literal["claude", "codex", "pi", "antigravity"] | None = None,
     cold_after_s: int | None = None,
 ) -> Literal["warm", "cold"] | None:
     """
@@ -935,10 +946,12 @@ def _receipt_measurement(
         if read is None or write is None:
             return None
         return "miss" if write > read else "hit"
-    if family == "codex":
+    if family in ("codex", "antigravity"):
         total = _as_int(data.get("input_total"))
-        if read is None or total is None or total <= 0:
+        if read is None:
             return None
+        if total is None or total <= 0:
+            return "hit" if family == "antigravity" and read > 0 else None
         return "miss" if read / total < 0.5 else "hit"
     return None
 
@@ -1630,6 +1643,8 @@ class ChildKeepWarmSweeper:
             interval = (
                 KEEP_WARM_CODEX_DEFAULT_INTERVAL_S
                 if family == "codex"
+                else KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S
+                if family == "antigravity"
                 else KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S
             )
             max_s = KEEP_WARM_DEFAULT_MAX_S
@@ -1785,7 +1800,7 @@ class ChildKeepWarmSweeper:
                         r=reading is None,
                         e=reading is None and miss_counts,
                     )
-                    if family == "codex" and reading is not None:
+                    if family in ("codex", "antigravity") and reading is not None:
                         state.o = [settle, 0 if reading[0] == "miss" else 1]
                     if (
                         reading is not None
@@ -2044,6 +2059,8 @@ class ChildKeepWarmSweeper:
             interval = (
                 KEEP_WARM_CODEX_DEFAULT_INTERVAL_S
                 if family == "codex"
+                else KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S
+                if family == "antigravity"
                 else KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S
             )
             staleness_s = _CODEX_DEFAULT_STALENESS_S
@@ -2083,7 +2100,7 @@ class ChildKeepWarmSweeper:
             measurement = _receipt_measurement(family, data)
             if measurement == "miss":
                 state.m += 1
-                if family == "codex":
+                if family in ("codex", "antigravity"):
                     state.o = [now, 0]
                 if state.m >= _MISS_PAUSE_THRESHOLD:
                     state.s, state.why = "p", "miss"
@@ -2091,7 +2108,7 @@ class ChildKeepWarmSweeper:
                     notices.append(("miss", _receipt_miss_detail(family, data)))
             elif measurement == "hit":
                 state.m = 0
-                if family == "codex":
+                if family in ("codex", "antigravity"):
                     state.o = [now, 1]
         else:
             state.q = min(state.q + 1, _FAILURE_PAUSE_THRESHOLD)
@@ -2165,7 +2182,7 @@ class ChildKeepWarmSweeper:
             if observed_at <= turn_running_since or observed_at <= floor:
                 return None
             return ("miss" if creation > read else "hit"), read, creation
-        if family == "codex":
+        if family in ("codex", "antigravity"):
             floor = (
                 baseline
                 if (
@@ -2190,7 +2207,7 @@ class ChildKeepWarmSweeper:
 
     def _usage_baseline(self, conv: Conversation, family: str | None) -> int | list[int]:
         """Capture the marker the next real turn's cache reading compares to."""
-        if family == "codex":
+        if family in ("codex", "antigravity"):
             usage = conv.session_usage or {}
             return [
                 _as_int(usage.get("input_tokens")) or 0,
@@ -2339,8 +2356,8 @@ class ChildKeepWarmSweeper:
 def _receipt_miss_detail(family: str | None, data: dict[str, Any]) -> dict[str, int]:
     """Notice detail for a measured receipt miss: read vs written tokens."""
     read = _as_int(data.get("cache_read")) or 0
-    if family == "codex":
-        # Codex reports no cache write; the uncached share is the rewrite.
+    if family in ("codex", "antigravity"):
+        # Codex and ACP report no cache write; the uncached share is the rewrite.
         total = _as_int(data.get("input_total")) or 0
         return {"read": read, "creation": max(0, total - read)}
     return {"read": read, "creation": _as_int(data.get("cache_write")) or 0}

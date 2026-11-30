@@ -10015,3 +10015,48 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
         await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_pi_clear_session_closes_live_rpc_session(monkeypatch) -> None:
+    """clear_session closes the live Pi RPC session so the next turn starts fresh."""
+    from omnigent.inner import pi_executor as module
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda *_a, **_kw: None)
+    executor = PiExecutor(pi_path="/opt/work/bin/pi")
+    monkeypatch.setattr(executor, "_ensure_tool_server", AsyncMock(return_value=None))
+    monkeypatch.setattr(executor, "_load_gateway_model_wire_apis", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        executor, "_build_env_and_dir", lambda *a, **kw: PiSubprocessConfig({}, None, [])
+    )
+    for name in ("remember_process_group", "terminate_tree", "kill_tree"):
+        monkeypatch.setattr(module._proc, name, lambda *_: None)
+
+    async def create(*args, **kwargs):
+        del args, kwargs
+        process = _FakeProcess()
+        process.stdout = asyncio.StreamReader()
+        close = process.stdin.close
+
+        def eof():
+            close()
+            if not process.stdout.at_eof():
+                process.stdout.feed_eof()
+
+        process.stdin.close = eof
+        return process
+
+    spawn = AsyncMock(side_effect=create)
+    monkeypatch.setattr(module, "_create_subprocess_exec", spawn)
+    try:
+        await executor._ensure_rpc("sess-clear", "system", None, [])
+        assert "sess-clear" in executor._session_states
+        assert spawn.await_count == 1
+
+        assert await executor.clear_session("sess-clear") is True
+        assert "sess-clear" not in executor._session_states
+
+        await executor._ensure_rpc("sess-clear", "system", None, [])
+        assert spawn.await_count == 2
+    finally:
+        await executor.close()

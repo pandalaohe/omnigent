@@ -499,15 +499,16 @@ async def test_idle_edge_without_pending_rotation_injects_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["pi", "ag-acp"])
 @pytest.mark.parametrize("succession_status", ["done", "pending", "noop", "retired"])
 @pytest.mark.parametrize("refused", [False, True])
 async def test_pi_rpc_turn_end_releases_only_after_succession(
-    succession_status: str, refused: bool
+    harness: str, succession_status: str, refused: bool
 ) -> None:
-    server = _RotationServerClient(harness="pi", succession_status=succession_status)
+    server = _RotationServerClient(harness=harness, succession_status=succession_status)
     manager = _FakeProcessManager(_ScriptedHarnessClient([]))
     app = _build_app(server, manager)
-    async with _runner_client(app, permission_harness="pi") as client:
+    async with _runner_client(app, permission_harness=harness) as client:
         await _seed_session(client)
         runner_app.record_pending_rotation(CONV_ID)
         app.state.on_proxy_stream_end(
@@ -652,7 +653,8 @@ async def test_agy_clear_entries_share_confirmation_and_report_failure(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native"]
+    "harness",
+    ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"],
 )
 async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, tmp_path, harness):
     from omnigent.harnesses.antigravity_native import reader
@@ -709,7 +711,7 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
         second = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
         assert second.json() == {"status": "in_flight"}
         runner_app.record_pending_rotation(CONV_ID)
-        if harness == "pi":
+        if harness in {"pi", "ag-acp"}:
             app.state.on_proxy_stream_end(CONV_ID)
         else:
             await _post_idle(client)
@@ -722,7 +724,7 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
         release.set()
         result = await first
         assert result.json() == {"status": "started"}
-        if harness == "pi":
+        if harness in {"pi", "ag-acp"}:
             assert len(server.succession) == 1
         elif harness in {"codex-native", "pi-native"}:
             command = "/clear" if harness == "codex-native" else "/new"
@@ -732,7 +734,7 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
         before = list(effects)
         # The command has returned, but the successor label is still absent.
         runner_app.record_pending_rotation(CONV_ID)
-        if harness == "pi":
+        if harness in {"pi", "ag-acp"}:
             app.state.on_proxy_stream_end(CONV_ID)
         else:
             await _post_idle(client)
@@ -745,7 +747,7 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
         result = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
         assert result.json() == {"status": "unconfirmed"}
         assert effects == before
-        assert len(server.succession) == int(harness == "pi")
+        assert len(server.succession) == int(harness in {"pi", "ag-acp"})
         server.labels["omnigent.succeeded_by"] = "next"
         result = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
         assert result.json() == {"status": "superseded"}
@@ -754,7 +756,8 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native"]
+    "harness",
+    ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"],
 )
 @pytest.mark.parametrize("busy_source", ["native", "turn"])
 async def test_recovery_rechecks_busy_after_server_validation(monkeypatch, harness, busy_source):
@@ -778,7 +781,7 @@ async def test_recovery_rechecks_busy_after_server_validation(monkeypatch, harne
         server.get = blocked_get
         first = asyncio.create_task(client.post(f"/v1/sessions/{CONV_ID}/pending-rotation"))
         await asyncio.wait_for(entered.wait(), timeout=2)
-        if busy_source == "native" and harness != "pi":
+        if busy_source == "native" and harness not in {"pi", "ag-acp"}:
             response = await client.post(
                 f"/v1/sessions/{CONV_ID}/events",
                 json={"type": "external_session_status", "data": {"status": "running"}},
@@ -908,3 +911,83 @@ async def test_recovery_fails_closed_on_disabled_or_stale_request(monkeypatch, f
         )
         assert result.json() == {"status": "not_requested"}
         assert effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["ag-acp", "pi"])
+async def test_in_place_clear_resets_session_and_rejects_active_turn(harness: str) -> None:
+    """Control clear resets the live harness session + runner history and rejects busy turns."""
+    from tests.runner.conftest import _ordered_user_texts, _sse
+
+    class _ClearHarnessClient(_ScriptedHarnessClient):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+                    _sse({"type": "response.output_text.delta", "delta": "ok"}),
+                    _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+                ]
+            )
+            self.clear_urls: list[str] = []
+
+        async def post(
+            self, url: str, *, json: dict[str, Any] | None = None, timeout: Any = None
+        ) -> Any:
+            if url.endswith("/clear"):
+                self.clear_urls.append(url)
+                return httpx.Response(200, json={"cleared": True})
+            return await super().post(url, json=json or {}, timeout=timeout)
+
+    server = _RotationServerClient(harness=harness, rotate_label=None)
+    harness_client = _ClearHarnessClient()
+    manager = _FakeProcessManager(harness_client)
+    app = _build_app(server, manager)
+
+    runner_app._session_histories_ref.pop(CONV_ID, None)
+    try:
+        async with _runner_client(app, permission_harness=harness) as client:
+            await _seed_session(client)
+            # First turn populates runner history.
+            first = await client.post(
+                f"/v1/sessions/{CONV_ID}/events",
+                json={
+                    "type": "message",
+                    "content": [{"type": "input_text", "text": "before clear"}],
+                },
+            )
+            assert first.status_code == 202, first.text
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                not harness_client.posted_bodies or CONV_ID in app.state.active_turns
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["before clear"]
+
+            # Busy turn refuses /clear with 409.
+            app.state.active_turns[CONV_ID] = None
+            busy = await client.post(f"/v1/sessions/{CONV_ID}/events", json={"type": "clear"})
+            assert busy.status_code == 409, busy.text
+            app.state.active_turns.pop(CONV_ID, None)
+
+            # Idle /clear calls harness /clear and resets runner history.
+            cleared = await client.post(f"/v1/sessions/{CONV_ID}/events", json={"type": "clear"})
+            assert cleared.status_code == 200, cleared.text
+            assert harness_client.clear_urls == [f"/v1/sessions/{CONV_ID}/clear"]
+
+            second = await client.post(
+                f"/v1/sessions/{CONV_ID}/events",
+                json={
+                    "type": "message",
+                    "content": [{"type": "input_text", "text": "after clear"}],
+                },
+            )
+            assert second.status_code == 202, second.text
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                len(harness_client.posted_bodies) < 2 or CONV_ID in app.state.active_turns
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["after clear"]
+            assert not server.created and not server.succession
+    finally:
+        runner_app._session_histories_ref.pop(CONV_ID, None)

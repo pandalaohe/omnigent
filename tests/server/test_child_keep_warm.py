@@ -4462,3 +4462,57 @@ async def test_quota_stop_skips_ping_then_release_allows_it(harness, db_uri, rel
         )
     await _tick(harness)
     assert [ping["session_id"] for ping in harness.forward.pings()] == [main.id]
+
+
+async def test_ag_acp_capability_and_child_keep_warm_ping_and_settle(harness: _Harness) -> None:
+    """ag-acp advertises the antigravity keep-warm family and sweeps idle children."""
+    from omnigent.harness_plugins import capabilities_by_harness
+    from omnigent.server.child_keep_warm import (
+        keep_warm_family_for_harness,
+        keep_warm_status_from_labels,
+    )
+
+    caps = capabilities_by_harness()
+    assert caps["ag-acp"]["keep_warm_family"] == "antigravity"
+    assert caps["acp"]["keep_warm_family"] is None
+    assert keep_warm_family_for_harness("ag-acp") == "antigravity"
+    assert keep_warm_family_for_harness("acp") is None
+
+    ag_acp_agent = "a9ac9a" * 5 + "a9"
+    harness.prefs.keep_warm["agents"][ag_acp_agent] = {"main": True, "child": True}
+    parent = _parent(harness, live_status="running")
+    u = harness.now - 1500
+    child = _child(
+        harness,
+        parent.id,
+        harness_override="ag-acp",
+        agent_id=ag_acp_agent,
+        labels={KEEP_WARM_LABEL: _warm_label(t=u, interval=1500)},
+        running_since=u,
+    )
+
+    await _tick(harness)
+
+    pings = harness.forward.pings()
+    assert len(pings) == 1
+    assert pings[0]["session_id"] == child.id
+    assert pings[0]["body"]["family"] == "antigravity"
+    assert pings[0]["body"]["harness"] == "ag-acp"
+
+    await _settle(harness, child.id, input_total=20000, cache_read=15000, cache_write=0)
+    updated = harness.store.get_conversation(child.id)
+    assert updated is not None
+    assert (
+        warm_state_for_labels(
+            updated.labels,
+            archived=False,
+            busy=False,
+            now=harness.now,
+            family="antigravity",
+        )
+        == "warm"
+    )
+    status = keep_warm_status_from_labels(updated.labels, archived=False, now=harness.now)
+    assert status is not None
+    assert status["state"] == "on"
+    assert status["episode"]["pings"] == 1
