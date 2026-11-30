@@ -4826,9 +4826,9 @@ async def test_acp_idle_timer_pauses_and_refreshes_during_long_tool_run() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["cancelled-tool", "slow-approval"])
+@pytest.mark.parametrize("scenario", ["cancelled-tool", "slow-approval", "silent-after-text"])
 async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) -> None:
-    """Cancelled tools release the pause; slow human approvals do not burn the tool window."""
+    """Cancelled tools, human approval, and a silent prompt use distinct deadlines."""
     clock = _FakeAcpClock()
     ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
     clock.bind(ex)
@@ -4857,6 +4857,25 @@ async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) ->
 
     task = asyncio.create_task(run())
     await prompt_sent.wait()
+    if scenario == "silent-after-text":
+        await clock.advance(250.0)
+        ex._queue.put_nowait(
+            _acp_update_frame(
+                "s1",
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Still waiting for the build."},
+                },
+            )
+        )
+        await clock.advance(299.0)
+        assert not task.done()
+        assert any(isinstance(event, TextChunk) for event in events)
+        await clock.advance(2.0)
+        await asyncio.wait_for(task, timeout=2.0)
+        assert isinstance(events[-1], ExecutorError)
+        assert events[-1].retryable and events[-1].code == "timeout"
+        return
     ex._queue.put_nowait(
         _acp_update_frame(
             "s1",
@@ -4887,6 +4906,8 @@ async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) ->
         await asyncio.wait_for(task, timeout=2.0)
         assert isinstance(events[-1], ExecutorError)
         assert events[-1].message == "Timeout waiting for ACP response"
+        assert events[-1].retryable
+        assert events[-1].code == "timeout"
         return
 
     ex._queue.put_nowait(
@@ -4912,6 +4933,136 @@ async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) ->
     ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
     await asyncio.wait_for(task, timeout=2.0)
     assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "chunks", "stop_reason", "failed"),
+    [
+        ("agy acp", ("notice", "response"), "end_turn", True),
+        ("agy acp", ("Working on it.\n", "notice", "response"), "end_turn", True),
+        ("agy acp", ("tool-start", "notice", "response", "tool-finish"), "end_turn", True),
+        ("agy acp", ("permission", "notice", "response"), "end_turn", True),
+        ("agy acp", ("notice", "Generation continued.", "response"), "end_turn", False),
+        ("agy acp", ("notice", "response", "Background work finished."), "end_turn", False),
+        ("agy acp", ("response", "notice"), "end_turn", False),
+        ("agy acp", ("The error was: ", "quoted", "response"), "end_turn", False),
+        ("agy acp", ("notice", "response"), "cancelled", False),
+        ("goose acp", ("notice", "response"), "end_turn", False),
+    ],
+)
+async def test_agy_model_not_found_warning_classifies_turn_failure(
+    command: str,
+    chunks: tuple[str, ...],
+    stop_reason: str,
+    failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error_text = "NOT_FOUND (code 404): Requested entity was not found."
+    warning = f"⚠ {error_text}"
+    text_chunks = {"notice": f"\n{warning}\n", "quoted": warning}
+    tool_updates = {
+        "tool-start": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "kind": "execute",
+            "title": "run_command",
+            "status": "in_progress",
+        },
+        "tool-finish": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "completed",
+        },
+    }
+    monkeypatch.setattr(acp_executor_module, "_AGY_BACKGROUND_SETTLE_GRACE_SECONDS", 0.0)
+    ex = AcpExecutor(AcpAgentConfig(command=command, omnigent_mcp=False))
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode())
+
+    async def tool_starts_during_cleanup(
+        _message: dict[str, object], *, cancel_event: asyncio.Event, **_kwargs: object
+    ) -> bool:
+        await cancel_event.wait()
+        reader_work = ex._reader_agy_bg_work
+        assert reader_work is not None
+        feed(_acp_update_frame("s1", tool_updates["tool-start"]))
+        async with asyncio.timeout(2.0):
+            while not reader_work.has_live():
+                await asyncio.sleep(0)
+        return False
+
+    if "permission" in chunks:
+        monkeypatch.setattr(ex, "_run_bounded_agent_request", tool_starts_during_cleanup)
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") != "session/prompt":
+            return
+        for chunk in chunks:
+            if chunk == "response":
+                frame = {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"stopReason": stop_reason, "usage": {"inputTokens": 11}},
+                }
+            elif chunk in tool_updates:
+                frame = _acp_update_frame("s1", tool_updates[chunk])
+            elif chunk == "permission":
+                frame = {
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "session/request_permission",
+                    "params": {"sessionId": "s1", "toolCall": {"title": "run_command"}},
+                }
+            else:
+                frame = _acp_update_frame(
+                    "s1",
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": text_chunks.get(chunk, chunk)},
+                    },
+                )
+            feed(frame)
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+    try:
+        async for event in ex.run_turn([{"role": "user", "content": "Continue"}], [], ""):
+            events.append(event)
+            if isinstance(event, ExecutorError):
+                assert ex._turn_prompt_id is None
+                assert ex._turn_cancel_event is None
+    finally:
+        stdout.feed_eof()
+        await ex._reader_task
+    terminal = events[-1]
+    streamed_text = "".join(event.text for event in events if isinstance(event, TextChunk))
+    content_chunks = [
+        chunk
+        for chunk in chunks
+        if chunk not in {"response", "permission"} and chunk not in tool_updates
+    ]
+    if failed:
+        assert isinstance(terminal, ExecutorError)
+        assert terminal.message == error_text
+        assert terminal.code == "server_error"
+        assert terminal.retryable
+        assert terminal.preserve_session == ("permission" not in chunks)
+        assert terminal.usage == {"input_tokens": 11}
+        assert streamed_text == "".join(chunk for chunk in content_chunks if chunk != "notice")
+    else:
+        assert isinstance(terminal, TurnComplete)
+        assert terminal.response == streamed_text
+        assert streamed_text == "".join(text_chunks.get(chunk, chunk) for chunk in content_chunks)
+    if "tool-finish" in chunks:
+        assert any(isinstance(event, ToolCallComplete) for event in events)
 
 
 @pytest.mark.asyncio

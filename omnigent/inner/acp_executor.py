@@ -315,6 +315,8 @@ _AGY_BACKGROUND_WAIT_SECONDS = 30.0 * 60.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
 # reply can arrive before the turn settles.
 _AGY_BACKGROUND_SETTLE_GRACE_SECONDS = 3.0
+# agy emits this model transport failure as an assistant message followed by end_turn.
+_AGY_MODEL_NOT_FOUND = "NOT_FOUND (code 404): Requested entity was not found."
 # Upper bound for sending a best-effort abort reply to a cancelled agent request.
 _ABORT_REPLY_TIMEOUT_SECONDS = 1.0
 
@@ -5500,6 +5502,8 @@ class AcpExecutor(Executor):
             settle_deadline: float | None = None
             prompt_marker_seen = False
             prompt_wait_declined = False
+            stop_reason: object = None
+            agy_error_notice: TextChunk | None = None
 
             while True:
                 # Enter AG background wait in wire order at the prompt marker so burst
@@ -5557,17 +5561,8 @@ class AcpExecutor(Executor):
                     if marker_triggered and not self._queue.empty():
                         prompt_wait_declined = True
                         continue
-                    usage = (
-                        self._usage_with_active_model(result) if isinstance(result, dict) else None
-                    )
-                    if self._active_mode and self._active_mode != reported_mode:
-                        yield SessionModeChanged(
-                            mode=self._active_mode,
-                            requested_mode=requested_mode,
-                            selection_id=mode_selection,
-                        )
-                    yield TurnComplete(response="".join(accumulated_text), usage=usage)
-                    return
+                    prompt_result = result if isinstance(result, dict) else None
+                    break
 
                 if prompt_result is not None:
                     if cancel_event.is_set():
@@ -5656,7 +5651,9 @@ class AcpExecutor(Executor):
                             self._active_prompt_request_id = None
                             self._turn_prompt_id = None
                             yield ExecutorError(
-                                message="Timeout waiting for ACP response", retryable=True
+                                message="Timeout waiting for ACP response",
+                                retryable=True,
+                                code="timeout" if is_agy else None,
                             )
                             return
                         notification = await self._await_queue_item(
@@ -5758,6 +5755,21 @@ class AcpExecutor(Executor):
                             )
                         for event in events:
                             if isinstance(event, TextChunk):
+                                if agy_error_notice is not None:
+                                    accumulated_text.append(agy_error_notice.text)
+                                    yield agy_error_notice
+                                    agy_error_notice = None
+                                if (
+                                    is_agy
+                                    and not in_phase2
+                                    and not prompt_wait_declined
+                                    and notif_session_id == session_id
+                                    and update_type == _UPDATE_AGENT_MESSAGE_CHUNK
+                                    and event.text == f"\n⚠ {_AGY_MODEL_NOT_FOUND}\n"
+                                ):
+                                    # Its own prompt response must confirm this warning.
+                                    agy_error_notice = event
+                                    continue
                                 accumulated_text.append(event.text)
                             yield event
                         if prompt_result is not None:
@@ -5835,14 +5847,21 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
 
-            usage = self._usage_with_active_model(prompt_result)
+            usage = (
+                self._usage_with_active_model(prompt_result) if prompt_result is not None else None
+            )
             if self._active_mode and self._active_mode != reported_mode:
                 yield SessionModeChanged(
                     mode=self._active_mode,
                     requested_mode=requested_mode,
                     selection_id=mode_selection,
                 )
-            yield TurnComplete(response="".join(accumulated_text), usage=usage)
+            if agy_error_notice is None or stop_reason != "end_turn" or cancel_event.is_set():
+                if agy_error_notice is not None:
+                    accumulated_text.append(agy_error_notice.text)
+                    yield agy_error_notice
+                yield TurnComplete(response="".join(accumulated_text), usage=usage)
+                return
         finally:
             if permission_requests:
                 cancel_event.set()
@@ -5861,6 +5880,21 @@ class AcpExecutor(Executor):
                 self._turn_cancel_event = None
             if self._turn_wake_event is wake_event:
                 self._turn_wake_event = None
+
+        yield ExecutorError(
+            message=_AGY_MODEL_NOT_FOUND,
+            retryable=True,
+            usage=usage,
+            preserve_session=(
+                self._proc is not None
+                and not self._is_stdout_closed()
+                and bg_work is not None
+                and not bg_work.has_live()
+                and reader_bg_work is not None
+                and not reader_bg_work.has_live()
+            ),
+            code="server_error",
+        )
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
