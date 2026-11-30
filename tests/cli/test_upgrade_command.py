@@ -259,11 +259,13 @@ def test_up_validates_and_rerenders_launchd_launcher(
     assert result.exit_code == int(not usable), result.output
     if usable:
         assert events == [
+            "list",
             "drain",
             "bootout",
             "print",
             "install",
             "refresh",
+            "list",
             "bootout",
             "bootstrap",
         ]

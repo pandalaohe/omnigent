@@ -15,13 +15,17 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+import psutil
 import yaml
 
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.config import global_config_path, load_global_config
 from omnigent.process_logging import data_dir
+
+if TYPE_CHECKING:
+    from omnigent.host.daemon_lifecycle import HostDaemonRecord
 
 LAUNCHD_LABEL = "ai.omnigent.host"
 SYSTEMD_UNIT = "omnigent-host.service"
@@ -608,3 +612,201 @@ def start_user_host_service(service: HostService) -> None:
     else:
         _run_checked(["systemctl", "--user", "daemon-reload"])
         _run_checked(["systemctl", "--user", "start", service.label])
+
+
+def running_in_omnigent_session_env(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the caller environment marks an Omnigent session."""
+    source = os.environ if env is None else env
+    return bool(
+        source.get("OMNIGENT_RUNNER_ID")
+        or source.get("OMNIGENT_SESSION_ID")
+        or source.get("OMNIGENT") == "1"
+    )
+
+
+def _external_terminal_hint() -> str:
+    system = platform.system()
+    if system == "Windows":
+        return "a plain PowerShell window outside Omnigent"
+    if system == "Darwin":
+        return "a plain terminal outside Omnigent (such as macOS Terminal)"
+    return "a plain terminal outside Omnigent"
+
+
+def format_inside_host_refusal(action: str) -> str:
+    """Build the refusal message when a command would stop its own host tree."""
+    return (
+        f"Refusing to run `{action}` from inside the Omnigent host process tree: "
+        "stopping the host would terminate this session before the command can finish. "
+        f"Run `{action}` from {_external_terminal_hint()}."
+    )
+
+
+def _current_process_ancestors() -> list[psutil.Process]:
+    """Return the current process followed by its living ancestors."""
+    try:
+        current = psutil.Process(os.getpid())
+        return [current, *current.parents()]
+    except psutil.Error:
+        return []
+
+
+def _cmdline_is_host_runtime(args: Sequence[str]) -> bool:
+    """Return True when *args* launches an Omnigent host service, daemon, or runner."""
+    lowered = [arg.casefold() for arg in args]
+    if (
+        len(lowered) >= 4
+        and Path(lowered[0]).name in ("omni", "omnigent", "omni.exe", "omnigent.exe")
+        and lowered[1:3] == ["host", "--server"]
+        and bool(lowered[3])
+    ):
+        return True
+    for index in range(1, len(lowered)):
+        if lowered[index] == "host-service-entry":
+            return True
+        if index + 1 < len(lowered) and lowered[index : index + 2] in (
+            ["-m", "omnigent.host.service_entry"],
+            ["-m", "omnigent.host._daemon_entry"],
+            ["-m", "omnigent.runner._entry"],
+            ["-m", "omnigent.runner._zygote"],
+        ):
+            return True
+    return False
+
+
+def _launchd_service_pid(label: str) -> int | None:
+    """Return the running PID of launchd job *label*, or ``None`` if not running."""
+    try:
+        result = _run_best_effort(["launchctl", "list"])
+    except (HostServiceError, OSError, subprocess.SubprocessError):
+        return None
+    if not isinstance(result, subprocess.CompletedProcess) or result.returncode != 0:
+        return None
+    for row in result.stdout.splitlines():
+        columns = row.split(None, 2)
+        if len(columns) == 3 and columns[2] == label and columns[0].isdigit():
+            pid = int(columns[0])
+            if pid > 0:
+                return pid
+    return None
+
+
+def _in_systemd_unit_cgroup(unit: str, cgroup_path: Path = Path("/proc/self/cgroup")) -> bool:
+    """Return True when the current process belongs to systemd unit *unit*."""
+    try:
+        content = cgroup_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in content.splitlines():
+        _, separator, path = line.partition("::")
+        if not separator:
+            parts = line.split(":", 2)
+            path = parts[2] if len(parts) == 3 else ""
+        if unit in path.strip().split("/"):
+            return True
+    return False
+
+
+def _systemd_service_pid(label: str) -> int | None:
+    """Return the MainPID of systemd user service *label*, or ``None``."""
+    try:
+        result = _run_best_effort(
+            ["systemctl", "--user", "show", "--property", "MainPID", "--value", label]
+        )
+    except (HostServiceError, OSError, subprocess.SubprocessError):
+        return None
+    if not isinstance(result, subprocess.CompletedProcess) or result.returncode != 0:
+        return None
+    text = result.stdout.strip()
+    if text.isdigit():
+        pid = int(text)
+        return pid if pid > 0 else None
+    return None
+
+
+def is_descendant_of_host_service(
+    service: HostService,
+    *,
+    ancestors: Sequence[psutil.Process] | None = None,
+) -> bool:
+    """Return True when the current process descends from *service*."""
+    chain = list(_current_process_ancestors() if ancestors is None else ancestors)
+    ancestor_pids = {proc.pid for proc in chain}
+    if service.kind == "launchd":
+        job_pid = _launchd_service_pid(service.label)
+        return job_pid is not None and job_pid in ancestor_pids
+    if service.kind == "systemd_user":
+        if _in_systemd_unit_cgroup(service.label):
+            return True
+        main_pid = _systemd_service_pid(service.label)
+        return main_pid is not None and main_pid in ancestor_pids
+    if service.kind == "windows_task" and platform.system() == "Windows":
+        for proc in chain:
+            try:
+                args = proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            if _cmdline_is_host_runtime(args):
+                return True
+    return False
+
+
+def _ancestor_matches_daemon_records(
+    records: Sequence[HostDaemonRecord],
+    ancestor_pids: set[int],
+) -> bool:
+    if not records or not ancestor_pids:
+        return False
+    from omnigent.host.daemon_lifecycle import pid_is_recorded_daemon
+
+    return any(
+        record.pid in ancestor_pids and pid_is_recorded_daemon(record) for record in records
+    )
+
+
+def _ancestor_matches_local_server(ancestor_pids: set[int]) -> bool:
+    if not ancestor_pids:
+        return False
+    from omnigent.host.local_server import _pid_alive, _read_local_server_pid_file
+
+    existing = _read_local_server_pid_file()
+    if existing is None:
+        return False
+    pid, _port = existing
+    return pid in ancestor_pids and _pid_alive(pid)
+
+
+def ensure_not_inside_host_tree(
+    *,
+    action: str,
+    service: HostService | None = None,
+    daemon_records: Sequence[HostDaemonRecord] = (),
+    check_local_server: bool = False,
+    check_session_env: bool = True,
+    allow_if_other_daemon_is_ancestor: Sequence[HostDaemonRecord] = (),
+) -> None:
+    """Raise :class:`HostServiceError` if running *action* would stop our own host.
+
+    Refuses before any drain or stop call when the invoking process descends
+    from a target daemon, local server, or OS host service, or carries Omnigent
+    session environment markers for a matching host teardown.
+    """
+    ancestors = _current_process_ancestors()
+    ancestor_pids = {proc.pid for proc in ancestors}
+    if _ancestor_matches_daemon_records(daemon_records, ancestor_pids):
+        raise HostServiceError(format_inside_host_refusal(action))
+    if check_local_server and _ancestor_matches_local_server(ancestor_pids):
+        raise HostServiceError(format_inside_host_refusal(action))
+    if service is not None and is_descendant_of_host_service(service, ancestors=ancestors):
+        raise HostServiceError(format_inside_host_refusal(action))
+    if check_session_env and running_in_omnigent_session_env():
+        if allow_if_other_daemon_is_ancestor:
+            target_pids = {record.pid for record in daemon_records}
+            other_records = [
+                record
+                for record in allow_if_other_daemon_is_ancestor
+                if record.pid not in target_pids
+            ]
+            if _ancestor_matches_daemon_records(other_records, ancestor_pids):
+                return
+        raise HostServiceError(format_inside_host_refusal(action))

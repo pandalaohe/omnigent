@@ -109,6 +109,14 @@ def capture_host_tree(
     protected = {os.getpid(), *(proc.pid for proc in psutil.Process().parents())}
     captured: dict[int, psutil.Process] = {}
     for proc in _fresh_processes():
+        recorded = records.get(proc.pid)
+        if proc.pid in protected and recorded is not None:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                if proc.create_time() <= recorded.started_at + 5:
+                    raise RuntimeError(
+                        "Run the upgrade from a plain PowerShell window outside the Host process "
+                        "tree (outside Omnigent)."
+                    )
         try:
             args = proc.cmdline()
             exe = proc.exe().casefold()
@@ -128,25 +136,30 @@ def capture_host_tree(
                 and args[1:3] == ["host", "--server"]
                 and bool(args[3])
             )
-            recorded = records.get(proc.pid)
             recorded_host = recorded is not None and proc.create_time() <= recorded.started_at + 5
-            if prefix is not None:
-                recorded_host = recorded_host and (inside(exe) or bool(args and inside(args[0])))
             if proc.pid in protected:
                 runtime = any(
-                    lowered[index : index + 2]
-                    in (
-                        ["-m", "omnigent.host._daemon_entry"],
-                        ["-m", "omnigent.host.service_entry"],
-                        ["-m", "omnigent.runner._entry"],
+                    lowered[index] == "host-service-entry"
+                    or (
+                        index + 1 < len(lowered)
+                        and lowered[index : index + 2]
+                        in (
+                            ["-m", "omnigent.host._daemon_entry"],
+                            ["-m", "omnigent.host.service_entry"],
+                            ["-m", "omnigent.runner._entry"],
+                            ["-m", "omnigent.runner._zygote"],
+                        )
                     )
-                    for index in range(1, len(lowered) - 1)
+                    for index in range(1, len(lowered))
                 )
                 if service_entry or host or runtime or recorded_host:
                     raise RuntimeError(
-                        "Run the upgrade from a terminal outside the Host process tree."
+                        "Run the upgrade from a plain PowerShell window outside the Host process "
+                        "tree (outside Omnigent)."
                     )
                 continue
+            if prefix is not None:
+                recorded_host = recorded_host and (inside(exe) or bool(args and inside(args[0])))
             install_user = False
             if include_install_users:
                 install_user = (
@@ -178,7 +191,8 @@ def capture_host_tree(
                 continue
             if any(child.pid in protected for child in tree):
                 raise RuntimeError(
-                    "Run the upgrade from a terminal outside the Host process tree."
+                    "Run the upgrade from a plain PowerShell window outside the Host process "
+                    "tree (outside Omnigent)."
                 )
             captured.update((child.pid, child) for child in tree)
         except psutil.NoSuchProcess:
