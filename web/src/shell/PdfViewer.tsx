@@ -164,6 +164,8 @@ export interface PdfViewerProps {
   onSearchOpenChange?: (open: boolean) => void;
   /** Whether the enclosing file viewer currently owns keyboard shortcuts over chat. */
   ownsFindShortcut?: () => boolean;
+  /** Reports page-1 natural width (points * 96/72 + 48) for right-panel auto-fit. */
+  onContentFitWidth?: (width: number | null) => void;
 }
 
 function centered(message: string, tone: "muted" | "error" = "muted") {
@@ -358,6 +360,7 @@ export function PdfViewer({
   searchFocusNonce,
   onSearchOpenChange,
   ownsFindShortcut,
+  onContentFitWidth,
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const truncated = data?.truncated ?? false;
@@ -444,6 +447,8 @@ export function PdfViewer({
   onSetActiveSelectionRef.current = onSetActiveSelection;
   const onRangeStaleRef = useRef(onRangeStale);
   onRangeStaleRef.current = onRangeStale;
+  const onContentFitWidthRef = useRef(onContentFitWidth);
+  onContentFitWidthRef.current = onContentFitWidth;
   const numPagesRef = useRef(numPages);
   numPagesRef.current = numPages;
 
@@ -594,6 +599,7 @@ export function PdfViewer({
               if (cancelled) return;
               const viewport = page.getViewport({ scale: 1 });
               if (viewport.width > 0 && viewport.height > 0) {
+                onContentFitWidthRef.current?.(Math.round((viewport.width * 96) / 72) + 48);
                 const ratio = viewport.height / viewport.width;
                 pageRatiosRef.current.set(1, ratio);
                 setLoadState((prev) =>

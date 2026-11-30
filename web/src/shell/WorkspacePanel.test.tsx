@@ -28,6 +28,7 @@ const terminalAccess = vi.hoisted(() => ({ canCreateElevated: false }));
 vi.mock("@/hooks/useSessionTerminalAccess", () => ({
   useSessionTerminalAccess: () => ({ canCreateElevated: terminalAccess.canCreateElevated }),
 }));
+import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import type * as UsePermissionsModule from "@/hooks/usePermissions";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
@@ -337,19 +338,14 @@ function renderWorkspace(
     mobileSideChatsOpen?: boolean;
     mobileFileTarget?: HTMLElement | null;
     onCommit?: ProfilerOnRenderCallback;
-    onWideContentChange?: (wide: boolean) => void;
-    onBrowserContentChange?: (browser: {
-      viewId: string | null;
-      ownerId: string;
-      viewIds: readonly string[];
-      open: boolean;
-    }) => void;
+    onContentChange?: (content: InlinePanelContent) => void;
     queryClient?: QueryClient;
     initialPath?: string;
     observeLocation?: boolean;
     registerNavigationGuard?: (guard: FileNavigationGuard) => () => void;
     withHide?: boolean;
     permissionLevel?: number | null;
+    rootSessionId?: string | null;
     /** Stands in for the mounted viewer's unsaved-edits check. */
     fileGuard?: FileNavigationGuard;
     reportTabShortcutOnly?: boolean;
@@ -410,7 +406,7 @@ function renderWorkspace(
         changedCount={overrides.changedCount ?? 0}
         subagentsWorking={0}
         agentCount={1}
-        rootSessionId={null}
+        rootSessionId={overrides.rootSessionId ?? null}
         selectedFilePath={overrides.selectedFilePath ?? null}
         mobileFileTarget={overrides.mobileFileTarget}
         openFiles={overrides.openFiles ?? []}
@@ -434,8 +430,7 @@ function renderWorkspace(
         pending={overrides.pending}
         mobileSideChatsOpen={overrides.mobileSideChatsOpen}
         onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
-        onWideContentChange={overrides.onWideContentChange}
-        onBrowserContentChange={overrides.onBrowserContentChange}
+        onContentChange={overrides.onContentChange}
       />
     </TooltipProvider>
   );
@@ -1657,67 +1652,91 @@ describe("WorkspacePanel content area", () => {
   });
 });
 
-describe("WorkspacePanel wide-content report", () => {
-  it.each([true, false])("reports the selected browser identity and panel open=%s", (open) => {
+describe("WorkspacePanel content report", () => {
+  it.each([true, false])("reports selected browser kind, identity, and panel open=%s", (open) => {
     writeSessionWorkspaceState("conv_ws", {
       openBrowsers: ["browser-one", "browser-two"],
       selectedBrowserId: "browser-one",
     });
-    const onBrowserContentChange = vi.fn();
+    const onContentChange = vi.fn();
     renderWorkspace({
       showBrowserTab: true,
       rightRailTab: "browser",
       open,
-      onBrowserContentChange,
+      onContentChange,
     });
-    expect(onBrowserContentChange).toHaveBeenLastCalledWith({
-      viewId: "browser-tab:conv_ws:browser-one",
-      open,
-      ownerId: "conv_ws",
-      viewIds: ["browser-tab:conv_ws:browser-one", "browser-tab:conv_ws:browser-two"],
-    });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ownerId: "conv_ws",
+        kind: "browser",
+        itemId: "browser-tab:conv_ws:browser-one",
+        openItemIds: expect.arrayContaining([
+          "browser-tab:conv_ws:browser-one",
+          "browser-tab:conv_ws:browser-two",
+        ]),
+      }),
+    );
     fireEvent.click(screen.getByRole("tab", { name: "Browser 2", hidden: !open }));
-    expect(onBrowserContentChange).toHaveBeenLastCalledWith({
-      viewId: "browser-tab:conv_ws:browser-two",
-      open,
-      ownerId: "conv_ws",
-      viewIds: ["browser-tab:conv_ws:browser-one", "browser-tab:conv_ws:browser-two"],
-    });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ownerId: "conv_ws",
+        kind: "browser",
+        itemId: "browser-tab:conv_ws:browser-two",
+      }),
+    );
   });
 
-  it("does not report rendered HTML files as browsers", () => {
-    const onBrowserContentChange = vi.fn();
-    renderWorkspace({ selectedFilePath: "preview.html", onBrowserContentChange });
-    expect(onBrowserContentChange).toHaveBeenLastCalledWith({
-      viewId: null,
-      open: true,
-      ownerId: "conv_ws",
-      viewIds: [],
-    });
+  it("reports opened files by renderer kind and keeps non-previewed HTML as file", () => {
+    const onContentChange = vi.fn();
+    renderWorkspace({ selectedFilePath: "README.md", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ownerId: "conv_ws",
+        kind: "file",
+        itemId: "conv_ws:file:README.md",
+      }),
+    );
+
+    renderWorkspace({ selectedFilePath: "deck.pdf", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ownerId: "conv_ws",
+        kind: "pdf",
+        itemId: "conv_ws:file:deck.pdf",
+      }),
+    );
+
+    renderWorkspace({ selectedFilePath: "photo.png", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        ownerId: "conv_ws",
+        kind: "media",
+        itemId: "conv_ws:file:photo.png",
+      }),
+    );
   });
 
-  it("reports a reserved browser view leaving the open-tab set when closed", async () => {
+  it("reports a reserved browser view leaving openItemIds when closed", async () => {
     writeSessionWorkspaceState("conv_ws", {
       openBrowsers: ["agent-browser"],
       selectedBrowserId: "agent-browser",
     });
-    const onBrowserContentChange = vi.fn();
-    renderWorkspace({ showBrowserTab: true, rightRailTab: "browser", onBrowserContentChange });
-    expect(onBrowserContentChange).toHaveBeenLastCalledWith({
-      viewId: "conv_ws",
-      ownerId: "conv_ws",
-      viewIds: ["conv_ws"],
-      open: true,
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
-    await waitFor(() =>
-      expect(onBrowserContentChange).toHaveBeenLastCalledWith({
-        viewId: null,
+    const onContentChange = vi.fn();
+    renderWorkspace({ showBrowserTab: true, rightRailTab: "browser", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
         ownerId: "conv_ws",
-        viewIds: [],
-        open: true,
+        kind: "browser",
+        itemId: "conv_ws",
+        openItemIds: expect.arrayContaining(["conv_ws"]),
       }),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
+    await waitFor(() => {
+      const last = onContentChange.mock.calls.at(-1)?.[0];
+      expect(last?.kind).not.toBe("browser");
+      expect(last?.openItemIds).not.toContain("conv_ws");
+    });
   });
 
   const term = {
@@ -1728,64 +1747,48 @@ describe("WorkspacePanel wide-content report", () => {
   };
   const termKey = "terminal:terminal_zsh_s1";
 
-  it("reports true for an opened file", () => {
-    const onWideContentChange = vi.fn();
-    renderWorkspace({ selectedFilePath: "README.md", onWideContentChange });
-
-    expect(onWideContentChange).toHaveBeenLastCalledWith(true);
+  it("preserves the previous kind while pending", () => {
+    const onContentChange = vi.fn();
+    const { rerender } = renderWorkspace({ rightRailTab: "files", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "files" }));
+    rerender({ selectedFilePath: "README.md", pending: true, onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "files" }));
   });
 
-  it("reports false for an opened file while the session is pending", () => {
-    const onWideContentChange = vi.fn();
-    renderWorkspace({ selectedFilePath: "README.md", pending: true, onWideContentChange });
-
-    expect(onWideContentChange).toHaveBeenLastCalledWith(false);
-  });
-
-  it("reports false while a present shell tab owns the content slot", () => {
+  it("reports terminal while a present shell tab owns the content slot", () => {
     useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
-    const onWideContentChange = vi.fn();
+    const onContentChange = vi.fn();
     renderWorkspace({
       selectedFilePath: "README.md",
       openTerminals: [termKey],
       selectedTerminalKey: termKey,
-      onWideContentChange,
+      onContentChange,
     });
-
-    expect(onWideContentChange).toHaveBeenLastCalledWith(false);
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        kind: "terminal",
+        itemId: `conv_ws:terminal:${termKey}`,
+      }),
+    );
   });
 
-  it("reports true for a selected browser tab backed by session state", () => {
-    writeSessionWorkspaceState("conv_ws", {
-      openBrowsers: ["browser-1"],
-      selectedBrowserId: "browser-1",
-    });
-    const onWideContentChange = vi.fn();
-    renderWorkspace({
-      showBrowserTab: true,
-      rightRailTab: "browser",
-      onWideContentChange,
-    });
+  it("distinguishes archive, changes, files, subagents, and empty tabs", () => {
+    const onContentChange = vi.fn();
+    renderWorkspace({ rightRailTab: "archive", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "archive" }));
 
-    expect(onWideContentChange).toHaveBeenLastCalledWith(true);
-  });
+    renderWorkspace({ rightRailTab: "changes", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "changes" }));
 
-  it("reports false when the browser tab is selected but no browser exists", () => {
-    const onWideContentChange = vi.fn();
-    renderWorkspace({
-      rightRailTab: "browser",
-      showBrowserTab: true,
-      onWideContentChange,
-    });
+    renderWorkspace({ rightRailTab: "subagents", rootSessionId: "conv_ws", onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: "subagents" }),
+    );
 
-    expect(onWideContentChange).toHaveBeenLastCalledWith(false);
-  });
-
-  it("reports false on the Agents tab", () => {
-    const onWideContentChange = vi.fn();
-    renderWorkspace({ rightRailTab: "subagents", onWideContentChange });
-
-    expect(onWideContentChange).toHaveBeenLastCalledWith(false);
+    renderWorkspace({ rightRailTab: null, onContentChange });
+    expect(onContentChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: null, itemId: null }),
+    );
   });
 });
 

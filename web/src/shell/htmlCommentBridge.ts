@@ -120,6 +120,8 @@ export interface BridgeReady {
   /** The frame's `location.pathname`, so the parent can derive which bundle
    * file is displayed; absent on frames older than the artifact-relay asset. */
   pathname?: string;
+  /** Content-derived preferred panel width in CSS px, or null when responsive/uncapped. */
+  contentWidth?: number | null;
 }
 
 export interface BridgeOrphans {
@@ -185,10 +187,20 @@ export function parseBridgeMessage(data: unknown, nonce: string): InboundBridgeM
   const d = data as Record<string, unknown>;
   if (d.source !== BRIDGE_SOURCE || d.nonce !== nonce) return null;
   switch (d.type) {
-    case BRIDGE_MSG.ready:
-      return typeof d.pathname === "string"
-        ? { type: BRIDGE_MSG.ready, pathname: d.pathname }
-        : { type: BRIDGE_MSG.ready };
+    case BRIDGE_MSG.ready: {
+      const ready: BridgeReady = { type: BRIDGE_MSG.ready };
+      if (typeof d.pathname === "string") ready.pathname = d.pathname;
+      if (d.contentWidth === null) {
+        ready.contentWidth = null;
+      } else if (
+        typeof d.contentWidth === "number" &&
+        Number.isFinite(d.contentWidth) &&
+        d.contentWidth > 0
+      ) {
+        ready.contentWidth = Math.round(d.contentWidth);
+      }
+      return ready;
+    }
     case BRIDGE_MSG.selection:
       if (
         typeof d.text === "string" &&

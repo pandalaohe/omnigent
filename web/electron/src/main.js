@@ -2635,7 +2635,7 @@ function trackWindowBounds(win) {
   const persist = () => {
     if (win.isDestroyed()) return;
     const settings = loadSettings();
-    settings.window_bounds = { ...win.getNormalBounds(), maximized: win.isMaximized() };
+    settings.window_bounds = rightSidebarWindow.savedBoundsFor(win);
     saveSettings(settings);
   };
   const debounced = () => {
@@ -3228,9 +3228,10 @@ function createWindow(targetUrl, opts = {}) {
   win.on("leave-full-screen", restoreRightSidebarWindow);
   win.on("unmaximize", restoreRightSidebarWindow);
   win.on("resize", restoreRightSidebarWindow);
-  // A new page doesn't know about the window's growth, so it mustn't shrink by it later.
-  win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) rightSidebarWindow.forget(win);
+  // Same-origin reloads keep fit-protocol growth so the restored page can re-request;
+  // leaving the server origin (setup page, SSO redirect, another server) or a crash drops growth.
+  win.webContents.on("did-navigate", (_event, url) => {
+    rightSidebarWindow.onMainFrameNavigation(win, url, windows.get(win)?.serverUrl ?? null);
   });
   win.webContents.on("render-process-gone", () => rightSidebarWindow.forget(win));
   const explicit =
@@ -5925,7 +5926,21 @@ function registerIpc() {
         "set-right-sidebar-widens-window is only available to a connected server page",
       );
     }
-    return rightSidebarWindow.setEnabled(enabled === true);
+    const prev = rightSidebarWindow.enabled();
+    const next = enabled === true;
+    const saved = rightSidebarWindow.setEnabled(next);
+    if (saved && prev !== next) {
+      for (const [win] of windows) {
+        if (!win.isDestroyed() && serverPageShown(win) === "app") {
+          try {
+            win.webContents.send("omnigent:right-sidebar-widens-window-changed", next);
+          } catch {
+            /* window tearing down */
+          }
+        }
+      }
+    }
+    return saved;
   });
   ipcMain.on("omnigent:right-sidebar-visibility", (event, report) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -5933,6 +5948,8 @@ function registerIpc() {
     // Only the window's own page speaks for its sidebar, not a frame inside it.
     if (event.senderFrame !== event.sender.mainFrame) return;
     if (report?.reset === true) rightSidebarWindow.forget(win);
+    else if (report?.release === true) rightSidebarWindow.release(win);
+    else if (typeof report?.fit === "number") rightSidebarWindow.fit(win, report.fit);
     else if (report?.open === true) rightSidebarWindow.opened(win, report.width);
     else if (report?.open === false) rightSidebarWindow.closed(win);
   });

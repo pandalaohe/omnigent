@@ -4,6 +4,8 @@
 // jump while switching views. This file snapshots only explicit user choices
 // to localStorage so a full page refresh restores the same layout.
 
+import { isPanelKind, type PanelKind } from "./panelKind";
+
 export interface PanelSizePreferences {
   /** Shared width for right-side push panels such as file viewer/terminals. */
   pushPanelWidthPx?: number;
@@ -13,8 +15,12 @@ export interface PanelSizePreferences {
   inlinePanelWideWidthPx?: number;
   /** User's target width when opening a browser tab in the desktop right rail. */
   inlinePanelBrowserWidthPx?: number;
-  /** Chat space reserved when automatically opening a desktop browser panel. */
+  /** Per-content-kind remembered widths for the desktop right rail. */
+  inlinePanelKindWidthsPx?: Partial<Record<PanelKind, number>>;
+  /** Minimum width preserved for chat during automatic right-panel resizing. */
   inlinePanelChatReserveWidthPx?: number;
+  /** Preferred width restored to chat when wide content closes and kept when growing the window. */
+  chatPreferredWidthPx?: number;
   /** Width for the always-visible desktop left sidebar (conversations). */
   sidebarWidthPx?: number;
   /** Width for the comments panel inside the file viewer. */
@@ -49,7 +55,8 @@ const SHARE_KEYS = [
 ] as const satisfies readonly (keyof PanelSizePreferences)[];
 
 /** A panel remembered as a pixel width. */
-export type PanelSizePreferenceKey = (typeof WIDTH_KEYS)[number] | "inlinePanelChatReserveWidthPx";
+export type PanelSizePreferenceKey =
+  (typeof WIDTH_KEYS)[number] | "inlinePanelChatReserveWidthPx" | "chatPreferredWidthPx";
 /** A panel remembered as its share of the container it's in. */
 export type PanelSharePreferenceKey = (typeof SHARE_KEYS)[number];
 
@@ -57,7 +64,35 @@ const STORAGE_KEY = "omnigent:panel-size-preferences";
 const CHANGED_EVENT = "omnigent:panel-size-preferences-changed";
 export const CHAT_RESERVE_DEFAULT_PX = 600;
 export const CHAT_RESERVE_MIN_PX = 480;
-export const CHAT_RESERVE_MAX_PX = 1200;
+export const CHAT_RESERVE_MAX_PX = 1600;
+export const CHAT_PREFERRED_DEFAULT_PX = 900;
+export const CHAT_PREFERRED_MIN_PX = 480;
+export const CHAT_PREFERRED_MAX_PX = 2400;
+
+let cachedRaw: string | null | undefined = undefined;
+let cachedPrefs: PanelSizePreferences = {};
+let inlineResetVersion = 0;
+
+/** Snapshot of all preferences with stable identity while storage is unchanged. */
+export function getPanelSizePreferencesSnapshot(): PanelSizePreferences {
+  if (typeof window === "undefined") return cachedPrefs;
+  let raw: string | null;
+  try {
+    raw = window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return cachedPrefs;
+  }
+  if (raw !== cachedRaw) {
+    cachedRaw = raw;
+    cachedPrefs = readPanelSizePreferences();
+  }
+  return cachedPrefs;
+}
+
+/** Monotonic counter bumped whenever inline panel widths are reset. */
+export function getInlinePanelResetVersion(): number {
+  return inlineResetVersion;
+}
 
 function isValidChatReserve(value: unknown): value is number {
   return (
@@ -68,12 +103,34 @@ function isValidChatReserve(value: unknown): value is number {
   );
 }
 
+function isValidChatPreferred(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= CHAT_PREFERRED_MIN_PX &&
+    value <= CHAT_PREFERRED_MAX_PX
+  );
+}
+
 function isValidWidth(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
 function isValidShare(value: unknown): value is number {
   return isValidWidth(value) && value < 1;
+}
+
+function parseKindWidths(value: unknown): Partial<Record<PanelKind, number>> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const result: Partial<Record<PanelKind, number>> = {};
+  let count = 0;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (isPanelKind(key) && isValidWidth(entry)) {
+      result[key] = entry;
+      count += 1;
+    }
+  }
+  return count > 0 ? result : undefined;
 }
 
 /**
@@ -100,8 +157,14 @@ export function readPanelSizePreferences(): PanelSizePreferences {
       const value = record[key];
       if (isValidShare(value)) prefs[key] = value;
     }
-    if (isValidChatReserve(record.inlinePanelChatReserveWidthPx))
+    if (isValidChatReserve(record.inlinePanelChatReserveWidthPx)) {
       prefs.inlinePanelChatReserveWidthPx = record.inlinePanelChatReserveWidthPx;
+    }
+    if (isValidChatPreferred(record.chatPreferredWidthPx)) {
+      prefs.chatPreferredWidthPx = record.chatPreferredWidthPx;
+    }
+    const kindWidths = parseKindWidths(record.inlinePanelKindWidthsPx);
+    if (kindWidths) prefs.inlinePanelKindWidthsPx = kindWidths;
     return prefs;
   } catch {
     return {};
@@ -132,6 +195,71 @@ export function readInlinePanelChatReserveWidth(): number {
   return readPanelSizePreference("inlinePanelChatReserveWidthPx") ?? CHAT_RESERVE_DEFAULT_PX;
 }
 
+/** Stored chat preferred width, or its default when unset. */
+export function readStoredChatPreferredWidth(): number {
+  return readPanelSizePreference("chatPreferredWidthPx") ?? CHAT_PREFERRED_DEFAULT_PX;
+}
+
+/** Effective chat preferred width, always at least the chat minimum width. */
+export function effectiveChatPreferredWidth(prefs: PanelSizePreferences): number {
+  const minWidth = prefs.inlinePanelChatReserveWidthPx ?? CHAT_RESERVE_DEFAULT_PX;
+  const preferred = prefs.chatPreferredWidthPx ?? CHAT_PREFERRED_DEFAULT_PX;
+  return Math.max(preferred, minWidth);
+}
+
+/** Effective chat preferred width from localStorage, always at least the chat minimum width. */
+export function readChatPreferredWidth(): number {
+  return effectiveChatPreferredWidth(readPanelSizePreferences());
+}
+
+/** Remembered per-kind widths for the desktop right panel. */
+export function readPanelKindWidths(): Partial<Record<PanelKind, number>> {
+  return readPanelSizePreferences().inlinePanelKindWidthsPx ?? {};
+}
+
+/** Remembered width for one content kind, or null when unset. */
+export function readPanelKindWidth(kind: PanelKind): number | null {
+  return readPanelKindWidths()[kind] ?? null;
+}
+
+/** Persist one content kind's remembered width; null clears only that kind. */
+export function writePanelKindWidth(kind: PanelKind, width: number | null): void {
+  if (!isPanelKind(kind)) return;
+  if (width !== null && !isValidWidth(width)) return;
+  const prefs = readPanelSizePreferences();
+  const nextKinds: Partial<Record<PanelKind, number>> = {};
+  for (const [k, v] of Object.entries(prefs.inlinePanelKindWidthsPx ?? {})) {
+    if (isPanelKind(k) && v !== undefined && !(width === null && k === kind)) {
+      nextKinds[k] = v;
+    }
+  }
+  if (width !== null) {
+    nextKinds[kind] = width;
+  }
+  if (Object.keys(nextKinds).length === 0) {
+    const { inlinePanelKindWidthsPx: _removed, ...rest } = prefs;
+    writePanelSizePreferences(rest);
+    return;
+  }
+  writePanelSizePreferences({ ...prefs, inlinePanelKindWidthsPx: nextKinds });
+}
+
+/**
+ * Clear remembered right-panel widths (kind map + the three legacy inline keys)
+ * without touching sidebar width, tree shares, push panels, or chat targets.
+ */
+export function resetInlinePanelWidths(): void {
+  inlineResetVersion += 1;
+  const {
+    inlinePanelKindWidthsPx: _kinds,
+    inlinePanelWidthPx: _normal,
+    inlinePanelWideWidthPx: _wide,
+    inlinePanelBrowserWidthPx: _browser,
+    ...rest
+  } = readPanelSizePreferences();
+  writePanelSizePreferences(rest);
+}
+
 export function subscribePanelSizePreferences(callback: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   window.addEventListener(CHANGED_EVENT, callback);
@@ -151,6 +279,7 @@ export function subscribePanelSizePreferences(callback: () => void): () => void 
 export function writePanelSizePreference(key: PanelSizePreferenceKey, width: number | null): void {
   if (key === "inlinePanelChatReserveWidthPx" && width !== null && !isValidChatReserve(width))
     return;
+  if (key === "chatPreferredWidthPx" && width !== null && !isValidChatPreferred(width)) return;
   const prefs = readPanelSizePreferences();
   if (width === null) {
     const { [key]: _removedPreference, ...remainingPreferences } = prefs;

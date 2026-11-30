@@ -15,6 +15,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  attachNavListeners,
   registerBrowserIpc,
   readNavState,
   goBack,
@@ -3348,5 +3349,148 @@ describe("browserIpc — extended agent browser actions", () => {
     });
     assert.equal(remoteHost.ok, false);
     assert.match(remoteHost.error, /run on this desktop machine/);
+  });
+
+  it("measures browser content width on real loads, skips about:blank, and supports on-demand measure", async () => {
+    const { EventEmitter } = require("node:events");
+    const sent = [];
+    let currentUrl = "about:blank";
+    let measuredCalls = 0;
+    const wc = new EventEmitter();
+    wc.getURL = () => currentUrl;
+    wc.getTitle = () => "Example";
+    wc.isDestroyed = () => false;
+    wc.executeJavaScriptInIsolatedWorld = async () => {
+      measuredCalls += 1;
+      return 1132;
+    };
+
+    attachNavListeners({
+      conversationId: "browser-tab:conv_1:b1",
+      webContents: wc,
+      send: (channel, payload) => sent.push({ channel, payload }),
+    });
+
+    // about:blank must not trigger measurement or emit browser-content-width.
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 0);
+    assert.equal(
+      sent.some((m) => m.channel === "browser-content-width"),
+      false,
+    );
+
+    // Real URL triggers isolated-world measurement and emits browser-content-width.
+    currentUrl = "https://example.com/report";
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 1);
+    assert.deepEqual(
+      sent.find((m) => m.channel === "browser-content-width"),
+      {
+        channel: "browser-content-width",
+        payload: { conversationId: "browser-tab:conv_1:b1", width: 1132 },
+      },
+    );
+
+    // Later loads in the same tab do not push a second width that could race activation replay.
+    currentUrl = "https://example.com/page-2";
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 1);
+    assert.equal(sent.filter((m) => m.channel === "browser-content-width").length, 1);
+
+    // On-demand IPC measurement (double-click re-fit), replay on setActive, and revocation checks.
+    const ipcMain = makeIpcMain();
+    let activeEntry = { view: { webContents: wc }, agentContext: { revoked: false } };
+    const pushedOnActive = [];
+    const registry = {
+      get: (id) => (id === "browser-tab:conv_1:b1" ? activeEntry : null),
+      setActive: () => ({ ok: true }),
+    };
+    registerBrowserIpc({
+      ipcMain,
+      isPinnedOriginSender: () => true,
+      getRegistryForEvent: () => registry,
+    });
+    const fakeEvent = {
+      sender: { send: (channel, payload) => pushedOnActive.push({ channel, payload }) },
+    };
+    // Re-attaching the surviving native view replays its cached first fit.
+    const activeRes = await ipcMain.invoke("omnigent:browser-set-active", fakeEvent, {
+      conversationId: "browser-tab:conv_1:b1",
+    });
+    assert.equal(activeRes.ok, true);
+    assert.deepEqual(pushedOnActive, [
+      {
+        channel: "browser-content-width",
+        payload: { conversationId: "browser-tab:conv_1:b1", width: 1132 },
+      },
+    ]);
+
+    // Blanking a revoked tab clears cached width so setActive never replays prior page width.
+    currentUrl = "about:blank";
+    wc.emit("did-navigate", {}, "about:blank");
+    activeEntry.agentContext = null;
+    pushedOnActive.length = 0;
+    await ipcMain.invoke("omnigent:browser-set-active", fakeEvent, {
+      conversationId: "browser-tab:conv_1:b1",
+    });
+    assert.equal(pushedOnActive.length, 0);
+    currentUrl = "https://example.com/report";
+    activeEntry.agentContext = { revoked: false };
+
+    const res = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(res, { ok: true, width: 1132 });
+
+    // Revoked view is refused before execution and never invokes script evaluation.
+    const callsBeforeRevoked = measuredCalls;
+    activeEntry.agentContext = { revoked: true };
+    const revokedRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(revokedRes, { ok: false, width: null });
+    assert.equal(measuredCalls, callsBeforeRevoked);
+
+    // Revocation occurring mid-await discards the measurement.
+    activeEntry.agentContext = { revoked: false };
+    wc.executeJavaScriptInIsolatedWorld = async () => {
+      activeEntry.agentContext = { revoked: true };
+      return 999;
+    };
+    const midAwaitRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(midAwaitRes, { ok: false, width: null });
+
+    // No main-world fallback when executeJavaScriptInIsolatedWorld is absent.
+    activeEntry.agentContext = { revoked: false };
+    let mainWorldCalled = false;
+    delete wc.executeJavaScriptInIsolatedWorld;
+    wc.executeJavaScript = async () => {
+      mainWorldCalled = true;
+      return 888;
+    };
+    const noIsolatedRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(noIsolatedRes, { ok: false, width: null });
+    assert.equal(mainWorldCalled, false);
   });
 });

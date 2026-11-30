@@ -12,21 +12,27 @@ const WORK_AREA = { x: 0, y: 25, width: 1920, height: 1055 };
 
 function fakeWindow({
   bounds = { x: 100, y: 50, width: 800, height: 700 },
+  chromeWidth = 0,
   minWidth = 720,
   zoom = 1,
   maximized = false,
   fullScreen = false,
+  resizable = true,
 } = {}) {
-  const state = { bounds: { ...bounds }, maximized, fullScreen, setBounds: [] };
+  const state = { bounds: { ...bounds }, maximized, fullScreen, resizable, setBounds: [] };
   const win = {
     state,
     isDestroyed: () => false,
-    isResizable: () => true,
+    isResizable: () => state.resizable,
     isMaximized: () => state.maximized,
     isFullScreen: () => state.fullScreen,
     isSimpleFullScreen: () => false,
     // Maximized and full-screen windows cover the work area; the normal bounds are kept apart.
     getBounds: () => ({ ...(state.maximized || state.fullScreen ? WORK_AREA : state.bounds) }),
+    getContentBounds: () => {
+      const b = state.maximized || state.fullScreen ? WORK_AREA : state.bounds;
+      return { ...b, width: Math.max(0, b.width - chromeWidth) };
+    },
     getNormalBounds: () => ({ ...state.bounds }),
     getMinimumSize: () => [minWidth, 600],
     setBounds: (next, animate) => {
@@ -273,5 +279,154 @@ describe("createRightSidebarWindow", () => {
     controller.setEnabled(false);
     assert.equal(controller.closed(win), true);
     assert.equal(win.getBounds().width, 800);
+  });
+});
+
+describe("createRightSidebarWindow fit/release protocol", () => {
+  it("grows inside the work area, moves left at the right edge, caps at work area, and shrinks back to baseWidth", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 1000, y: 50, width: 800, height: 700 }, minWidth: 480 });
+
+    // Grow to 1300: x moves left from 1000 to 620 (shiftX = -380).
+    assert.equal(controller.fit(win, 1300), true);
+    assert.deepEqual(win.getBounds(), { x: 620, y: 50, width: 1300, height: 700 });
+
+    // Grow further past work area -> caps at 1920, x = 0.
+    assert.equal(controller.fit(win, 2400), true);
+    assert.deepEqual(win.getBounds(), { x: 0, y: 50, width: 1920, height: 700 });
+
+    // Shrink partially to 1100: still grown above baseWidth 800.
+    assert.equal(controller.fit(win, 1100), true);
+    assert.equal(win.getBounds().width, 1100);
+
+    // Shrink below baseWidth -> returns to exact baseWidth 800 and original x 1000, drops growth.
+    assert.equal(controller.fit(win, 600), true);
+    assert.deepEqual(win.getBounds(), { x: 1000, y: 50, width: 800, height: 700 });
+    assert.equal(controller.release(win), false);
+  });
+
+  it("clamps shiftX when the user moved a grown window onto another display before shrinking", () => {
+    let activeWorkArea = WORK_AREA;
+    let stored = { [WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_SETTING]: true };
+    const controller = createRightSidebarWindow({
+      loadSettings: () => ({ ...stored }),
+      saveSettings: (next) => {
+        stored = { ...next };
+      },
+      workAreaFor: () => activeWorkArea,
+    });
+    const win = fakeWindow({ bounds: { x: 1000, y: 50, width: 800, height: 700 }, minWidth: 480 });
+    assert.equal(controller.fit(win, 1400), true);
+    assert.deepEqual(win.getBounds(), { x: 520, y: 50, width: 1400, height: 700 });
+
+    // User moves window to second display (x: 1920..3360).
+    activeWorkArea = { x: 1920, y: 0, width: 1440, height: 900 };
+    win.state.bounds.x = 1960;
+    assert.equal(controller.release(win), true);
+    assert.equal(win.getBounds().width, 800);
+    assert.ok(win.getBounds().x >= 1920 && win.getBounds().x + 800 <= 3360);
+  });
+
+  it("applies zoom and window frame chrome width, and never shrinks below minWidth (480)", () => {
+    const { controller } = harness();
+    const win = fakeWindow({
+      bounds: { x: 100, y: 50, width: 800, height: 700 },
+      chromeWidth: 16,
+      minWidth: 480,
+      zoom: 1.25,
+    });
+    // need 1000 * 1.25 + 16 chrome = 1266.
+    assert.equal(controller.fit(win, 1000), true);
+    assert.equal(win.getBounds().width, 1266);
+
+    // Narrow base below minWidth still clamps to minWidth 480 on release.
+    const narrowWin = fakeWindow({
+      bounds: { x: 100, y: 50, width: 400, height: 700 },
+      minWidth: 480,
+    });
+    assert.equal(controller.fit(narrowWin, 900), true);
+    assert.equal(controller.release(narrowWin), true);
+    assert.equal(narrowWin.getBounds().width, 480);
+  });
+
+  it("defers fit and release while maximized or full screen and applies them when restored", () => {
+    const { controller } = harness();
+    for (const flag of ["maximized", "fullScreen"]) {
+      const win = fakeWindow({ bounds: { x: 100, y: 50, width: 900, height: 700 }, minWidth: 480 });
+      win.state[flag] = true;
+      assert.equal(controller.fit(win, 1400), false);
+      assert.equal(win.state.setBounds.length, 0);
+      win.state[flag] = false;
+      assert.equal(controller.restored(win), true);
+      assert.equal(win.getBounds().width, 1400);
+
+      // Now maximize again, release, and restore -> returns to baseWidth 900.
+      win.state[flag] = true;
+      assert.equal(controller.release(win), false);
+      win.state[flag] = false;
+      assert.equal(controller.restored(win), true);
+      assert.equal(win.getBounds().width, 900);
+    }
+  });
+
+  it("returns a hand-resized grown window to its pre-growth baseWidth (F4)", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 100, y: 50, width: 900, height: 700 }, minWidth: 480 });
+    assert.equal(controller.fit(win, 1500), true);
+    assert.equal(win.getBounds().width, 1500);
+    // User hand-resizes the grown window wider to 1650.
+    win.state.bounds.width = 1650;
+    // Closing wide content (release) still returns to 900.
+    assert.equal(controller.release(win), true);
+    assert.equal(win.getBounds().width, 900);
+  });
+
+  it("drops fit growth without resizing when setting turns off", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 100, y: 50, width: 900, height: 700 }, minWidth: 480 });
+    assert.equal(controller.fit(win, 1400), true);
+    assert.equal(win.getBounds().width, 1400);
+    assert.equal(controller.setEnabled(false), true);
+    assert.equal(controller.release(win), false);
+    assert.equal(win.getBounds().width, 1400);
+  });
+
+  it("saves pre-growth base bounds on quit while grown", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 1000, y: 50, width: 800, height: 700 }, minWidth: 480 });
+    assert.equal(controller.fit(win, 1300), true);
+    assert.deepEqual(win.getBounds(), { x: 620, y: 50, width: 1300, height: 700 });
+    assert.deepEqual(controller.savedBoundsFor(win), {
+      x: 1000,
+      y: 50,
+      width: 800,
+      height: 700,
+      maximized: false,
+    });
+  });
+
+  it("keeps fit growth on same-origin navigation and drops it when leaving the server origin", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 100, y: 50, width: 900, height: 700 }, minWidth: 480 });
+    assert.equal(controller.fit(win, 1400), true);
+
+    controller.onMainFrameNavigation(win, "http://127.0.0.1:6767/c/other", "http://127.0.0.1:6767");
+    assert.equal(controller.savedBoundsFor(win).width, 900);
+
+    controller.onMainFrameNavigation(win, "https://sso.example.com/login", "http://127.0.0.1:6767");
+    assert.equal(controller.release(win), false);
+    assert.equal(win.getBounds().width, 1400);
+    assert.equal(controller.savedBoundsFor(win).width, 1400);
+  });
+
+  it("clears legacy growth before applying fit/release so protocol switching never double-grows", () => {
+    const { controller } = harness();
+    const win = fakeWindow({ bounds: { x: 100, y: 50, width: 800, height: 700 }, minWidth: 480 });
+    assert.equal(controller.opened(win, 400), true);
+    assert.equal(win.getBounds().width, 1200);
+    // Switching to fit clears legacy growth; target 1200 does not double-grow.
+    assert.equal(controller.fit(win, 1200), false);
+    assert.equal(win.getBounds().width, 1200);
+    assert.equal(controller.closed(win), false);
   });
 });

@@ -1,15 +1,21 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PanelKind } from "@/lib/panelKind";
+import {
+  readPanelKindWidth,
+  readPanelSizePreference,
+  resetInlinePanelWidths,
+  writePanelKindWidth,
+  writePanelSizePreference,
+} from "@/lib/panelSizePreferences";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { writeWidenWorkspaceForContent } from "@/lib/workspacePanelPreferences";
-import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizableInlinePanel";
-
-// useResizableInlinePanel keeps its device-wide width in a module-level store
-// shared across all callers. resetWidthStoreForTesting reloads it from storage
-// between tests so cases are fully independent. A 2000px viewport gives a
-// 1512px clamp ceiling (2000 - 480 chat minimum - 8 gap); the default width
-// there is 600 (0.36 * 2000 = 720, clamped to the [420, 600] band).
+import {
+  type InlinePanelContent,
+  RESIZE_HANDLE_TITLE,
+  resetWidthStoreForTesting,
+  useResizableInlinePanel,
+} from "./useResizableInlinePanel";
 
 const SESSION = "conv_test";
 const originalInnerWidth = window.innerWidth;
@@ -18,16 +24,46 @@ function setInnerWidth(px: number): void {
   Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: px });
 }
 
-// Simulate a manual resize via the public keyboard handle (ArrowLeft widens by
-// 20px). Returns the resulting panelWidth.
-function nudgeWiderOnce(result: { current: ReturnType<typeof useResizableInlinePanel> }): number {
+function nudge(
+  result: { current: ReturnType<typeof useResizableInlinePanel> },
+  key: "ArrowLeft" | "ArrowRight" = "ArrowLeft",
+): number {
   act(() =>
     result.current.handleProps.onKeyDown({
-      key: "ArrowLeft",
+      key,
       preventDefault: () => {},
     } as React.KeyboardEvent),
   );
   return result.current.panelWidth;
+}
+
+function dragTo(
+  result: { current: ReturnType<typeof useResizableInlinePanel> },
+  clientX: number,
+): void {
+  act(() =>
+    result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+  );
+  act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX })));
+  act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+}
+
+function makeContent(
+  kind: PanelKind | null,
+  overrides: Partial<InlinePanelContent> = {},
+): InlinePanelContent {
+  const ownerId = overrides.ownerId ?? SESSION;
+  const itemId =
+    overrides.itemId !== undefined ? overrides.itemId : kind ? `${ownerId}:tab:${kind}` : null;
+  const openItemIds = overrides.openItemIds ?? (itemId ? [itemId] : []);
+  return {
+    ownerId,
+    kind,
+    itemId,
+    openItemIds,
+    fitWidth: overrides.fitWidth ?? null,
+    onRefit: overrides.onRefit,
+  };
 }
 
 beforeEach(() => {
@@ -40,37 +76,18 @@ afterEach(() => {
   setInnerWidth(originalInnerWidth);
 });
 
-describe("useResizableInlinePanel persistence", () => {
-  it("persists explicit keyboard resize for this device and restores it after store reset", () => {
+describe("useResizableInlinePanel no-kind / legacy fallback", () => {
+  it("persists explicit keyboard resize into inlinePanelWidthPx when no kind is reported", () => {
     const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION));
 
-    // Default 600 + one ArrowLeft step (20px) = 620, persisted under the
-    // device-local panel preference.
-    const afterNudge = nudgeWiderOnce(result);
-    expect(afterNudge).toBe(620);
+    expect(nudge(result)).toBe(620);
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
 
     unmount();
     resetWidthStoreForTesting();
     const restored = renderHook(() => useResizableInlinePanel(SESSION));
-
-    // The saved manual width wins over the viewport-derived default of 600.
     expect(restored.result.current.panelWidth).toBe(620);
     restored.unmount();
-  });
-
-  it("carries the last adjusted width into a different session tree", () => {
-    const rootTreeKey = "conv_root";
-    const first = renderHook(() => useResizableInlinePanel(rootTreeKey));
-    expect(nudgeWiderOnce(first.result)).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
-    first.unmount();
-
-    // The next session on this device inherits the last adjusted width.
-    const second = renderHook(() => useResizableInlinePanel("conv_other_root"));
-    expect(second.result.current.panelWidth).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
-    second.unmount();
   });
 
   it("migrates an existing per-session width into the device preference once", () => {
@@ -87,580 +104,347 @@ describe("useResizableInlinePanel persistence", () => {
     second.unmount();
   });
 
-  it("re-derives from the preference on resize: clamps down on shrink, springs back on widen", () => {
+  it("re-derives on resize: clamps down on shrink, springs back on widen", () => {
     const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(nudge(result)).toBe(620);
 
-    // Establish a persisted preference of 620 (default 600 + one ArrowLeft step).
-    expect(nudgeWiderOnce(result)).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
-
-    // Shrinking the viewport clamps the live width to the chat-preserving
-    // ceiling (700 - 480 chat - 8 gap = 212). The chat's 480 floor wins over
-    // the panel's own 240 comfort minimum, so the panel yields below 240 rather
-    // than squeeze the chat. The saved 620 preference is untouched.
     setInnerWidth(700);
     act(() => window.dispatchEvent(new Event("resize")));
     expect(result.current.panelWidth).toBe(212);
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
 
-    // Widening again re-derives from the preference, restoring 620 in-session.
     setInnerWidth(2000);
     act(() => window.dispatchEvent(new Event("resize")));
     expect(result.current.panelWidth).toBe(620);
   });
-});
 
-describe("useResizableInlinePanel width in a wider window", () => {
-  it("gives the default width the panel takes once the window grows by it", () => {
+  it("gives widthInWiderWindow for legacy desktop shells", () => {
     const { result } = renderHook(() => useResizableInlinePanel(SESSION));
-    // 900px wide: 506px more makes 1406px, whose default is 0.36 * 1406 = 506.
     setInnerWidth(900);
     act(() => window.dispatchEvent(new Event("resize")));
     expect(result.current.widthInWiderWindow()).toBe(506);
-    // The default stays in its [420, 600] band.
-    setInnerWidth(2000);
-    expect(result.current.widthInWiderWindow()).toBe(600);
-    setInnerWidth(600);
-    expect(result.current.widthInWiderWindow()).toBe(420);
-  });
 
-  it("renders the reported width on every open of a window that grows and shrinks back", () => {
-    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
-    const resizeTo = (px: number) => {
-      setInnerWidth(px);
-      act(() => window.dispatchEvent(new Event("resize")));
-    };
-    resizeTo(960);
-    for (let open = 0; open < 2; open += 1) {
-      const reported = result.current.widthInWiderWindow();
-      expect(reported).toBe(540);
-      resizeTo(960 + reported);
-      expect(result.current.panelWidth).toBe(reported);
-      resizeTo(960);
-      expect(result.current.panelWidth).toBe(420);
-    }
-  });
-
-  it("gives the user's width, even while a narrow window squeezes the panel", () => {
-    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
-    expect(nudgeWiderOnce(result)).toBe(620);
-
+    expect(nudge(result)).toBe(412);
     setInnerWidth(1000);
     act(() => window.dispatchEvent(new Event("resize")));
-    expect(result.current.panelWidth).toBe(512);
-    expect(result.current.widthInWiderWindow()).toBe(620);
+    expect(result.current.widthInWiderWindow()).toBe(412);
   });
-});
 
-describe("useResizableInlinePanel reserved width (sidebar)", () => {
-  it("fits beside a Canvas conversation without losing the preferred panel width", () => {
+  it("keeps Canvas floor 380 and preferredContentWidth for GridWorkspace", () => {
     setInnerWidth(1440);
     const { result, rerender } = renderHook(
       ({ reserved }) =>
-        useResizableInlinePanel(SESSION, undefined, reserved, true, false, undefined, 380),
+        useResizableInlinePanel(
+          SESSION,
+          makeContent("files"),
+          undefined,
+          reserved,
+          true,
+          380,
+          true,
+        ),
       { initialProps: { reserved: 0 } },
     );
-    const preferred = nudgeWiderOnce(result);
+    // In Canvas mode CminEff = H (380), not the 600 default chat minimum.
+    const preferred = nudge(result);
     rerender({ reserved: 750 });
     expect(result.current.panelWidth).toBe(302);
     expect(result.current.preferredContentWidth).toBe(preferred + 380 + 8);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(preferred);
+    expect(readPanelKindWidth("files")).toBe(preferred);
     rerender({ reserved: 0 });
     expect(result.current.panelWidth).toBe(preferred);
   });
-
-  // `reservedPx` is the open sidebar's width. It must tighten the ceiling
-  // (keeping the chat at its 480px minimum) without overwriting the user's
-  // preferred width, so collapsing the sidebar gives the width straight back.
-  it("caps at the sidebar-aware ceiling and restores the preference when it collapses", () => {
-    setInnerWidth(1400);
-    // Drag the panel out to its sidebar-collapsed ceiling: 1400 - 480 - 8 = 912.
-    const collapsed = renderHook(() =>
-      useResizableInlinePanel(SESSION, undefined, /* reservedPx */ 0),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 0 })));
-    act(() =>
-      collapsed.result.current.handleProps.onMouseDown({
-        preventDefault: () => {},
-      } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 100 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(collapsed.result.current.panelWidth).toBe(912);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(912);
-    collapsed.unmount();
-
-    // Sidebar open (320px): the ceiling drops to 1400 - 320 - 480 - 8 = 592, so
-    // the rendered width is squeezed but the saved preference is untouched.
-    const open = renderHook(() => useResizableInlinePanel(SESSION, undefined, 320));
-    expect(open.result.current.panelWidth).toBe(592);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(912);
-    open.unmount();
-
-    // Collapsing restores the full preferred width.
-    const reopened = renderHook(() => useResizableInlinePanel(SESSION, undefined, 0));
-    expect(reopened.result.current.panelWidth).toBe(912);
-    reopened.unmount();
-  });
-
-  it("leaves the chat its 480px minimum with the sidebar open", () => {
-    setInnerWidth(1400);
-    // A preference far wider than the sidebar-open ceiling allows.
-    const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION, undefined, 320));
-    act(() => {
-      for (let i = 0; i < 60; i++) {
-        result.current.handleProps.onKeyDown({
-          key: "ArrowLeft",
-          preventDefault: () => {},
-        } as React.KeyboardEvent);
-      }
-    });
-    // 1400 - 320 sidebar - 8 gap - panel >= 480 for the chat.
-    expect(1400 - 320 - result.current.panelWidth - 8).toBeGreaterThanOrEqual(480);
-    unmount();
-  });
-
-  it("keeps the chat >= 480px when the viewport shrinks with both sidebars open", () => {
-    // The reported bug: with the left sidebar open (reserved) AND the rail wide,
-    // shrinking the window let the chat fall under 480 — the panel's own 240
-    // comfort minimum was overriding the chat-preserving ceiling, and a resize
-    // that didn't move the stored width never re-rendered. The chat floor must
-    // win and the recompute must fire on every resize.
-    setInnerWidth(1400);
-    const reservedPx = 320; // open left sidebar
-    const { result, rerender } = renderHook(
-      ({ reserved }) => useResizableInlinePanel(SESSION, undefined, reserved),
-      { initialProps: { reserved: reservedPx } },
-    );
-    // Drag the rail out to its widest at this viewport.
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 0 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-
-    // Now shrink the viewport hard. Even though the stored (no-reserve) width may
-    // still fit its own ceiling, the render-time reserve clamp must re-run.
-    setInnerWidth(1000);
-    act(() => window.dispatchEvent(new Event("resize")));
-    rerender({ reserved: reservedPx });
-    // chat = viewport - sidebar - gap - panel.
-    expect(1000 - reservedPx - 8 - result.current.panelWidth).toBeGreaterThanOrEqual(480);
-  });
 });
 
-describe("useResizableInlinePanel browser/file width", () => {
-  // The rail keeps a second, independent width while it shows a browser tab or
-  // an opened file. `reservedPx` is 320 (the open left sidebar), so the wide
-  // default is max(normal, round((2000 - 320) / 2)) = max(normal, 840).
-  it("uses the wide default while wide content shows and restores the normal width after", () => {
-    const { result, rerender } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: false } },
-    );
-
-    expect(result.current.panelWidth).toBe(600);
-
-    rerender({ wide: true });
-    expect(result.current.panelWidth).toBe(840);
-
-    rerender({ wide: false });
-    expect(result.current.panelWidth).toBe(600);
-  });
-
-  it("keeps the two widths independent across keyboard steps", () => {
-    const { result, rerender } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: false } },
-    );
-
-    rerender({ wide: true });
-    expect(result.current.panelWidth).toBe(840);
-
-    act(() =>
-      result.current.handleProps.onKeyDown({
-        key: "ArrowLeft",
-        preventDefault: () => {},
-      } as React.KeyboardEvent),
-    );
-    expect(result.current.panelWidth).toBe(860);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(860);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
-
-    rerender({ wide: false });
-    expect(result.current.panelWidth).toBe(600);
-
-    // A step in normal mode writes only the normal width.
-    act(() =>
-      result.current.handleProps.onKeyDown({
-        key: "ArrowLeft",
-        preventDefault: () => {},
-      } as React.KeyboardEvent),
-    );
-    expect(result.current.panelWidth).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(860);
-
-    // Returning to wide content restores the remembered wide width.
-    rerender({ wide: true });
-    expect(result.current.panelWidth).toBe(860);
-  });
-
-  it("never starts the wide mode narrower than the normal width", () => {
-    writePanelSizePreference("inlinePanelWidthPx", 1000);
+describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
+  it("remembers each kind independently and falls back to legacy family keys", () => {
+    writePanelSizePreference("inlinePanelWidthPx", 500);
+    writePanelSizePreference("inlinePanelWideWidthPx", 820);
+    writePanelSizePreference("inlinePanelBrowserWidthPx", 1040);
     resetWidthStoreForTesting();
 
-    const { result } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    expect(result.current.panelWidth).toBe(1000);
-  });
-
-  it("caps the wide width at the chat floor without overwriting the preference", () => {
-    setInnerWidth(1512);
-    writePanelSizePreference("inlinePanelWideWidthPx", 900);
-    resetWidthStoreForTesting();
-
-    const { result } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    // 1512 - 320 sidebar - 480 chat - 8 gap = 704 ceiling; the saved 900 is
-    // squeezed at render time but left intact on disk.
-    expect(result.current.panelWidth).toBe(704);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(900);
-  });
-
-  it("falls back to the normal width when the setting is off and reacts when it turns on", () => {
-    writeWidenWorkspaceForContent(false);
-
-    const { result } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    expect(result.current.panelWidth).toBe(600);
-
-    act(() => writeWidenWorkspaceForContent(true));
-    expect(result.current.panelWidth).toBe(840);
-  });
-
-  it("persists only the wide width when dragged in wide mode", () => {
-    const { result } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-
-    // 2000 - 1000 = 1000, within the 1192 sidebar-aware ceiling.
-    expect(result.current.panelWidth).toBe(1000);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(1000);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
-  });
-
-  it("keeps a drag in wide mode when the rail switches to normal content mid-drag", async () => {
     const { result, rerender } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
+      ({ content }) => useResizableInlinePanel(SESSION, content, undefined, 320),
+      { initialProps: { content: makeContent("subagents") } },
     );
 
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 })));
-    // Let the coalescing rAF flush run before the mode flips.
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          requestAnimationFrame(() => resolve());
-        }),
-    );
-    rerender({ wide: false });
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    // Falls back to inlinePanelWidthPx (500).
+    expect(result.current.panelWidth).toBe(500);
+    // Drag Agents to 700: writes only subagents kind width.
+    dragTo(result, 2000 - 700);
+    expect(result.current.panelWidth).toBe(700);
+    expect(readPanelKindWidth("subagents")).toBe(700);
+    expect(readPanelKindWidth("files")).toBeNull();
+    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(500);
 
-    // The width is written to the wide store, never the normal one.
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(1000);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
+    // Switch to Files: still gets fallback 500, then drag to 800.
+    rerender({ content: makeContent("files") });
+    expect(result.current.panelWidth).toBe(500);
+    dragTo(result, 2000 - 800);
+    expect(result.current.panelWidth).toBe(800);
+    expect(readPanelKindWidth("files")).toBe(800);
+    expect(readPanelKindWidth("subagents")).toBe(700);
+
+    // Document family falls back to inlinePanelWideWidthPx (820); browser to inlinePanelBrowserWidthPx (1040).
+    rerender({ content: makeContent("file", { itemId: `${SESSION}:file:README.md` }) });
+    expect(result.current.panelWidth).toBe(820);
+    rerender({ content: makeContent("browser", { itemId: "browser-tab:conv_test:b1" }) });
+    expect(result.current.panelWidth).toBe(1040);
+
+    // Return to Agents -> 700; Files -> 800.
+    rerender({ content: makeContent("subagents") });
+    expect(result.current.panelWidth).toBe(700);
+    rerender({ content: makeContent("files") });
+    expect(result.current.panelWidth).toBe(800);
   });
 
-  it("still writes the wide width when mouseup arrives before the queued frame", () => {
-    const { result, rerender } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, undefined, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 })));
-    // Release with the move still queued: stop()'s flush must still target wide.
-    rerender({ wide: false });
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(1000);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
-  });
-
-  it("keeps the comments floor in wide mode without overwriting the saved wide width", () => {
-    writePanelSizePreference("inlinePanelWideWidthPx", 500);
-    resetWidthStoreForTesting();
-
-    const { result } = renderHook(
-      ({ wide }) => useResizableInlinePanel(SESSION, 720, 320, true, wide),
-      { initialProps: { wide: true } },
-    );
-
-    // The 720 comments floor wins over the saved 500, which stays on disk.
-    expect(result.current.panelWidth).toBe(720);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(500);
-  });
-});
-
-describe("useResizableInlinePanel browser opening", () => {
-  function renderBrowser(viewId: string | null = null, minWidth: number | undefined = undefined) {
-    return renderHook(
-      ({ id, open, maximized }) =>
-        useResizableInlinePanel(SESSION, minWidth, 280, true, id !== null, {
-          viewId: id,
-          ownerId: SESSION,
-          viewIds: ["browser-one", "browser-two"],
-          open,
-          maximized,
-        }),
-      { initialProps: { id: viewId, open: true, maximized: false } },
-    );
-  }
-
-  it.each([
-    [1920, 1024],
-    [1440, 552],
-    [1200, 312],
-  ])("sizes a new browser at %i px with the chat reserve", (viewport, expected) => {
-    setInnerWidth(viewport);
-    const { result, rerender } = renderBrowser();
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(expected);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBeNull();
-  });
-
-  it("leaves 600 px for chat in a medium window when the previous panel is narrower", () => {
-    setInnerWidth(1440);
-    writePanelSizePreference("inlinePanelWidthPx", 420);
-    resetWidthStoreForTesting();
-    const { result, rerender } = renderBrowser();
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(552);
-  });
-
-  it("uses the configured reserve only for automatic browser opening", () => {
-    setInnerWidth(1440);
+  it("enforces Cmin on automatic sizing, lets manual drags reach H, and never inverts when A < H", () => {
+    setInnerWidth(1600);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", 800);
-    writePanelSizePreference("inlinePanelWideWidthPx", 700);
+    writePanelKindWidth("files", 900);
     resetWidthStoreForTesting();
-    const { result, rerender } = renderBrowser();
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(352);
-    expect(nudgeWiderOnce(result)).toBe(372);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(372);
-    rerender({ id: null, open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(518);
-    const files = renderHook(() => useResizableInlinePanel(SESSION, undefined, 280, true, true));
-    expect(files.result.current.panelWidth).toBe(672);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(700);
-  });
 
-  it("leaves room for chat when the reserve exceeds the available space", () => {
-    setInnerWidth(1200);
-    writePanelSizePreference("inlinePanelChatReserveWidthPx", 1200);
-    resetWidthStoreForTesting();
-    const { result } = renderBrowser("browser-one");
+    // A = 1600 - 320 - 8 = 1272. A - Cmin = 472. Auto clamps desired 900 -> 472.
+    const { result, rerender } = renderHook(
+      ({ content, minWidth }) => useResizableInlinePanel(SESSION, content, minWidth, 320),
+      {
+        initialProps: { content: makeContent("files"), minWidth: undefined as number | undefined },
+      },
+    );
+    expect(result.current.panelWidth).toBe(472);
+
+    // Manual drag can push past Cmin down to H (480): maxManual = 1272 - 480 = 792.
+    dragTo(result, 0);
+    expect(result.current.panelWidth).toBe(792);
+
+    // Double-click returns to auto (472, respecting Cmin).
+    act(() => result.current.handleProps.onDoubleClick());
+    expect(result.current.panelWidth).toBe(472);
+
+    // Comments floor (720) beats smaller desired width (500) in auto mode.
+    setInnerWidth(2000);
+    act(() => window.dispatchEvent(new Event("resize")));
+    writePanelKindWidth("file", 500);
+    rerender({
+      content: makeContent("file", { itemId: `${SESSION}:file:a.ts` }),
+      minWidth: 720,
+    });
+    expect(result.current.panelWidth).toBe(720);
+
+    // When A < H (viewport 700, sidebar 320 -> A = 372 < 480), panel yields to 0 without inverting.
+    setInnerWidth(700);
+    act(() => window.dispatchEvent(new Event("resize")));
     expect(result.current.panelWidth).toBe(0);
   });
 
-  it("restores each open tab's last shown width, but recomputes on panel reopening", () => {
-    setInnerWidth(1920);
-    const { result, rerender } = renderBrowser("browser-one");
-    expect(result.current.panelWidth).toBe(1024);
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1320 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(result.current.panelWidth).toBe(600);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(600);
-    expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBeNull();
-
-    rerender({ id: "browser-two", open: true, maximized: false });
-    expect(nudgeWiderOnce(result)).toBe(620);
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(600);
-
-    rerender({ id: "browser-one", open: false, maximized: false });
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(620);
-  });
-
-  it("keeps manual drags free to the 480 chat floor and uses the target on the next opening", () => {
+  it("recomputes auto widths on window resize and only re-clamps manual widths", () => {
     setInnerWidth(1440);
-    writePanelSizePreference("inlinePanelWidthPx", 420);
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 600);
+    writePanelKindWidth("subagents", 700);
     resetWidthStoreForTesting();
-    const { result, rerender } = renderBrowser("browser-one");
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 0 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(result.current.panelWidth).toBe(672);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(672);
-    rerender({ id: "browser-one", open: false, maximized: false });
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(552);
-    rerender({ id: null, open: true, maximized: false });
-    rerender({ id: "browser-two", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(552);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(672);
-  });
 
-  it("records the clamped last shown width without recomputing on window resize", () => {
-    setInnerWidth(1920);
-    const { result, rerender } = renderBrowser("browser-one");
+    // A = 1440 - 320 - 8 = 1112; A - Cmin = 512 < 700 -> auto clamps to 512.
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(SESSION, makeContent("subagents"), undefined, 320),
+    );
+    expect(result.current.panelWidth).toBe(512);
+
+    // Growing window to 1800 lets auto expand back to 700.
+    setInnerWidth(1800);
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(result.current.panelWidth).toBe(700);
+
+    // Drag to 900 (manual). Shrink to 1440 -> clamps to A - H = 632 (not A - Cmin = 512).
+    dragTo(result, 1800 - 900);
+    expect(result.current.panelWidth).toBe(900);
     setInnerWidth(1440);
     act(() => window.dispatchEvent(new Event("resize")));
-    expect(result.current.panelWidth).toBe(672);
-    rerender({ id: null, open: true, maximized: false });
-    setInnerWidth(1920);
+    expect(result.current.panelWidth).toBe(632);
+
+    // Grow back to 1800 -> manual restores 900.
+    setInnerWidth(1800);
     act(() => window.dispatchEvent(new Event("resize")));
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(672);
+    expect(result.current.panelWidth).toBe(900);
   });
 
-  it("keeps the setting and full screen from changing remembered browser widths", () => {
-    setInnerWidth(1920);
-    const { result, rerender } = renderBrowser("browser-one");
-    expect(result.current.panelWidth).toBe(1024);
-    rerender({ id: "browser-one", open: true, maximized: true });
-    setInnerWidth(2000);
-    act(() => window.dispatchEvent(new Event("resize")));
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(1024);
-    act(() => writeWidenWorkspaceForContent(false));
-    expect(result.current.panelWidth).toBe(600);
-    act(() => writeWidenWorkspaceForContent(true));
-    expect(result.current.panelWidth).toBe(1024);
-  });
-
-  it("keeps the comments floor and freezes the browser destination during a drag", () => {
-    setInnerWidth(1920);
-    const { result, rerender } = renderBrowser("browser-one", 720);
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1320 })));
-    rerender({ id: "browser-two", open: true, maximized: false });
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(720);
-    expect(result.current.panelWidth).toBe(1024);
-    rerender({ id: "browser-one", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(720);
-  });
-
-  it("preserves both docked widths when browser tabs switch in full screen", () => {
-    setInnerWidth(1920);
-    const { result, rerender } = renderBrowser("browser-one");
-    const narrow = () =>
-      act(() =>
-        result.current.handleProps.onKeyDown({
-          key: "ArrowRight",
-          preventDefault: () => {},
-        } as React.KeyboardEvent),
-      );
-    narrow();
-    expect(result.current.panelWidth).toBe(1004);
-    rerender({ id: "browser-two", open: true, maximized: false });
-    narrow();
-    expect(result.current.panelWidth).toBe(984);
-    rerender({ id: "browser-one", open: true, maximized: false });
-    rerender({ id: "browser-one", open: true, maximized: true });
-    rerender({ id: "browser-two", open: true, maximized: true });
-    rerender({ id: "browser-one", open: true, maximized: true });
-    rerender({ id: "browser-one", open: true, maximized: false });
-    rerender({ id: "browser-two", open: true, maximized: false });
-    expect(result.current.panelWidth).toBe(984);
-  });
-
-  it("reapplies the opening rule when a closed agent browser is recreated with the same view ID", () => {
-    setInnerWidth(1440);
-    writePanelSizePreference("inlinePanelWidthPx", 420);
-    resetWidthStoreForTesting();
+  it("holds drags on fitted items for that open item only without writing the kind, and double-click re-fits", () => {
+    const onRefit = vi.fn();
+    const pdfA = `${SESSION}:file:a.pdf`;
+    const pdfB = `${SESSION}:file:b.pdf`;
     const { result, rerender } = renderHook(
-      ({ id, present }) =>
-        useResizableInlinePanel(SESSION, undefined, 280, true, id !== null, {
-          viewId: id,
-          open: true,
-          maximized: false,
-          ownerId: SESSION,
-          viewIds: present ? [SESSION] : [],
-        }),
-      { initialProps: { id: SESSION as string | null, present: true } },
+      ({ content }) => useResizableInlinePanel(SESSION, content, undefined, 320),
+      {
+        initialProps: {
+          content: makeContent("pdf", {
+            itemId: pdfA,
+            openItemIds: [pdfA, pdfB],
+            fitWidth: 841,
+            onRefit,
+          }),
+        },
+      },
     );
-    expect(result.current.panelWidth).toBe(552);
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+
+    expect(result.current.panelWidth).toBe(841);
+    expect(result.current.handleProps.title).toBe(RESIZE_HANDLE_TITLE);
+
+    // Drag fitted PDF to 1000: holds for pdfA, does NOT persist pdf kind width.
+    dragTo(result, 2000 - 1000);
+    expect(result.current.panelWidth).toBe(1000);
+    expect(readPanelKindWidth("pdf")).toBeNull();
+
+    // Switch to pdfB (unfitted, fitWidth null): uses fallback, NOT 1000.
+    rerender({
+      content: makeContent("pdf", {
+        itemId: pdfB,
+        openItemIds: [pdfA, pdfB],
+        fitWidth: null,
+        onRefit,
+      }),
+    });
+    expect(result.current.panelWidth).toBe(840);
+
+    // Switch back to pdfA (still open): restores manual 1000.
+    rerender({
+      content: makeContent("pdf", {
+        itemId: pdfA,
+        openItemIds: [pdfA, pdfB],
+        fitWidth: 841,
+        onRefit,
+      }),
+    });
+    expect(result.current.panelWidth).toBe(1000);
+
+    // Double-click returns pdfA to auto (841) and calls onRefit.
+    act(() => result.current.handleProps.onDoubleClick());
+    expect(result.current.panelWidth).toBe(841);
+    expect(onRefit).toHaveBeenCalledTimes(1);
+  });
+
+  it("prunes closed items only for the active owner so session switches keep other sessions' items", () => {
+    const itemA = "conv_a:file:report.html";
+    const itemB = "conv_b:file:other.html";
+    const { result, rerender } = renderHook(
+      ({ sessionId, content }) => useResizableInlinePanel(sessionId, content, undefined, 320),
+      {
+        initialProps: {
+          sessionId: "conv_a",
+          content: makeContent("html", {
+            ownerId: "conv_a",
+            itemId: itemA,
+            openItemIds: [itemA],
+            fitWidth: 960,
+          }),
+        },
+      },
     );
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 0 })));
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(result.current.panelWidth).toBe(672);
-    rerender({ id: null, present: false });
-    expect(result.current.panelWidth).toBe(420);
-    rerender({ id: SESSION, present: true });
-    expect(result.current.panelWidth).toBe(552);
-    expect(readPanelSizePreference("inlinePanelBrowserWidthPx")).toBe(672);
+
+    dragTo(result, 2000 - 700);
+    expect(result.current.panelWidth).toBe(700);
+
+    // Switch to conv_b: conv_a's open item must NOT be pruned.
+    // At 2000px with 320px sidebar and 600px chat min, available - Cmin = 1072,
+    // so conv_b's 1096 fit clamps to 1072.
+    rerender({
+      sessionId: "conv_b",
+      content: makeContent("html", {
+        ownerId: "conv_b",
+        itemId: itemB,
+        openItemIds: [itemB],
+        fitWidth: 1096,
+      }),
+    });
+    expect(result.current.panelWidth).toBe(1072);
+
+    // Switch back to conv_a: manual 700 is preserved.
+    rerender({
+      sessionId: "conv_a",
+      content: makeContent("html", {
+        ownerId: "conv_a",
+        itemId: itemA,
+        openItemIds: [itemA],
+        fitWidth: 960,
+      }),
+    });
+    expect(result.current.panelWidth).toBe(700);
+
+    // Close itemA (missing from openItemIds for conv_a), then reopen it: starts auto (960) again.
+    rerender({
+      sessionId: "conv_a",
+      content: makeContent("files", {
+        ownerId: "conv_a",
+        itemId: "conv_a:tab:files",
+        openItemIds: ["conv_a:tab:files"],
+      }),
+    });
+    rerender({
+      sessionId: "conv_a",
+      content: makeContent("html", {
+        ownerId: "conv_a",
+        itemId: itemA,
+        openItemIds: [itemA],
+        fitWidth: 960,
+      }),
+    });
+    expect(result.current.panelWidth).toBe(960);
+  });
+
+  it("computes windowNeed as R + G + Cpref + max(desired, Pmin) and falls back when widen is off", () => {
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 900);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    writePanelKindWidth("subagents", 700);
+    resetWidthStoreForTesting();
+
+    const { result, rerender } = renderHook(
+      ({ content, minWidth }) => useResizableInlinePanel(SESSION, content, minWidth, 320),
+      {
+        initialProps: {
+          content: makeContent("subagents"),
+          minWidth: undefined as number | undefined,
+        },
+      },
+    );
+    // 320 + 8 + 1200 + max(700, 240) = 2228
+    expect(result.current.windowNeed).toBe(2228);
+
+    // Comments open (Pmin = 720 > 700): 320 + 8 + 1200 + 720 = 2248
+    rerender({ content: makeContent("subagents"), minWidth: 720 });
+    expect(result.current.windowNeed).toBe(2248);
+
+    // Turning widen off falls back to single normal width (inlinePanelWidthPx) and writes it on drag.
+    act(() => writeWidenWorkspaceForContent(false));
+    rerender({ content: makeContent("subagents"), minWidth: undefined });
+    expect(result.current.panelWidth).toBe(600);
+    dragTo(result, 2000 - 650);
+    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(650);
+    expect(readPanelKindWidth("subagents")).toBe(700);
+
+    // Resetting inline widths clears manual overrides and kind widths immediately.
+    act(() => writeWidenWorkspaceForContent(true));
+    act(() => resetInlinePanelWidths());
+    expect(readPanelKindWidth("subagents")).toBeNull();
+    expect(result.current.panelWidth).toBe(600);
   });
 });
 
-describe("useResizableInlinePanel drag overlay", () => {
+describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
   const overlaySelector = () =>
     [...document.body.children].find(
       (c): c is HTMLElement =>
         c instanceof HTMLElement && c.style.position === "fixed" && c.style.zIndex === "2147483647",
     ) ?? null;
 
-  it("ignores drag input while persistence is disabled for a tentative key", () => {
-    const sessionId = "conv_tentative";
-    const { result, unmount } = renderHook(() =>
-      useResizableInlinePanel(sessionId, undefined, 0, false),
-    );
-    const initialWidth = result.current.panelWidth;
-    expect(result.current.handleProps["aria-disabled"]).toBe(true);
-    expect(result.current.handleProps.tabIndex).toBe(-1);
-
-    act(() =>
-      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
-    );
-    expect(overlaySelector()).toBeNull();
-
-    act(() => {
-      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 100 }));
-      window.dispatchEvent(new MouseEvent("mouseup"));
-    });
-    expect(result.current.panelWidth).toBe(initialWidth);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
-    unmount();
-  });
-
-  it("freezes and does not persist a drag when its key becomes tentative", async () => {
-    const sessionId = "conv_mid_drag";
+  it("ends and reverts a drag when sessionId changes or persistEnabled turns false", async () => {
     const { result, rerender, unmount } = renderHook(
-      ({ persistEnabled }) => useResizableInlinePanel(sessionId, undefined, 0, persistEnabled),
-      { initialProps: { persistEnabled: true } },
+      ({ sessionId, persistEnabled }) =>
+        useResizableInlinePanel(
+          sessionId,
+          makeContent("subagents", { ownerId: sessionId }),
+          undefined,
+          0,
+          persistEnabled,
+        ),
+      { initialProps: { sessionId: "conv_from", persistEnabled: true } },
     );
 
     act(() =>
@@ -668,49 +452,114 @@ describe("useResizableInlinePanel drag overlay", () => {
     );
     act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
     await waitFor(() => expect(result.current.panelWidth).toBe(800));
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
+    expect(overlaySelector()).not.toBeNull();
 
-    rerender({ persistEnabled: false });
-    act(() => {
-      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 }));
-      window.dispatchEvent(new MouseEvent("mouseup"));
-    });
-    expect(result.current.panelWidth).toBe(800);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
-    unmount();
-  });
-
-  it("mounts a full-window overlay during a drag so mouseup isn't lost to an iframe", () => {
-    // The panel sits beside the sandboxed HTML-preview iframe. Without an
-    // overlay, dragging over the frame routes mousemove/mouseup into it and the
-    // parent never sees the release, so the drag sticks to the cursor.
-    const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION));
+    // Session switch ends the drag immediately and drops the uncommitted 800.
+    rerender({ sessionId: "conv_to", persistEnabled: true });
+    expect(result.current.isDragging).toBe(false);
     expect(overlaySelector()).toBeNull();
+    expect(result.current.panelWidth).toBe(600);
+    expect(readPanelKindWidth("subagents")).toBeNull();
 
+    // Drag again, then persistEnabled -> false reverts and never persists.
     act(() =>
       result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
     );
-    expect(result.current.isDragging).toBe(true);
-    const overlay = overlaySelector();
-    expect(overlay).not.toBeNull();
-    expect(overlay?.style.cursor).toBe("col-resize");
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1100 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(900));
 
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    rerender({ sessionId: "conv_to", persistEnabled: false });
     expect(result.current.isDragging).toBe(false);
-    expect(overlaySelector()).toBeNull();
+    expect(result.current.panelWidth).toBe(600);
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(readPanelKindWidth("subagents")).toBeNull();
     unmount();
   });
 
-  it("removes the overlay if unmounted mid-drag", () => {
+  it("mounts and cleans up the full-window drag overlay on unmount", () => {
     const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION));
     act(() =>
       result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
     );
     expect(overlaySelector()).not.toBeNull();
-
-    // Panel closes (e.g. tab switch) while still dragging — cleanup must not
-    // leave the transparent overlay swallowing every click on the page.
     unmount();
     expect(overlaySelector()).toBeNull();
+  });
+
+  it("cancels an active drag on sibling session switch (same rootSessionId, different dragScopeKey)", async () => {
+    const { result, rerender, unmount } = renderHook(
+      ({ dragScopeKey }) =>
+        useResizableInlinePanel(
+          "conv_root",
+          makeContent("subagents", { ownerId: dragScopeKey }),
+          undefined,
+          0,
+          true,
+          undefined,
+          false,
+          dragScopeKey,
+        ),
+      { initialProps: { dragScopeKey: "conv_child_a" } },
+    );
+
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        clientX: 1400,
+      } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1150 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(850));
+    expect(overlaySelector()).not.toBeNull();
+
+    // Switching to a sibling under the same root cancels the drag without persisting.
+    rerender({ dragScopeKey: "conv_child_b" });
+    expect(result.current.isDragging).toBe(false);
+    expect(overlaySelector()).toBeNull();
+    expect(readPanelKindWidth("subagents")).toBeNull();
+    unmount();
+  });
+
+  it("does not clobber a remembered kind width on a zero-movement click when clamped", () => {
+    setInnerWidth(1400);
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 600);
+    writePanelKindWidth("subagents", 900);
+    resetWidthStoreForTesting();
+
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(SESSION, makeContent("subagents"), undefined, 320),
+    );
+    // A = 1400 - 320 - 8 = 1072; A - Cmin(600) = 472.
+    expect(result.current.panelWidth).toBe(472);
+
+    // Click without dragging must not replace remembered 900 with clamped 472.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        clientX: 928,
+      } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(readPanelKindWidth("subagents")).toBe(900);
+  });
+
+  it("captures the latest pointer position when moving away and back to startClientX in one frame", () => {
+    setInnerWidth(2000);
+    writePanelKindWidth("subagents", 600);
+    resetWidthStoreForTesting();
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION, makeContent("subagents")));
+    expect(result.current.panelWidth).toBe(600);
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 1400,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1400 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1400 }));
+    });
+    expect(readPanelKindWidth("subagents")).toBe(600);
   });
 });

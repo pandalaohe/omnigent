@@ -234,6 +234,95 @@ function goForward(wc) {
   return false;
 }
 
+const BROWSER_CONTENT_WIDTH_WORLD_ID = 998;
+
+const BROWSER_CONTENT_WIDTH_SCRIPT = `(() => {
+  try {
+    var meta = document.querySelector('meta[name="viewport" i]');
+    if (meta) {
+      var metaContent = meta.getAttribute("content") || "";
+      var match = /(?:^|[,\\s;])width\\s*=\\s*(\\d+(?:\\.\\d+)?)(?=$|[,\\s;])/i.exec(metaContent);
+      if (match) {
+        var declared = Number(match[1]);
+        if (Number.isFinite(declared) && declared > 0) return Math.round(declared + 16);
+      }
+    }
+    var body = document.body;
+    if (!body) return null;
+    var bodyStyle = window.getComputedStyle(body);
+    var bodyHasMaxWidth = bodyStyle.maxWidth && bodyStyle.maxWidth.endsWith("px");
+    var bodyPadding =
+      (parseFloat(bodyStyle.paddingLeft) || 0) + (parseFloat(bodyStyle.paddingRight) || 0);
+    var bodyMargin = bodyHasMaxWidth
+      ? 0
+      : (parseFloat(bodyStyle.marginLeft) || 0) + (parseFloat(bodyStyle.marginRight) || 0);
+    var bodyExtra = bodyPadding + bodyMargin;
+    var maxCap = 0;
+    var checkEl = function (el) {
+      if (!el || el.nodeType !== 1) return;
+      var cs = window.getComputedStyle(el);
+      var mw = cs.maxWidth;
+      if (mw && mw.endsWith("px")) {
+        var n = parseFloat(mw);
+        if (Number.isFinite(n) && n > 0) {
+          var total =
+            el === body
+              ? n + (cs.boxSizing === "border-box" ? 0 : bodyPadding)
+              : n + (bodyHasMaxWidth ? 0 : bodyExtra);
+          if (total > maxCap) maxCap = total;
+        }
+      }
+    };
+    checkEl(body);
+    var children = body.children;
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i];
+      checkEl(child);
+      var grand = child.children;
+      for (var j = 0; j < grand.length; j++) {
+        checkEl(grand[j]);
+      }
+    }
+    var docEl = document.documentElement;
+    var scrollW = Math.max(docEl ? docEl.scrollWidth : 0, body.scrollWidth || 0);
+    var clientW = docEl ? docEl.clientWidth : window.innerWidth;
+    var overflowW = scrollW > clientW + 1 ? scrollW : 0;
+    var best = Math.max(maxCap, overflowW);
+    return best > 0 ? Math.round(best + 16) : null;
+  } catch (_e) {
+    return null;
+  }
+})()`;
+
+/** First valid completed content-width measurement kept per live WebContents across reloads/switches. */
+const firstContentWidths = new WeakMap();
+
+/**
+ * Measure a browser page's natural content width in an isolated world.
+ * Never falls back to main-world execution; returns `{ ok: false, width: null }` when
+ * isolated execution is unavailable, the view has no committed URL, or evaluation fails.
+ * @param {Electron.WebContents} webContents
+ * @returns {Promise<{ ok: boolean, width: number | null }>}
+ */
+async function measureWebContentsContentWidth(webContents) {
+  try {
+    if (webContents.isDestroyed?.()) return { ok: false, width: null };
+    const url = webContents.getURL?.() ?? "";
+    if (!url || url === "about:blank") return { ok: false, width: null };
+    if (typeof webContents.executeJavaScriptInIsolatedWorld !== "function") {
+      return { ok: false, width: null };
+    }
+    const raw = await webContents.executeJavaScriptInIsolatedWorld(BROWSER_CONTENT_WIDTH_WORLD_ID, [
+      { code: BROWSER_CONTENT_WIDTH_SCRIPT },
+    ]);
+    const width =
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+    return { ok: true, width };
+  } catch {
+    return { ok: false, width: null };
+  }
+}
+
 /**
  * Track URL, title and history changes for the owning renderer, including
  * detached views. Attached once at create time.
@@ -242,8 +331,9 @@ function goForward(wc) {
  * @param {string} params.conversationId
  * @param {Electron.WebContents} params.webContents
  * @param {(channel: string, payload: unknown) => void} params.send  window-scoped sender
+ * @param {() => { view?: { webContents?: Electron.WebContents }, agentContext?: { revoked?: boolean } } | null | undefined} [params.getEntry]
  */
-function attachNavListeners({ conversationId, webContents, send }) {
+function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
     send("browser-url-changed", { conversationId, url, title });
   };
@@ -253,7 +343,10 @@ function attachNavListeners({ conversationId, webContents, send }) {
     send("browser-nav-state", { conversationId, canGoBack, canGoForward });
   };
   // Full main-frame navigation (loadURL, redirects, back/forward, reload).
-  webContents.on("did-navigate", (_e, url) => emitUrl(url));
+  webContents.on("did-navigate", (_e, url) => {
+    if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+    emitUrl(url);
+  });
   // SPA route changes / hash links / history.pushState within the same doc.
   webContents.on("did-navigate-in-page", (_e, url, isMainFrame) => {
     if (isMainFrame) emitUrl(url);
@@ -261,7 +354,29 @@ function attachNavListeners({ conversationId, webContents, send }) {
   webContents.on("page-title-updated", (_e, title) => {
     emitPageMetadata(webContents.getURL(), title);
   });
-  webContents.on("did-finish-load", () => emitPageMetadata(webContents.getURL()));
+  webContents.on("did-finish-load", () => {
+    const url = webContents.getURL();
+    emitPageMetadata(url);
+    if (!url || url === "about:blank") {
+      firstContentWidths.delete(webContents);
+      return;
+    }
+    if (firstContentWidths.has(webContents)) return;
+    const entryBefore = getEntry?.();
+    if (entryBefore?.agentContext?.revoked) return;
+    const contextBefore = entryBefore?.agentContext;
+    void measureWebContentsContentWidth(webContents).then((res) => {
+      if (!res.ok || webContents.isDestroyed?.()) return;
+      if ((webContents.getURL?.() ?? "") !== url) return;
+      const entryAfter = getEntry?.();
+      if (getEntry && (!entryAfter || entryAfter !== entryBefore)) return;
+      if (entryAfter?.agentContext?.revoked || entryAfter?.agentContext !== contextBefore) return;
+      if (!firstContentWidths.has(webContents)) {
+        firstContentWidths.set(webContents, { width: res.width });
+        send("browser-content-width", { conversationId, width: res.width });
+      }
+    });
+  });
 }
 
 // ── Design mode (point-and-prompt) ─────────────────────────────────────────
@@ -514,6 +629,7 @@ function registerBrowserIpc({
         if (args?.action === "check_page") {
           return { error: "this tab shows a page from this session's previous host" };
         }
+        firstContentWidths.delete(entry.view.webContents);
         await gated.registry.revokeAgentView(args.conversationId);
         return { error: "Session host changed; the previous browser page is no longer available" };
       }
@@ -640,6 +756,7 @@ function registerBrowserIpc({
           conversationId,
           webContents: r.entry.view.webContents,
           send: g.send,
+          getEntry: () => activeRegistry.get(conversationId),
         });
       }
       // Strip the non-serializable `entry` before it crosses the IPC boundary.
@@ -671,6 +788,8 @@ function registerBrowserIpc({
     const navigate = async (registry, context = agentContext) => {
       if (!isCurrent()) return cancelled;
       if (registry.needsAgentViewRevocation?.(registry.get(conversationId), context)) {
+        const revoking = registry.get(conversationId);
+        if (revoking?.view?.webContents) firstContentWidths.delete(revoking.view.webContents);
         const cleared = await registry.revokeAgentView(conversationId, isCurrent);
         if (!isCurrent()) return cancelled;
         if (!cleared.ok) return cleared;
@@ -813,9 +932,26 @@ function registerBrowserIpc({
     if (g.error) return { ok: false, error: g.error };
     const conversationId = args?.conversationId ?? null;
     const r = g.registry.setActive(conversationId);
-    // A tab the user returns to gets keyboard focus back in its page.
-    if (r.ok && conversationId !== null && args?.focus === true) {
-      g.registry.get(conversationId)?.view.webContents.focus();
+    if (r.ok && conversationId !== null) {
+      const entry = g.registry.get(conversationId);
+      // A tab the user returns to gets keyboard focus back in its page.
+      if (args?.focus === true) {
+        entry?.view.webContents.focus();
+      }
+      // Replay the first completed content-width measurement so tabs loaded in the
+      // background or surviving an SPA reload restore their fit without waiting for reload.
+      if (entry && !entry.agentContext?.revoked) {
+        const wc = entry.view.webContents;
+        const activeUrl = wc.getURL?.() ?? "";
+        if (!activeUrl || activeUrl === "about:blank") {
+          firstContentWidths.delete(wc);
+        } else {
+          const cached = firstContentWidths.get(wc);
+          if (cached) {
+            senderFor(event)("browser-content-width", { conversationId, width: cached.width });
+          }
+        }
+      }
     }
     return { ok: r.ok, error: r.error };
   });
@@ -1115,6 +1251,31 @@ function registerBrowserIpc({
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e) };
     }
+  });
+
+  ipcMain.handle("omnigent:browser-measure-content-width", async (event, args) => {
+    const g = gateRegistry(event);
+    if (g.error) return { ok: false, width: null };
+    const conversationId = args?.conversationId;
+    const entry = g.registry.get(conversationId);
+    if (!entry || entry.agentContext?.revoked) return { ok: false, width: null };
+    const wc = entry.view.webContents;
+    const urlBefore = wc.getURL?.() ?? "";
+    const contextBefore = entry.agentContext;
+    const res = await measureWebContentsContentWidth(wc);
+    if (!res.ok) return { ok: false, width: null };
+    const entryAfter = g.registry.get(conversationId);
+    if (
+      entryAfter !== entry ||
+      entryAfter.agentContext?.revoked ||
+      entryAfter.agentContext !== contextBefore ||
+      wc.isDestroyed?.() ||
+      (wc.getURL?.() ?? "") !== urlBefore
+    ) {
+      return { ok: false, width: null };
+    }
+    firstContentWidths.set(wc, { width: res.width });
+    return { ok: true, width: res.width };
   });
 
   registerDesignToolsIpc({ ipcMain, gateRegistry });

@@ -452,6 +452,14 @@ interface FileViewerProps {
   onCommentsOpenChange?: (open: boolean) => void;
   /** True while unmounting could drop an editor or comment draft. */
   onUnsafeToUnmountChange?: (unsafe: boolean) => void;
+  /** Reports whether the viewer is showing a rendered HTML preview and its detected MIME type. */
+  onFilePresentationChange?: (info: {
+    path: string;
+    htmlPreview: boolean;
+    contentType: string | null;
+  }) => void;
+  /** Reports content-derived preferred panel width for fitted renderers (PDF, image, HTML). */
+  onContentFitWidth?: (width: number | null) => void;
   /**
    * Sort order for the prev/next navigation. Must match the order the
    * Changes list (`FilesPanel` → `FlatFileList`) is sorted by, or the
@@ -505,6 +513,8 @@ function FileViewerBody({
   viewport,
   onCommentsOpenChange,
   onUnsafeToUnmountChange,
+  onFilePresentationChange,
+  onContentFitWidth,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
@@ -1465,6 +1475,20 @@ function FileViewerBody({
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
+  const htmlPreviewShown = viewMode === "preview" && lang === "html" && !isDeletedFile;
+  useLayoutEffect(() => {
+    onFilePresentationChange?.({
+      path,
+      htmlPreview: htmlPreviewShown,
+      contentType: fileContentType ?? null,
+    });
+  }, [onFilePresentationChange, path, htmlPreviewShown, fileContentType]);
+  useEffect(() => {
+    // Non-fitted modes (diff view, deleted file) clear any stale fit width.
+    if (diffViewActive || isDeletedFile) {
+      onContentFitWidth?.(null);
+    }
+  }, [diffViewActive, isDeletedFile, onContentFitWidth, path]);
   // A citation opens large Markdown in editable source; keep source for the visit
   // so clearing the citation cannot drop unsaved edits by returning to Preview.
   const citedLargeMarkdownSource = viewMode === "source" && fileViewMode === "preview";
@@ -2694,6 +2718,7 @@ function FileViewerBody({
                 onFrameChange={setFrame}
                 onAnnotationOrphansChange={setOrphanIds}
                 onAnnotateControlChange={setAnnotateControl}
+                onContentFitWidth={onContentFitWidth}
                 previewKey={previewKey}
                 attachToAgent={attachToAgent}
               />

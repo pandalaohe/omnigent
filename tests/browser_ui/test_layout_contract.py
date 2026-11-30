@@ -1,12 +1,14 @@
 """Sweep Settings and the session UI for text and control geometry regressions."""
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
+from omnigent.server.routes.artifacts import _inject_in_frame_assets
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.chat._geometry_helpers import open_live
 from tests.browser_ui.chat.conftest import chat_session_contract as chat_session_contract
@@ -744,3 +746,144 @@ def test_session_file_finder_layout(
     expect(dialog).to_have_count(0)
     expect(page).to_have_url(re.compile(r"file=web%2Fsrc%2Fcomponents%2Fchat%2FChatFindBar\.tsx"))
     expect(page).to_have_url(re.compile(r"line=123"))
+
+
+def test_right_panel_width_journey_desktop_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Right panel remembers kind widths, fits HTML content with Cmin, and keeps 390px clean."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    html_path = "reports/fit.html"
+    nonce = "layout-fit-nonce"
+    html_source = (
+        "<!doctype html><html><body>"
+        '<main style="max-width:1000px"><h1>Width fit fixture</h1>'
+        "<p>Body keeps the browser default 8px margin so natural fit is 1032px.</p>"
+        "</main></body></html>"
+    )
+    chat.set_items(
+        [
+            message_item(
+                "u1", "user", "Open the width report in the right panel.", response_id="r1"
+            ),
+            message_item(
+                "a1", "assistant", "Opened reports/fit.html beside chat.", response_id="r2"
+            ),
+        ]
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {"available": True, "root": "/opt/work/omnigent/fork/demo"},
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem",
+        {
+            "object": "list",
+            "data": [
+                {"path": html_path, "name": "fit.html", "type": "file", "bytes": len(html_source)}
+            ],
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem/{html_path}",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": html_path,
+            "content_type": "text/html",
+            "encoding": "utf-8",
+            "content": html_source,
+            "bytes": len(html_source),
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
+    chat.contract.json(
+        f"/v1/sessions/{sid}/artifacts",
+        {
+            "url": "/v1/artifacts/fit-token/fit.html",
+            "nonce": nonce,
+            "kind": "bundle",
+            "expires_at": None,
+        },
+        method="POST",
+    )
+
+    def serve_artifact(route: Route) -> None:
+        injected = _inject_in_frame_assets(html_source.encode(), nonce)
+        assert injected is not None
+        route.fulfill(content_type="text/html", body=injected)
+
+    chat.contract.route(
+        chat.contract.base_url + "/v1/artifacts/fit-token/fit.html", serve_artifact
+    )
+
+    # Seed initial prefs ONCE (guarded by sessionStorage so reload proves true persistence).
+    # Leave inlinePanelKindWidthsPx empty so the real handle resize creates the Agents entry.
+    ws_state = [{"id": sid, "state": {"open": True, "rightRailTab": "subagents"}}]
+    prefs = {
+        "sidebarWidthPx": 320,
+        "inlinePanelWidthPx": 480,
+        "inlinePanelKindWidthsPx": {},
+        "inlinePanelChatReserveWidthPx": 600,
+        "chatPreferredWidthPx": 900,
+    }
+    ws_state_json = json.dumps(json.dumps(ws_state))
+    prefs_json = json.dumps(json.dumps(prefs))
+    page.add_init_script(
+        "if (!sessionStorage.getItem('lay001_seeded')) {"
+        "sessionStorage.setItem('lay001_seeded', '1');"
+        f"localStorage.setItem('omnigent:session-workspace-state', {ws_state_json});"
+        f"localStorage.setItem('omnigent:panel-size-preferences', {prefs_json});"
+        "localStorage.setItem('omnigent:default-workspace-panel', 'open');"
+        "}"
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    # Desktop 1600px: drag the real resize handle on Agents, then reload without reseeding.
+    open_live(page, chat, {"width": 1600, "height": 900})
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail).to_be_visible(timeout=15_000)
+    separator = page.get_by_role("separator", name="Resize panel")
+    separator.focus()
+    for _ in range(3):
+        separator.press("ArrowLeft")
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
+    page.screenshot(path=str(shot_dir / "right-panel-desktop-agents-1600.png"))
+
+    # Reload without reseeding confirms per-kind width persisted to localStorage.
+    page.reload()
+    expect(rail).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
+
+    # Wide 2040px desktop (A - Cmin = 1112 > 1032): HTML reaches its exact uncapped fit (1032px).
+    page.set_viewport_size({"width": 2040, "height": 900})
+    page.goto(f"{chat.url}?file={html_path}&preview=1")
+    expect(rail).to_be_visible(timeout=15_000)
+    expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "1032px", timeout=10_000)
+
+    # Narrow to 1600px: auto fit clamps to 672px so chat keeps Cmin (600px).
+    page.set_viewport_size({"width": 1600, "height": 900})
+    expect(rail).to_have_css("width", "672px", timeout=10_000)
+    chat_surface = page.locator("[data-chat-surface]")
+    chat_box = chat_surface.bounding_box()
+    assert chat_box is not None and chat_box["width"] >= 598
+    page.screenshot(path=str(shot_dir / "right-panel-desktop-html-1600.png"))
+
+    # Switch back to Agents -> rail returns to 540px and chat recovers space toward Cpref.
+    rail.get_by_role("tab", name="Agents").click()
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
+    recovered_box = chat_surface.bounding_box()
+    assert recovered_box is not None and recovered_box["width"] > chat_box["width"] + 100
+
+    # Phone 390px: no inline rail and zero horizontal overflow.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat.url)
+    expect(chat_surface).to_be_visible(timeout=15_000)
+    expect(rail).not_to_be_visible()
+    assert_layout(page.locator("body"), "right-panel-phone-390", shot_dir)
+    page.screenshot(path=str(shot_dir / "right-panel-phone-390.png"))

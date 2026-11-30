@@ -91,6 +91,8 @@ interface HtmlCommentViewerProps {
   /** Lifts the annotate toggle for the panel toolbar; null when annotation is
    * unavailable or the user cannot edit. */
   onAnnotateControlChange?: (control: AnnotateControl | null) => void;
+  /** Reports the frame's measured preferred content width once on initial ready. */
+  onContentFitWidth?: (width: number | null) => void;
 }
 
 /** Annotation mode state and toggle, rendered by the file panel toolbar. */
@@ -358,6 +360,7 @@ export function HtmlCommentViewer({
   onFrameChange,
   onAnnotationOrphansChange,
   onAnnotateControlChange,
+  onContentFitWidth,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const isEmbed = hasOmnigentHostFetcher();
@@ -507,6 +510,10 @@ export function HtmlCommentViewer({
   onAnnotationOrphansChangeRef.current = onAnnotationOrphansChange;
   const onAnnotateControlChangeRef = useRef(onAnnotateControlChange);
   onAnnotateControlChangeRef.current = onAnnotateControlChange;
+  const onContentFitWidthRef = useRef(onContentFitWidth);
+  onContentFitWidthRef.current = onContentFitWidth;
+  // One fit per item visit so in-frame navigation does not jump the rail width.
+  const reportedFitRef = useRef(false);
   const openFileRef = useRef(openFile);
   openFileRef.current = openFile;
   // The workspace root/home can arrive after the channel effect has run, so the
@@ -527,6 +534,7 @@ export function HtmlCommentViewer({
     showPage(null);
     setBridgeMissing(false);
     setRenderedOrphans(new Set());
+    reportedFitRef.current = false;
   }, [conversationId, path, isEmbed, showPage]);
 
   // The entry's source is known as soon as its fetch lands. A refresh replaces
@@ -670,6 +678,10 @@ export function HtmlCommentViewer({
       if (msg.type === BRIDGE_MSG.ready) {
         clearReadyTimer();
         setBridgeMissing(false);
+        if (!reportedFitRef.current) {
+          reportedFitRef.current = true;
+          onContentFitWidthRef.current?.(msg.contentWidth ?? null);
+        }
         if (!isEmbed) handleFrameReady(msg.pathname);
         postState();
       } else if (msg.type === BRIDGE_MSG.selection) {

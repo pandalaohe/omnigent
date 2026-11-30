@@ -21,7 +21,9 @@ export function workspaceRailHandleProps(
   return {
     ...handleProps,
     onMouseDown: undefined,
+    onDoubleClick: undefined,
     onKeyDown: undefined,
+    title: undefined,
     "aria-disabled": true,
     tabIndex: -1,
   };
@@ -59,20 +61,27 @@ export function WorkspaceRailEdgeHandle({
  */
 export function WorkspaceRailGutterHandle({
   onMouseDown,
+  onDoubleClick,
+  title,
   pending,
   railWidth,
   shown,
 }: {
   onMouseDown: MouseEventHandler<HTMLDivElement> | undefined;
+  onDoubleClick?: MouseEventHandler<HTMLDivElement> | undefined;
+  title?: string;
   pending: boolean;
   railWidth: number;
   /** Whether the rail is open, so the band shows beside it. */
   shown: boolean;
 }) {
+  const interactive = !pending && shown;
   return (
     <div
       aria-hidden
-      onMouseDown={pending || !shown ? undefined : onMouseDown}
+      onMouseDown={interactive ? onMouseDown : undefined}
+      onDoubleClick={interactive ? onDoubleClick : undefined}
+      title={interactive ? title : undefined}
       data-workspace-rail-gutter-handle=""
       className={cn(
         "absolute inset-y-0 z-50 hidden",

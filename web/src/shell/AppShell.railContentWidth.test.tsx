@@ -1,8 +1,8 @@
-// The desktop Workspace rail keeps a second width while it shows a browser soft
-// tab or an opened file, so wide content gets more room without disturbing the
-// user's usual rail width. This drives the real AppShell + resize hook and
-// reads the rendered rail width.
+// The desktop Workspace rail sizes per content kind and content fit while
+// keeping the chat column at or above its configured minimum. This drives the
+// real AppShell + resize hook and reads the rendered rail width.
 
+import { useLayoutEffect } from "react";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
@@ -10,6 +10,7 @@ import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
+import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,7 +18,13 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
+import {
+  readPanelKindWidth,
+  readPanelSizePreference,
+  writePanelKindWidth,
+  writePanelSizePreference,
+} from "@/lib/panelSizePreferences";
+import { setWidenWindowForRightSidebar } from "@/lib/nativeBridge";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { resetWidthStoreForTesting } from "@/hooks/useResizableInlinePanel";
 import { resetSidebarWidthStoreForTesting, useResizableSidebar } from "@/hooks/useResizableSidebar";
@@ -35,7 +42,8 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
   useTerminals: vi.fn(() => ({ terminals: [], isLoading: false, error: null })),
 }));
-vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseWorkspaceChangedFilesModule>()),
   useWorkspaceEnvironment: vi.fn(() => ({
     data: { available: true, root: null },
     isLoading: false,
@@ -79,7 +87,26 @@ vi.mock("./FilesPanel", () => ({
   FilesPanel: () => <div data-testid="files-panel" />,
 }));
 vi.mock("./FileViewer", () => ({
-  FileViewer: () => <div data-testid="file-viewer" />,
+  FileViewer: ({
+    path,
+    onFilePresentationChange,
+    onContentFitWidth,
+  }: {
+    path: string;
+    onFilePresentationChange?: (info: {
+      path: string;
+      htmlPreview: boolean;
+      contentType: string | null;
+    }) => void;
+    onContentFitWidth?: (width: number | null) => void;
+  }) => {
+    useLayoutEffect(() => {
+      const isHtml = path.endsWith(".html");
+      onFilePresentationChange?.({ path, htmlPreview: isHtml, contentType: null });
+      onContentFitWidth?.(isHtml ? 1096 : null);
+    }, [path, onFilePresentationChange, onContentFitWidth]);
+    return <div data-testid="file-viewer" />;
+  },
 }));
 vi.mock("./InlineTerminalsSection", () => ({
   InlineTerminalsSection: () => <div data-testid="inline-terminals-section" />,
@@ -101,6 +128,7 @@ vi.mock("@/components/BrowserPane/BrowserPane", () => ({
 import { AppShell } from "./AppShell";
 import { useFileViewer } from "./FileViewerContext";
 import { isMobileViewport } from "./Sidebar";
+import { DESKTOP_VIEWPORT_QUERY, MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { usePullRequestInfo } from "@/hooks/usePullRequests";
 import { useConversations } from "@/hooks/useConversations";
 
@@ -121,6 +149,9 @@ function FileOpenProbe() {
       <button type="button" onClick={() => openFile?.("README.md")}>
         Open file
       </button>
+      <button type="button" onClick={() => openFile?.("report.html")}>
+        Open HTML
+      </button>
       <span data-testid="sidebar-width">{width}</span>
       <button type="button" onClick={() => navigate("/c/conv_other")}>
         Other session
@@ -139,19 +170,14 @@ afterEach(() => {
 });
 
 beforeEach(() => {
-  // The rail persists per-session state (selected tab, width) in localStorage;
-  // clear it so one test's writes can't leak into another. resetWidthStore
-  // reloads the module-level stores from the cleared storage.
   localStorage.clear();
   resetWidthStoreForTesting();
   resetSidebarWidthStoreForTesting();
   writeWorkspacePanelDefault("open");
   sessionStorage.clear();
   setInnerWidth(2000);
-  // Open the desktop left sidebar so `reservedPx` is its 320px default: the
-  // wide default then lands at max(600, round((2000 - 320) / 2)) = 840.
   window.matchMedia = ((query: string) => ({
-    matches: query === "(min-width: 768px)",
+    matches: query === DESKTOP_VIEWPORT_QUERY,
     media: query,
     onchange: null,
     addListener: () => {},
@@ -214,8 +240,6 @@ function renderShell() {
 
 const rail = () => screen.getByRole("complementary", { name: "Workspace" });
 
-// Radix tabs activate on the full pointerdown→mousedown→mouseup→click sequence
-// in jsdom; a bare click leaves the tab in its prior state.
 function selectTab(name: RegExp) {
   const tab = screen.getByRole("tab", { name });
   fireEvent.pointerDown(tab, { button: 0 });
@@ -225,6 +249,140 @@ function selectTab(name: RegExp) {
 }
 
 describe("Workspace rail content width", () => {
+  it("sizes Agents 700 -> HTML fit 1096 -> back to Agents 700 and sends fit/release (none while maximized or pending)", async () => {
+    setInnerWidth(2100);
+    const fit = vi.fn();
+    const release = vi.fn();
+    const w = window as unknown as {
+      omnigentDesktop?: {
+        rightSidebarWindow?: {
+          getWidensWindow: () => Promise<boolean>;
+          setWidensWindow: (enabled: boolean) => Promise<boolean>;
+          opened: (width: number) => void;
+          closed: () => void;
+          fit: (need: number) => void;
+          release: () => void;
+        };
+      };
+    };
+    const prevDesktop = w.omnigentDesktop;
+    (w as unknown as Record<string, unknown>).omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit,
+        release,
+      },
+    };
+    const flushFrame = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => resolve());
+          }),
+      );
+    try {
+      writePanelKindWidth("subagents", 700);
+      writeSessionWorkspaceState("conv_ws", { rightRailTab: "subagents" });
+      renderShell();
+      await flushFrame();
+
+      expect(rail().style.width).toBe("700px");
+      // 320 sidebar + 8 gap + 900 Cpref + 700 Agents = 1928
+      expect(fit).toHaveBeenLastCalledWith(1928);
+
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      // A = 2100 - 320 - 8 = 1772; A - Cmin(600) = 1172 >= 1096 -> panel takes 1096.
+      expect(rail().style.width).toBe("1096px");
+      // 320 + 8 + 900 + 1096 = 2324
+      expect(fit).toHaveBeenLastCalledWith(2324);
+
+      // Maximizing holds the window: neither fit nor release is sent.
+      const fitCountBeforeMax = fit.mock.calls.length;
+      const releaseCountBeforeMax = release.mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+      await flushFrame();
+      expect(fit).toHaveBeenCalledTimes(fitCountBeforeMax);
+      expect(release).toHaveBeenCalledTimes(releaseCountBeforeMax);
+
+      fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
+      await flushFrame();
+
+      // Returning to Agents sends fit(1928) again.
+      selectTab(/^Agents/);
+      await flushFrame();
+      expect(rail().style.width).toBe("700px");
+      expect(fit).toHaveBeenLastCalledWith(1928);
+
+      // Collapsing the rail sends release().
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      await flushFrame();
+      expect(release).toHaveBeenCalledTimes(1);
+
+      // Reopen on Agents, toggle setting on -> invalidates dedup and re-sends fit(1928).
+      fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+      await flushFrame();
+      const fitCountBeforeToggle = fit.mock.calls.length;
+      await act(async () => {
+        await setWidenWindowForRightSidebar(true);
+      });
+      await flushFrame();
+      expect(fit).toHaveBeenCalledTimes(fitCountBeforeToggle + 1);
+      expect(fit).toHaveBeenLastCalledWith(1928);
+
+      // F3 session switch follows the new session's content width with a fresh fit().
+      writePanelKindWidth("files", 800);
+      writeSessionWorkspaceState("conv_other", { rightRailTab: "files" });
+      fireEvent.click(screen.getByRole("button", { name: "Other session" }));
+      await flushFrame();
+      // 320 + 8 + 900 + 800 = 2028
+      expect(fit).toHaveBeenLastCalledWith(2028);
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
+
+  it("falls back to legacy opened/closed/reset calls on an older desktop shell without fit/release", async () => {
+    setInnerWidth(1920);
+    const opened = vi.fn();
+    const closed = vi.fn();
+    const reset = vi.fn();
+    const w = window as unknown as Record<string, unknown>;
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened,
+        closed,
+        reset,
+      },
+    };
+    try {
+      writePanelKindWidth("subagents", 700);
+      writeSessionWorkspaceState("conv_ws", { open: true, rightRailTab: "subagents" });
+      renderShell();
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      expect(closed).toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+      // Legacy shells widen by the legacy normal width (widthInWiderWindow).
+      expect(opened).toHaveBeenCalledWith(600);
+      fireEvent.click(screen.getByRole("button", { name: "Other session" }));
+      expect(reset).toHaveBeenCalled();
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
+
   it("restores browser widths across real session navigation without pruning incoming tabs", () => {
     setInnerWidth(1920);
     writePanelSizePreference("sidebarWidthPx", 280);
@@ -261,7 +419,7 @@ describe("Workspace rail content width", () => {
   it.each([
     [1920, "1024px"],
     [1440, "552px"],
-  ])("sizes only browser tabs at a %i px viewport with the sidebar open", (viewport, expected) => {
+  ])("sizes browser tabs at a %i px viewport respecting chat minimum", (viewport, expected) => {
     setInnerWidth(viewport);
     writePanelSizePreference("sidebarWidthPx", 280);
     writePanelSizePreference("inlinePanelWidthPx", 420);
@@ -279,6 +437,7 @@ describe("Workspace rail content width", () => {
     fireEvent.keyDown(handle, { key: "ArrowRight" });
     const draggedWidth = viewport === 1920 ? "1004px" : "532px";
     expect(rail().style.width).toBe(draggedWidth);
+    expect(readPanelKindWidth("browser")).toBe(viewport === 1920 ? 1004 : 532);
     fireEvent.click(screen.getByRole("tab", { name: "Browser 2" }));
     fireEvent.keyDown(handle, { key: "ArrowRight" });
     fireEvent.click(screen.getByRole("tab", { name: "Browser 1" }));
@@ -291,9 +450,6 @@ describe("Workspace rail content width", () => {
     expect(rail().style.width).toBe("420px");
     act(() => writeWidenWorkspaceForContent(true));
     expect(rail().style.width).toBe(draggedWidth);
-    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
-    expect(rail().style.width).toBe(viewport === 1920 ? "984px" : "512px");
   });
 
   it("widens for an opened file and returns to the normal width on another tab", () => {
@@ -340,10 +496,8 @@ describe("Workspace rail content width", () => {
   });
 
   it("leaves the phone layout's rail width alone for browsers and files", () => {
-    // Phone width: the rail is hidden and the file opens in its own drawer, so
-    // the rail width (and the offsets derived from it) must not move.
     window.matchMedia = ((query: string) => ({
-      matches: query === "(max-width: 767.98px)",
+      matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
       media: query,
       onchange: null,
       addListener: () => {},
@@ -361,8 +515,6 @@ describe("Workspace rail content width", () => {
 
     renderShell();
     const phoneRail = () => screen.getByRole("complementary", { name: "Workspace", hidden: true });
-    // The sidebar starts closed on a phone, so an unguarded wide default would
-    // be max(600, 2000 / 2) = 1000.
     expect(phoneRail().style.width).toBe("600px");
 
     fireEvent.click(screen.getByRole("button", { name: "Open file" }));

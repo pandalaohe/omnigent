@@ -1802,4 +1802,55 @@ describe("omni-html-bridge.js runtime", () => {
     channel.port1.close();
     channel.port2.close();
   });
+
+  it("parses contentWidth on ready messages and ignores invalid values", () => {
+    const base = { source: BRIDGE_SOURCE, nonce: "n-fit", type: BRIDGE_MSG.ready };
+    expect(
+      parseBridgeMessage({ ...base, pathname: "/a.html", contentWidth: 1096 }, "n-fit"),
+    ).toEqual({
+      type: BRIDGE_MSG.ready,
+      pathname: "/a.html",
+      contentWidth: 1096,
+    });
+    expect(parseBridgeMessage({ ...base, contentWidth: null }, "n-fit")).toEqual({
+      type: BRIDGE_MSG.ready,
+      contentWidth: null,
+    });
+    expect(parseBridgeMessage({ ...base, contentWidth: -10 }, "n-fit")).toEqual({
+      type: BRIDGE_MSG.ready,
+    });
+    expect(parseBridgeMessage({ ...base, contentWidth: "1000" }, "n-fit")).toEqual({
+      type: BRIDGE_MSG.ready,
+    });
+  });
+
+  it("reports numeric meta viewport width + 16 on bridge ready", async () => {
+    const win = startBridge(BUNDLE_URL, NONCE);
+    const meta = win.document.createElement("meta");
+    meta.setAttribute("name", "viewport");
+    meta.setAttribute("content", "width=1200");
+    win.document.head.appendChild(meta);
+
+    const readyMessages: unknown[] = [];
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (e: MessageEvent) => readyMessages.push(e.data);
+    win.dispatchEvent(
+      new win.MessageEvent("message", {
+        data: { source: BRIDGE_SOURCE, nonce: NONCE, type: BRIDGE_MSG.init },
+        ports: [channel.port2 as unknown as MessagePort],
+      }),
+    );
+    await new Promise<void>((r) => {
+      setTimeout(r, 20);
+    });
+    const ready = readyMessages.find(
+      (m): m is Record<string, unknown> =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as Record<string, unknown>).type === BRIDGE_MSG.ready,
+    );
+    expect(ready?.contentWidth).toBe(1216);
+    channel.port1.close();
+    channel.port2.close();
+  });
 });

@@ -43,7 +43,11 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 
-import { focusedBrowserView } from "@/lib/nativeBridge";
+import {
+  focusedBrowserView,
+  measureBrowserContentWidth,
+  onBrowserContentWidth,
+} from "@/lib/nativeBridge";
 import {
   type DefaultWorkspaceTab,
   defaultWorkspaceTabs,
@@ -78,6 +82,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { ArchiveLibraryRail } from "@/components/archive/ArchiveLibraryRail";
+import { classifyWorkspacePanelKind, type PanelKind } from "@/lib/panelKind";
+import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
@@ -843,15 +849,8 @@ interface WorkspacePanelProps {
   mobileSideChatsOpen?: boolean;
   /** Open or close the mobile side-chats drawer. */
   onMobileSideChatsOpenChange?: (open: boolean) => void;
-  /** Reports whether the rail is showing a browser tab or an opened file, so the shell can size it. */
-  onWideContentChange?: (wide: boolean) => void;
-  /** Identifies the browser actually shown; opening the rail sizes it separately from files. */
-  onBrowserContentChange?: (browser: {
-    viewId: string | null;
-    ownerId: string;
-    viewIds: readonly string[];
-    open: boolean;
-  }) => void;
+  /** Reports the rail's active content kind, item identity, open items, and fit width for sizing. */
+  onContentChange?: (content: InlinePanelContent) => void;
   /** Reports whether a side-chat or sub-agent tab is open, so a phone can reach the drawer. */
   onHasSideChatTabsChange?: (hasSideChatTabs: boolean) => void;
   /** Opens a sub-agent from the Agents tab as a rail tab; absent where unsupported (Grid panes). */
@@ -1028,8 +1027,7 @@ function WorkspacePanelImpl({
   onShellCreateFailed,
   mobileSideChatsOpen = false,
   onMobileSideChatsOpenChange,
-  onWideContentChange,
-  onBrowserContentChange,
+  onContentChange,
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
@@ -1130,27 +1128,196 @@ function WorkspacePanelImpl({
   useEffect(() => {
     revealWorkspaceTab(activeBrowserRef.current);
   }, [browsers.selected, rightRailTab]);
-  const showsWideContent =
-    !pending && !terminalShown && (activeView.filePath !== null || browserSelected);
-  const sizingBrowserViewId = showsWideContent && browserSelected ? browsers.viewId : null;
+  const [filePresentation, setFilePresentation] = useState<{
+    conversationId: string;
+    path: string;
+    htmlPreview: boolean;
+    contentType: string | null;
+  } | null>(null);
+  const handleFilePresentationChange = useCallback(
+    (info: { path: string; htmlPreview: boolean; contentType: string | null }) => {
+      setFilePresentation((prev) =>
+        prev &&
+        prev.conversationId === conversationId &&
+        prev.path === info.path &&
+        prev.htmlPreview === info.htmlPreview &&
+        prev.contentType === info.contentType
+          ? prev
+          : { conversationId, ...info },
+      );
+    },
+    [conversationId],
+  );
+  const [fileFitWidths, setFileFitWidths] = useState<Readonly<Record<string, number | null>>>({});
+  useEffect(() => {
+    const prefix = `${conversationId}:file:`;
+    const openFileKeys = new Set<string>();
+    for (const p of openFiles) openFileKeys.add(`${prefix}${p}`);
+    if (activeView.filePath !== null) openFileKeys.add(`${prefix}${activeView.filePath}`);
+    setFileFitWidths((prev) => {
+      let changed = false;
+      const next: Record<string, number | null> = {};
+      for (const [key, val] of Object.entries(prev)) {
+        if (key.startsWith(prefix) && !openFileKeys.has(key)) {
+          changed = true;
+          continue;
+        }
+        next[key] = val;
+      }
+      return changed ? next : prev;
+    });
+  }, [conversationId, openFiles, activeView.filePath]);
+  const handleFileContentFitWidth = useCallback(
+    (fit: number | null) => {
+      if (!activeView.filePath) return;
+      const key = `${conversationId}:file:${activeView.filePath}`;
+      setFileFitWidths((prev) => (prev[key] === fit ? prev : { ...prev, [key]: fit }));
+    },
+    [conversationId, activeView.filePath],
+  );
+  const [browserFitWidths, setBrowserFitWidths] = useState<Readonly<Record<string, number | null>>>(
+    {},
+  );
+  // Only the first real load of a browser tab sets its fit; later navigations wait for double-click.
+  const browserFitLockedRef = useRef(new Set<string>());
+  const browserViewIdsRef = useRef(browserViewIds);
+  browserViewIdsRef.current = browserViewIds;
+  useEffect(() => {
+    const openSet = new Set(browserViewIds);
+    for (const id of browserFitLockedRef.current) {
+      if (
+        (id === conversationId || id.startsWith(`browser-tab:${conversationId}:`)) &&
+        !openSet.has(id)
+      ) {
+        browserFitLockedRef.current.delete(id);
+      }
+    }
+    setBrowserFitWidths((prev) => {
+      let changed = false;
+      const next: Record<string, number | null> = {};
+      for (const [id, val] of Object.entries(prev)) {
+        if (
+          (id === conversationId || id.startsWith(`browser-tab:${conversationId}:`)) &&
+          !openSet.has(id)
+        ) {
+          changed = true;
+          continue;
+        }
+        next[id] = val;
+      }
+      return changed ? next : prev;
+    });
+  }, [browserViewIds, conversationId]);
+  useEffect(() => {
+    return onBrowserContentWidth(({ conversationId: viewId, width: measured }) => {
+      if (!browserViewIdsRef.current.includes(viewId)) return;
+      if (browserFitLockedRef.current.has(viewId)) return;
+      browserFitLockedRef.current.add(viewId);
+      setBrowserFitWidths((prev) =>
+        prev[viewId] === measured ? prev : { ...prev, [viewId]: measured },
+      );
+    });
+  }, []);
+  const activeBrowserViewId = activeView.browserSelected ? browsers.viewId : null;
+  const handleBrowserRefit = useMemo(() => {
+    if (!activeBrowserViewId) return undefined;
+    const viewId = activeBrowserViewId;
+    return () => {
+      void measureBrowserContentWidth(viewId).then((result) => {
+        if (!result.ok || !browserViewIdsRef.current.includes(viewId)) return;
+        browserFitLockedRef.current.add(viewId);
+        setBrowserFitWidths((prev) =>
+          prev[viewId] === result.width ? prev : { ...prev, [viewId]: result.width },
+        );
+      });
+    };
+  }, [activeBrowserViewId]);
+  const previousKindRef = useRef<PanelKind | null>(null);
+  const activeFilePresentation =
+    activeView.filePath !== null &&
+    filePresentation?.conversationId === conversationId &&
+    filePresentation.path === activeView.filePath
+      ? filePresentation
+      : null;
+  const activePanelKind = classifyWorkspacePanelKind({
+    pending,
+    previousKind: previousKindRef.current,
+    rightRailTab,
+    activeView,
+    fileContentType: activeFilePresentation?.contentType,
+    htmlPreview: activeFilePresentation?.htmlPreview,
+  });
+  if (!pending) previousKindRef.current = activePanelKind;
+  const activeItemId = useMemo(() => {
+    if (activePanelKind === null) return null;
+    if (activeView.terminalKey !== null)
+      return `${conversationId}:terminal:${activeView.terminalKey}`;
+    if (activeView.filePath !== null) return `${conversationId}:file:${activeView.filePath}`;
+    if (activePanelKind === "browser" && browsers.viewId) return browsers.viewId;
+    if (activePanelKind === "sidechat" && sideChats.selected) {
+      return `${conversationId}:sidechat:${sideChats.selected}`;
+    }
+    return `${conversationId}:tab:${activePanelKind}`;
+  }, [
+    activePanelKind,
+    activeView.terminalKey,
+    activeView.filePath,
+    browsers.viewId,
+    sideChats.selected,
+    conversationId,
+  ]);
+  const openItemIdsKey = useMemo(() => {
+    const ids = new Set<string>(browserViewIds);
+    for (const p of openFiles) ids.add(`${conversationId}:file:${p}`);
+    for (const k of openTerminals) ids.add(`${conversationId}:terminal:${k}`);
+    for (const id of sideChats.tabs) ids.add(`${conversationId}:sidechat:${id}`);
+    for (const tab of readPinnedWorkspaceTabs()) ids.add(`${conversationId}:tab:${tab}`);
+    for (const tab of openPanels) ids.add(`${conversationId}:tab:${tab}`);
+    if (showContentSearch) ids.add(`${conversationId}:tab:content-search`);
+    if (activeItemId) ids.add(activeItemId);
+    return Array.from(ids).join("\0");
+  }, [
+    browserViewIds,
+    openFiles,
+    openTerminals,
+    sideChats.tabs,
+    openPanels,
+    showContentSearch,
+    activeItemId,
+    conversationId,
+  ]);
+  const openItemIds = useMemo(
+    () => (openItemIdsKey ? openItemIdsKey.split("\0") : []),
+    [openItemIdsKey],
+  );
+  const activeFitWidth =
+    activeView.filePath !== null && activeItemId !== null
+      ? (fileFitWidths[activeItemId] ?? null)
+      : activePanelKind === "browser" && activeBrowserViewId !== null
+        ? (browserFitWidths[activeBrowserViewId] ?? null)
+        : null;
+  const reportedContent = useMemo<InlinePanelContent>(
+    () => ({
+      ownerId: conversationId,
+      kind: activePanelKind,
+      itemId: activeItemId,
+      openItemIds,
+      fitWidth: activeFitWidth,
+      onRefit: activePanelKind === "browser" ? handleBrowserRefit : undefined,
+    }),
+    [
+      conversationId,
+      activePanelKind,
+      activeItemId,
+      openItemIds,
+      activeFitWidth,
+      handleBrowserRefit,
+    ],
+  );
   // A layout effect so the shell resizes before paint.
   useLayoutEffect(() => {
-    onWideContentChange?.(showsWideContent);
-    onBrowserContentChange?.({
-      viewId: sizingBrowserViewId,
-      open,
-      ownerId: conversationId,
-      viewIds: browserViewIds,
-    });
-  }, [
-    onWideContentChange,
-    onBrowserContentChange,
-    showsWideContent,
-    sizingBrowserViewId,
-    open,
-    conversationId,
-    browserViewIds,
-  ]);
+    onContentChange?.(reportedContent);
+  }, [onContentChange, reportedContent]);
   const guardFileNavigation = useContext(FileViewerContext)?.guardFileNavigation;
   // The browser page that took keyboard focus from this page, if any. Clicking into
   // a page leaves this page's focus where it was, so only the shell can tell.
@@ -2505,6 +2672,8 @@ function WorkspacePanelImpl({
                     permissionLevel={permissionLevel}
                     onCommentsOpenChange={onCommentsOpenChange}
                     onUnsafeToUnmountChange={setUnsafeToUnmount}
+                    onFilePresentationChange={handleFilePresentationChange}
+                    onContentFitWidth={handleFileContentFitWidth}
                     onShare={onShareFile}
                     shareDisabledReason={shareDisabledReason}
                     sort={filesPanelSort}
@@ -2569,6 +2738,8 @@ function WorkspacePanelImpl({
       {gutterHandle && (
         <WorkspaceRailGutterHandle
           onMouseDown={handleProps.onMouseDown}
+          onDoubleClick={handleProps.onDoubleClick}
+          title={handleProps.title}
           pending={pending}
           railWidth={width}
           shown={open}

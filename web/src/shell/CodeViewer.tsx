@@ -506,10 +506,12 @@ function ImageViewer({
   blob,
   data,
   path,
+  onContentFitWidth,
 }: {
   blob?: Blob;
   data?: FileContentResponse;
   path: string;
+  onContentFitWidth?: (width: number | null) => void;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [errored, setErrored] = useState(false);
@@ -553,6 +555,10 @@ function ImageViewer({
         <img
           src={url}
           alt={filename}
+          onLoad={(e) => {
+            const w = e.currentTarget.naturalWidth;
+            onContentFitWidth?.(w > 0 ? Math.round(w) + 48 : null);
+          }}
           onError={() => setErrored(true)}
           onClick={() => open({ src: url, alt: filename })}
           className="max-h-full max-w-full cursor-zoom-in object-contain"
@@ -665,6 +671,8 @@ export interface CodeViewerProps {
   previewKey?: number;
   /** Whether the session's agent opens an attached workspace path. */
   attachToAgent?: boolean;
+  /** Reports content-derived preferred panel width for fitted renderers (PDF, image, HTML). */
+  onContentFitWidth?: (width: number | null) => void;
 }
 
 export function CodeViewer({
@@ -701,6 +709,7 @@ export function CodeViewer({
   onAnnotateControlChange,
   previewKey,
   attachToAgent = false,
+  onContentFitWidth,
 }: CodeViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const activeCommentId = activeSelection?.comment_id;
@@ -770,6 +779,14 @@ export function CodeViewer({
   const isSpreadsheetPreview = viewMode !== "diff" && isSpreadsheetPath(path);
   const isRenderedPreview =
     isHtmlPreview || isMarkdownOrNotebookPreview || isDataTablePreview || isSpreadsheetPreview;
+  const contentTypeForFit = binaryQuery?.data?.contentType ?? fileQuery.data?.content_type;
+  const isFittedRenderer =
+    isHtmlPreview || isImageFile(path, contentTypeForFit) || isPdfFile(path, contentTypeForFit);
+  useEffect(() => {
+    if (!isFittedRenderer) {
+      onContentFitWidth?.(null);
+    }
+  }, [isFittedRenderer, onContentFitWidth, path]);
   // Only the Shiki DOM path needs the per-line split; skip it for Monaco and
   // rendered previews, which never render these lines.
   const rawLines = useMemo(
@@ -1133,7 +1150,13 @@ export function CodeViewer({
     if (binaryQuery.data) {
       const kind = resolveBinaryPreviewKind(path, binaryQuery.data.contentType);
       if (kind === "image") {
-        return <ImageViewer blob={binaryQuery.data.blob} path={path} />;
+        return (
+          <ImageViewer
+            blob={binaryQuery.data.blob}
+            path={path}
+            onContentFitWidth={onContentFitWidth}
+          />
+        );
       }
       if (kind === "pdf") {
         return (
@@ -1156,6 +1179,7 @@ export function CodeViewer({
               searchFocusNonce={searchFocusNonce}
               onSearchOpenChange={setSearchOpen}
               ownsFindShortcut={ownsFindShortcut}
+              onContentFitWidth={onContentFitWidth}
             />
           </Suspense>
         );
@@ -1251,7 +1275,7 @@ export function CodeViewer({
     );
   }
   if (fileQuery.data && isImageFile(path, fileQuery.data.content_type)) {
-    return <ImageViewer data={fileQuery.data} path={path} />;
+    return <ImageViewer data={fileQuery.data} path={path} onContentFitWidth={onContentFitWidth} />;
   }
   if (fileQuery.data && isPdfFile(path, fileQuery.data.content_type)) {
     return (
@@ -1272,6 +1296,7 @@ export function CodeViewer({
           searchFocusNonce={searchFocusNonce}
           onSearchOpenChange={setSearchOpen}
           ownsFindShortcut={ownsFindShortcut}
+          onContentFitWidth={onContentFitWidth}
         />
       </Suspense>
     );
@@ -1400,6 +1425,7 @@ export function CodeViewer({
         onFrameChange={onFrameChange}
         onAnnotationOrphansChange={onAnnotationOrphansChange}
         onAnnotateControlChange={onAnnotateControlChange}
+        onContentFitWidth={onContentFitWidth}
       />
     );
   }

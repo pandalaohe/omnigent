@@ -1589,6 +1589,8 @@ function WorkspaceTabsPanelImpl({
       {gutterHandle && (
         <WorkspaceRailGutterHandle
           onMouseDown={handleProps.onMouseDown}
+          onDoubleClick={handleProps.onDoubleClick}
+          title={handleProps.title}
           pending={pending}
           railWidth={width}
           shown={open}

@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  readChatPreferredWidth,
+  readInlinePanelChatReserveWidth,
+  readPanelKindWidth,
+  readPanelKindWidths,
   readPanelSharePreference,
   readPanelSizePreference,
   readPanelSizePreferences,
-  readInlinePanelChatReserveWidth,
+  readStoredChatPreferredWidth,
+  resetInlinePanelWidths,
+  writePanelKindWidth,
   writePanelSharePreference,
   writePanelSizePreference,
 } from "./panelSizePreferences";
@@ -15,14 +21,14 @@ afterEach(() => {
 });
 
 describe("panelSizePreferences", () => {
-  it("validates the browser chat reserve without changing remembered widths", () => {
+  it("validates chat minimum (480–1600) without changing remembered widths", () => {
     expect(readInlinePanelChatReserveWidth()).toBe(600);
     writePanelSizePreference("inlinePanelWideWidthPx", 840);
-    writePanelSizePreference("inlinePanelChatReserveWidthPx", 800);
-    expect(readInlinePanelChatReserveWidth()).toBe(800);
-    for (const invalid of [0, 479, 1201, 600.5, NaN]) {
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 1400);
+    expect(readInlinePanelChatReserveWidth()).toBe(1400);
+    for (const invalid of [0, 479, 1601, 600.5, NaN]) {
       writePanelSizePreference("inlinePanelChatReserveWidthPx", invalid);
-      expect(readInlinePanelChatReserveWidth()).toBe(800);
+      expect(readInlinePanelChatReserveWidth()).toBe(1400);
     }
     expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(840);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", null);
@@ -30,8 +36,88 @@ describe("panelSizePreferences", () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ inlinePanelChatReserveWidthPx: 2000 }));
     expect(readInlinePanelChatReserveWidth()).toBe(600);
   });
+
+  it("validates chat preferred (480–2400) and reads it as max(preferred, minimum)", () => {
+    expect(readStoredChatPreferredWidth()).toBe(900);
+    expect(readChatPreferredWidth()).toBe(900);
+
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    expect(readStoredChatPreferredWidth()).toBe(1200);
+    expect(readChatPreferredWidth()).toBe(1200);
+
+    for (const invalid of [0, 479, 2401, 900.5, NaN]) {
+      writePanelSizePreference("chatPreferredWidthPx", invalid);
+      expect(readStoredChatPreferredWidth()).toBe(1200);
+    }
+
+    // When chat minimum exceeds chat preferred, effective preferred floors at minimum.
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 1400);
+    expect(readStoredChatPreferredWidth()).toBe(1200);
+    expect(readChatPreferredWidth()).toBe(1400);
+
+    writePanelSizePreference("chatPreferredWidthPx", null);
+    expect(readStoredChatPreferredWidth()).toBe(900);
+    expect(readChatPreferredWidth()).toBe(1400);
+  });
+
+  it("persists per-kind widths and preserves them across unrelated width writes", () => {
+    writePanelKindWidth("subagents", 700);
+    writePanelKindWidth("files", 800);
+    writePanelSizePreference("sidebarWidthPx", 300);
+    writePanelSharePreference("filesTreeShare", 0.35);
+
+    expect(readPanelKindWidths()).toEqual({ subagents: 700, files: 800 });
+    expect(readPanelKindWidth("subagents")).toBe(700);
+    expect(readPanelKindWidth("browser")).toBeNull();
+    expect(readPanelSizePreference("sidebarWidthPx")).toBe(300);
+    expect(readPanelSharePreference("filesTreeShare")).toBe(0.35);
+
+    writePanelKindWidth("subagents", null);
+    expect(readPanelKindWidths()).toEqual({ files: 800 });
+    writePanelKindWidth("files", null);
+    expect(readPanelSizePreferences().inlinePanelKindWidthsPx).toBeUndefined();
+  });
+
+  it("drops invalid kind keys and widths independently on read", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        sidebarWidthPx: 300,
+        inlinePanelKindWidthsPx: {
+          subagents: 700,
+          files: -50,
+          unknownKind: 900,
+          browser: "wide",
+        },
+      }),
+    );
+    expect(readPanelSizePreferences()).toEqual({
+      sidebarWidthPx: 300,
+      inlinePanelKindWidthsPx: { subagents: 700 },
+    });
+  });
+
+  it("resets only inline panel widths without touching sidebar, tree shares, or chat widths", () => {
+    writePanelKindWidth("subagents", 700);
+    writePanelSizePreference("inlinePanelWidthPx", 460);
+    writePanelSizePreference("inlinePanelWideWidthPx", 840);
+    writePanelSizePreference("inlinePanelBrowserWidthPx", 1024);
+    writePanelSizePreference("sidebarWidthPx", 300);
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 900);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    writePanelSharePreference("filesTreeShare", 0.3);
+
+    resetInlinePanelWidths();
+
+    expect(readPanelSizePreferences()).toEqual({
+      sidebarWidthPx: 300,
+      inlinePanelChatReserveWidthPx: 900,
+      chatPreferredWidthPx: 1200,
+      filesTreeShare: 0.3,
+    });
+  });
+
   it("returns an empty object when nothing is stored", () => {
-    // Empty storage must be a clean "no preferences yet" state, not an error.
     expect(readPanelSizePreferences()).toEqual({});
   });
 
@@ -39,8 +125,6 @@ describe("panelSizePreferences", () => {
     writePanelSizePreference("pushPanelWidthPx", 840);
     writePanelSizePreference("inlinePanelWidthPx", 420);
 
-    // Both values must survive separate writes; a write for one panel must not
-    // erase the other panel's preference.
     expect(readPanelSizePreferences()).toEqual({
       pushPanelWidthPx: 840,
       inlinePanelWidthPx: 420,
@@ -51,8 +135,6 @@ describe("panelSizePreferences", () => {
     writePanelSizePreference("inlinePanelWidthPx", 420);
     writePanelSizePreference("inlinePanelWideWidthPx", 840);
 
-    // The browser/file width is its own field; writing it must not disturb the
-    // normal inline width.
     expect(readPanelSizePreferences()).toEqual({
       inlinePanelWidthPx: 420,
       inlinePanelWideWidthPx: 840,
@@ -93,7 +175,6 @@ describe("panelSizePreferences", () => {
   });
 
   it("ignores malformed JSON", () => {
-    // Corrupt localStorage should not break app boot.
     localStorage.setItem(STORAGE_KEY, "}{not json");
     expect(readPanelSizePreferences()).toEqual({});
   });
@@ -110,8 +191,6 @@ describe("panelSizePreferences", () => {
       }),
     );
 
-    // The valid widths are retained while invalid and unknown sibling fields are
-    // dropped, proving one bad field does not poison the whole record.
     expect(readPanelSizePreferences()).toEqual({ pushPanelWidthPx: 700, filesTreeWidthPx: 300 });
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
     expect(readPanelSizePreference("filesTreeWidthPx")).toBe(300);
