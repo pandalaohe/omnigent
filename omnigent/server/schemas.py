@@ -1524,6 +1524,9 @@ class CreateResponseRequest(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     strict_native_steer: SkipJsonSchema[bool] = False
+    expected_native_turn_id: SkipJsonSchema[str | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Trusted runner control metadata; excluded from the public request schema.
     startup_attempt: SkipJsonSchema[StartupAttemptRef | None] = None
     startup_required: SkipJsonSchema[bool] = False

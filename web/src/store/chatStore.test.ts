@@ -28784,10 +28784,11 @@ describe("chatStore — client-side message queue", () => {
     });
 
     // Steer the second (non-head) message: it sends immediately, out of FIFO
-    // order, to the agent captured at enqueue time.
+    // order, to the agent captured at enqueue time (without deliveryMode="queue").
     useChatStore.getState().steerMessage("q_2");
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(sendSpy.mock.calls[0]!.slice(0, 2)).toEqual(["second", "agent_two"]);
+    expect(sendSpy.mock.calls[0]![3]?.deliveryMode).toBeUndefined();
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["first"]);
 
     // Steering a missing id is a no-op.
@@ -29046,19 +29047,21 @@ describe("chatStore — client-side message queue", () => {
       ],
     });
 
-    // Idle + head present → head ("first") is removed and sent; tail remains.
+    // Idle + head present → head ("first") is removed and sent with deliveryMode="queue"; tail remains.
     useChatStore.getState().maybeFlushQueuedHead();
     await tick();
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["second"]);
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(sendSpy.mock.calls[0]!.slice(0, 2)).toEqual(["first", "agent_xyz"]);
+    expect(sendSpy.mock.calls[0]![3]).toEqual(expect.objectContaining({ deliveryMode: "queue" }));
 
-    // Next idle → the next message flushes; queue empties.
+    // Next idle → the next message flushes with deliveryMode="queue"; queue empties.
     useChatStore.getState().maybeFlushQueuedHead();
     await tick();
     expect(useChatStore.getState().queuedMessages).toEqual([]);
     expect(sendSpy).toHaveBeenCalledTimes(2);
     expect(sendSpy.mock.calls[1]!.slice(0, 2)).toEqual(["second", "agent_xyz"]);
+    expect(sendSpy.mock.calls[1]![3]).toEqual(expect.objectContaining({ deliveryMode: "queue" }));
   });
 
   // Regression: a background shell / still-running sub-agent keeps the session
@@ -29377,9 +29380,42 @@ describe("chatStore — background cross-session flush", () => {
     useChatStore.getState().flushBackgroundQueues();
     await tick();
 
-    // One POST to conv_bg (FIFO head only); its head left the queue, tail stays.
+    // One POST to conv_bg (FIFO head only) carrying delivery_mode="queue"; its head left the queue, tail stays.
     expect(eventPosts()).toEqual([{ id: "conv_bg", text: "bg-first" }]);
+    const bgPostCall = fetchMock.mock.calls.find(
+      ([u, init]) =>
+        typeof u === "string" &&
+        u.endsWith("/v1/sessions/conv_bg/events") &&
+        (init as RequestInit | undefined)?.method === "POST",
+    );
+    expect(JSON.parse((bgPostCall![1] as RequestInit).body as string).data.delivery_mode).toBe(
+      "queue",
+    );
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["bg-second"]);
+  });
+
+  it("flushes an idle non-active conversation's attachment message with deliveryMode='queue'", async () => {
+    const file = new File(["img"], "shot.png", { type: "image/png" });
+    const sendSpy = vi.fn().mockResolvedValue(undefined);
+    seedConversationsCache([
+      conv("conv_active", "running"),
+      { ...conv("conv_bg", "idle"), agent_id: "agent_bg" },
+    ]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      send: sendSpy,
+      queuedMessages: [
+        { queueId: "q_att", text: "with-file", files: [file], conversationId: "conv_bg" },
+      ],
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy.mock.calls[0]![3]).toEqual(
+      expect.objectContaining({ deliveryMode: "queue", backgroundQueue: true }),
+    );
   });
 
   it("does not flush a non-active conversation while one of its messages waits for the host", async () => {

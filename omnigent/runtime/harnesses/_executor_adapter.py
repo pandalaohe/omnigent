@@ -381,6 +381,11 @@ class ExecutorAdapter(HarnessApp):
             extra["delivery_mode"] = request.delivery_mode
         elif request.strict_native_steer:
             extra["delivery_mode"] = "steer"
+            if (
+                isinstance(request.expected_native_turn_id, str)
+                and request.expected_native_turn_id
+            ):
+                extra["expected_native_turn_id"] = request.expected_native_turn_id
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,
@@ -1241,6 +1246,8 @@ class ExecutorAdapter(HarnessApp):
                             if steer_key is not None
                             else None
                         )
+                        if steer_key is not None:
+                            ctx.mark_steer_dispatched(steer_key)
                         if strict_fn is not None:
                             accepted = await strict_fn(self._session_key, content)
                         else:
@@ -1301,12 +1308,13 @@ class ExecutorAdapter(HarnessApp):
                 # A lost settlement keeps the durable reservation fenced.
                 _logger.warning("in-band injection settlement unresolved", exc_info=True)
             finally:
-                # Turn completion may cancel settlement after the executor accepted.
+                # Turn completion or interrupt may cancel settlement after the executor settled.
                 if accepted:
                     _emit_injection_consumed(ctx, injection)
                     _resolve_steer(True, None)
+                else:
+                    _resolve_steer(False, "no_active_turn")
             if not accepted:
-                _resolve_steer(False, "no_active_turn")
                 _logger.warning(
                     "inner executor refused in-band injection "
                     "(supports_live_message_queue=False?); LLM will "

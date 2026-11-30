@@ -10,7 +10,9 @@ from pathlib import Path
 from omnigent.harnesses.pi_native.bridge import (
     PI_NATIVE_BRIDGE_DIR_ENV_VAR,
     PI_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    await_steer_ack,
     enqueue_model_change,
+    enqueue_strict_steer_message,
     enqueue_user_message,
     refresh_config_auth_headers,
 )
@@ -126,11 +128,52 @@ class PiNativeExecutor(Executor):
             return
         model = config.model if config is not None else None
         delivery_mode = (config.extra or {}).get("delivery_mode") if config is not None else None
-        deliver_as = (
-            "steer"
-            if delivery_mode == "steer"
-            else ("followUp" if delivery_mode == "queue" else None)
-        )
+        if delivery_mode == "steer":
+            async with self._enqueue_lock:
+                await asyncio.to_thread(self._refresh_auth_headers)
+                try:
+                    self._prepare_retry(text)
+                    await claim_execution()
+                except NativeRetryRejected as exc:
+                    yield ExecutorError(
+                        message=exc.reason,
+                        code=exc.reason,
+                        undelivered=True,
+                        preserve_session=True,
+                    )
+                    return
+                raw_expected_turn_id = (
+                    config.extra.get("expected_native_turn_id") if config is not None else None
+                )
+                expected_turn_id = (
+                    raw_expected_turn_id
+                    if isinstance(raw_expected_turn_id, str) and raw_expected_turn_id
+                    else None
+                )
+                with submission_scope(self._bridge_dir):
+                    message_id, inbox_path = enqueue_strict_steer_message(
+                        self._bridge_dir, text, expected_turn_id=expected_turn_id
+                    )
+                result = await await_steer_ack(self._bridge_dir, message_id, inbox_path)
+            if result.accepted is True:
+                yield TurnComplete(response=None)
+                return
+            if result.accepted is None:
+                yield ExecutorError(
+                    message=result.detail or "Pi steering delivery could not be confirmed.",
+                    code=result.reason or "native_input_delivery_uncertain",
+                    undelivered=False,
+                    preserve_session=True,
+                )
+                return
+            yield ExecutorError(
+                message=result.detail or "Pi refused mid-turn steering.",
+                code=result.reason or "steer_rejected",
+                undelivered=True,
+                preserve_session=True,
+            )
+            return
+        deliver_as = "followUp" if delivery_mode == "queue" else None
         async with self._enqueue_lock:
             await asyncio.to_thread(self._refresh_auth_headers)
             try:

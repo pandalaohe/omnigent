@@ -280,6 +280,8 @@ import { toast } from "sonner";
 export interface SendOptions {
   /** Compact is a control event, not a user-message turn. */
   command?: "compact";
+  /** Explicit delivery mode sent on the message event (e.g. "queue" for automatic queue drains). */
+  deliveryMode?: "queue" | "steer";
   /** Client-only quote provenance, retained if the composer needs to retry. */
   replyDraft?: StoredReplyDraft;
   /**
@@ -3047,6 +3049,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     let uploadNotPosted = false;
     const send = s.send(head.text, head.agentId ?? s.boundAgentId, head.files, {
       ...queuedSendOptions(head),
+      deliveryMode: "queue",
       onUploadNotPosted: () => {
         uploadNotPosted = true;
       },
@@ -3165,6 +3168,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         void s
           .send(head.text, uploadAgentId, head.files, {
             composerParts: head.composerParts,
+            deliveryMode: "queue",
             replyDraft: head.replyDraft,
             stableId: head.stableId,
             pinnedConversationId: conversationId,
@@ -3207,7 +3211,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         await postChain.waitForPrior();
         await postConversationEvent(conversationId, {
           type: "message",
-          data: { role: "user", content, stable_id: head.stableId },
+          data: { role: "user", content, stable_id: head.stableId, delivery_mode: "queue" },
         });
       })()
         .catch(requeue)
@@ -3682,6 +3686,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               role: "user",
               content: serverContent,
               stable_id: stableId,
+              ...(opts?.deliveryMode ? { delivery_mode: opts.deliveryMode } : {}),
             },
           },
           { holdWhenHostOffline: !opts?.backgroundQueue && !opts?.external },

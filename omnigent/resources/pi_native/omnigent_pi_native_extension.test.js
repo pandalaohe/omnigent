@@ -1066,6 +1066,154 @@ async function testExplicitDeliverAsHonouredByInboxPoller() {
   );
 }
 
+async function testStrictSteerWritesConfirmationAndRefusalAcks() {
+  const h = makeHarness({ captureEvents: true });
+  let idle = false;
+  const ctx = {
+    isIdle: () => idle,
+    abort() {},
+    compact() {},
+  };
+  const delivered = [];
+  let shouldThrow = false;
+  h.pi.sendUserMessage = (content, opts) => {
+    if (shouldThrow) throw new Error("pi busy rejecting steer");
+    delivered.push({ content, deliverAs: opts && opts.deliverAs });
+  };
+  await h.handlers.session_start({}, ctx);
+  await h.handlers.agent_start({}, ctx);
+
+  async function waitAck(id) {
+    const ackPath = path.join(h.bridgeDir, "steer_acks", `${id}.json`);
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(ackPath)) {
+      if (Date.now() > deadline) throw new Error(`missing steer ack for ${id}`);
+      await sleep(20);
+    }
+    return JSON.parse(fs.readFileSync(ackPath, "utf8"));
+  }
+
+  // 1. Active turn -> delivers with steer and writes ok=true ack.
+  const okId = "steer_active_1";
+  const okInbox = path.join(h.inboxDir, `01-${okId}.json`);
+  fs.writeFileSync(
+    okInbox,
+    JSON.stringify({ id: okId, type: "user_message", content: "pivot", deliverAs: "steer", strictSteer: true }),
+  );
+  const okAck = await waitAck(okId);
+  assert("strictSteer active turn writes ok=true ack", okAck.ok === true && okAck.delivered_as === "steer", JSON.stringify(okAck));
+  assert("strictSteer active turn calls sendUserMessage(steer)", delivered.length === 1 && delivered[0].content === "pivot" && delivered[0].deliverAs === "steer", JSON.stringify(delivered));
+
+  // 2. Throw from sendUserMessage -> ok=false reason=steer_rejected, inbox unlinked immediately.
+  shouldThrow = true;
+  const errId = "steer_throw_2";
+  const errInbox = path.join(h.inboxDir, `02-${errId}.json`);
+  fs.writeFileSync(
+    errInbox,
+    JSON.stringify({ id: errId, type: "user_message", content: "fail", deliverAs: "steer", strictSteer: true }),
+  );
+  const errAck = await waitAck(errId);
+  assert("strictSteer throw writes steer_rejected ack", errAck.ok === false && errAck.reason === "steer_rejected" && !fs.existsSync(errInbox), JSON.stringify(errAck));
+  shouldThrow = false;
+
+  // 3. Idle -> ok=false reason=no_active_turn, never calls sendUserMessage, unlinks inbox file.
+  idle = true;
+  await h.handlers.agent_end({}, ctx);
+  const idleId = "steer_idle_3";
+  const idleInbox = path.join(h.inboxDir, `03-${idleId}.json`);
+  fs.writeFileSync(
+    idleInbox,
+    JSON.stringify({ id: idleId, type: "user_message", content: "late", deliverAs: "steer", strictSteer: true }),
+  );
+  const idleAck = await waitAck(idleId);
+  assert("strictSteer idle writes no_active_turn ack without sending", idleAck.ok === false && idleAck.reason === "no_active_turn" && delivered.length === 1 && !fs.existsSync(idleInbox), JSON.stringify(idleAck));
+
+  // 4. Compacting -> ok=false reason=compacting, never calls sendUserMessage.
+  let releaseCompact;
+  ctx.compact = (opts) => {
+    releaseCompact = () => {
+      if (opts && typeof opts.onComplete === "function") opts.onComplete();
+    };
+  };
+  idle = false;
+  await h.handlers.agent_start({}, ctx);
+  const compactInbox = path.join(h.inboxDir, "04-compact.json");
+  fs.writeFileSync(compactInbox, JSON.stringify({ id: "compact_1", type: "compact" }));
+  const compactDeadline = Date.now() + 3000;
+  while (typeof releaseCompact !== "function") {
+    if (Date.now() > compactDeadline) throw new Error("compact did not start");
+    await sleep(20);
+  }
+  const compId = "steer_compacting_4";
+  const compInbox = path.join(h.inboxDir, `05-${compId}.json`);
+  fs.writeFileSync(
+    compInbox,
+    JSON.stringify({ id: compId, type: "user_message", content: "mid-compact", deliverAs: "steer", strictSteer: true }),
+  );
+  const compAck = await waitAck(compId);
+  releaseCompact();
+  assert("strictSteer compacting writes compacting ack without sending", compAck.ok === false && compAck.reason === "compacting" && delivered.length === 1 && !fs.existsSync(compInbox), JSON.stringify(compAck));
+
+  // 5. Symlinked steer_acks directory is never followed for ack writes.
+  const hSym = makeHarness({ captureEvents: true });
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-outside-"));
+  const symDelivered = [];
+  hSym.pi.sendUserMessage = (content, opts) => symDelivered.push({ content, opts });
+  fs.symlinkSync(outsideDir, path.join(hSym.bridgeDir, "steer_acks"));
+  const symCtx = { isIdle: () => false, abort() {}, compact() {} };
+  await hSym.handlers.session_start({}, symCtx);
+  await hSym.handlers.agent_start({}, symCtx);
+  const symId = "steer_symlink_5";
+  const symInbox = path.join(hSym.inboxDir, `01-${symId}.json`);
+  fs.writeFileSync(
+    symInbox,
+    JSON.stringify({ id: symId, type: "user_message", content: "symlink check", deliverAs: "steer", strictSteer: true }),
+  );
+  const symDeadline = Date.now() + 3000;
+  while (fs.existsSync(symInbox)) {
+    if (Date.now() > symDeadline) throw new Error("symlink strictSteer inbox not consumed");
+    await sleep(20);
+  }
+  assert("symlinked steer_acks dir is never written through", fs.readdirSync(outsideDir).length === 0, JSON.stringify(fs.readdirSync(outsideDir)));
+  fs.rmSync(outsideDir, { recursive: true, force: true });
+
+  // 6. Stale expectedTurnId after turn rotation refuses without steering successor turn.
+  const hRot = makeHarness({ captureEvents: true });
+  const rotDelivered = [];
+  hRot.pi.sendUserMessage = (content, opts) => rotDelivered.push({ content, opts });
+  const rotCtx = { isIdle: () => false, abort() {}, compact() {} };
+  await hRot.handlers.session_start({}, rotCtx);
+  await hRot.handlers.agent_start({}, rotCtx);
+  const firstTurnEdge = statusEdges(hRot.postedEvents).find((e) => e.status === "running");
+  await hRot.handlers.agent_end({}, rotCtx);
+  await hRot.handlers.agent_start({}, rotCtx);
+  const rotId = "steer_rotated_6";
+  const rotInbox = path.join(hRot.inboxDir, `01-${rotId}.json`);
+  fs.writeFileSync(
+    rotInbox,
+    JSON.stringify({
+      id: rotId,
+      type: "user_message",
+      content: "stale turn steer",
+      deliverAs: "steer",
+      strictSteer: true,
+      expectedTurnId: firstTurnEdge.responseId,
+    }),
+  );
+  const rotAckPath = path.join(hRot.bridgeDir, "steer_acks", `${rotId}.json`);
+  const rotDeadline = Date.now() + 3000;
+  while (!fs.existsSync(rotAckPath)) {
+    if (Date.now() > rotDeadline) throw new Error("missing rotated steer ack");
+    await sleep(20);
+  }
+  const rotAck = JSON.parse(fs.readFileSync(rotAckPath, "utf8"));
+  assert(
+    "strictSteer refuses stale expectedTurnId on successor turn",
+    rotAck.ok === false && rotAck.reason === "no_active_turn" && rotDelivered.length === 0,
+    JSON.stringify({ rotAck, rotDelivered }),
+  );
+}
+
 (async () => {
   try {
     for (const window of [128000, 550000]) await testModelChangePrecedesItsUsage(window);
@@ -1076,6 +1224,7 @@ async function testExplicitDeliverAsHonouredByInboxPoller() {
     await testSessionStartMarksInputReady();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
     await testExplicitDeliverAsHonouredByInboxPoller();
+    await testStrictSteerWritesConfirmationAndRefusalAcks();
     for (const fault of ["none", "lost-response", "bind", "pending", "refused", "startup-recovery", "retired"])
       await testPiRotation(fault);
     await testChildResetDoesNotCreateParent();

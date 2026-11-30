@@ -8,11 +8,14 @@ import hashlib
 import itertools
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 import time
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -66,6 +69,9 @@ _CONFIG_FILE = "config.json"
 _EXTENSION_FILE = "omnigent_pi_native_extension.js"
 _EXTENSION_PACKAGE = "omnigent.resources.pi_native"
 _INBOX_DIR = "inbox"
+_STEER_ACKS_DIR = "steer_acks"
+_STEER_ACK_FILENAME_RE = re.compile(r"^steer_[0-9a-f]{32}\.json$")
+STEER_ACK_TIMEOUT_S = 5.0
 # Written by the extension once ``session_start`` has armed the inbox poller.
 _INPUT_READY_FILE = "input_ready"
 _SESSIONS_DIR = "sessions"
@@ -166,12 +172,40 @@ def clear_inbox(bridge_dir: Path) -> None:
     :returns: None.
     """
     inbox = bridge_dir / _INBOX_DIR
-    if not inbox.is_dir():
-        return
-    for entry in inbox.iterdir():
-        if entry.is_file():
-            with contextlib.suppress(OSError):
-                entry.unlink()
+    if not inbox.is_symlink() and inbox.is_dir():
+        for entry in inbox.iterdir():
+            if not entry.is_symlink() and entry.is_file():
+                with contextlib.suppress(OSError):
+                    entry.unlink()
+    if _supports_dir_fd():
+        steer_acks_fd = _open_verified_steer_acks_dirfd(bridge_dir)
+        if steer_acks_fd is not None:
+            try:
+                for name in os.listdir(steer_acks_fd):
+                    if not _STEER_ACK_FILENAME_RE.fullmatch(name):
+                        continue
+                    try:
+                        st = os.lstat(name, dir_fd=steer_acks_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        with contextlib.suppress(OSError):
+                            os.unlink(name, dir_fd=steer_acks_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(steer_acks_fd)
+    else:
+        steer_acks = _verified_steer_acks_dir(bridge_dir)
+        if steer_acks is not None:
+            for entry in steer_acks.iterdir():
+                if (
+                    not entry.is_symlink()
+                    and _STEER_ACK_FILENAME_RE.fullmatch(entry.name)
+                    and entry.is_file()
+                ):
+                    with contextlib.suppress(OSError):
+                        entry.unlink()
 
 
 def build_pi_native_spawn_env(conversation_id: str) -> dict[str, str]:
@@ -248,6 +282,194 @@ def enqueue_user_message(bridge_dir: Path, content: str, *, deliver_as: str | No
         payload["deliverAs"] = deliver_as
     _enqueue_payload(bridge_dir, message_id, payload)
     return message_id
+
+
+@dataclass(frozen=True)
+class PiStrictSteerResult:
+    """Outcome of a strict steer round-trip with the resident Pi extension."""
+
+    accepted: bool | None
+    reason: str | None = None
+    detail: str | None = None
+
+
+def enqueue_strict_steer_message(
+    bridge_dir: Path,
+    content: str,
+    *,
+    expected_turn_id: str | None = None,
+) -> tuple[str, Path]:
+    """Queue a point-in-time strict steer payload and return ``(message_id, inbox_path)``."""
+    message_id = f"steer_{uuid.uuid4().hex}"
+    payload: _JsonObject = {
+        "id": message_id,
+        "type": "user_message",
+        "content": content,
+        "deliverAs": "steer",
+        "strictSteer": True,
+        "created_at": time.time(),
+    }
+    if expected_turn_id:
+        payload["expectedTurnId"] = expected_turn_id
+    inbox_path = _enqueue_payload(bridge_dir, message_id, payload)
+    return message_id, inbox_path
+
+
+def _supports_dir_fd() -> bool:
+    return bool(
+        getattr(os, "O_DIRECTORY", 0)
+        and getattr(os, "O_NOFOLLOW", 0)
+        and os.open in os.supports_dir_fd
+    )
+
+
+def _open_verified_steer_acks_dirfd(bridge_dir: Path) -> int | None:
+    """Open ``bridge_dir/steer_acks`` with ``O_DIRECTORY | O_NOFOLLOW`` on POSIX."""
+    if not _supports_dir_fd():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        bridge_fd = os.open(bridge_dir, flags)
+    except OSError:
+        return None
+    try:
+        return os.open(_STEER_ACKS_DIR, flags, dir_fd=bridge_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(bridge_fd)
+
+
+def _verified_steer_acks_dir(bridge_dir: Path) -> Path | None:
+    """Return ``bridge_dir/steer_acks`` only when it is a verified non-symlink directory."""
+    if bridge_dir.is_symlink() or not bridge_dir.is_dir():
+        return None
+    ack_dir = bridge_dir / _STEER_ACKS_DIR
+    try:
+        st = os.lstat(ack_dir)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        if ack_dir.resolve(strict=True).parent != bridge_dir.resolve(strict=True):
+            return None
+    except OSError:
+        return None
+    return ack_dir
+
+
+def _read_steer_ack(bridge_dir: Path, message_id: str) -> PiStrictSteerResult | None:
+    filename = f"{message_id}.json"
+    if not _STEER_ACK_FILENAME_RE.fullmatch(filename):
+        return None
+    raw: str
+    if _supports_dir_fd():
+        dir_fd = _open_verified_steer_acks_dirfd(bridge_dir)
+        if dir_fd is None:
+            return None
+        try:
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                file_fd = os.open(filename, open_flags, dir_fd=dir_fd)
+            except OSError:
+                return None
+            try:
+                if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                    os.close(file_fd)
+                    return None
+                with os.fdopen(file_fd, "r", encoding="utf-8") as fh:
+                    raw = fh.read()
+            except OSError:
+                return None
+            with contextlib.suppress(OSError):
+                os.unlink(filename, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        ack_dir = _verified_steer_acks_dir(bridge_dir)
+        if ack_dir is None:
+            return None
+        ack_path = ack_dir / filename
+        try:
+            st = os.lstat(ack_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        try:
+            if ack_path.resolve(strict=True).parent != ack_dir.resolve(strict=True):
+                return None
+            raw = ack_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        with contextlib.suppress(OSError):
+            ack_path.unlink()
+    try:
+        ack = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(ack, dict) or ack.get("id") != message_id:
+        return None
+    if ack.get("ok") is True:
+        return PiStrictSteerResult(accepted=True)
+    reason = ack.get("reason")
+    detail = ack.get("detail")
+    return PiStrictSteerResult(
+        accepted=False,
+        reason=reason if isinstance(reason, str) and reason else "steer_rejected",
+        detail=detail if isinstance(detail, str) and detail else "Pi refused mid-turn steering.",
+    )
+
+
+async def await_steer_ack(
+    bridge_dir: Path,
+    message_id: str,
+    inbox_path: Path,
+    *,
+    timeout_s: float | None = None,
+) -> PiStrictSteerResult:
+    """Wait for the Pi extension's synchronous strict-steer acknowledgement."""
+    effective_timeout = STEER_ACK_TIMEOUT_S if timeout_s is None else timeout_s
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + max(0.0, effective_timeout)
+    while True:
+        result = _read_steer_ack(bridge_dir, message_id)
+        if result is not None:
+            return result
+        if clock() >= deadline:
+            break
+        await asyncio.sleep(0.025)
+    # Timeout: unlink races atomically against the extension's rename-to-claimed
+    # step. Winning unlink proves the extension never claimed or sent the steer;
+    # FileNotFoundError means the extension claimed it (wait briefly for its ack).
+    try:
+        inbox_path.unlink()
+    except FileNotFoundError:
+        grace_deadline = clock() + 0.25
+        while True:
+            late = _read_steer_ack(bridge_dir, message_id)
+            if late is not None:
+                return late
+            if clock() >= grace_deadline:
+                break
+            await asyncio.sleep(0.025)
+        return PiStrictSteerResult(
+            accepted=None,
+            reason="native_input_delivery_uncertain",
+            detail="Pi extension consumed the steering message without confirmation.",
+        )
+    except OSError:
+        return PiStrictSteerResult(
+            accepted=None,
+            reason="native_input_delivery_uncertain",
+            detail="Could not verify whether Pi consumed the steering message.",
+        )
+    return PiStrictSteerResult(
+        accepted=False,
+        reason="steer_timeout",
+        detail="Pi extension did not acknowledge steering before timeout.",
+    )
 
 
 def enqueue_interrupt(bridge_dir: Path) -> str:
@@ -358,7 +580,7 @@ def enqueue_model_change(
     return model_change_id
 
 
-def _enqueue_payload(bridge_dir: Path, item_id: str, payload: _JsonObject) -> None:
+def _enqueue_payload(bridge_dir: Path, item_id: str, payload: _JsonObject) -> Path:
     inbox = bridge_dir / _INBOX_DIR
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Order-preserving filename. The extension polls ``inbox/*.json`` and
@@ -380,6 +602,7 @@ def _enqueue_payload(bridge_dir: Path, item_id: str, payload: _JsonObject) -> No
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+    return final_path
 
 
 def write_extension_files(

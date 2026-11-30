@@ -280,8 +280,14 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
         def has_active_turn(self, conversation_id: str) -> bool:
             return conversation_id in self._active
 
-        async def get_client(self, conversation_id: str, harness: str) -> httpx.AsyncClient:
-            del conversation_id, harness
+        async def get_client(
+            self,
+            conversation_id: str,
+            harness: str,
+            *,
+            env: dict[str, str] | None = None,
+        ) -> httpx.AsyncClient:
+            del conversation_id, harness, env
 
             def _handler(request: httpx.Request) -> httpx.Response:
                 harness_posts.append(json.loads(request.content))
@@ -479,10 +485,60 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
             assert nat_s_ok.json()["delivery_outcome"] == "steered"
             assert any(p.get("type") == "input_execution_result" for p in harness_posts)
 
-            # pi-native uses async inbox polling without synchronous delivery ack -> refused.
+            # pi-native supports strict steer via synchronous extension acks, carrying
+            # expected_native_turn_id captured by the real external_session_status handler.
             app.state.session_harness_names["conv_pi_nat"] = "pi-native"
             app.state.native_pane_status["conv_pi_nat"] = "running"
-            pi_nat_ref = await client.post(
+
+            # Without a live turn_id, strict steer refuses closed as no_active_turn.
+            pi_no_id = await client.post(
+                "/v1/sessions/conv_pi_nat/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "steer without id"}],
+                    "delivery_mode": "steer",
+                },
+            )
+            assert pi_no_id.status_code == 409
+            assert pi_no_id.json()["reason"] == "no_active_turn"
+
+            status_resp = await client.post(
+                "/v1/sessions/conv_pi_nat/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "running", "response_id": "pi-turn-42"},
+                },
+            )
+            assert status_resp.status_code == 204
+            pi_sse_reply: dict[str, str] = {
+                "body": 'data: {"type": "response.completed", "response": {}}\n\n'
+            }
+
+            async def _pi_and_native_get_client(
+                conversation_id: str,
+                harness: str,
+                *,
+                env: dict[str, str] | None = None,
+            ) -> httpx.AsyncClient:
+                if harness == "pi-native":
+
+                    def _pi_handler(request: httpx.Request) -> httpx.Response:
+                        harness_posts.append(json.loads(request.content))
+                        return httpx.Response(
+                            200,
+                            headers={"content-type": "text/event-stream"},
+                            content=pi_sse_reply["body"].encode("utf-8"),
+                        )
+
+                    return httpx.AsyncClient(
+                        transport=httpx.MockTransport(_pi_handler),
+                        base_url="http://harness",
+                    )
+                return await _native_get_client(conversation_id, harness, env=env)
+
+            monkeypatch.setattr(pm, "get_client", _pi_and_native_get_client)
+            pi_nat_ok = await client.post(
                 "/v1/sessions/conv_pi_nat/events",
                 json={
                     "type": "message",
@@ -491,8 +547,43 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
                     "delivery_mode": "steer",
                 },
             )
+            assert pi_nat_ok.status_code == 202
+            assert pi_nat_ok.json()["delivery_outcome"] == "steered"
+            assert harness_posts[-1].get("strict_native_steer") is True
+            assert harness_posts[-1].get("expected_native_turn_id") == "pi-turn-42"
+
+            pi_sse_reply["body"] = (
+                'data: {"type": "response.failed", "response": {"error": '
+                '{"code": "compacting", "message": "Pi is compacting", "undelivered": true}}}\n\n'
+            )
+            pi_nat_ref = await client.post(
+                "/v1/sessions/conv_pi_nat/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "steer pi compacting"}],
+                    "delivery_mode": "steer",
+                },
+            )
             assert pi_nat_ref.status_code == 409
-            assert pi_nat_ref.json()["reason"] == "harness_unsupported"
+            assert pi_nat_ref.json()["reason"] == "compacting"
+
+            pi_sse_reply["body"] = (
+                'data: {"type": "response.failed", "response": {"error": '
+                '{"code": "native_input_delivery_uncertain", '
+                '"message": "consumed without ack", "undelivered": false}}}\n\n'
+            )
+            pi_nat_ambig = await client.post(
+                "/v1/sessions/conv_pi_nat/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "steer pi uncertain"}],
+                    "delivery_mode": "steer",
+                },
+            )
+            assert pi_nat_ambig.status_code == 502
+            assert pi_nat_ambig.json()["error"] == "steer_ambiguous"
 
             app.state.native_pane_status["conv_nat"] = "idle"
             nat_s_idle = await client.post(
@@ -586,3 +677,207 @@ async def test_codex_side_child_refuses_strict_steer() -> None:
         assert exc_info.value.reason == "harness_unsupported"
     finally:
         await runner_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runner_acp_timer_and_runtime_notice_queue_and_drain_in_fifo_turns() -> None:
+    """Verified runtime notices and queued messages queue on ag-acp and drain in own turns."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    harness_posts: list[dict[str, Any]] = []
+    drained_turn_texts: list[str] = []
+
+    class _FakePM(HarnessProcessManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self._sessions = {"conv_ag"}
+            self._active = {"conv_ag"}
+
+        def has_session(self, conversation_id: str) -> bool:
+            return conversation_id in self._sessions
+
+        def has_active_turn(self, conversation_id: str) -> bool:
+            return conversation_id in self._active
+
+        async def get_client(
+            self,
+            conversation_id: str,
+            harness: str,
+            *,
+            env: dict[str, str] | None = None,
+        ) -> httpx.AsyncClient:
+            del conversation_id, harness, env
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                harness_posts.append(body)
+                if body.get("delivery_mode") == "steer":
+                    return httpx.Response(200, json={"status": "steered"})
+                if "conv_ag" in app.state.active_turns and "injection_id" in body:
+                    return httpx.Response(204)
+                # New turn started by _drain_next_turn: extract the latest user message text
+                # from the history list and return SSE completion.
+                content = body.get("content", [])
+                if isinstance(content, list) and content:
+                    last = content[-1]
+                    if isinstance(last, dict) and last.get("type") == "message":
+                        blocks = last.get("content", [])
+                        text = (
+                            blocks[0]["text"]
+                            if isinstance(blocks, list)
+                            and blocks
+                            and isinstance(blocks[0], dict)
+                            and "text" in blocks[0]
+                            else str(blocks)
+                        )
+                    elif isinstance(last, dict) and "text" in last:
+                        text = str(last["text"])
+                    else:
+                        text = str(last)
+                else:
+                    text = str(content)
+                drained_turn_texts.append(text)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=(
+                        b'data: {"type": "response.created", "response": {"id": "resp_drain"}}\n\n'
+                        b'data: {"type": "response.completed", "response": {}}\n\n'
+                    ),
+                )
+
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler),
+                base_url="http://harness",
+            )
+
+    pm = _FakePM()
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"labels": {}, "claimed": True})
+        ),
+        base_url="http://server",
+    )
+    app = create_runner_app(process_manager=pm, server_client=server_client)
+    hold = asyncio.Event()
+
+    async def _hold_turn() -> None:
+        await hold.wait()
+
+    turn_task = asyncio.create_task(_hold_turn())
+    app.state.active_turns["conv_ag"] = turn_task
+    app.state.live_response_id["conv_ag"] = "resp_ag_live_1"
+    app.state.session_harness_names["conv_ag"] = "ag-acp"
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            # 1. Verified timer notice (runtime_notice=True) queues, NEVER forwards mid-turn.
+            timer_resp = await client.post(
+                "/v1/sessions/conv_ag/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "is_meta": True,
+                    "runtime_notice": True,
+                    "content": [{"type": "input_text", "text": "[System: timer t1 fired]"}],
+                },
+            )
+            assert timer_resp.status_code == 202
+            assert harness_posts == []
+
+            # 2. Server-verified sub-agent wake notice queues too.
+            notice_resp = await client.post(
+                "/v1/sessions/conv_ag/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "runtime_notice": True,
+                    "content": [{"type": "input_text", "text": "[System: sub-agent done]"}],
+                },
+            )
+            assert notice_resp.status_code == 202
+            assert harness_posts == []
+
+            # 3. Explicit delivery_mode="queue" from composer/MCP queues too.
+            queued_resp = await client.post(
+                "/v1/sessions/conv_ag/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "delivery_mode": "queue",
+                    "content": [{"type": "input_text", "text": "queued follow-up"}],
+                },
+            )
+            assert queued_resp.status_code == 202
+            assert queued_resp.json()["delivery_outcome"] == "queued"
+            assert harness_posts == []
+            assert len(app.state.session_message_buffers["conv_ag"]) == 3
+
+            # 4. Untrusted is_meta=True alone (without server-verified runtime_notice) is NOT
+            #    treated as a runner notice; human default steer still forwards mid-turn.
+            untrusted_meta = await client.post(
+                "/v1/sessions/conv_ag/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "is_meta": True,
+                    "content": [{"type": "input_text", "text": "untrusted meta"}],
+                },
+            )
+            assert untrusted_meta.status_code == 202
+            assert len(harness_posts) == 1
+            assert harness_posts[0]["content"] == [
+                {"type": "input_text", "text": "untrusted meta"}
+            ]
+            # Remove the untrusted_meta buffer entry (legacy default-mode steer is also buffered
+            # until turn acks injection_id; here we test the three queued items draining next).
+            app.state.session_message_buffers["conv_ag"].pop()
+
+            # 5. Explicit strict steer forwards synchronously and succeeds without buffering.
+            strict_steer = await client.post(
+                "/v1/sessions/conv_ag/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "strict pivot"}],
+                    "delivery_mode": "steer",
+                },
+            )
+            assert strict_steer.status_code == 202
+            assert strict_steer.json()["delivery_outcome"] == "steered"
+            assert len(harness_posts) == 2
+            assert harness_posts[1]["delivery_mode"] == "steer"
+            assert len(app.state.session_message_buffers["conv_ag"]) == 3
+
+            # 6. End the active turn and drain the runner queue: all three queued items
+            #    (timer, sub-agent notice, explicit queued user message) must dispatch
+            #    as THREE separate turns in FIFO order, never coalesced or dropped.
+            hold.set()
+            await turn_task
+            app.state.active_turns.pop("conv_ag", None)
+            app.state.live_response_id.pop("conv_ag", None)
+            pm._active.discard("conv_ag")
+
+            await app.state.check_and_start_next_turn("conv_ag")
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while app.state.active_turns.get(
+                "conv_ag"
+            ) is not None or app.state.session_message_buffers.get("conv_ag"):
+                assert asyncio.get_running_loop().time() < deadline
+                next_task = app.state.active_turns.get("conv_ag")
+                if next_task is not None:
+                    await asyncio.wait_for(next_task, timeout=5.0)
+                await asyncio.sleep(0.01)
+
+            assert drained_turn_texts == [
+                "[System: timer t1 fired]",
+                "[System: sub-agent done]",
+                "queued follow-up",
+            ]
+            assert "conv_ag" not in app.state.session_message_buffers
+    finally:
+        hold.set()
+        await turn_task
+        await server_client.aclose()

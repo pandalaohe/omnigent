@@ -597,6 +597,7 @@ class TurnContext:
         self._pending_startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._pending_input_claims: dict[str, asyncio.Future[InputExecutionReceipt]] = {}
         self._pending_steer_results: dict[str, asyncio.Future[tuple[bool | None, str | None]]] = {}
+        self._dispatched_steer_keys: set[str] = set()
         self.retry_input = False
         # In-band injections (steering, async completions) the
         # scaffold's ``message`` /events handler pushes here when
@@ -1038,22 +1039,37 @@ class TurnContext:
         self._pending_steer_results[key] = fut
         return fut
 
+    def mark_steer_dispatched(self, key: str | None) -> None:
+        """Record that a strict steer waiter has been handed to the executor."""
+        if key is not None and key in self._pending_steer_results:
+            self._dispatched_steer_keys.add(key)
+
     def resolve_steer_result(
         self, key: str | None, accepted: bool | None, reason: str | None = None
     ) -> None:
         """Resolve a pending strict steer waiter if still waiting."""
         if key is None:
             return
+        self._dispatched_steer_keys.discard(key)
         fut = self._pending_steer_results.pop(key, None)
         if fut is not None and not fut.done():
             fut.set_result((accepted, reason))
 
     def _discard_steer_result(self, key: str) -> None:
+        self._dispatched_steer_keys.discard(key)
         self._pending_steer_results.pop(key, None)
 
-    def _fail_pending_steers(self, reason: str = "no_active_turn") -> None:
+    def _fail_pending_steers(
+        self, reason: str = "no_active_turn", *, include_dispatched: bool = True
+    ) -> None:
         for key in list(self._pending_steer_results):
-            self.resolve_steer_result(key, False, reason)
+            dispatched = key in self._dispatched_steer_keys
+            if dispatched and not include_dispatched:
+                continue
+            if dispatched:
+                self.resolve_steer_result(key, None, "delivery_ambiguous")
+            else:
+                self.resolve_steer_result(key, False, reason)
 
     def _cancel_pending(self) -> None:
         """
@@ -1064,7 +1080,7 @@ class TurnContext:
         :class:`asyncio.CancelledError`. The subclass's
         ``run_turn`` then unwinds to its termination path.
         """
-        self._fail_pending_steers("no_active_turn")
+        self._fail_pending_steers("no_active_turn", include_dispatched=False)
         for tool_future in self._pending_tool_calls.values():
             if not tool_future.done():
                 tool_future.cancel()
