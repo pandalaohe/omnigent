@@ -394,6 +394,96 @@ def test_stable_user_id_is_stable_and_path_safe() -> None:
     assert uid and not set(uid) & set("/\\: ")
 
 
+def test_stable_user_id_windows_uses_os_token_when_env_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    monkeypatch.setattr(_platform, "IS_POSIX", False)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    for var in ("USERNAME", "USER", "LOGNAME", "LNAME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(_platform, "_windows_os_username", lambda: "Admin")
+    monkeypatch.setattr(
+        _platform.getpass,
+        "getuser",
+        lambda: (_ for _ in ()).throw(ModuleNotFoundError("pwd")),
+    )
+
+    expected = hashlib.sha256(b"Admin", usedforsecurity=False).hexdigest()[:12]
+    assert _platform.stable_user_id() == expected
+
+
+def test_stable_user_id_windows_falls_back_when_os_username_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    monkeypatch.setattr(_platform, "IS_POSIX", False)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform, "_windows_os_username", lambda: None)
+    monkeypatch.setattr(_platform.getpass, "getuser", lambda: "FallbackUser")
+
+    expected = hashlib.sha256(b"FallbackUser", usedforsecurity=False).hexdigest()[:12]
+    assert _platform.stable_user_id() == expected
+
+
+def test_windows_os_username_retries_insufficient_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    calls: list[int] = []
+    long_name = "u" * 300
+    last_error = 0
+
+    def fake_get_user_name(buf: object, size_ptr: object) -> int:
+        nonlocal last_error
+        cap = size_ptr._obj.value  # type: ignore[attr-defined]
+        calls.append(cap)
+        if cap <= len(long_name):
+            size_ptr._obj.value = len(long_name) + 1  # type: ignore[attr-defined]
+            last_error = 122
+            return 0
+        buf.value = long_name  # type: ignore[attr-defined]
+        size_ptr._obj.value = len(long_name) + 1  # type: ignore[attr-defined]
+        last_error = 0
+        return 1
+
+    class FakeAdvapi32:
+        GetUserNameW = staticmethod(fake_get_user_name)
+
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.os, "name", "nt")
+    monkeypatch.setattr(
+        ctypes,
+        "WinDLL",
+        lambda name, use_last_error=False: FakeAdvapi32(),
+        raising=False,
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
+
+    assert _platform._windows_os_username() == long_name
+    assert calls == [257, 301]
+
+
+@pytest.mark.windows_only
+def test_stable_user_id_windows_matches_with_stripped_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    native_name = _platform._windows_os_username()
+    assert native_name
+    expected = hashlib.sha256(native_name.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+    monkeypatch.setenv("USERNAME", "conflicting-env-user")
+    monkeypatch.setenv("USER", "conflicting-env-user")
+    assert _platform.stable_user_id() == expected
+    for var in ("USERNAME", "USER", "LOGNAME", "LNAME"):
+        monkeypatch.delenv(var, raising=False)
+    assert _platform.stable_user_id() == expected
+
+
 @pytest.mark.windows_only
 def test_resolve_repo_symlink_dereferences_git_stub(tmp_path: Path) -> None:
     # Real target the Git symlink points at.

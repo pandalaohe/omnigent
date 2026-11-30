@@ -25,6 +25,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 _logger = logging.getLogger(__name__)
 
@@ -566,6 +567,34 @@ def installed_interactive_shells() -> list[str]:
     return ordered
 
 
+def _windows_os_username() -> str | None:
+    """Query the current Windows login name via Win32, independent of env vars."""
+    if not IS_WINDOWS or os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        win_dll: Any = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        advapi32: Any = win_dll("advapi32", use_last_error=True)
+        get_user_name: Any = advapi32.GetUserNameW
+        get_user_name.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+        get_user_name.restype = ctypes.c_int
+        size = ctypes.c_ulong(257)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if get_user_name(buf, ctypes.byref(size)) and buf.value:
+            return buf.value
+        get_last_error: Any = getattr(ctypes, "get_last_error", None)
+        if callable(get_last_error) and get_last_error() == 122 and 257 < size.value <= 65536:
+            buf = ctypes.create_unicode_buffer(size.value)
+            if get_user_name(buf, ctypes.byref(size)) and buf.value:
+                return buf.value
+    except (ImportError, OSError, AttributeError):
+        return None
+    return None
+
+
 def stable_user_id() -> str:
     """
     A stable, filesystem-safe token identifying the current OS user.
@@ -573,8 +602,9 @@ def stable_user_id() -> str:
     Used to namespace per-user scratch directories (e.g.
     ``omnigent-<id>`` / ``claude-<id>`` under the temp dir). On POSIX this is
     the numeric uid, matching historical behavior. Windows has no ``getuid``;
-    derive a short hex digest from the login name so the value is stable across
-    runs and safe to embed in a path.
+    query Win32 ``GetUserNameW`` (so stripped child envs such as
+    ``clean_agent_env()`` match the parent runner) before falling back to
+    ``getpass.getuser()`` / env vars, then derive a short hex digest.
 
     The digest is for path namespacing only — not security — so ``getuser``'s
     value never needs to be recoverable or collision-proof against an
@@ -585,10 +615,12 @@ def stable_user_id() -> str:
     """
     if IS_POSIX and hasattr(os, "getuid"):
         return str(os.getuid())
-    try:
-        name = getpass.getuser()
-    except (OSError, KeyError, ModuleNotFoundError):
-        name = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+    name = _windows_os_username()
+    if not name:
+        try:
+            name = getpass.getuser()
+        except (OSError, KeyError, ModuleNotFoundError):
+            name = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
     return hashlib.sha256(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
