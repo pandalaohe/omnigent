@@ -216,7 +216,11 @@ async def test_injected_revision_survives_late_session_start_and_prunes(monkeypa
     effects = []
     now = [100.0]
     monkeypatch.setattr(
-        runner_app, "time", SimpleNamespace(monotonic=lambda: now[0], time=runner_app.time.time)
+        runner_app,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0], time=runner_app.time.time, time_ns=runner_app.time.time_ns
+        ),
     )
     monkeypatch.setattr(
         claude_native_bridge, "inject_slash_command", lambda *a, **kw: effects.append(kw)
