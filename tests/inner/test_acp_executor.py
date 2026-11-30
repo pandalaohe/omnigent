@@ -3035,31 +3035,41 @@ def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> None:
-    """Real Omnigent + registry MCP catalog stays <= 52 KB with core docs intact."""
+async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ToolManager + registry MCP catalog stays <= 52 KB with core docs intact."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
     from omnigent.inner._acp_omnigent_mcp import (
         _AGY_MCP_CATALOG_BUDGET_BYTES,
-        _AGY_TOOL_PRIORITY_TIERS,
-        _classify_agy_tool,
         _fit_agy_mcp_catalog,
     )
     from omnigent.spec.types import SkillSpec, TerminalEnvSpec
     from omnigent.terminals.registry import TerminalRegistry
-    from omnigent.tools.builtins.read_skill_file import ReadSkillFileTool
-    from omnigent.tools.builtins.sys_terminal import (
-        SysTerminalCloseTool,
-        SysTerminalLaunchTool,
-        SysTerminalListTool,
-        SysTerminalReadTool,
-        SysTerminalRequestAccessTool,
-        SysTerminalSendTool,
-    )
 
+    # Give one skill a bundled resource file so ToolManager registers read_skill_file.
+    skill_dir = tmp_path / "example-skill-00"
+    (skill_dir / "references").mkdir(parents=True)
+    (skill_dir / "references" / "guide.md").write_text("reference body\n")
     skills = [
-        SkillSpec(name=f"example-skill-{index:02d}", description=f"Skill {index}", content="body")
-        for index in range(48)
+        SkillSpec(
+            name="example-skill-00",
+            description="Skill 00",
+            content="body",
+            skill_dir=skill_dir,
+        ),
+        *(
+            SkillSpec(
+                name=f"example-skill-{index:02d}",
+                description=f"Skill {index}",
+                content="body",
+            )
+            for index in range(1, 48)
+        ),
     ]
+    registry = TerminalRegistry()
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: registry)
     spec = AgentSpec(
         spec_version=1,
         spawn=True,
@@ -3068,7 +3078,7 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
         terminals={"bash": TerminalEnvSpec(command="bash"), "zsh": TerminalEnvSpec(command="zsh")},
     )
     manager = ToolManager(
-        AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+        spec,
         peer_messaging_enabled=True,
         os_env_schema_only=True,
         skill_registry=skills,
@@ -3079,19 +3089,7 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
     finally:
         manager.shutdown()
 
-    registry = TerminalRegistry()
-    extra_core_tools = [
-        tool.get_schema()["function"]
-        for tool in (
-            SysTerminalLaunchTool(spec=spec, registry=registry),
-            SysTerminalSendTool(registry=registry),
-            SysTerminalReadTool(registry=registry),
-            SysTerminalListTool(registry=registry),
-            SysTerminalCloseTool(registry=registry),
-            SysTerminalRequestAccessTool(registry),
-            ReadSkillFileTool(skills=skills),
-        )
-    ]
+    # Non-secret snapshot of the current registry MCP servers (imagegen + trilium).
     registry_mcp_tools = [
         {
             "name": "imagegen__generate_image",
@@ -3099,100 +3097,177 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Prompt text for image output."},
-                    "aspect": {"type": "string", "description": "Aspect ratio."},
+                    "aspect": {"type": "string"},
+                    "background": {"type": "string"},
+                    "format": {"type": "string"},
+                    "google_search": {},
+                    "intent": {"type": "string"},
+                    "n": {"type": "integer"},
+                    "prompt": {"type": "string"},
+                    "quality": {"type": "string"},
+                    "route": {"type": "string"},
+                    "size": {"type": "string"},
+                    "thinking_level": {},
+                    "timeout_s": {},
                 },
                 "required": ["prompt"],
             },
         },
         {
             "name": "imagegen__check",
-            "description": "Return image provider diagnostics.",
+            "description": "Run provider diagnostics and return image gateway readiness.",
             "parameters": {"type": "object", "properties": {}},
         },
         {
             "name": "imagegen__compare_image",
-            "description": "Render the same prompt across routes side by side.",
+            "description": "Render the same prompt across routes at a matching tier side by side.",
             "parameters": {
                 "type": "object",
-                "properties": {"prompt": {"type": "string", "description": "Prompt text."}},
+                "properties": {
+                    "aspect": {"type": "string"},
+                    "background": {"type": "string"},
+                    "google_search": {},
+                    "intent": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "providers": {},
+                    "quality": {"type": "string"},
+                    "routes": {},
+                    "size": {"type": "string"},
+                    "thinking_level": {},
+                    "timeout_s": {},
+                },
                 "required": ["prompt"],
             },
         },
         {
             "name": "imagegen__img2img",
-            "description": "Edit an image using one or more raster references.",
+            "description": "Edit using one or more base64 raster references and return PNG.",
             "parameters": {
                 "type": "object",
-                "properties": {"prompt": {"type": "string", "description": "Edit instruction."}},
+                "properties": {
+                    "aspect": {"type": "string"},
+                    "background": {"type": "string"},
+                    "google_search": {},
+                    "prompt": {"type": "string"},
+                    "quality": {"type": "string"},
+                    "ref_image": {},
+                    "ref_images": {},
+                    "route": {"type": "string"},
+                    "size": {"type": "string"},
+                    "thinking_level": {},
+                    "timeout_s": {},
+                },
                 "required": ["prompt"],
             },
         },
         {
             "name": "trilium__search_notes",
-            "description": "Search notes in the knowledge base.",
+            "description": "Search for notes in the knowledge base using search syntax.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search query string."},
-                    "limit": {"type": "number", "description": "Maximum results."},
+                    "ancestorNoteId": {
+                        "type": "string",
+                        "description": "Limit search to a subtree rooted at this note ID.",
+                    },
+                    "fastSearch": {
+                        "type": "boolean",
+                        "description": "Skip content search and match only titles and attributes.",
+                    },
+                    "includeArchivedNotes": {
+                        "type": "boolean",
+                        "description": "Include archived notes in search results.",
+                    },
+                    "limit": {
+                        "type": "number",
+                        "description": "Maximum number of results to return. Defaults to 10.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query in Trilium search syntax.",
+                    },
                 },
                 "required": ["query"],
             },
         },
         {
             "name": "trilium__get_note",
-            "description": "Read a note's metadata by ID.",
+            "description": "Get a note's metadata by its ID.",
             "parameters": {
                 "type": "object",
-                "properties": {"noteId": {"type": "string", "description": "Note ID."}},
+                "properties": {
+                    "noteId": {"type": "string", "description": "The ID of the note to retrieve."}
+                },
                 "required": ["noteId"],
             },
         },
         {
             "name": "trilium__get_note_content",
-            "description": "Read the full content of a note by ID.",
+            "description": "Read the full content of a note by its ID.",
             "parameters": {
                 "type": "object",
-                "properties": {"noteId": {"type": "string", "description": "Note ID."}},
+                "properties": {
+                    "noteId": {"type": "string", "description": "The ID of the note to read."}
+                },
                 "required": ["noteId"],
             },
         },
         {
             "name": "trilium__get_attachment_content",
-            "description": "Read text content of a note attachment.",
+            "description": "Read the text content of a text-based attachment.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "attachmentId": {"type": "string", "description": "Attachment ID."}
+                    "attachmentId": {
+                        "type": "string",
+                        "description": "The ID of the attachment to read.",
+                    }
                 },
                 "required": ["attachmentId"],
             },
         },
         {
             "name": "trilium__get_child_notes",
-            "description": "List immediate child notes of a parent note.",
+            "description": "Get the immediate child notes of a note.",
             "parameters": {
                 "type": "object",
-                "properties": {"noteId": {"type": "string", "description": "Parent note ID."}},
+                "properties": {
+                    "noteId": {
+                        "type": "string",
+                        "description": "The ID of the parent note (use 'root' for top-level).",
+                    }
+                },
                 "required": ["noteId"],
             },
         },
         {
             "name": "trilium__get_subtree",
-            "description": "Fetch a nested subtree of notes.",
+            "description": "Get a nested subtree of notes starting from a given note.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "noteId": {"type": "string", "description": "Root note ID."},
-                    "depth": {"type": "number", "description": "Traversal depth."},
+                    "depth": {
+                        "type": "number",
+                        "description": "How many levels deep to traverse (1-5). Defaults to 2.",
+                    },
+                    "noteId": {
+                        "type": "string",
+                        "description": "The ID of the root note for the subtree.",
+                    },
                 },
                 "required": ["noteId"],
             },
         },
+        # Namespaced MCP tools whose server prefix matches a builtin prefix must
+        # stay in the non-core default tier rather than claiming core protection.
+        {
+            "name": "sys_terminal__lookup",
+            "description": "External MCP tool sharing a builtin prefix. " * 20,
+            "parameters": {"type": "object", "properties": {}},
+        },
     ]
 
-    full_tools = [*builtin_tools, *extra_core_tools, *registry_mcp_tools]
+    full_tools = [*builtin_tools, *registry_mcp_tools]
     fitted = _fit_agy_mcp_catalog(full_tools)
     fitted_bytes = len(
         json.dumps(
@@ -3204,44 +3279,53 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
 
     source_by_name = {tool["name"]: tool for tool in full_tools}
     fitted_by_name = {tool["name"]: tool for tool in fitted}
-    core_names = {
-        name
-        for name in source_by_name
-        if _AGY_TOOL_PRIORITY_TIERS[_classify_agy_tool(name)[0]].core
-    }
-    expected_core_sample = {
-        "sys_session_create",
+    # Independent core expectation — never derived from the classifier under test.
+    expected_core = {
+        "load_skill",
+        "read_skill_file",
         "sys_session_send",
         "sys_session_list",
         "sys_session_get_info",
         "sys_session_get_history",
+        "sys_session_create",
+        "sys_session_close",
         "sys_session_handover",
-        "sys_read_inbox",
-        "sys_call_async",
-        "sys_timer_set",
+        "sys_session_rename",
+        "sys_session_update",
+        "sys_session_archive",
+        "sys_session_unarchive",
+        "sys_session_message",
+        "sys_session_link_pr",
         "sys_terminal_launch",
         "sys_terminal_send",
         "sys_terminal_read",
+        "sys_terminal_list",
+        "sys_terminal_close",
+        "sys_terminal_request_access",
+        "sys_read_inbox",
+        "sys_call_async",
+        "sys_cancel_async",
+        "sys_cancel_task",
+        "sys_timer_set",
+        "sys_timer_cancel",
         "ask_user_async",
         "open_in_panel",
         "ui_open_file",
         "list_comments",
         "update_comment",
-        "load_skill",
-        "read_skill_file",
         "browser_navigate",
         "browser_snapshot",
         "browser_click",
         "browser_type",
         "browser_screenshot",
     }
-    assert expected_core_sample <= core_names
-    for name in core_names:
+    assert expected_core <= set(source_by_name)
+    for name in expected_core:
         assert name in fitted_by_name, f"core tool dropped: {name}"
         assert fitted_by_name[name]["description"] == source_by_name[name]["description"]
         assert fitted_by_name[name]["parameters"] == source_by_name[name]["parameters"]
 
-    # Redundant and low-value tools are dropped rather than cutting core descriptions.
+    # Redundant, low-value, and colliding-prefix external MCP tools drop first.
     for low_value in (
         "sys_os_read",
         "sys_os_shell",
@@ -3249,6 +3333,7 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
         "sys_journal_read",
         "memory_search",
         "sys_instruction_layers_read",
+        "sys_terminal__lookup",
     ):
         assert low_value in source_by_name
         assert low_value not in fitted_by_name
@@ -3261,7 +3346,12 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
             ("browser_", "sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
         )
         and tool["name"]
-        not in ("sys_session_create", "sys_scheduled_task_create", "sys_scheduled_task_update")
+        not in (
+            "sys_session_create",
+            "sys_scheduled_task_create",
+            "sys_scheduled_task_update",
+            "sys_terminal__lookup",
+        )
     ]
     child_fitted = _fit_agy_mcp_catalog(child_headless)
     child_bytes = len(
@@ -3307,7 +3397,12 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
                 ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
             )
             and tool["name"]
-            not in ("sys_session_create", "sys_scheduled_task_create", "sys_scheduled_task_update")
+            not in (
+                "sys_session_create",
+                "sys_scheduled_task_create",
+                "sys_scheduled_task_update",
+                "sys_terminal__lookup",
+            )
         ]
         ex._omnigent_tools = child_with_browser
         await ex._sync_session_mcp_tools()
@@ -3329,14 +3424,14 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog() -> N
             assert basic in ex._bridge_tool_aliases
         assert (
             turn2_by_name["sys_terminal_launch"]["description"]
-            == (source_by_name["sys_terminal_launch"]["description"])
+            == source_by_name["sys_terminal_launch"]["description"]
         )
     finally:
         ex._mcp.close()
 
 
 def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixture) -> None:
-    """Core-only overflow trims lower core tiers first and drops before blowing the cap."""
+    """Core-only overflow drops lower core tools, restores survivor docs, and stays <= 52 KB."""
     import copy
 
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
@@ -3345,7 +3440,8 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
         _fit_agy_mcp_catalog,
     )
 
-    # Core tools whose validation schemas alone exceed 52 KB: lower core tier drops first.
+    # Core tools whose validation schemas alone exceed 52 KB: lower core tool drops and
+    # surviving tools recover their original descriptions within the remaining budget.
     big_schema = {
         "type": "object",
         "properties": {f"field_{i:03d}": {"type": "string"} for i in range(1100)},
@@ -3376,8 +3472,11 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
     )
     assert fitted_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
     assert [tool["name"] for tool in fitted] == ["load_skill", "browser_navigate"]
+    assert fitted[0]["description"] == "Load a skill."
+    assert fitted[1]["description"] == "Navigate to URL."
 
-    # A single oversized core tool stays retained (never emptied) and logs a warning.
+    # A single tool whose schema alone exceeds 52 KB is dropped (never published over
+    # budget) and logs a warning.
     single_huge = [
         {
             "name": "load_skill",
@@ -3390,8 +3489,17 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
     ]
     with caplog.at_level("WARNING"):
         single_fitted = _fit_agy_mcp_catalog(single_huge)
-    assert [tool["name"] for tool in single_fitted] == ["load_skill"]
-    assert any("exceeds the" in record.message for record in caplog.records)
+    assert single_fitted == []
+    assert (
+        len(
+            json.dumps(
+                {"tools": [_mcp_tool_schema_from_spec(tool) for tool in single_fitted]},
+                separators=(",", ":"),
+            )
+        )
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    assert any("dropped all 1 tool(s)" in record.message for record in caplog.records)
 
 
 @pytest.mark.asyncio
