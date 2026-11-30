@@ -88,14 +88,26 @@ def strip_http_cancel_stamp(data: dict[str, Any]) -> None:
     data.pop("_cancel_generation", None)
 
 
+def conv_cancel_generation(conv: object) -> int:
+    """Return *conv*'s non-negative integer cancel generation, defaulting to 0."""
+    raw = getattr(conv, "cancel_generation", 0)
+    return raw if type(raw) is int and raw >= 0 else 0
+
+
+def conv_cancel_fenced_generation(conv: object) -> int | None:
+    """Return *conv*'s active cancel-fence generation, or ``None`` if unfenced."""
+    raw = getattr(conv, "cancel_fenced_generation", None)
+    return raw if type(raw) is int and raw >= 0 else None
+
+
 def subtree_cancel_admission(conv: Conversation) -> int:
     """Refuse new work while *conv* is fenced by subtree cancel; else return generation."""
-    if conv.cancel_fenced_generation is not None:
+    if conv_cancel_fenced_generation(conv) is not None:
         raise OmnigentError(
             SUBTREE_CANCEL_IN_PROGRESS_DETAIL,
             code=ErrorCode.CONFLICT,
         )
-    return conv.cancel_generation
+    return conv_cancel_generation(conv)
 
 
 def is_runner_subtree_cancelled_response(response: Any) -> bool:

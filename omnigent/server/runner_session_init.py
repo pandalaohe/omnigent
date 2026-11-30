@@ -446,7 +446,8 @@ class RunnerSessionInitializer:
             if (
                 key[:5] != session_key
                 or current_archive not in key[5]
-                or key[7:-1]
+                or key[-1] != conversation.cancel_generation
+                or key[7:-2]
                 != (
                     conversation.labels.get(PERMISSION_STATE_LABEL_KEY),
                     conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY),

@@ -15676,7 +15676,12 @@ async def test_codex_side_chat_message_drives_parent_thread_without_child_init(
     assert forwarded == [
         (
             f"/v1/sessions/{parent['id']}/events",
-            {"type": "message", "content": content, "codex_side_thread_id": "thread_side"},
+            {
+                "type": "message",
+                "content": content,
+                "codex_side_thread_id": "thread_side",
+                "codex_side_session_id": child_id,
+            },
         )
     ]
 

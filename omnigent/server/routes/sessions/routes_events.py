@@ -4146,7 +4146,7 @@ def register_events_routes(
                 compact_cancel_gen = conv.cancel_generation
             compact_payload: dict[str, Any] = {
                 "type": _COMPACT_TYPE,
-                "_cancel_generation": compact_cancel_gen,
+                **({"_cancel_generation": compact_cancel_gen} if compact_cancel_gen > 0 else {}),
             }
             runner_result = await _forward_session_change_to_runner(
                 session_id,

@@ -10705,12 +10705,17 @@ def _build_native_terminal_message_event(
     # harness MessageEvent forwards into ExecutorConfig.model). The
     # claude-native executor applies the ``/model`` switch and the message
     # inject as ONE locked step, so the switch can't race the message.
-    from omnigent.server.subtree_cancel import parse_cancel_generation_stamp
+    from omnigent.server.subtree_cancel import (
+        conv_cancel_generation,
+        parse_cancel_generation_stamp,
+    )
 
     carried_cancel_gen = parse_cancel_generation_stamp(body.data)
-    event["_cancel_generation"] = (
-        carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
+    native_cancel_stamp = (
+        carried_cancel_gen if carried_cancel_gen is not None else conv_cancel_generation(conv)
     )
+    if native_cancel_stamp > 0:
+        event["_cancel_generation"] = native_cancel_stamp
     if model_override is not None:
         event["model_override"] = model_override
     return event
@@ -11616,7 +11621,8 @@ async def _forward_event_to_runner(
 
     forwarded_data = dict(body.data)
     strip_client_cancel_keys(forwarded_data)
-    carried_cancel_gen = parse_cancel_generation_stamp(body.data)
+    carried_cancel_gen = parse_cancel_generation_stamp(forwarded_data)
+    forwarded_data.pop("_cancel_generation", None)
     cancel_stamp = carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
     if (
         file_store is not None
@@ -11667,7 +11673,7 @@ async def _forward_event_to_runner(
     runner_body: dict[str, Any] = {
         **forwarded_data,
         "type": body.type,
-        "_cancel_generation": cancel_stamp,
+        **({"_cancel_generation": cancel_stamp} if cancel_stamp > 0 else {}),
         "usage_admission": usage_admission,
         "agent_id": conv.agent_id,
         # model tags the ResponseObject for REPL rendering.
@@ -12682,7 +12688,7 @@ async def _forward_codex_side_chat_turn(
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             "codex_side_session_id": conv.id,
-            "_cancel_generation": side_cancel_stamp,
+            **({"_cancel_generation": side_cancel_stamp} if side_cancel_stamp > 0 else {}),
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
             **(
                 {"reasoning_effort": conv.reasoning_effort}
