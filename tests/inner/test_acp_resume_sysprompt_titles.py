@@ -750,3 +750,149 @@ def test_store_fork_drops_acp_session_id_and_auto_title_disabled_labels(db_uri: 
     assert ACP_SESSION_ID_LABEL_KEY not in forked.labels
     assert AUTO_TITLE_DISABLED_LABEL_KEY not in forked.labels
     assert forked.labels.get("custom.keep") == "yes"
+
+
+@pytest.mark.asyncio
+async def test_session_info_update_ignores_mismatched_session_id(tmp_path: Path) -> None:
+    """Titles from another ACP sessionId are ignored and do not poison deduplication."""
+    cmd = _write_fake_acp_agent(
+        tmp_path,
+        init_result=_AGY_1520_INIT_RESULT,
+        handlers="""
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "20e04c3e-bound-sid"}})
+    elif method == "session/prompt":
+        sid = req["params"]["sessionId"]
+        other = "20e04c3e-other-sid"
+        notify(other, {"sessionUpdate": "session_info_update", "title": "Spoofed"})
+        notify(other, {"sessionUpdate": "session_info_update", "title": "Real Title"})
+        notify(sid, {"sessionUpdate": "session_info_update", "title": "Real Title"})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+""",
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=cmd, name="AG ACP", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    try:
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+                system_prompt="",
+            )
+        ]
+    finally:
+        await ex.close()
+
+    assert [ev.title for ev in events if isinstance(ev, SessionAutoTitle)] == ["Real Title"]
+
+
+@pytest.mark.asyncio
+async def test_fresh_session_id_not_retained_when_first_prompt_fails(tmp_path: Path) -> None:
+    """A failed initial prompt never exposes or retains the unseeded fresh session ID."""
+    cmd = _write_fake_acp_agent(
+        tmp_path,
+        init_result=_AGY_1520_INIT_RESULT,
+        handlers="""
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "20e04c3e-unseeded",
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]},
+            },
+        })
+    elif method == "session/prompt":
+        err = {"code": -32000, "message": "transient error"}
+        send({"jsonrpc": "2.0", "id": rid, "error": err})
+""",
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=cmd, name="AG ACP", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    observed_ids: list[str | None] = []
+    try:
+        async for _ in ex.run_turn(
+            messages=[{"role": "user", "content": "first"}],
+            tools=[],
+            system_prompt="Rules.",
+        ):
+            observed_ids.append(ex.acp_session_id)
+        final_id = ex.acp_session_id
+        retained_last_id = ex._last_session_id
+    finally:
+        await ex.close()
+
+    assert all(sid is None for sid in observed_ids)
+    assert final_id is None
+    assert retained_last_id is None
+
+
+@pytest.mark.asyncio
+async def test_warm_resume_auth_retry_timeout_falls_back_to_cold_session_new(
+    tmp_path: Path,
+) -> None:
+    """A stalled authenticated retry during session/resume falls back to session/new."""
+    log_file = tmp_path / "rpc_log.jsonl"
+    init_auth_resume = {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": False,
+            "sessionCapabilities": {"resume": {}},
+        },
+        "authMethods": [{"id": "cached_token"}],
+        "_meta": {"defaultAuthMethodId": "cached_token"},
+    }
+    cmd = _write_fake_acp_agent(
+        tmp_path,
+        init_result=init_auth_resume,
+        log_file=log_file,
+        handlers="""
+    elif method == "session/resume":
+        if not globals().get("authed"):
+            err = {"code": -32000, "message": "Authentication required"}
+            send({"jsonrpc": "2.0", "id": rid, "error": err})
+        # On retry after authenticate, stall to verify the reattach timeout covers auth + retry.
+    elif method == "authenticate":
+        globals()["authed"] = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/new":
+        new_sid = "20e04c3e-new-after-auth-timeout"
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": new_sid}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+""",
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=cmd, name="AG ACP", omnigent_mcp=False, init_timeout_s=1.2),
+        cwd=str(tmp_path),
+    )
+    try:
+        events = [
+            ev
+            async for ev in ex.run_turn(
+                messages=[{"role": "user", "content": "Hello"}],
+                tools=[],
+                system_prompt="Rules.",
+                config=ExecutorConfig(extra={"acp_session_id": "20e04c3e-stalled-auth-sid"}),
+            )
+        ]
+        bound_session_id = ex.acp_session_id
+    finally:
+        await ex.close()
+
+    requests = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert [r["method"] for r in requests] == [
+        "initialize",
+        "session/resume",
+        "authenticate",
+        "session/resume",
+        "session/new",
+        "session/prompt",
+    ]
+    assert bound_session_id == "20e04c3e-new-after-auth-timeout"
+    assert any(isinstance(ev, TurnComplete) for ev in events)

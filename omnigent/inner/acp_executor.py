@@ -1591,6 +1591,7 @@ class AcpExecutor(Executor):
 
         self._session_id: str | None = None
         self._last_session_id: str | None = None
+        self._session_context_established: bool = False
         self._initialized: bool = False
         self._initialization_deadline: float | None = None
         self._image_supported: bool = False
@@ -2391,7 +2392,7 @@ class AcpExecutor(Executor):
             else []
         )
 
-    async def _authenticate(self, method_id: str) -> None:
+    async def _authenticate(self, method_id: str, *, timeout: float | None = None) -> None:
         """Send ACP ``authenticate`` with *method_id* and latch success.
 
         Called reactively from :meth:`_ensure_session` after ``session/new``
@@ -2401,7 +2402,7 @@ class AcpExecutor(Executor):
         auth_resp = await self._rpc(
             _AGENT_METHOD_AUTHENTICATE,
             {"methodId": method_id},
-            timeout=self._config.init_timeout_s,
+            timeout=self._config.init_timeout_s if timeout is None else timeout,
         )
         if "error" in auth_resp:
             error = auth_resp["error"]
@@ -2410,7 +2411,12 @@ class AcpExecutor(Executor):
         self._authenticated = True
 
     async def _authenticate_and_retry_session_rpc(
-        self, method: str, resp: _AcpJsonObject, params: _AcpJsonObject
+        self,
+        method: str,
+        resp: _AcpJsonObject,
+        params: _AcpJsonObject,
+        *,
+        timeout: float | None = None,
     ) -> _AcpJsonObject:
         """Authenticate with an advertised headless method and retry *method* once."""
         method_id = _unattended_auth_method_id(self._auth_advertisement)
@@ -2424,16 +2430,9 @@ class AcpExecutor(Executor):
                     f"malformed authMethods): {message}"
                 )
             return resp
-        await self._authenticate(method_id)
-        return await self._rpc(method, params, timeout=self._config.init_timeout_s)
-
-    async def _authenticate_and_retry_session_new(
-        self, resp: _AcpJsonObject, params: _AcpJsonObject
-    ) -> _AcpJsonObject:
-        """Authenticate with an advertised headless method and retry ``session/new`` once."""
-        return await self._authenticate_and_retry_session_rpc(
-            _AGENT_METHOD_SESSION_NEW, resp, params
-        )
+        rpc_timeout = self._config.init_timeout_s if timeout is None else timeout
+        await self._authenticate(method_id, timeout=rpc_timeout)
+        return await self._rpc(method, params, timeout=rpc_timeout)
 
     def _session_system_prompt_meta(self, system_prompt: str) -> _AcpJsonObject | None:
         """Build native ``_meta`` system-prompt append payload when advertised."""
@@ -2465,7 +2464,6 @@ class AcpExecutor(Executor):
             raise RuntimeError(f"ACP {method} crossed process generation")
         self._context_source.bind(attempt, server_session_id or session_id)
         self._session_id = session_id
-        self._last_session_id = session_id
         # Capture the agent's advertised model from session config options, so a
         # turn's usage can name it.
         if isinstance(result, dict):
@@ -2516,8 +2514,8 @@ class AcpExecutor(Executor):
         candidate_id = resume_session_id or self._last_session_id
 
         if candidate_id:
-            # Cap reattach attempts so a stalled resume/load leaves budget for
-            # cold session/new fallback within the startup deadline.
+            # Cap reattach attempts (including auth retry) so a stalled or
+            # failing reattach leaves budget for cold session/new fallback.
             reattach_timeout = min(15.0, self._config.init_timeout_s / 4.0)
             if self._resume_supported:
                 resume_params: _AcpJsonObject = {
@@ -2528,27 +2526,31 @@ class AcpExecutor(Executor):
                 if sp_meta is not None:
                     resume_params["_meta"] = sp_meta
                 try:
-                    resp = await self._rpc(
-                        _AGENT_METHOD_SESSION_RESUME,
-                        resume_params,
-                        timeout=reattach_timeout,
-                    )
-                    if (
-                        "error" in resp
-                        and not self._authenticated
-                        and _is_auth_required_error(resp["error"])
-                    ):
-                        resp = await self._authenticate_and_retry_session_rpc(
-                            _AGENT_METHOD_SESSION_RESUME, resp, resume_params
+                    async with asyncio.timeout(reattach_timeout):
+                        resp = await self._rpc(
+                            _AGENT_METHOD_SESSION_RESUME,
+                            resume_params,
+                            timeout=reattach_timeout,
                         )
-                except TimeoutError:
+                        if (
+                            "error" in resp
+                            and not self._authenticated
+                            and _is_auth_required_error(resp["error"])
+                        ):
+                            resp = await self._authenticate_and_retry_session_rpc(
+                                _AGENT_METHOD_SESSION_RESUME,
+                                resp,
+                                resume_params,
+                                timeout=reattach_timeout,
+                            )
+                except (TimeoutError, RuntimeError) as exc:
                     logger.warning(
-                        "acp[%s] session/resume timed out after %.1fs for %s; trying fallback",
+                        "acp[%s] session/resume failed for %s (%s); trying fallback",
                         self._config.name,
-                        reattach_timeout,
                         candidate_id,
+                        exc or f"timed out after {reattach_timeout:.1f}s",
                     )
-                    resp = {"error": {"message": "session/resume timed out"}}
+                    resp = {"error": {"message": str(exc) or "session/resume timed out"}}
                 if "error" not in resp:
                     session_id = self._bind_session_result(
                         attempt,
@@ -2556,6 +2558,8 @@ class AcpExecutor(Executor):
                         fallback_session_id=candidate_id,
                         method=_AGENT_METHOD_SESSION_RESUME,
                     )
+                    self._last_session_id = session_id
+                    self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
                     return session_id
@@ -2578,27 +2582,31 @@ class AcpExecutor(Executor):
                     load_params["_meta"] = sp_meta
                 self._replaying_load = True
                 try:
-                    resp = await self._rpc(
-                        _AGENT_METHOD_SESSION_LOAD,
-                        load_params,
-                        timeout=reattach_timeout,
-                    )
-                    if (
-                        "error" in resp
-                        and not self._authenticated
-                        and _is_auth_required_error(resp["error"])
-                    ):
-                        resp = await self._authenticate_and_retry_session_rpc(
-                            _AGENT_METHOD_SESSION_LOAD, resp, load_params
+                    async with asyncio.timeout(reattach_timeout):
+                        resp = await self._rpc(
+                            _AGENT_METHOD_SESSION_LOAD,
+                            load_params,
+                            timeout=reattach_timeout,
                         )
-                except TimeoutError:
+                        if (
+                            "error" in resp
+                            and not self._authenticated
+                            and _is_auth_required_error(resp["error"])
+                        ):
+                            resp = await self._authenticate_and_retry_session_rpc(
+                                _AGENT_METHOD_SESSION_LOAD,
+                                resp,
+                                load_params,
+                                timeout=reattach_timeout,
+                            )
+                except (TimeoutError, RuntimeError) as exc:
                     logger.warning(
-                        "acp[%s] session/load timed out after %.1fs for %s; falling back to new",
+                        "acp[%s] session/load failed for %s (%s); falling back to new",
                         self._config.name,
-                        reattach_timeout,
                         candidate_id,
+                        exc or f"timed out after {reattach_timeout:.1f}s",
                     )
-                    resp = {"error": {"message": "session/load timed out"}}
+                    resp = {"error": {"message": str(exc) or "session/load timed out"}}
                 finally:
                     self._replaying_load = False
                 if "error" not in resp:
@@ -2608,6 +2616,8 @@ class AcpExecutor(Executor):
                         fallback_session_id=candidate_id,
                         method=_AGENT_METHOD_SESSION_LOAD,
                     )
+                    self._last_session_id = session_id
+                    self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
                     return session_id
@@ -2641,7 +2651,9 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SESSION_NEW, params, timeout=self._config.init_timeout_s
         )
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
-            resp = await self._authenticate_and_retry_session_new(resp, params)
+            resp = await self._authenticate_and_retry_session_rpc(
+                _AGENT_METHOD_SESSION_NEW, resp, params
+            )
         if "error" in resp:
             raise RuntimeError(
                 f"ACP session/new failed: {resp['error'].get('message', resp['error'])}"
@@ -4126,7 +4138,7 @@ class AcpExecutor(Executor):
     @property
     def acp_session_id(self) -> str | None:
         """Return the active ACP session ID once context has been established."""
-        if self._session_id is None or not self._system_prompt_sent:
+        if self._session_id is None or not self._session_context_established:
             return None
         return self._session_id
 
@@ -4134,6 +4146,7 @@ class AcpExecutor(Executor):
         """Forget state that is only valid for the current ACP session."""
         self._context_source.reset_session()
         self._session_id = None
+        self._session_context_established = False
         self._initial_model = None
         self._active_model = None
         self._active_mode = None
@@ -4153,6 +4166,7 @@ class AcpExecutor(Executor):
         self._system_prompt_sent = False
         self._native_system_prompt_sent = False
         self._replaying_load = False
+        self._last_session_title = None
         self._pending_auto_title = None
         self._tool_names.clear()
         self._tool_inputs.clear()
@@ -4399,9 +4413,10 @@ class AcpExecutor(Executor):
         elif update_type == "current_mode_update":
             self._note_session_modes(update)
         elif update_type == _UPDATE_SESSION_INFO:
-            title = self._extract_session_info_title(update)
-            if title is not None:
-                events.append(SessionAutoTitle(title=title))
+            if self._session_id is not None and update_session_id == self._session_id:
+                title = self._extract_session_info_title(update)
+                if title is not None:
+                    events.append(SessionAutoTitle(title=title))
 
         return events
 
@@ -5430,6 +5445,9 @@ class AcpExecutor(Executor):
                 elif (
                     isinstance(update, dict)
                     and update.get("sessionUpdate") == _UPDATE_SESSION_INFO
+                    and self._session_id is not None
+                    and isinstance(params, dict)
+                    and params.get("sessionId") == self._session_id
                 ):
                     title = self._extract_session_info_title(update)
                     if title is not None:
@@ -5776,6 +5794,8 @@ class AcpExecutor(Executor):
                         yield ExecutorError(message=error_msg, retryable=True)
                         return
                     result = response.get("result", {}) if isinstance(response, dict) else {}
+                    self._session_context_established = True
+                    self._last_session_id = session_id
                     stop_reason = result.get("stopReason") if isinstance(result, dict) else None
                     if (
                         not prompt_wait_declined
