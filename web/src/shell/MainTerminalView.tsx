@@ -24,8 +24,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { Button } from "@/components/ui/button";
+import { subscribeTerminalLaunches, terminalLaunchMode } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
 import {
   AGENT_TERMINAL_IDS,
@@ -67,17 +69,15 @@ interface MainTerminalViewProps {
    * Terminal tab key to focus when the view opens, e.g.
    * `"terminal:terminal_zsh_main"` from opening a shell in the rail.
    * Falsy values (null / the PANEL_NO_TERMINAL_KEY
-   * sentinel) leave the agent-terminal auto-selection in place; an
-   * unknown or closed key falls back the same way once terminals load.
+   * sentinel) show the agent terminal. An absent shell shows the agent
+   * terminal once there is no launch in flight for that shell.
    */
   initialTerminalKey?: string | null;
   /**
    * False while the surface is mounted but hidden behind the chat view
    * (the pre-warmed overlay in MainAgentSurface). The WS attach and
-   * xterm buffer stay alive so flipping to Terminal is instant; on the
-   * visible→hidden edge a user-shell selection resets to the agent
-   * terminal so the next open targets the agent pane, matching the old
-   * unmount-on-close behavior. Default true.
+   * xterm buffer stay alive so flipping to Terminal is instant. The hidden
+   * view prewarms the agent terminal. Default true.
    */
   visible?: boolean;
   /** A visible grid cell may be inactive and must not claim keyboard focus. */
@@ -157,18 +157,32 @@ export function MainTerminalView({
   // The agent's own terminal (SDK REPL / native vendor pane) — the
   // auto-selection target and the pane the pill's Terminal view shows.
   const agentTerminal = useMemo(() => findAgentTerminal(terminals), [terminals]);
-  // Seed from the explicit target so the mount-time validity effect
-  // below sees the requested key already in place — a separate
-  // set-on-mount effect would race it (both fire in the same commit
-  // with the initial "" in the validity closure, and its
-  // terminals[0] fallback would win).
-  const [activeKey, setActiveKey] = useState(initialTerminalKey || "");
-  // Apply a rail retarget before recovery effects can act on the old selection.
-  const [previousInitialTerminalKey, setPreviousInitialTerminalKey] = useState(initialTerminalKey);
-  if (previousInitialTerminalKey !== initialTerminalKey) {
-    setPreviousInitialTerminalKey(initialTerminalKey);
-    if (initialTerminalKey) setActiveKey(initialTerminalKey);
+  const requestedKey = visible ? (initialTerminalKey ?? "") : "";
+  const [previousRequestedKey, setPreviousRequestedKey] = useState(requestedKey);
+  const [selectedKey, setSelectedKey] = useState(requestedKey);
+  if (previousRequestedKey !== requestedKey) {
+    setPreviousRequestedKey(requestedKey);
+    setSelectedKey(requestedKey);
   }
+  const selectedTerminal = terminals.find((terminal) => terminalTabKey(terminal) === selectedKey);
+  // The view can switch before this observer sees the new shell in the list.
+  // Keep the requested key and wait while that shell's create is in flight.
+  const shellStarting = useSyncExternalStore(subscribeTerminalLaunches, () =>
+    Boolean(
+      selectedKey &&
+      !selectedTerminal &&
+      !isAgentTerminalKey(selectedKey) &&
+      terminalLaunchMode(selectedKey.slice("terminal:".length)) !== null,
+    ),
+  );
+  // Once a nonempty list rules out a stale target, keep the fallback selected.
+  useEffect(() => {
+    if (selectedKey && !selectedTerminal && !shellStarting && terminals.length > 0) {
+      setSelectedKey("");
+    }
+  }, [selectedKey, selectedTerminal, shellStarting, terminals.length]);
+  const activeTerminal = selectedTerminal ?? (shellStarting ? null : agentTerminal);
+  const activeKey = activeTerminal ? terminalTabKey(activeTerminal) : selectedKey;
   const { getStatus, setTerminalConnectionState, markTerminalActive } =
     useTerminalStatuses(terminals);
   const runnerOffline = runnerOnline === false;
@@ -222,34 +236,6 @@ export function MainTerminalView({
   // terminal already sits above the keyboard. (Fixed overlays like the mobile
   // TerminalsPanel still pad themselves with useIOSNativeKeyboardInset.)
 
-  // Auto-select on mount / when the active terminal disappears. The
-  // fallback prefers the agent's own terminal so a closed shell drops
-  // back to it, not an arbitrary sibling shell. While the list is
-  // still loading (length 0), leave a pending explicit key in place
-  // instead of resetting it — the empty state renders off
-  // `activeTerminal === null` regardless.
-  useEffect(() => {
-    if (terminals.length === 0) return;
-    const stillValid = terminals.some((t) => terminalTabKey(t) === activeKey);
-    if (!stillValid) setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");
-  }, [terminals, agentTerminal, activeKey]);
-
-  // While hidden, drop a user-shell selection back to the agent terminal.
-  // The surface used to unmount on close (forgetting the selection), so
-  // reopening always showed the agent pane; the persistent pre-warmed
-  // mount must reproduce that, and it points the background attach at
-  // the pane the next open will actually show.
-  useEffect(() => {
-    if (visible || terminals.length === 0) return;
-    setActiveKey(agentTerminal ? terminalTabKey(agentTerminal) : "");
-  }, [visible, terminals, agentTerminal]);
-
-  // Selection normalizes in the effect above one commit after the PTY
-  // lands; fall back to the agent terminal synchronously so that commit
-  // never reads as an empty/stopped inventory.
-  const activeTerminal =
-    terminals.find((t) => terminalTabKey(t) === activeKey) ??
-    (terminals.length > 0 ? agentTerminal : null);
   // A user shell opened from the rail takes over the pane chrome-free:
   // a single header row naming the shell plus a close X — no agent tab
   // (the shell is not the agent). The header Chat/Terminal switcher is
@@ -259,10 +245,11 @@ export function MainTerminalView({
     (terminalFirstCtx?.isTerminalFirst ?? false) &&
     activeTerminal !== null &&
     !AGENT_TERMINAL_IDS.has(activeTerminal.id);
+  const showingAgent = !isShellView && !shellStarting;
   const autoResumeAvailable =
     visible &&
     !readOnly &&
-    !isShellView &&
+    showingAgent &&
     hostOnline === true &&
     !terminalsLoading &&
     !terminalsFetching &&
@@ -322,7 +309,7 @@ export function MainTerminalView({
   const savedSplit = useTerminalSplitPanes(conversationId);
   // A rail-opened shell takes over the view unsplit, and hidden pre-warmed
   // surfaces attach only the agent pane.
-  const split = splitEnabled && visible && !isShellView ? savedSplit : undefined;
+  const split = splitEnabled && visible && showingAgent ? savedSplit : undefined;
   // The divider being dragged; applied to the latest saved layout until release.
   const [drag, setDrag] = useState<{ path: number[]; ratio: number } | null>(null);
   const panesRef = useRef<HTMLDivElement>(null);
@@ -409,9 +396,10 @@ export function MainTerminalView({
     },
     [],
   );
-  const reconnecting = !isShellView && (resumePending || autoResumeAvailable);
-  const showResumeError = resumeError !== null && resumeAvailable && !isShellView;
+  const reconnecting = showingAgent && (resumePending || autoResumeAvailable);
+  const showResumeError = resumeError !== null && resumeAvailable && showingAgent;
   const showLoading =
+    shellStarting ||
     reconnecting ||
     (!showPanes &&
       (startingUp ||
