@@ -294,6 +294,59 @@ def test_antigravity_skill_tools_keep_scope_and_directory_names(
     )
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
+def test_antigravity_skill_tools_load_gemini_and_plugin_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """Menu-listed ~/.gemini skills and enabled plugins load via load_skill and read_skill_file."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_skill(home / ".claude" / "skills", "shared-skill", "claude shared body")
+    _write_skill(home / ".gemini" / "skills", "shared-skill", "gemini shared body")
+    (home / ".gemini" / "skills" / "shared-skill" / "NOTES.md").write_text("gemini shared notes")
+    plugin_root = home / ".gemini" / "config" / "plugins" / "superpowers"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "plugin.json").write_text('{"name":"superpowers"}')
+    _write_skill(plugin_root / "skills", "brainstorming", "plugin brainstorm body")
+    (plugin_root / "skills" / "brainstorming" / "GUIDE.md").write_text("plugin guide")
+
+    spec = _agent_spec(harness)
+    registry = session_skill_registry(spec, harness, workspace, None)
+    assert {"shared-skill", "superpowers:brainstorming"} <= {skill.name for skill in registry}
+
+    loaded = _execute_skill_tool(
+        "load_skill", {"name": "shared-skill"}, agent_spec=spec, runner_workspace=workspace
+    )
+    assert loaded.splitlines()[0] == "gemini shared body"
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "shared-skill", "path": "NOTES.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == "gemini shared notes"
+    )
+    plugin_loaded = _execute_skill_tool(
+        "load_skill",
+        {"name": "superpowers:brainstorming"},
+        agent_spec=spec,
+        runner_workspace=workspace,
+    )
+    assert plugin_loaded.splitlines()[0] == "plugin brainstorm body"
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "superpowers:brainstorming", "path": "GUIDE.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == "plugin guide"
+    )
+
+
 def test_relayed_load_skill_description_uses_the_given_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

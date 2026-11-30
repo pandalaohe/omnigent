@@ -412,10 +412,16 @@ def _session_skills(
         host_skills = resolve_harness_skills(ctx, harness)
     elif _harness_family(harness) in ("claude", "codex"):
         host_skills = _harness_skills(ctx, harness)
+    elif _harness_family(harness) == "antigravity":
+        # Merge agy's own skill roots ahead of the generic portable-first walk
+        # so menu skills (~/.gemini/skills, enabled plugins, builtins) load via
+        # load_skill/read_skill_file while retaining ancestor and ~/.agents fallback.
+        host_skills = [
+            *_harness_skills(ctx, harness),
+            *discover_host_skills(roots[0], spec.skills_filter, prefer_agents=True),
+        ]
     else:
-        host_skills = discover_host_skills(
-            roots[0], spec.skills_filter, prefer_agents=_harness_family(harness) == "antigravity"
-        )
+        host_skills = discover_host_skills(roots[0], spec.skills_filter)
     for skill in host_skills:
         if skill.name in seen:
             continue
@@ -477,10 +483,11 @@ def resolve_session_skill_registry(
     """What ``load_skill`` / ``read_skill_file`` may load for a session.
 
     Claude and Codex use the menu's host skill sources without the
-    user-invocable filter. Other harnesses use the generic walk at the first
-    root, with Antigravity CLI harnesses (``antigravity-native``, ``ag-acp``)
-    preferring the portable mount within each scope. Bundled skills take
-    precedence in both cases.
+    user-invocable filter. Antigravity CLI harnesses (``antigravity-native``,
+    ``ag-acp``) merge the menu's agy roots ahead of the portable-first generic
+    walk so ``~/.gemini`` skills and enabled plugins are loadable alongside
+    ancestor and ``~/.agents/skills`` entries. Other harnesses use the generic
+    walk at the first root. Bundled skills take precedence in all cases.
 
     :param harness: The harness whose sources to use; ``None`` means the
         spec's declared harness.

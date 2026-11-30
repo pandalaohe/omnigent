@@ -117,11 +117,35 @@ def _required_condition_first(description: str) -> str:
     return f"{match[1]}{separator}{opening}{description[match.end() :]}"
 
 
+_AVAILABLE_SKILLS_MARKER = "Available skills: "
+
+
+def _trim_description(text: str, limit: int, *, list_boundary: bool = False) -> str:
+    """Return the emitted prefix of *text* within *limit* chars.
+
+    When *list_boundary* is set and *text* carries an ``Available skills: ``
+    list, cut only at a complete comma-separated name boundary so the fallback
+    never advertises a truncated, non-existent skill name.
+    """
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    if list_boundary:
+        marker_idx = text.find(_AVAILABLE_SKILLS_MARKER)
+        if marker_idx != -1 and limit > marker_idx + len(_AVAILABLE_SKILLS_MARKER):
+            list_start = marker_idx + len(_AVAILABLE_SKILLS_MARKER)
+            if not text[limit:].startswith(", "):
+                sep = text.rfind(", ", list_start, limit + 1)
+                clipped = text[:sep] if sep != -1 else text[:list_start]
+    return clipped.rstrip()
+
+
 def _trim_descriptions_to_budget(
     entries: list[tuple[_JsonObject, str]],
     current_size: int,
     *,
     floor: int = 0,
+    list_boundary: bool = False,
 ) -> int:
     """Shorten the longest descriptions in *entries* down to *floor* to fit the budget."""
     if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES or not entries:
@@ -134,7 +158,11 @@ def _trim_descriptions_to_budget(
 
     def size_at_limit(limit: int) -> int:
         return other_size + sum(
-            _json_size(text[:limit] if len(text) > limit else node["description"])
+            _json_size(
+                _trim_description(text, limit, list_boundary=list_boundary)
+                if len(text) > limit
+                else node["description"]
+            )
             for node, text in entries
         )
 
@@ -146,7 +174,7 @@ def _trim_descriptions_to_budget(
     new_group_size = 0
     for i, (node, text) in enumerate(entries):
         if len(text) > limit:
-            trimmed = text[:limit].rstrip()
+            trimmed = _trim_description(text, limit, list_boundary=list_boundary)
             node["description"] = trimmed
             entries[i] = (node, trimmed)
         new_group_size += _json_size(node["description"])
@@ -183,7 +211,7 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
     # descriptions together, and priority tool catalogs (load_skill) only last.
     size = _trim_descriptions_to_budget(low_params, size, floor=_LOW_PRIORITY_PARAM_FLOOR)
     size = _trim_descriptions_to_budget(regular + low_params, size, floor=0)
-    size = _trim_descriptions_to_budget(priority, size, floor=0)
+    size = _trim_descriptions_to_budget(priority, size, floor=0, list_boundary=True)
     if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
         logger.warning(
             "agy MCP catalog exceeds the %d-byte budget even with empty descriptions (%d bytes)",

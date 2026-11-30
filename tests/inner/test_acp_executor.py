@@ -2532,12 +2532,13 @@ def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
         tools[1]["parameters"]["properties"]["param_0"]["description"]
     )
 
-    # Even if load_skill alone exceeds 52 KB, the catalog still fits without dropping tools.
+    # Even if load_skill alone exceeds 52 KB, the catalog fits without dropping tools
+    # and never advertises a partial, non-existent skill name.
+    huge_skill_names = [f"very-long-skill-name-{i:04d}" for i in range(2500)]
     huge_tools = [
         {
             "name": "load_skill",
-            "description": "Load a skill. Available skills: "
-            + ", ".join(f"very-long-skill-name-{i:04d}" for i in range(2500)),
+            "description": "Load a skill. Available skills: " + ", ".join(huge_skill_names),
             "parameters": {"type": "object", "properties": {}},
         },
         {
@@ -2555,8 +2556,13 @@ def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
     )
     assert huge_bytes <= 52_000
     assert [tool["name"] for tool in huge_fitted] == ["load_skill", "sys_example"]
-    assert huge_fitted[1]["description"] == ""
-    assert len(huge_fitted[0]["description"]) < len(huge_tools[0]["description"])
+    trimmed_desc = huge_fitted[0]["description"]
+    assert len(trimmed_desc) < len(huge_tools[0]["description"])
+    _, listed = trimmed_desc.split("Available skills: ", 1)
+    advertised_names = [item.strip() for item in listed.split(",") if item.strip()]
+    assert advertised_names
+    assert set(advertised_names) <= set(huge_skill_names)
+    assert advertised_names == huge_skill_names[: len(advertised_names)]
 
 
 @pytest.mark.asyncio
