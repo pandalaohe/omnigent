@@ -12,11 +12,13 @@ import {
   getSelectionOffsets,
   indexToLine,
   getModelFormat,
+  getOfficeFormat,
   hasNoTextDiff,
   isBinaryPath,
   isImageFile,
   isModelFile,
   isNotebookPath,
+  isOfficeFile,
   isPdfFile,
   isRawBinaryPreviewPath,
   lineOverlapsSelection,
@@ -449,6 +451,55 @@ describe("isRawBinaryPreviewPath and previewMimeTypeForPath", () => {
     expect(resolveBinaryPreviewKind("cad/part.stl", "application/octet-stream")).toBe("model");
     expect(resolveBinaryPreviewKind("cad/model.glb", "application/octet-stream")).toBe("model");
     expect(resolveBinaryPreviewKind("cad/rig.fbx", "application/octet-stream")).toBe("model");
+  });
+
+  it("identifies Office Open XML documents (.docx, .xlsx, .pptx) MIME-first and routes them via raw binary preview", () => {
+    expect(getOfficeFormat("docs/report.docx")).toBe("docx");
+    expect(getOfficeFormat("sheets/budget.xlsx")).toBe("xlsx");
+    expect(getOfficeFormat("slides/deck.pptx")).toBe("pptx");
+    expect(getOfficeFormat("docs/legacy.doc")).toBeNull();
+    expect(getOfficeFormat("docs/report.docx", "application/octet-stream")).toBe("docx");
+    expect(
+      getOfficeFormat(
+        "links/unnamed.bin",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      ),
+    ).toBe("docx");
+    expect(
+      getOfficeFormat(
+        "links/unnamed.bin",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet; charset=binary",
+      ),
+    ).toBe("xlsx");
+    expect(
+      getOfficeFormat(
+        "links/unnamed.bin",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      ),
+    ).toBe("pptx");
+    expect(isOfficeFile("docs/report.docx")).toBe(true);
+    expect(isOfficeFile("docs/notes.md")).toBe(false);
+    expect(isRawBinaryPreviewPath("docs/report.docx")).toBe(true);
+    expect(isRawBinaryPreviewPath("sheets/budget.xlsx")).toBe(true);
+    expect(isRawBinaryPreviewPath("slides/deck.pptx")).toBe(true);
+    expect(resolveBinaryPreviewKind("docs/report.docx")).toBe("office");
+    expect(resolveBinaryPreviewKind("sheets/budget.xlsx")).toBe("office");
+    expect(resolveBinaryPreviewKind("slides/deck.pptx")).toBe("office");
+    expect(
+      resolveBinaryPreviewKind(
+        "links/file.bin",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      ),
+    ).toBe("office");
+    expect(previewMimeTypeForPath("docs/report.docx", "application/zip")).toBe(
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+    expect(previewMimeTypeForPath("sheets/budget.xlsx", null)).toBe(
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
+    expect(previewMimeTypeForPath("slides/deck.pptx", "application/octet-stream")).toBe(
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    );
   });
 });
 

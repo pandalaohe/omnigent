@@ -28,6 +28,7 @@ import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { useChatStore } from "@/store/chatStore";
 import {
   BINARY_PREVIEW_MAX_BYTES,
+  OFFICE_PREVIEW_MAX_BYTES,
   canDownloadImage,
   downloadImage,
   downloadWorkspaceFile,
@@ -1898,6 +1899,71 @@ describe("weak ETag / 304 conditional polling", () => {
     );
     expect(requestHeader(3, "if-none-match")).toBe('W/"4-200-7"');
     expect(result.current.data?.blob).toBe(firstBlob);
+  });
+
+  it.each([
+    ["docs/huge.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    ["uploads/symlink.bin", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+  ] as const)(
+    "enforces the 25 MiB (26,214,400 B) Office preview ceiling before buffering for %s",
+    async (path, contentType) => {
+      const expectedOfficeLimitBytes = 26_214_400;
+      const oversizedBytes = expectedOfficeLimitBytes + 1024;
+      expect(OFFICE_PREVIEW_MAX_BYTES).toBe(expectedOfficeLimitBytes);
+
+      const cancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({ cancel });
+      fetchMock.mockResolvedValueOnce(
+        new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": contentType,
+            "content-length": String(oversizedBytes),
+          },
+        }),
+      );
+
+      let caught: unknown;
+      try {
+        await fetchWorkspaceBinaryPreview("conv_office_big", path);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(FilePreviewTooLargeError);
+      expect((caught as FilePreviewTooLargeError).limitBytes).toBe(expectedOfficeLimitBytes);
+      expect((caught as FilePreviewTooLargeError).actualBytes).toBe(oversizedBytes);
+      await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    },
+  );
+
+  it("omits actualBytes on truncated sleeping-runner JSON fallback so copy does not claim 10 MiB exceeds 10 MiB", async () => {
+    onlineMock.mockReturnValue(false);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          object: "session.environment.filesystem.file_content",
+          path: "docs/report.docx",
+          content: "",
+          encoding: "base64",
+          bytes: 10_485_760,
+          truncated: true,
+          content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => useBinaryFilePreview("conv_asleep_office", "docs/report.docx", { retry: false }),
+      { wrapper: stableWrap(qc) },
+    );
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toBeInstanceOf(FilePreviewTooLargeError);
+    const err = result.current.error as FilePreviewTooLargeError;
+    expect(err.limitBytes).toBe(10_485_760);
+    expect(err.actualBytes).toBeUndefined();
   });
 });
 

@@ -4031,13 +4031,35 @@ describe("FileViewer raw binary preview routing", () => {
     );
   });
 
-  it.each(["assets/photo.png", "assets/photo.jpe", "docs/report.pdf", "cad/part.stl"])(
-    "skips JSON useFileContent and fetches raw bytes via useBinaryFilePreview for %s",
+  it.each([
+    "assets/photo.png",
+    "assets/photo.jpe",
+    "docs/report.pdf",
+    "cad/part.stl",
+    "docs/report.docx",
+    "sheets/budget.xlsx",
+    "slides/deck.pptx",
+  ])("skips JSON useFileContent and fetches raw bytes via useBinaryFilePreview for %s", (path) => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path });
+    expect(useFileContent).toHaveBeenLastCalledWith("conv_1", null, { visible: true });
+    expect(useBinaryFilePreview).toHaveBeenLastCalledWith("conv_1", path, { visible: true });
+  });
+
+  it.each(["docs/report.docx", "sheets/budget.xlsx", "slides/deck.pptx"])(
+    "opens Office file %s in preview mode without source or diff controls",
     (path) => {
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));
-      renderViewer({ open: true, path });
-      expect(useFileContent).toHaveBeenLastCalledWith("conv_1", null, { visible: true });
-      expect(useBinaryFilePreview).toHaveBeenLastCalledWith("conv_1", path, { visible: true });
+      vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
+        data: {
+          available: true,
+          data: [{ path, bytes: 100, modified_at: null, name: path, status: "modified" }],
+        },
+      } as ReturnType<typeof useWorkspaceChangedFiles>);
+      renderViewer({ open: true, path, initialSearch: "diff=1" });
+      expect(screen.getByTestId("code-viewer").getAttribute("data-view-mode")).toBe("preview");
+      expect(screen.queryByRole("button", { name: "Show diff" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "View source" })).toBeNull();
     },
   );
 

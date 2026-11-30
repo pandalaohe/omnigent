@@ -34,6 +34,7 @@ import {
   isBinaryPath,
   isImageFile,
   isModelFile,
+  isOfficeFile,
   isPdfFile,
 } from "@/shell/codeViewerHelpers";
 import { isSpreadsheetPath } from "@/shell/dataTable";
@@ -77,6 +78,7 @@ export function showsInFileViewer(path: string, contentType: string | null | und
     isImageFile(path, contentType) ||
     isPdfFile(path, contentType) ||
     isModelFile(path, contentType) ||
+    isOfficeFile(path, contentType) ||
     isBinaryPath(path)
   );
 }
@@ -107,6 +109,7 @@ export function FilesPageViewer({
       />
     </TooltipProvider>
   );
+  const isOffice = isOfficeFile(path);
   const [largeTextVisit, setLargeTextVisit] = useState({ conversationId, path });
   const [editorLatchedFor, setEditorLatchedFor] = useState<{
     conversationId: string;
@@ -139,7 +142,9 @@ export function FilesPageViewer({
   const largeTextLoading = canProbeLargeText && largeTextProbe.isLoading && !largeTextSource;
   const file = useFileContent(
     conversationId,
-    largeTextLoading || largeTextSource !== undefined || largeBinaryActive ? null : path,
+    isOffice || largeTextLoading || largeTextSource !== undefined || largeBinaryActive
+      ? null
+      : path,
     { visible: active },
   );
   useEffect(() => {
@@ -148,9 +153,10 @@ export function FilesPageViewer({
     }
   }, [conversationId, editorLatched, file.data, largeBinaryActive, largeTextSource, path]);
   const contentType = file.data?.content_type;
-  // Markdown, media and binaries show in the app's viewer, under the same toolbar as text.
+  // Markdown, media, Office documents and binaries show in the app's viewer, under the same toolbar as text.
   const rich =
-    file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType));
+    isOffice ||
+    (file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType)));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     conversationId,
@@ -165,7 +171,7 @@ export function FilesPageViewer({
   };
   // Another linked comment opens its thread afresh.
   const appViewer = <ComparisonFileViewer key={commentId} {...viewerProps} />;
-  const text = file.data && !rich ? fileContentText(file.data) : null;
+  const text = !isOffice && file.data && !rich ? fileContentText(file.data) : null;
   return (
     <div className={cn("flex min-h-0 flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
       <div className={cn(WORKSPACE_TOOLBAR_CLASS, WORKSPACE_SIDEBAR_LAYOUT.toolbar)}>
@@ -190,7 +196,9 @@ export function FilesPageViewer({
       </div>
       <div className={cn("flex min-h-0 flex-1 flex-col", WORKSPACE_SIDEBAR_LAYOUT.content)}>
         {/* A failed refresh keeps the last content, so an open editor and its edits stay. */}
-        {largeTextSource ? (
+        {isOffice ? (
+          appViewer
+        ) : largeTextSource ? (
           <LargeTextViewer
             path={path}
             source={largeTextSource}

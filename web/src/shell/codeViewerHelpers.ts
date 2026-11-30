@@ -285,12 +285,51 @@ export function isModelFile(path: string, contentType?: string | null): boolean 
   return getModelFormat(path, contentType) !== null;
 }
 
-export type BinaryPreviewKind = "image" | "pdf" | "model";
+// Office Open XML document formats rendered client-side via lazy-loaded
+// `@silurus/ooxml` viewers (read-only Canvas 2D + Rust/WASM parsers).
+export type OfficeFormat = "docx" | "xlsx" | "pptx";
+
+const OFFICE_EXTENSION_FORMATS: ReadonlyMap<string, OfficeFormat> = new Map([
+  ["docx", "docx"],
+  ["xlsx", "xlsx"],
+  ["pptx", "pptx"],
+]);
+
+const OFFICE_CONTENT_TYPE_FORMATS: ReadonlyMap<string, OfficeFormat> = new Map([
+  ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"],
+]);
+
+/**
+ * Resolve the Office Open XML format for `path` / `contentType`, or `null` if
+ * it isn't a previewable Office document.
+ *
+ * MIME-first (matching `getModelFormat`): recognized OOXML MIME types win over
+ * extensions; generic types (`application/octet-stream`, `application/zip`)
+ * fall through to the extension.
+ */
+export function getOfficeFormat(path: string, contentType?: string | null): OfficeFormat | null {
+  if (contentType) {
+    const type = contentType.split(";")[0].trim().toLowerCase();
+    const byMime = OFFICE_CONTENT_TYPE_FORMATS.get(type);
+    if (byMime) return byMime;
+  }
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  return OFFICE_EXTENSION_FORMATS.get(ext) ?? null;
+}
+
+/** Return true if `path` should be previewed in the client-side Office viewer. */
+export function isOfficeFile(path: string, contentType?: string | null): boolean {
+  return getOfficeFormat(path, contentType) !== null;
+}
+
+export type BinaryPreviewKind = "image" | "pdf" | "model" | "office";
 
 /**
  * Resolve which binary preview surface should render `path` / `contentType`.
  *
- * MIME-first across all three binary preview families (so a `.png` symlink
+ * MIME-first across all four binary preview families (so a `.png` symlink
  * served as `application/pdf` opens in the PDF viewer rather than ImageViewer),
  * falling back to extension when the server returned a generic/unrecognized MIME.
  */
@@ -303,16 +342,18 @@ export function resolveBinaryPreviewKind(
     if (isPdfFile(path, contentType)) return "pdf";
     const normalized = contentType.split(";")[0].trim().toLowerCase();
     if (MODEL_CONTENT_TYPE_FORMATS.has(normalized)) return "model";
+    if (OFFICE_CONTENT_TYPE_FORMATS.has(normalized)) return "office";
   }
   if (isImageFile(path)) return "image";
   if (isPdfFile(path)) return "pdf";
   if (isModelFile(path)) return "model";
+  if (isOfficeFile(path)) return "office";
   return null;
 }
 
 /**
- * Return true if `path` names a known image, PDF, or 3D model whose preview
- * should stream raw bytes via `?download=true` instead of JSON+base64.
+ * Return true if `path` names a known image, PDF, 3D model, or Office document
+ * whose preview should stream raw bytes via `?download=true` instead of JSON+base64.
  */
 export function isRawBinaryPreviewPath(path: string): boolean {
   return resolveBinaryPreviewKind(path) !== null;
@@ -336,15 +377,18 @@ const BINARY_PREVIEW_MIME_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   ["glb", "model/gltf-binary"],
   ["gltf", "model/gltf+json"],
   ["fbx", "model/vnd.fbx"],
+  ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+  ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
 ]);
 
 /**
  * Resolve a concrete MIME type for a raw binary preview response.
  *
- * Keeps any recognized preview MIME (`image/*`, `application/pdf`, or a
- * supported 3D model type) authoritative; otherwise maps a known preview
- * extension to its concrete MIME (so e.g. an `.svg` symlink targeting a
- * `.txt` file served as `text/plain` still gets `image/svg+xml` for `<img>`).
+ * Keeps any recognized preview MIME (`image/*`, `application/pdf`, a supported
+ * 3D model type, or an OOXML Office document type) authoritative; otherwise maps
+ * a known preview extension to its concrete MIME (so e.g. an `.svg` symlink
+ * targeting a `.txt` file served as `text/plain` still gets `image/svg+xml` for `<img>`).
  */
 export function previewMimeTypeForPath(path: string, contentType?: string | null): string {
   const normalized = contentType?.split(";")[0].trim().toLowerCase() ?? "";
@@ -352,7 +396,8 @@ export function previewMimeTypeForPath(path: string, contentType?: string | null
     normalized &&
     (normalized.startsWith("image/") ||
       normalized === "application/pdf" ||
-      MODEL_CONTENT_TYPE_FORMATS.has(normalized))
+      MODEL_CONTENT_TYPE_FORMATS.has(normalized) ||
+      OFFICE_CONTENT_TYPE_FORMATS.has(normalized))
   ) {
     return normalized;
   }

@@ -31,13 +31,17 @@ import {
   type UIEvent,
 } from "react";
 import {
+  AlertTriangleIcon,
   AtSignIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  DownloadIcon,
   MessageSquarePlusIcon,
   SearchIcon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { useChatStore } from "@/store/chatStore";
 import type { BundledLanguage, ThemedToken } from "shiki";
 import { highlightCode } from "@/components/ai-elements/code-block";
@@ -54,6 +58,7 @@ import { ExternalPreviewLink } from "./ExternalPreviewLink";
 import { MermaidPreview } from "./MermaidPreview";
 import type { Comment } from "@/hooks/useComments";
 import {
+  downloadWorkspaceFile,
   type FileContentResponse,
   FilePreviewTooLargeError,
   fileContentToBlob,
@@ -78,10 +83,12 @@ import {
   isImageFile,
   isModelFile,
   isNotebookPath,
+  isOfficeFile,
   isPdfFile,
   lineOverlapsSelection,
   resolveBinaryPreviewKind,
 } from "./codeViewerHelpers";
+import { formatTooLargeLimitClause } from "./officeHelpers";
 import { NotebookPreview } from "./NotebookPreview";
 import { DataTablePreview } from "./DataTablePreview";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
@@ -113,6 +120,12 @@ const PdfViewer = lazy(() => import("./PdfViewer").then((m) => ({ default: m.Pdf
 // model file is actually opened so it stays out of the main bundle (same
 // lazy strategy as Monaco).
 const ModelViewer = lazy(() => import("./ModelViewer").then((m) => ({ default: m.ModelViewer })));
+
+// `@silurus/ooxml` (WASM parsers + Canvas renderers) is loaded lazily only when
+// an Office document (.docx, .xlsx, .pptx) is opened, keeping the main bundle untouched.
+const OfficeViewer = lazy(() =>
+  import("./OfficeViewer").then((m) => ({ default: m.OfficeViewer })),
+);
 
 // ---------------------------------------------------------------------------
 // MarkdownPreview — read-only render of Markdown content via react-markdown + GFM
@@ -875,11 +888,16 @@ export function CodeViewer({
     return () => window.removeEventListener("keydown", handler);
   }, [panelOpen, isMarkdownEditor, searchOpen, setSearchOpen, searchInputRef, ownsFindShortcut]);
 
+  const isOfficePreview = isOfficeFile(
+    path,
+    binaryQuery?.data?.contentType ?? fileQuery.data?.content_type,
+  );
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
     // Skip in Monaco mode (Monaco owns Cmd+F), LargeTextViewer (owns its own
-    // find bar), and markdown editor mode (handled above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco || largeText) return;
+    // find bar), OfficeViewer (owns its own in-document find), and markdown
+    // editor mode (handled above with its own find bar).
+    if (!panelOpen || isMarkdownEditor || showMonaco || largeText || isOfficePreview) return;
     const handler = (e: KeyboardEvent) => {
       if (
         hasCommandModifier(e) &&
@@ -920,6 +938,7 @@ export function CodeViewer({
     isMarkdownEditor,
     showMonaco,
     largeText,
+    isOfficePreview,
     searchOpen,
     setSearchOpen,
     searchInputRef,
@@ -1066,11 +1085,39 @@ export function CodeViewer({
     }
     if (binaryQuery.isLoadingError) {
       if (binaryQuery.error instanceof FilePreviewTooLargeError) {
-        const kind = isPdfFile(path) ? "PDF" : isModelFile(path) ? "Model" : "Image";
-        const limitMiB = Math.round(binaryQuery.error.limitBytes / (1024 * 1024));
+        const resolvedKind = binaryQuery.error.previewKind ?? resolveBinaryPreviewKind(path);
+        const kind =
+          resolvedKind === "pdf"
+            ? "PDF"
+            : resolvedKind === "model"
+              ? "Model"
+              : resolvedKind === "office"
+                ? "Office document"
+                : "Image";
+        const sizeDetail = ` (${formatTooLargeLimitClause(binaryQuery.error.limitBytes, binaryQuery.error.actualBytes)})`;
         return (
-          <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
-            {`${kind} is too large to preview (${limitMiB} MiB limit). Download it to view locally.`}
+          <div
+            role="alert"
+            data-testid="binary-preview-too-large"
+            className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-muted-foreground text-ui"
+          >
+            <AlertTriangleIcon className="size-6 shrink-0" aria-hidden="true" />
+            <p className="max-w-md">
+              {`${kind} is too large to preview${sizeDetail}. Download it to view locally.`}
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                downloadWorkspaceFile(conversationId, path).catch(() =>
+                  toast.error("Download failed"),
+                );
+              }}
+            >
+              <DownloadIcon className="size-4" aria-hidden="true" />
+              Download file
+            </Button>
           </div>
         );
       }
@@ -1122,6 +1169,29 @@ export function CodeViewer({
               blob={binaryQuery.data.blob}
               contentType={binaryQuery.data.contentType}
               path={path}
+            />
+          </Suspense>
+        );
+      }
+      if (kind === "office") {
+        return (
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+                Loading Office preview…
+              </div>
+            }
+          >
+            <OfficeViewer
+              blob={binaryQuery.data.blob}
+              contentType={binaryQuery.data.contentType}
+              conversationId={conversationId}
+              path={path}
+              panelOpen={panelOpen}
+              ownsFindShortcut={ownsFindShortcut}
+              searchOpen={searchOpen}
+              setSearchOpen={setSearchOpen}
+              searchInputRef={searchInputRef}
             />
           </Suspense>
         );
@@ -1208,6 +1278,28 @@ export function CodeViewer({
         }
       >
         <ModelViewer data={fileQuery.data} path={path} />
+      </Suspense>
+    );
+  }
+  if (fileQuery.data && !isSpreadsheetPreview && isOfficeFile(path, fileQuery.data.content_type)) {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+            Loading Office preview…
+          </div>
+        }
+      >
+        <OfficeViewer
+          data={fileQuery.data}
+          conversationId={conversationId}
+          path={path}
+          panelOpen={panelOpen}
+          ownsFindShortcut={ownsFindShortcut}
+          searchOpen={searchOpen}
+          setSearchOpen={setSearchOpen}
+          searchInputRef={searchInputRef}
+        />
       </Suspense>
     );
   }

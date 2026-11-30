@@ -156,6 +156,7 @@ import {
   resolveFileViewMode,
   isModelFile,
   isNotebookPath,
+  isOfficeFile,
   isPdfFile,
   isRawBinaryPreviewPath,
   openHtmlArtifactInNewTab,
@@ -1302,6 +1303,9 @@ function FileViewerBody({
   // they have no meaningful source/diff/preview text representation, so diff is
   // suppressed and they always resolve to the (viewer-owning) source surface.
   const isModel = isModelFile(path, fileContentType);
+  // Office Open XML documents (.docx, .xlsx, .pptx) render read-only via the
+  // lazy-loaded OfficeViewer — no source or diff representation.
+  const isOffice = isOfficeFile(path, fileContentType);
   // Excel and Parquet open only on the table: no source, diff or line view.
   const isSpreadsheet = isSpreadsheetPath(path);
   // Binary/base64 files render CodeViewer's "Preview not available" notice, not
@@ -1309,12 +1313,19 @@ function FileViewerBody({
   const isBinary = fileQuery.data?.encoding === "base64" || isBinaryPath(path);
   // Show Δ button only when the file appears in the session's changed-files list.
   const isDiffAvailable =
-    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && changedFile;
+    !isImage && !isPdf && !isVideo && !isModel && !isOffice && !isSpreadsheet && changedFile;
   const revealTarget = useRevealTarget(path);
   const openInActions = useOpenInActions(isDeletedFile ? null : path);
 
   const requestedDiff =
-    open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;
+    open &&
+    isActiveViewport &&
+    effectiveDiffActive &&
+    !isImage &&
+    !isPdf &&
+    !isVideo &&
+    !isModel &&
+    !isOffice;
   // A saved preference also applies to unchanged files; only explicit links skip discovery.
   const linkedDiff =
     requestedDiff &&
@@ -1441,7 +1452,7 @@ function FileViewerBody({
     ? "preview"
     : effectiveDiffActive && isDiffAvailable
       ? "diff"
-      : isSpreadsheet
+      : isSpreadsheet || isOffice
         ? "preview"
         : filePosition || (lang === "html" && positionRequested)
           ? "source"
@@ -1532,6 +1543,7 @@ function FileViewerBody({
       !isPdf &&
       !isVideo &&
       !isModel &&
+      !isOffice &&
       !isBinary &&
       !largeTextActive &&
       !largeBinaryActive);
