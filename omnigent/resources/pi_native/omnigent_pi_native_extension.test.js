@@ -1032,7 +1032,7 @@ async function testExplicitDeliverAsHonouredByInboxPoller() {
   const ctx = makeCtx({ idle: false });
   const delivered = [];
   h.pi.sendUserMessage = (content, opts) => {
-    delivered.push({ content, deliverAs: opts && opts.deliverAs });
+    delivered.push({ content, ...opts });
   };
   await h.handlers.session_start({}, ctx);
   await h.handlers.agent_start({}, ctx);
@@ -1049,9 +1049,14 @@ async function testExplicitDeliverAsHonouredByInboxPoller() {
     sPath,
     JSON.stringify({ id: "02-steer", type: "user_message", content: "right now", deliverAs: "steer" }),
   );
+  const skillPath = path.join(h.inboxDir, "03-skill.json");
+  fs.writeFileSync(
+    skillPath,
+    JSON.stringify({ id: "03-skill", type: "user_message", content: "/skill:project review this" }),
+  );
   const deadline = Date.now() + 3000;
-  while (delivered.length < 2) {
-    if (Date.now() > deadline) throw new Error(`expected 2 deliveries, got ${JSON.stringify(delivered)}`);
+  while (delivered.length < 3) {
+    if (Date.now() > deadline) throw new Error(`expected 3 deliveries, got ${JSON.stringify(delivered)}`);
     await sleep(20);
   }
   assert(
@@ -1062,6 +1067,15 @@ async function testExplicitDeliverAsHonouredByInboxPoller() {
   assert(
     "explicit deliverAs=steer is honoured during an active turn",
     delivered[1].content === "right now" && delivered[1].deliverAs === "steer",
+    JSON.stringify(delivered),
+  );
+  assert(
+    "Pi expands explicit skills and keeps other user messages literal",
+    delivered[0].expandPromptTemplates === undefined &&
+      delivered[1].expandPromptTemplates === undefined &&
+      delivered[2].content === "/skill:project review this" &&
+      delivered[2].deliverAs === "steer" &&
+      delivered[2].expandPromptTemplates === true,
     JSON.stringify(delivered),
   );
 }

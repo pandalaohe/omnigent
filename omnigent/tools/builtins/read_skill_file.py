@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from omnigent.skill_settings import host_skill_settings
+from omnigent.spec.skill_files import read_scoped_skill_text
 from omnigent.spec.types import SkillSpec
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
@@ -131,6 +132,7 @@ class ReadSkillFileTool(Tool):
             skill.skill_dir,
             rel_path,
             host_skill_settings().trusted_link_roots,
+            constrain_resource_reads=skill.constrain_resource_reads,
         )
 
 
@@ -138,6 +140,8 @@ def _read_file_safely(
     skill_dir: Path,
     rel_path: str,
     trusted_link_roots: tuple[Path, ...] = (),
+    *,
+    constrain_resource_reads: bool = False,
 ) -> str:
     """
     Safely read a file relative to a skill directory.
@@ -154,6 +158,8 @@ def _read_file_safely(
         directory, e.g. ``"references/style-guide.md"``.
     :param trusted_link_roots: Resolved host-configured roots
         whose files a skill's symlinks may resolve into.
+    :param constrain_resource_reads: Keep a project skill bound to the
+        directory accepted at discovery and open its resources within scope.
     :returns: The file contents as a string, or an error
         message if the path is invalid or the file does
         not exist.
@@ -162,8 +168,12 @@ def _read_file_safely(
     if parsed.is_absolute():
         return "Error: path must be relative"
 
+    resolved_dir = skill_dir.resolve()
+    if constrain_resource_reads and resolved_dir != skill_dir:
+        return "Error: path traversal not allowed"
+    allowed = (resolved_dir,)
     resolved = (skill_dir / rel_path).resolve()
-    if not resolved.is_relative_to(skill_dir.resolve()):
+    if not resolved.is_relative_to(resolved_dir):
         # Path text alone must not steer a read into a trusted root;
         # only a link the skill itself contains may.
         if not (
@@ -172,6 +182,12 @@ def _read_file_safely(
             and any(resolved.is_relative_to(root) for root in trusted_link_roots)
         ):
             return "Error: path traversal not allowed"
+        allowed = trusted_link_roots
+    if constrain_resource_reads:
+        try:
+            return read_scoped_skill_text(resolved, allowed)
+        except (OSError, UnicodeError):
+            return f"Error: file not readable: {rel_path}"
     if not resolved.is_file():
         return f"Error: file not found: {rel_path}"
 

@@ -2009,7 +2009,11 @@ function startInboxPoller(
               ? "steer"
               : "followUp";
         try {
-          pi.sendUserMessage(payload.content, { deliverAs });
+          const options = { deliverAs };
+          if (payload.content.startsWith("/skill:")) {
+            options.expandPromptTemplates = true;
+          }
+          pi.sendUserMessage(payload.content, options);
         } catch (_err) {
           // Leave the file to retry next tick, capped by attempt count.
           const key = id ?? fullPath;

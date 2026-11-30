@@ -212,19 +212,27 @@ def test_execute_skill_tool_effective_harness_wins(
         ("ag-acp", "shared"),
         ("claude-native", "claude"),
         ("codex-native", "shared"),
-        ("pi-native", "claude"),
+        ("pi-native", "pi"),
+        ("pi", "pi"),
     ],
 )
 def test_skill_tools_select_the_session_harness_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, expected: str
 ) -> None:
     """A same-named skill and its resources come from the same mount."""
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     workspace = tmp_path / "workspace"
     (workspace / ".git").mkdir(parents=True)
-    for mount, variant in ((".claude", "claude"), (".agents", "shared")):
+    pi_agent_dir = home / ".pi" / "agent"
+    pi_agent_dir.mkdir(parents=True)
+    (pi_agent_dir / "settings.json").write_text('{"defaultProjectTrust":"always"}')
+    for mount, variant in ((".claude", "claude"), (".agents", "shared"), (".pi", "pi")):
         skills_dir = workspace / mount / "skills"
         _write_skill(skills_dir, "example", f"{variant} instructions")
         (skills_dir / "example" / "NOTES.md").write_text(f"{variant} notes")

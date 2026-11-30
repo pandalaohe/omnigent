@@ -177,6 +177,8 @@ def list_skill_resources(skill: SkillSpec) -> list[str]:
     """
     if skill.skill_dir is None or not skill.skill_dir.is_dir():
         return []
+    if skill.constrain_resource_reads and skill.skill_dir.resolve() != skill.skill_dir:
+        return []
     files: list[str] = []
     for fp in sorted(skill.skill_dir.iterdir()):
         # Dotfiles are editor/OS cruft, and SKILL.md is the skill itself.
@@ -185,6 +187,8 @@ def list_skill_resources(skill: SkillSpec) -> list[str]:
     for subdir_name in ("references", "scripts", "assets"):
         subdir = skill.skill_dir / subdir_name
         if not subdir.is_dir():
+            continue
+        if skill.constrain_resource_reads and not subdir.resolve().is_relative_to(skill.skill_dir):
             continue
         for fp in sorted(subdir.rglob("*")):
             if fp.is_file():

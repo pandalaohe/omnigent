@@ -109,6 +109,41 @@ def test_session_catalog_matches_invocation_scope(
     assert resolved[0].skill_dir == runner_bundle / "skills" / "bundled"
 
 
+@pytest.mark.parametrize(("harness", "prefix"), [("pi-native", "skill:"), ("pi", "")])
+def test_pi_slash_menu_catalog_lists_project_and_user_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, prefix: str
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "workspace"
+    agent_dir = home / ".pi" / "agent"
+    for root, name in (
+        (workspace / ".pi" / "skills", "project"),
+        (agent_dir / "skills", "personal"),
+        (workspace / ".claude" / "skills", "claude-only"),
+    ):
+        skill_dir = root / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(_skill(name))
+    (agent_dir / "trust.json").write_text(json.dumps({str(workspace): True}))
+    (workspace / ".pi" / "skills" / "project" / "SKILL.md").write_text(_skill("project-label"))
+    bundle = _bundle({}, executor={"config": {"harness": harness}})
+    discovery = HostSkillDiscovery(lambda _: _response(bundle))
+    frame = HostSkillsFrame("request", "session", str(workspace), "session", "agent", "1")
+
+    expected = [
+        {"name": f"{prefix}project-label", "description": "project-label description"},
+        {"name": f"{prefix}personal", "description": "personal description"},
+    ]
+    assert discovery.discover(frame, workspace) == expected
+    assert (
+        discovery.discover(replace(frame, harness=harness, session_id=None), workspace) == expected
+    )
+
+
 def test_session_catalog_ends_with_the_framework_workflow_skills(tmp_path: Path) -> None:
     """Agents with the journal tools get ``/workflow`` and ``/save-workflow``; their own wins."""
     plain = _bundle({"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={})

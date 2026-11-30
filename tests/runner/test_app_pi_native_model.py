@@ -416,7 +416,11 @@ async def test_auto_create_pi_terminal_no_spec_model_uses_provider_default(
 
 
 async def _launch_pi_with_tunnel_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    session_id: str,
+    *,
+    project_skill: bool = False,
 ) -> dict[str, Any]:
     """Launch a Pi terminal with a tunnel binding token; return its extension config."""
     import omnigent.harnesses.pi_native.bridge as pi_bridge
@@ -425,6 +429,17 @@ async def _launch_pi_with_tunnel_token(
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    if project_skill:
+        skill_dir = workspace / ".pi" / "skills" / "project-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: project-skill\ndescription: Example skill.\n---\nExample instructions.\n"
+        )
+        (skill_dir / "notes.md").write_text("Example notes.")
+        user_agent_dir = tmp_path / "pi-profile"
+        user_agent_dir.mkdir()
+        (user_agent_dir / "trust.json").write_text(json.dumps({str(workspace.resolve()): True}))
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(user_agent_dir))
     monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
@@ -516,6 +531,19 @@ async def test_auto_create_pi_terminal_bakes_tunnel_token_into_config(
 
     config = await _launch_pi_with_tunnel_token(tmp_path, monkeypatch, "conv_pi_tunnel_token")
     assert config["authHeaders"][RUNNER_TUNNEL_TOKEN_HEADER] == "tok-abc"
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_terminal_advertises_workspace_skill_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    config = await _launch_pi_with_tunnel_token(
+        tmp_path, monkeypatch, "conv_pi_project_skill", project_skill=True
+    )
+    tools = {tool["name"]: tool for tool in config["tools"]}
+    assert "project-skill" in tools["load_skill"]["description"]
+    assert "read_skill_file" in tools
 
 
 @pytest.mark.asyncio
