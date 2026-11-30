@@ -11028,6 +11028,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       queryClient?.setQueryData<TerminalInfo[]>(terminalsQueryKey(event.conversationId), []);
       queryClient?.invalidateQueries({ queryKey: terminalsQueryKey(event.conversationId) });
       return;
+    case "session_compaction_count_changed":
+      if (sourceConversationId !== null) {
+        void queryClient?.invalidateQueries({ queryKey: ["auto-rotation", sourceConversationId] });
+      }
+      return;
     case "compaction_completed":
       settleLegacyPiCompact();
       // Update the context-ring immediately with the post-compaction token

@@ -649,6 +649,8 @@ class HookForwardState:
     pending_clear_transferred: bool = False
     clear_rotation_attempt: str | None = None
     clear_recovery_notice_attempt: str | None = None
+    clear_reconcile_request: dict[str, str] | None = None
+    last_clear: tuple[str, float] | None = None
     posted_compaction_status_key: str | None = None
 
 
@@ -1755,6 +1757,7 @@ async def forward_claude_transcript_to_session(
                         bridge_dir=bridge_dir,
                         state=hook_state,
                     )
+                    hook_state = _read_hook_state(bridge_dir) or hook_state
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
@@ -5586,6 +5589,10 @@ async def supervise_forwarder(
 class _ClearSuccessorRefused(RuntimeError):
     """The clear landed, but the server refused to prepare its successor."""
 
+    def __init__(self, detail: str, rotation_claim: dict[str, str] | None = None) -> None:
+        super().__init__(detail)
+        self.rotation_claim = rotation_claim
+
 
 _CLEAR_REFUSAL_REASONS = {
     "not_found": "Source session no longer exists.",
@@ -5647,6 +5654,46 @@ async def _post_clear_recovery_notice(
         )
 
 
+async def _report_clear_reconciliation(
+    client: httpx.AsyncClient, session_id: str, evidence: dict[str, str]
+) -> str:
+    """Return the recovery notice detail after the server acknowledges the clear."""
+    response = await client.post(
+        f"/v1/sessions/{url_component(session_id)}/handover/injection", json=evidence
+    )
+    if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+        _logger.warning(
+            "Clear reconciliation was refused (HTTP %d); session=%s",
+            response.status_code,
+            session_id,
+        )
+        return "Successor creation was refused. This session continues here."
+    response.raise_for_status()
+    try:
+        status = response.json()
+    except ValueError:
+        status = None
+    if isinstance(status, dict) and status.get("status") == "reconciled":
+        return "This session continues here with a fresh compaction count."
+    return "Successor creation was refused. This session continues here."
+
+
+def _is_new_parent_clear_hook(record: ClaudeHookRecord, state: HookForwardState) -> bool:
+    return (
+        record.event_name == "SessionStart"
+        and record.source == "clear"
+        and record.agent_id is None
+        and (record.transcript_path is None or "subagents" not in record.transcript_path.parts)
+        and (
+            state.last_clear is None
+            or (
+                record.claude_session_id != state.last_clear[0]
+                and (record.recorded_at is None or record.recorded_at > state.last_clear[1])
+            )
+        )
+    )
+
+
 async def _maybe_rotate_session_on_clear(
     *,
     client: httpx.AsyncClient,
@@ -5666,17 +5713,15 @@ async def _maybe_rotate_session_on_clear(
         ``None`` (no clear pending, or the rotation failed and was consumed
         to avoid a re-rotation loop).
     """
+    state = _read_hook_state(bridge_dir) or state
+    reconciliation = state.clear_reconcile_request
+    if reconciliation is not None and reconciliation.get("session_id") != session_id:
+        reconciliation = None
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
     clear_record = next(
-        (
-            record
-            for record in result.records
-            if record.event_name == "SessionStart" and record.source == "clear"
-        ),
-        None,
+        (record for record in result.records if _is_new_parent_clear_hook(record, state)), None
     )
-    state = _read_hook_state(bridge_dir) or state
-    if clear_record is None and state.pending_clear_new_id is None:
+    if clear_record is None and state.pending_clear_new_id is None and reconciliation is None:
         return None
 
     # Consume successful rotations and confirmed rejection once. Unknown
@@ -5688,17 +5733,32 @@ async def _maybe_rotate_session_on_clear(
             bridge_dir / _HOOKS_FILE,
             clear_record.byte_offset if clear_record is not None else state.byte_offset or 0,
         ),
+        last_clear=(
+            (clear_record.claude_session_id, clear_record.recorded_at or 0)
+            if clear_record is not None and clear_record.claude_session_id
+            else state.last_clear
+        ),
     )
     new_session_id: str | None = None
+    if reconciliation is not None:
+        detail = await _report_clear_reconciliation(client, session_id, reconciliation)
+        await _post_clear_recovery_notice(
+            client,
+            session_id=session_id,
+            source_id=session_id,
+            detail=detail,
+            bridge_dir=bridge_dir,
+        )
     try:
-        if clear_record is not None and clear_record.clear_rotated_to:
-            new_session_id = clear_record.clear_rotated_to
-        else:
-            new_session_id = await _create_clear_replacement_session(
-                client=client,
-                old_session_id=session_id,
-                bridge_dir=bridge_dir,
-            )
+        if reconciliation is None:
+            if clear_record is not None and clear_record.clear_rotated_to:
+                new_session_id = clear_record.clear_rotated_to
+            else:
+                new_session_id = await _create_clear_replacement_session(
+                    client=client,
+                    old_session_id=session_id,
+                    bridge_dir=bridge_dir,
+                )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -5708,11 +5768,30 @@ async def _maybe_rotate_session_on_clear(
             if isinstance(exc, _ClearSuccessorRefused)
             else f"Session handover did not complete ({type(exc).__name__})."
         )
+        if (
+            isinstance(exc, _ClearSuccessorRefused)
+            and exc.rotation_claim is not None
+            and clear_record is not None
+            and clear_record.claude_session_id
+            and clear_record.recorded_at is not None
+            and 0 < clear_record.recorded_at < 1e12
+        ):
+            evidence = {
+                **exc.rotation_claim,
+                "session_id": session_id,
+                "clear_observed_at": str(int(clear_record.recorded_at * 1_000)),
+            }
+            await _write_hook_state_async(
+                bridge_dir, replace(pending or state, clear_reconcile_request=evidence)
+            )
+            detail = await _report_clear_reconciliation(client, session_id, evidence)
+        else:
+            detail += " This session continues here."
         await _post_clear_recovery_notice(
             client,
             session_id=read_active_session_id(bridge_dir) or session_id,
             source_id=session_id,
-            detail=detail + " This session continues here.",
+            detail=detail,
             bridge_dir=bridge_dir,
         )
         if pending is not None and pending.pending_clear_new_id:
@@ -5808,6 +5887,7 @@ async def _create_clear_replacement_session(
         raise RuntimeError(f"session {old_session_id!r} has no agent_id")
     runner_id = old.get("runner_id")
     labels = old.get("labels") if isinstance(old.get("labels"), dict) else {}
+    from omnigent.server.auto_rotation import ATTEMPT_LABEL_KEY
     from omnigent.stores.conversation_store import ROTATE_REQUESTED_LABEL_KEY
 
     requested_rotation = ROTATE_REQUESTED_LABEL_KEY in labels
@@ -5840,7 +5920,19 @@ async def _create_clear_replacement_session(
             ) or "Successor rejection reason unavailable."
             detail = f"successor creation was refused (HTTP {create_resp.status_code}: {reason})."
             _logger.warning("Clear accepted but %s source=%s", detail, old_session_id)
-            raise _ClearSuccessorRefused(detail)
+            rotation_claim = None
+            revision = old.get("archive_revision")
+            if (
+                create_resp.status_code == 409
+                and reason_code in ("conflict", "host_admission_busy")
+                and type(revision) is int
+                and labels.get(ROTATE_REQUESTED_LABEL_KEY) == str(revision)
+            ):
+                rotation_claim = {
+                    "archive_revision": str(revision),
+                    "attempt": labels.get(ATTEMPT_LABEL_KEY, ""),
+                }
+            raise _ClearSuccessorRefused(detail, rotation_claim)
         create_resp.raise_for_status()
         created = _parse_json_response(create_resp, context="clear-replacement session create")
         new_session_id = created.get("id")
@@ -6756,12 +6848,14 @@ async def _forward_available_status_events(
             state.byte_offset or 0
         ):
             return state
-        durable = HookForwardState(
+        durable = replace(
+            state,
             event_cursor=result.event_cursor,
             byte_offset=result.byte_offset,
             cursor_fingerprint=_jsonl_cursor_fingerprint(
                 bridge_dir / _HOOKS_FILE, result.byte_offset
             ),
+            posted_compaction_status_key=None,
         )
         await _write_hook_state_async(bridge_dir, durable)
         return durable
@@ -6770,15 +6864,17 @@ async def _forward_available_status_events(
     for record in result.records:
         # A clear may arrive after this poll's rotation check. Leave it and
         # subsequent hooks for the rotation owner before advancing the cursor.
-        if record.event_name == "SessionStart" and record.source == "clear":
+        if _is_new_parent_clear_hook(record, durable):
             return durable
         status = _HOOK_EVENT_TO_STATUS.get(record.event_name or "")
-        next_durable = HookForwardState(
+        next_durable = replace(
+            durable,
             event_cursor=record.event_cursor,
             byte_offset=record.byte_offset,
             cursor_fingerprint=_jsonl_cursor_fingerprint(
                 bridge_dir / _HOOKS_FILE, record.byte_offset
             ),
+            posted_compaction_status_key=None,
         )
         # Subagent lifecycle hooks land in the same hooks.jsonl as parent
         # events because subagent processes inherit the parent's hook
@@ -7188,10 +7284,12 @@ async def _forward_available_status_events(
             pending_settled_response_id=dedupe.pending_settled_response_id,
             pending_settled_at=dedupe.pending_settled_at,
         )
-    durable = HookForwardState(
+    durable = replace(
+        durable,
         event_cursor=result.event_cursor,
         byte_offset=result.byte_offset,
         cursor_fingerprint=_jsonl_cursor_fingerprint(bridge_dir / _HOOKS_FILE, result.byte_offset),
+        posted_compaction_status_key=None,
     )
     await _write_hook_state_async(bridge_dir, durable)
     return durable
@@ -8752,6 +8850,8 @@ def _validated_hook_state(
         pending_clear_transferred=state.pending_clear_transferred,
         clear_rotation_attempt=state.clear_rotation_attempt,
         clear_recovery_notice_attempt=state.clear_recovery_notice_attempt,
+        clear_reconcile_request=state.clear_reconcile_request,
+        last_clear=state.last_clear,
     )
 
 
@@ -10738,6 +10838,8 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
     byte_offset = raw.get("byte_offset")
     cursor_fingerprint = raw.get("cursor_fingerprint")
     posted_compaction_status_key = raw.get("posted_compaction_status_key")
+    clear_reconcile_request = raw.get("clear_reconcile_request")
+    last_clear = raw.get("last_clear")
     if not isinstance(event_cursor, int) or event_cursor < 0:
         return None
     if byte_offset is not None and (not isinstance(byte_offset, int) or byte_offset < 0):
@@ -10764,6 +10866,16 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
         else None,
         clear_recovery_notice_attempt=raw.get("clear_recovery_notice_attempt")
         if isinstance(raw.get("clear_recovery_notice_attempt"), str)
+        else None,
+        clear_reconcile_request=clear_reconcile_request
+        if isinstance(clear_reconcile_request, dict)
+        and all(isinstance(value, str) for value in clear_reconcile_request.values())
+        else None,
+        last_clear=(last_clear[0], float(last_clear[1]))
+        if isinstance(last_clear, list)
+        and len(last_clear) == 2
+        and isinstance(last_clear[0], str)
+        and type(last_clear[1]) in (float, int)
         else None,
         posted_compaction_status_key=posted_compaction_status_key,
     )
@@ -10796,6 +10908,10 @@ def _write_hook_state(bridge_dir: Path, state: HookForwardState) -> None:
         payload["clear_rotation_attempt"] = state.clear_rotation_attempt
     if state.clear_recovery_notice_attempt is not None:
         payload["clear_recovery_notice_attempt"] = state.clear_recovery_notice_attempt
+    if state.clear_reconcile_request is not None:
+        payload["clear_reconcile_request"] = state.clear_reconcile_request
+    if state.last_clear is not None:
+        payload["last_clear"] = state.last_clear
     _write_json_atomic(bridge_dir / _HOOK_STATE_FILE, payload)
 
 

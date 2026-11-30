@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ from omnigent._wrapper_labels import (
 )
 from omnigent.db.utils import generate_task_id
 from omnigent.entities import ErrorData, MessageData, NewConversationItem
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auto_rotation import FAILED_ATTEMPT_LABEL_KEY, INJECTED_REVISION_LABEL_KEY
@@ -645,6 +647,132 @@ async def test_failed_round_retries_without_resetting_compactions(client, store,
     assert (await client.post(url, json=body)).json()["rotate"] is False
 
 
+async def test_claude_clear_reconciles_failed_attempt_and_starts_new_round(
+    client, store, published
+):
+    from omnigent.server.auto_rotation import (
+        ATTEMPT_LABEL_KEY,
+        FRESH_ROUND_LABEL_KEY,
+        auto_rotation_for,
+        rotation_attempt,
+    )
+    from tests.server.test_auto_rotation import _compact
+
+    binding = "bound-runner-fixture"
+    headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
+    conv = store.create_conversation(
+        harness_override="claude-native", runner_id=token_bound_runner_id(binding)
+    )
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.auto_rotation": "on",
+            "omnigent.auto_rotation.compactions": "3",
+            "omnigent.last_context_window": "200000",
+        },
+    )
+
+    def mark_round_due():
+        row = store.get_conversation(conv.id)
+        store.set_labels(
+            conv.id,
+            {
+                FRESH_ROUND_LABEL_KEY: str(auto_rotation_for(row, store).round_marker),
+                "omnigent.last_context_tokens": "180000",
+            },
+        )
+
+    for _ in range(6):
+        _compact(store, conv.id)
+    mark_round_due()
+    status_url = f"/v1/sessions/{conv.id}/auto-rotation"
+    handover_url = f"/v1/sessions/{conv.id}/handover"
+    claim_url = handover_url + "/injection"
+    body = {"handover": "Handover note", "rotate": True, "auto": True}
+    assert (await client.post(handover_url, json=body)).json()["rotate"] is True
+    labels = store.get_conversation(conv.id).labels
+    claim = {"archive_revision": "0", "attempt": labels[ATTEMPT_LABEL_KEY]}
+    runner_time = str(time.time_ns() // 1_000_000 - 86_400_000)
+    assert (
+        await client.post(
+            claim_url, headers=headers, json=claim | {"injection_started_at": runner_time}
+        )
+    ).json() == {"status": "claimed"}
+    await client.post(claim_url, json=claim | {"input_cleared": "true"})
+    store.set_labels(conv.id, {FAILED_ATTEMPT_LABEL_KEY: rotation_attempt(labels, 0)})
+    status = (await client.get(status_url)).json()
+    assert (status["compactions"], status["rotation_request"]) == (6, "unconfirmed")
+    stale = await client.post(claim_url, headers=headers, json=claim | {"clear_observed_at": "1"})
+    assert stale.json() == {"status": "not_requested"}
+    evidence = claim | {"clear_observed_at": str(int(runner_time) + 1)}
+    assert (await client.post(claim_url, json=evidence)).status_code == 403
+    assert (
+        await client.post(
+            claim_url, headers={RUNNER_TUNNEL_TOKEN_HEADER: "other-runner-fixture"}, json=evidence
+        )
+    ).status_code == 403
+    assert store.get_conversation(conv.id).labels[FAILED_ATTEMPT_LABEL_KEY] == rotation_attempt(
+        labels, 0
+    )
+    assert (await client.post(claim_url, headers=headers, json=evidence)).json() == {
+        "status": "reconciled"
+    }
+    status = (await client.get(status_url)).json()
+    assert (status["compactions"], status["compactions_setting"], status["rotation_request"]) == (
+        0,
+        3,
+        None,
+    )
+    assert store.get_compaction_stats(conv.id).count == 6
+    assert (await client.post(claim_url, headers=headers, json=evidence)).json() == {
+        "status": "reconciled"
+    }
+    count_event = "session.compaction_count.changed"
+    events_url = f"/v1/sessions/{conv.id}/events"
+    finished = await client.post(
+        events_url, json={"type": "external_compaction_status", "data": {"status": "completed"}}
+    )
+    assert finished.is_success
+    assert [event for _, event in published if event["type"] == count_event] == [
+        {"type": count_event}
+    ]
+    assert (await client.get(status_url)).json()["compactions"] == 0
+    compact_event = {
+        "type": "compaction",
+        "data": {
+            "summary": "Summary",
+            "last_item_id": "a" * 32,
+            "model": "example/model",
+            "token_count": 10,
+            "source_id": "summary-source",
+        },
+    }
+    first = await client.post(events_url, json=compact_event)
+    assert first.is_success and not first.json()["replayed"]
+    repeated = await client.post(events_url, json=compact_event)
+    assert repeated.is_success and repeated.json()["replayed"]
+    assert (await client.get(status_url)).json()["compactions"] == 1
+    mark_round_due()
+    assert (await client.post(handover_url, json=body)).json()["rotate"] is False
+    for _ in range(2):
+        _compact(store, conv.id)
+    mark_round_due()
+    assert (await client.post(handover_url, json=body)).json()["rotate"] is True
+    next_claim = {
+        "archive_revision": "0",
+        "attempt": store.get_conversation(conv.id).labels[ATTEMPT_LABEL_KEY],
+    }
+    assert next_claim != claim
+    assert (await client.post(claim_url, json=next_claim)).json() == {"status": "claimed"}
+    assert (await client.post(claim_url, headers=headers, json=evidence)).json() == {
+        "status": "not_requested"
+    }
+    assert [event for _, event in published if event["type"] == count_event] == [
+        {"type": count_event},
+        {"type": count_event},
+    ]
+
+
 @pytest.mark.parametrize(
     "key",
     [
@@ -654,6 +782,9 @@ async def test_failed_round_retries_without_resetting_compactions(client, store,
         "attempt_item",
         "attempt_compactions",
         "draft_may_remain",
+        "injected_at",
+        "compactions_after",
+        "reconciled_clear",
     ],
 )
 async def test_rotation_state_cannot_be_seeded_or_patched(client, store, key):

@@ -15970,6 +15970,18 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
     });
   });
 
+  it("invalidates the delivering session's rotation count after reconciliation and compaction", () => {
+    const key = ["auto-rotation", "conv_abc"];
+    client.setQueryData(key, { compactions: 6, rotation_pending: false });
+    handleSessionEvent({ type: "session_compaction_count_changed" }, "conv_abc");
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    client.setQueryData(key, { compactions: 0, rotation_pending: false });
+    handleSessionEvent({ type: "compaction_completed", totalTokens: null }, "conv_abc");
+    expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+    handleSessionEvent({ type: "session_compaction_count_changed" }, "conv_abc");
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   describe("session.child_session.updated", () => {
     const child = (overrides: Partial<ChildSessionInfo> = {}): Record<string, unknown> => ({
       id: "conv_child1",

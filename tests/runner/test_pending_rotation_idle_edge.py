@@ -19,7 +19,7 @@ import pytest
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app
-from omnigent.server.auto_rotation import INJECTED_REVISION_LABEL_KEY
+from omnigent.server.auto_rotation import ATTEMPT_LABEL_KEY, INJECTED_REVISION_LABEL_KEY
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.conftest import (
     _FakeProcessManager,
@@ -303,6 +303,30 @@ async def test_aborted_injection_is_fenced_and_reports_draft(monkeypatch, draft_
                 "status": "draft_may_remain" if draft_may_remain else "unconfirmed"
             }
     assert effects == ["/clear"]
+
+
+@pytest.mark.asyncio
+async def test_clear_reconciliation_allows_next_attempt_in_same_revision(monkeypatch):
+    effects = []
+    server = _RotationServerClient()
+    server.labels[ATTEMPT_LABEL_KEY] = "first"
+
+    def inject(*args, **kwargs):
+        effects.append(kwargs["command"])
+        if len(effects) == 1:
+            raise claude_native_bridge.ClaudeRotationUnconfirmed(draft_may_remain=True)
+
+    monkeypatch.setattr(claude_native_bridge, "inject_slash_command", inject)
+    path = f"/v1/sessions/{CONV_ID}/pending-rotation"
+    async with _runner_client(_build_app(server)) as client:
+        await _seed_session(client)
+        assert (await client.post(path)).json() == {"status": "draft_may_remain"}
+        assert (await client.post(path)).json() == {"status": "draft_may_remain"}
+        server.labels.clear()  # Server acknowledged the native clear after successor refusal.
+        assert (await client.post(path)).json() == {"status": "not_requested"}
+        server.labels.update({"omnigent.rotate_requested": "0", ATTEMPT_LABEL_KEY: "second"})
+        assert (await client.post(path)).json() == {"status": "started"}
+    assert effects == ["/clear", "/clear"]
 
 
 @pytest.mark.asyncio

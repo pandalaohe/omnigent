@@ -568,6 +568,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
   if (eventType === "response.compaction.failed") {
     return { type: "compaction_failed" } satisfies CompactionFailed;
   }
+  if (eventType === "session.compaction_count.changed") {
+    return { type: "session_compaction_count_changed" };
+  }
 
   // Async client-tool cancel notification.
   if (eventType === "response.client_task.cancel") {

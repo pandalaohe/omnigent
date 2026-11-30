@@ -58,6 +58,12 @@ describe("session.standing_approval", () => {
   });
 });
 
+it("parses a compaction count change on the delivering session stream", () => {
+  expect(
+    parse("session.compaction_count.changed", { type: "session.compaction_count.changed" }),
+  ).toEqual([{ type: "session_compaction_count_changed" }]);
+});
+
 describe("session.status (FLAT envelope)", () => {
   it("lifts conversation_id and status", () => {
     const out = parse("session.status", {

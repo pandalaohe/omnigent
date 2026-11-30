@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -28,18 +29,23 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 from omnigent.member_snapshot import LIBRARY_AGENT_TEMPLATE_LABEL_KEY
 from omnigent.permission_tiers import PermissionTier
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.routing import RunnerRouter
+from omnigent.runtime import session_stream
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.auto_rotation import (
     ATTEMPT_COMPACTIONS_LABEL_KEY,
     ATTEMPT_ITEM_LABEL_KEY,
     ATTEMPT_LABEL_KEY,
+    COMPACTIONS_AFTER_LABEL_KEY,
     DRAFT_LABEL_KEY,
     FAILED_ATTEMPT_LABEL_KEY,
     FRESH_ROUND_LABEL_KEY,
+    INJECTED_AT_LABEL_KEY,
     INJECTED_ATTEMPT_LABEL_KEY,
     INJECTED_REVISION_LABEL_KEY,
     NOTICED_COUNT_LABEL_KEY,
+    RECONCILED_CLEAR_LABEL_KEY,
     _label_int,
     attempt_failed,
     auto_rotation_for,
@@ -66,6 +72,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+from omnigent.server.routes._sessions.common import _LAST_CONTEXT_TOKENS_LABEL_KEY
 from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
     _publish_external_conversation_item,
@@ -75,7 +82,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _is_host_admission_lease_busy,
     _retry_host_admission_lease,
 )
-from omnigent.server.schemas import SessionHandoverRequest, SessionSuccessionRequest
+from omnigent.server.schemas import (
+    SessionCompactionCountChangedEvent,
+    SessionHandoverRequest,
+    SessionSuccessionRequest,
+)
 from omnigent.server.session_succession import advance_succession, commit_succession_move
 from omnigent.stores import AgentStore
 from omnigent.stores.conversation_store import (
@@ -236,19 +247,38 @@ def register_succession_routes(
         if revision is None:
             raise OmnigentError("Invalid rotation revision", code=ErrorCode.INVALID_INPUT)
         outcome = "not_requested"
+        changed_round = False
+        binding_token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+        bound_runner = token_bound_runner_id(binding_token) if binding_token else None
 
         def claim(labels: dict[str, str]) -> LabelGroupChange:
-            nonlocal outcome
+            nonlocal outcome, changed_round
             outcome = "not_requested"
+            changed_round = False
             latest = conversation_store.get_conversation(session_id)
             if (
                 latest is None
                 or latest.archived
                 or latest.parent_conversation_id is not None
                 or latest.archive_revision != revision
-                or labels.get(ROTATE_REQUESTED_LABEL_KEY) != str(revision)
                 or labels.get(SUCCEEDED_BY_LABEL_KEY)
             ):
+                return LabelGroupChange({}, set())
+            observed_at_raw = body.get("clear_observed_at", "")
+            observed_at = _label_int(observed_at_raw, 1) if len(observed_at_raw) <= 15 else None
+            clear_receipt = f"{revision}:{body.get('attempt', '')}:{observed_at}"
+            if "clear_observed_at" in body and (
+                bound_runner is None or bound_runner != latest.runner_id
+            ):
+                raise OmnigentError(
+                    "Clear confirmation requires the bound runner", code=ErrorCode.FORBIDDEN
+                )
+            if labels.get(ROTATE_REQUESTED_LABEL_KEY) != str(revision):
+                if (
+                    observed_at is not None
+                    and labels.get(RECONCILED_CLEAR_LABEL_KEY) == clear_receipt
+                ):
+                    outcome = "reconciled"
                 return LabelGroupChange({}, set())
             native = _native_coding_agent_for_session(latest)
             harness = (
@@ -261,13 +291,57 @@ def register_succession_routes(
             if labels.get(ATTEMPT_LABEL_KEY, "") != body.get("attempt", ""):
                 return LabelGroupChange({}, set())
             attempt = rotation_attempt(labels, revision)
+            if "clear_observed_at" in body:
+                if harness != "claude-native" or not rotation_injected(
+                    replace(latest, labels=labels)
+                ):
+                    return LabelGroupChange({}, set())
+                claimed_at = _label_int(labels.get(INJECTED_AT_LABEL_KEY), 1)
+                if claimed_at is None:
+                    # Older claims have a handover item but no claim timestamp.
+                    item_id = labels.get(ATTEMPT_ITEM_LABEL_KEY) or labels.get(
+                        HANDOVER_ITEM_LABEL_KEY
+                    )
+                    item = conversation_store.get_item(session_id, item_id) if item_id else None
+                    claimed_at = item.created_at * 1_000 if item is not None else None
+                if observed_at is None or claimed_at is None or observed_at < claimed_at:
+                    return LabelGroupChange({}, set())
+                compactions = conversation_store.list_items(
+                    session_id, type="compaction", order="desc", limit=1
+                ).data
+                updates = {RECONCILED_CLEAR_LABEL_KEY: clear_receipt}
+                if compactions:
+                    updates[COMPACTIONS_AFTER_LABEL_KEY] = (
+                        f"{int(time.time())}:{compactions[0].id}"
+                    )
+                outcome = "reconciled"
+                changed_round = True
+                return LabelGroupChange(
+                    updates,
+                    {
+                        ROTATE_REQUESTED_LABEL_KEY,
+                        ATTEMPT_LABEL_KEY,
+                        ATTEMPT_ITEM_LABEL_KEY,
+                        ATTEMPT_COMPACTIONS_LABEL_KEY,
+                        DRAFT_LABEL_KEY,
+                        FAILED_ATTEMPT_LABEL_KEY,
+                        INJECTED_ATTEMPT_LABEL_KEY,
+                        INJECTED_REVISION_LABEL_KEY,
+                        INJECTED_AT_LABEL_KEY,
+                        FRESH_ROUND_LABEL_KEY,
+                        NOTICED_COUNT_LABEL_KEY,
+                        COMPACTIONS_AFTER_LABEL_KEY,
+                        _LAST_CONTEXT_TOKENS_LABEL_KEY,
+                    }
+                    - updates.keys(),
+                )
             if body.get("released") == "true":
                 if labels.get(INJECTED_ATTEMPT_LABEL_KEY) != attempt:
                     return LabelGroupChange({}, set())
                 # Nothing was typed: undo this claim. Without an attempt id the claim
                 # also fenced by revision, and any earlier revision mark was lower.
                 outcome = "released"
-                released = {INJECTED_ATTEMPT_LABEL_KEY, DRAFT_LABEL_KEY}
+                released = {INJECTED_ATTEMPT_LABEL_KEY, DRAFT_LABEL_KEY, INJECTED_AT_LABEL_KEY}
                 if not labels.get(ATTEMPT_LABEL_KEY):
                     released.add(INJECTED_REVISION_LABEL_KEY)
                 return LabelGroupChange({}, released)
@@ -294,10 +368,19 @@ def register_succession_routes(
                 outcome = "unconfirmed"
                 return LabelGroupChange({}, set())
             outcome = "claimed"
+            claimed_at_raw = body.get("injection_started_at", "")
+            claimed_at = (
+                _label_int(claimed_at_raw, 1)
+                if len(claimed_at_raw) <= 15
+                and bound_runner is not None
+                and bound_runner == latest.runner_id
+                else None
+            )
             return LabelGroupChange(
                 {
                     INJECTED_REVISION_LABEL_KEY: str(revision),
                     INJECTED_ATTEMPT_LABEL_KEY: attempt,
+                    INJECTED_AT_LABEL_KEY: str(claimed_at or time.time_ns() // 1_000_000),
                     **({DRAFT_LABEL_KEY: "true"} if harness != "pi" else {}),
                 },
                 set(),
@@ -306,6 +389,13 @@ def register_succession_routes(
         await asyncio.to_thread(
             conversation_store.mutate_label_group, session_id, "omnigent.", claim
         )
+        if changed_round:
+            session_stream.publish(
+                session_id,
+                SessionCompactionCountChangedEvent(
+                    type="session.compaction_count.changed"
+                ).model_dump(exclude_none=True),
+            )
         return {"status": outcome}
 
     @router.post("/sessions/{session_id}/successor", status_code=200, response_model=None)
@@ -447,7 +537,13 @@ def register_succession_routes(
             ),
             stable_id=handover_stable_id(
                 session_id,
-                text + "\0" + conversation.labels.get(FAILED_ATTEMPT_LABEL_KEY, "initial")
+                text
+                + "\0"
+                + (
+                    conversation.labels.get(FAILED_ATTEMPT_LABEL_KEY)
+                    or conversation.labels.get(RECONCILED_CLEAR_LABEL_KEY)
+                    or "initial"
+                )
                 if body.auto
                 else text,
             ),
@@ -499,7 +595,7 @@ def register_succession_routes(
                 if rotate:
                     updates[ROTATE_REQUESTED_LABEL_KEY] = str(latest.archive_revision)
                     if not labels.get(ROTATE_REQUESTED_LABEL_KEY) or failed:
-                        updates[ATTEMPT_LABEL_KEY] = handover_item.id
+                        updates[ATTEMPT_LABEL_KEY] = generate_task_id()
                         # A deduplicated note may predate an earlier deferral.
                         cursor = conversation_store.list_items(session_id, order="desc", limit=1)
                         updates[ATTEMPT_ITEM_LABEL_KEY] = cursor.data[0].id

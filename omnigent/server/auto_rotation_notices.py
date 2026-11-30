@@ -384,7 +384,11 @@ class AutoRotationNotices:
             attempt = rotation_attempt(fresh.labels, fresh.archive_revision)
 
             def fail(labels: dict[str, str]) -> LabelGroupChange:
-                if rotation_attempt(labels, fresh.archive_revision) != attempt:
+                if (
+                    labels.get(ROTATE_REQUESTED_LABEL_KEY) != retry.revision
+                    or labels.get(SUCCEEDED_BY_LABEL_KEY)
+                    or rotation_attempt(labels, fresh.archive_revision) != attempt
+                ):
                     return LabelGroupChange({}, set())
                 updates = {FAILED_ATTEMPT_LABEL_KEY: attempt}
                 if retry.unconfirmed:
@@ -397,10 +401,13 @@ class AutoRotationNotices:
 
             await asyncio.to_thread(self._store.mutate_label_group, session_id, "omnigent.", fail)
             latest = await asyncio.to_thread(self._store.get_conversation, session_id)
-            if latest is not None:
-                status = await asyncio.to_thread(self._status, latest)
-                if status.due:
-                    self._due[key] = status.round_marker
+            if latest is None or latest.labels.get(FAILED_ATTEMPT_LABEL_KEY) != attempt:
+                if self._retry.get(key) is retry:
+                    self._retry.pop(key, None)
+                return
+            status = await asyncio.to_thread(self._status, latest)
+            if status.due:
+                self._due[key] = status.round_marker
             items = await asyncio.to_thread(
                 self._store.append,
                 session_id,

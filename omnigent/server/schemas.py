@@ -6853,6 +6853,12 @@ class SessionResourceDeletedEvent(_SSEEventBase):
     session_id: str
 
 
+class SessionCompactionCountChangedEvent(_SSEEventBase):
+    """A persisted compaction or in-place clear changed the current round's count."""
+
+    type: Literal["session.compaction_count.changed"]
+
+
 class SessionStandingApprovalEvent(_SSEEventBase):
     """The parent's advisory pass changed; descendants share the root record."""
 
@@ -7055,6 +7061,7 @@ ServerStreamEvent = Annotated[
     | SessionResourceDeletedEvent
     | SessionChildSessionUpdatedEvent
     | SessionStandingApprovalEvent
+    | SessionCompactionCountChangedEvent
     | SessionJournalAppendedEvent
     | SessionChangedFilesInvalidatedEvent
     | SessionTerminalActivityEvent
