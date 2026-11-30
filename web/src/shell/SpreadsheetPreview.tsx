@@ -21,9 +21,14 @@ async function readSpreadsheet(
   content: string,
   encoding: "utf-8" | "base64",
   path: string,
+  blob?: Blob,
 ): Promise<WorkbookSheet[]> {
   // A file whose bytes happen to be valid UTF-8 can arrive as text, not base64.
-  const bytes = encoding === "base64" ? decodeBase64(content) : new TextEncoder().encode(content);
+  const bytes = blob
+    ? new Uint8Array(await blob.arrayBuffer())
+    : encoding === "base64"
+      ? decodeBase64(content)
+      : new TextEncoder().encode(content);
   if (isParquet(path)) return [{ name: "Parquet", table: await readParquet(bytes) }];
   return readWorkbook(bytes);
 }
@@ -33,6 +38,7 @@ export function SpreadsheetPreview({
   encoding,
   path,
   truncated,
+  blob,
   rootRef,
   onScroll,
   onRowsChange,
@@ -45,6 +51,8 @@ export function SpreadsheetPreview({
   path: string;
   /** The server sent only the start of the file. */
   truncated: boolean;
+  /** Optional raw binary bytes (used when reusing SpreadsheetPreview from OfficeViewer). */
+  blob?: Blob;
   rootRef?: RefObject<HTMLDivElement | null>;
   onScroll?: (event: UIEvent<HTMLElement>) => void;
   onRowsChange?: () => void;
@@ -76,7 +84,7 @@ export function SpreadsheetPreview({
     }
     let current = true;
     setState({ status: "loading" });
-    readSpreadsheet(content, encoding, path).then(
+    readSpreadsheet(content, encoding, path, blob).then(
       (sheets) => {
         if (!current) return;
         setActive(0);
@@ -96,7 +104,7 @@ export function SpreadsheetPreview({
     return () => {
       current = false;
     };
-  }, [content, encoding, path, truncated]);
+  }, [content, encoding, path, truncated, blob]);
 
   if (state.status === "loading") {
     return <div className="p-8 text-ui text-muted-foreground">Reading the file…</div>;

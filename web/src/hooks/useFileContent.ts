@@ -114,9 +114,9 @@ export const BINARY_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
  */
 export const OFFICE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024;
 
-/** Resolve the default inline binary preview ceiling for `path`. */
-export function previewMaxBytesForPath(path: string): number {
-  return resolveBinaryPreviewKind(path) === "office"
+/** Resolve the default inline binary preview ceiling for `path` and resolved `contentType`. */
+export function previewMaxBytesForPath(path: string, contentType?: string | null): number {
+  return resolveBinaryPreviewKind(path, contentType) === "office"
     ? OFFICE_PREVIEW_MAX_BYTES
     : BINARY_PREVIEW_MAX_BYTES;
 }
@@ -237,15 +237,16 @@ function cancelResponseBody(response: Response): void {
 export async function readBoundedBinaryPreviewResponse(
   res: Response,
   path: string,
-  { signal, maxBytes = BINARY_PREVIEW_MAX_BYTES }: { signal?: AbortSignal; maxBytes?: number } = {},
+  { signal, maxBytes }: { signal?: AbortSignal; maxBytes?: number } = {},
 ): Promise<BinaryPreviewResponse> {
   const contentType = previewMimeTypeForPath(path, res.headers?.get("content-type"));
+  const effectiveMaxBytes = maxBytes ?? previewMaxBytesForPath(path, contentType);
   const declaredRaw = res.headers?.get("content-length");
   if (declaredRaw !== null && declaredRaw !== undefined && declaredRaw.trim() !== "") {
     const declared = Number(declaredRaw);
-    if (Number.isFinite(declared) && declared > maxBytes) {
+    if (Number.isFinite(declared) && declared > effectiveMaxBytes) {
       cancelResponseBody(res);
-      throw new FilePreviewTooLargeError(maxBytes, declared);
+      throw new FilePreviewTooLargeError(effectiveMaxBytes, declared);
     }
   }
   if (signal?.aborted) {
@@ -257,8 +258,8 @@ export async function readBoundedBinaryPreviewResponse(
   if (!reader) {
     const rawBlob = await res.blob();
     if (signal?.aborted) throw previewAbortError();
-    if (rawBlob.size > maxBytes) {
-      throw new FilePreviewTooLargeError(maxBytes, rawBlob.size);
+    if (rawBlob.size > effectiveMaxBytes) {
+      throw new FilePreviewTooLargeError(effectiveMaxBytes, rawBlob.size);
     }
     const blob =
       rawBlob.type === contentType ? rawBlob : rawBlob.slice(0, rawBlob.size, contentType);
@@ -284,10 +285,10 @@ export async function readBoundedBinaryPreviewResponse(
       if (signal?.aborted) throw previewAbortError();
       if (done) break;
       received += value.byteLength;
-      if (received > maxBytes) {
+      if (received > effectiveMaxBytes) {
         // Reject immediately even if cancelling a stalled stream takes time.
         void reader.cancel().catch(() => {});
-        throw new FilePreviewTooLargeError(maxBytes);
+        throw new FilePreviewTooLargeError(effectiveMaxBytes);
       }
       chunks.push(value);
     }
@@ -361,7 +362,7 @@ export async function fetchWorkspaceBinaryPreview(
   path: string,
   {
     signal,
-    maxBytes = previewMaxBytesForPath(path),
+    maxBytes,
     cached,
   }: { signal?: AbortSignal; maxBytes?: number; cached?: BinaryPreviewResponse } = {},
 ): Promise<BinaryPreviewResponse> {
@@ -399,11 +400,12 @@ export async function fetchWorkspaceBinaryPreview(
     } else if (res.status === 206) {
       const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
       if (parsed && parsed.start === 0) {
-        if (parsed.total > maxBytes) {
-          cancelResponseBody(res);
-          throw new FilePreviewTooLargeError(maxBytes);
-        }
         const rawContentType = res.headers?.get("content-type");
+        const effectiveMaxBytes = maxBytes ?? previewMaxBytesForPath(path, rawContentType);
+        if (parsed.total > effectiveMaxBytes) {
+          cancelResponseBody(res);
+          throw new FilePreviewTooLargeError(effectiveMaxBytes, parsed.total);
+        }
         const resolvedKind = resolveBinaryPreviewKind(path, rawContentType);
         const expected = parsed.end - parsed.start + 1;
         const rawEtag = res.headers?.get("etag")?.trim();
@@ -948,8 +950,7 @@ export function useBinaryFilePreview(
   options: { retry?: boolean; visible?: boolean; maxBytes?: number } = {},
 ) {
   const visible = options.visible ?? false;
-  const maxBytes =
-    options.maxBytes ?? (path ? previewMaxBytesForPath(path) : BINARY_PREVIEW_MAX_BYTES);
+  const maxBytes = options.maxBytes;
   const serverId = isTempConvId(conversationId) ? undefined : conversationId;
   const focusedId = useChatStore((s) => s.conversationId);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -1005,16 +1006,15 @@ export function useBinaryFilePreview(
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     const data = (await res.json()) as FileContentResponse;
     if (data.truncated) {
-      throw new FilePreviewTooLargeError(
-        JSON_FALLBACK_MAX_BYTES,
-        data.bytes > 0 ? data.bytes : undefined,
-      );
+      // Truncated JSON responses report the returned prefix length, not the full file size.
+      throw new FilePreviewTooLargeError(JSON_FALLBACK_MAX_BYTES);
     }
-    if (data.bytes > maxBytes) {
-      throw new FilePreviewTooLargeError(maxBytes, data.bytes);
+    const contentType = previewMimeTypeForPath(path!, data.content_type);
+    const effectiveMaxBytes = maxBytes ?? previewMaxBytesForPath(path!, contentType);
+    if (data.bytes > effectiveMaxBytes) {
+      throw new FilePreviewTooLargeError(effectiveMaxBytes, data.bytes);
     }
     const blob = fileContentToBlob(data);
-    const contentType = previewMimeTypeForPath(path!, data.content_type);
     const typedBlob = blob.type === contentType ? blob : blob.slice(0, blob.size, contentType);
     const bytes = new Uint8Array(await typedBlob.arrayBuffer());
     const result: BinaryPreviewResponse = {

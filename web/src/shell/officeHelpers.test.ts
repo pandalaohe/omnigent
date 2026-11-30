@@ -80,13 +80,12 @@ describe("describeOfficeLoadError", () => {
 });
 
 describe("officeFormatLabel / officeViewerDeskTheme", () => {
-  it("returns labels and light/dark desk themes", () => {
+  it("returns user-facing format labels and explicit light/dark desk colors", () => {
     expect(officeFormatLabel("docx")).toBe("Word document");
     expect(officeFormatLabel("xlsx")).toBe("Excel workbook");
     expect(officeFormatLabel("pptx")).toBe("PowerPoint presentation");
     expect(officeFormatShortLabel("pptx")).toBe("PPTX");
-    expect(officeViewerDeskTheme("light").background).not.toBe(
-      officeViewerDeskTheme("dark").background,
-    );
+    expect(officeViewerDeskTheme("light").background).toBe("#f3f4f6");
+    expect(officeViewerDeskTheme("dark").background).toBe("#16191e");
   });
 });

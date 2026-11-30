@@ -6,6 +6,7 @@ import { OfficeViewer } from "./OfficeViewer";
 
 interface MockOfficeInstance {
   kind: "docx" | "xlsx" | "pptx";
+  opts: Record<string, unknown>;
   load: ReturnType<typeof vi.fn>;
   destroy: ReturnType<typeof vi.fn>;
   zoomIn: ReturnType<typeof vi.fn>;
@@ -34,8 +35,9 @@ const mocks = vi.hoisted(() => {
 
   function makeMockViewer(kind: "docx" | "xlsx" | "pptx", opts: Record<string, unknown>) {
     lastOpts.push(opts);
-    const inst = {
+    const inst: MockOfficeInstance = {
       kind,
+      opts,
       load: vi.fn(async () => {
         if (nextLoadBehavior) {
           const fn = nextLoadBehavior;
@@ -48,9 +50,9 @@ const mocks = vi.hoisted(() => {
       zoomOut: vi.fn(),
       fitWidth: vi.fn(),
       getScale: vi.fn(() => 1.25),
-      findText: vi.fn(async () => [{ id: 1 }, { id: 2 }]),
-      findNext: vi.fn(async () => ({ id: 2 })),
-      findPrev: vi.fn(async () => ({ id: 1 })),
+      findText: vi.fn(async () => [{ matchIndex: 0 }, { matchIndex: 1 }]),
+      findNext: vi.fn(async () => ({ matchIndex: 1 })),
+      findPrev: vi.fn(async () => ({ matchIndex: 0 })),
       clearFind: vi.fn(),
       scrollToPage: kind === "docx" ? vi.fn() : undefined,
       scrollToSlide: kind === "pptx" ? vi.fn() : undefined,
@@ -121,7 +123,7 @@ describe("OfficeViewer", () => {
 
   afterEach(cleanup);
 
-  it("loads DOCX offline without font network sources, wires page/zoom/find, and destroys on unmount", async () => {
+  it("loads DOCX offline with hyperlinks disabled, wires page/zoom/find, and destroys on unmount", async () => {
     const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     });
@@ -139,7 +141,7 @@ describe("OfficeViewer", () => {
     expect(opts.useGoogleFonts).toBeUndefined();
     expect(opts.cjkFallback).toBe("sc");
     expect(opts.enableTextSelection).toBe(true);
-    expect(opts.resourceLimits).toBeDefined();
+    expect(opts.enableHyperlinks).toBe(false);
 
     const viewer = mocks.instances[0];
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
@@ -152,7 +154,7 @@ describe("OfficeViewer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Fit width" }));
     expect(viewer.fitWidth).toHaveBeenCalledTimes(1);
 
-    // Open in-document search and find matches.
+    // Open in-document search and verify reported matchIndex + safe rejection handling.
     fireEvent.click(screen.getByRole("button", { name: "Find in document" }));
     const input = screen.getByPlaceholderText("Find in document…");
     fireEvent.change(input, { target: { value: "预算" } });
@@ -162,11 +164,16 @@ describe("OfficeViewer", () => {
     await waitFor(() => expect(viewer.findNext).toHaveBeenCalledTimes(1));
     expect(screen.getByText("2 / 2")).toBeInTheDocument();
 
+    viewer.findPrev.mockRejectedValueOnce(new Error("cancelled"));
+    fireEvent.click(screen.getByRole("button", { name: "Previous match" }));
+    await waitFor(() => expect(viewer.findPrev).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+
     unmount();
     expect(viewer.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("loads PPTX with slide navigation and cleans up on unmount", async () => {
+  it("loads PPTX with slide navigation, hyperlinks disabled, and cleans up on unmount", async () => {
     const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])]);
     const { unmount } = render(
       <OfficeViewer conversationId="conv_1" path="slides/deck.pptx" blob={blob} />,
@@ -175,6 +182,7 @@ describe("OfficeViewer", () => {
     await waitFor(() =>
       expect(screen.getByTestId("office-page-indicator")).toHaveTextContent("1 / 4"),
     );
+    expect(mocks.lastOpts[0].enableHyperlinks).toBe(false);
     const viewer = mocks.instances[0];
     fireEvent.click(screen.getByRole("button", { name: "Next slide" }));
     expect(viewer.scrollToSlide).toHaveBeenCalledWith(1);
@@ -183,7 +191,7 @@ describe("OfficeViewer", () => {
     expect(viewer.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("loads XLSX visually by default, hides zoom slider on mobile, and toggles to Table view", async () => {
+  it("loads XLSX with hidden sheets skipped, omits visual Find, and reuses SpreadsheetPreview in Table view", async () => {
     mocks.isMobile.value = true;
     const raw = readFileSync("src/shell/__fixtures__/sales.xlsx");
     const blob = new Blob([raw], {
@@ -195,10 +203,15 @@ describe("OfficeViewer", () => {
       expect(screen.getByTestId("office-sheet-indicator")).toHaveTextContent("1 / 2"),
     );
     expect(mocks.lastOpts[0].showZoomSlider).toBe(false);
+    expect(mocks.lastOpts[0].hiddenSheetMode).toBe("skip");
+    expect(mocks.lastOpts[0].enableHyperlinks).toBe(false);
+    expect(screen.queryByRole("button", { name: "Find in document" })).toBeNull();
 
-    // Toggle to sortable Table view (reusing upstream readWorkbook + DataTableView).
+    // Toggle to upstream SpreadsheetPreview (Table view) — skips hidden Lookup sheet.
     fireEvent.click(screen.getByRole("button", { name: "Switch to table view" }));
     expect(await screen.findByRole("tab", { name: "Sales" })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Lookup" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Find in document" })).toBeInTheDocument();
     expect(mocks.instances[0].destroy).toHaveBeenCalledTimes(1);
 
     // Toggle back to visual Sheet view.
@@ -206,14 +219,48 @@ describe("OfficeViewer", () => {
     await waitFor(() => expect(mocks.instances).toHaveLength(2));
   });
 
-  it("degrades to a download card with a clear reason on OOXML resource limit or encryption errors", async () => {
+  it("keeps Table view reachable when visual XLSX loading fails", async () => {
+    const raw = readFileSync("src/shell/__fixtures__/sales.xlsx");
+    const blob = new Blob([raw], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    mocks.setNextLoadBehavior(async () => {
+      throw new Error("Visual parser failed");
+    });
+
+    render(<OfficeViewer conversationId="conv_1" path="sheets/sales.xlsx" blob={blob} />);
+    const alert = await screen.findByTestId("office-preview-degraded");
+    expect(alert).toHaveTextContent("Visual parser failed");
+    expect(screen.getByRole("button", { name: "Switch to table view" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open in Table view" }));
+    expect(await screen.findByRole("tab", { name: "Sales" })).toBeInTheDocument();
+  });
+
+  it("disposes the viewer immediately when a background runtime error fires", async () => {
+    const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])]);
+    render(<OfficeViewer conversationId="conv_1" path="docs/report.docx" blob={blob} />);
+    await waitFor(() => expect(mocks.instances).toHaveLength(1));
+
+    const viewer = mocks.instances[0];
+    const onError = viewer.opts.onError as ((err: Error) => void) | undefined;
+    expect(onError).toBeTypeOf("function");
+    onError?.(new Error("worker crashed"));
+
+    expect(await screen.findByTestId("office-preview-degraded")).toHaveTextContent(
+      "worker crashed",
+    );
+    expect(viewer.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("degrades to a download card with a clear reason on OOXML resource limit errors", async () => {
     mocks.setNextLoadBehavior(async () => {
       const err = new Error("Archive exceeded budget") as Error & {
         code: string;
         details: { violation: { metric: string; limit: number } };
       };
       err.code = "ooxml-resource-limit";
-      err.details = { violation: { metric: "inflatedBytes", limit: 192 * 1024 * 1024 } };
+      err.details = { violation: { metric: "inflatedBytes", limit: 256 * 1024 * 1024 } };
       throw err;
     });
     const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])]);
@@ -221,7 +268,7 @@ describe("OfficeViewer", () => {
 
     const alert = await screen.findByTestId("office-preview-degraded");
     expect(alert).toHaveTextContent("exceeds browser preview limits");
-    expect(alert).toHaveTextContent("192 MiB");
+    expect(alert).toHaveTextContent("256 MiB");
     expect(mocks.instances[0].destroy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "Download file" }));
@@ -232,26 +279,27 @@ describe("OfficeViewer", () => {
     render(
       <OfficeViewer
         conversationId="conv_1"
-        path="huge.pptx"
+        path="docs/large.docx"
         data={{
           object: "session.environment.filesystem.file_content",
-          path: "huge.pptx",
-          content_type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-          encoding: "base64",
+          path: "docs/large.docx",
           content: "",
-          bytes: 30 * 1024 * 1024,
+          encoding: "base64",
+          bytes: 10 * 1024 * 1024,
           truncated: true,
+          content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         }}
       />,
     );
+
     const alert = await screen.findByTestId("office-preview-degraded");
-    expect(alert).toHaveTextContent("too large to preview");
+    expect(alert).toHaveTextContent("Word document is too large to preview");
     expect(mocks.instances).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Download file" }));
-    expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith("conv_1", "huge.pptx");
+    expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith("conv_1", "docs/large.docx");
   });
 
-  it("destroys a late-resolving viewer if unmounted mid-load", async () => {
+  it("destroys the viewer if unmounted while load() is still pending", async () => {
     let resolveLoad!: () => void;
     mocks.setNextLoadBehavior(
       () =>
@@ -259,15 +307,15 @@ describe("OfficeViewer", () => {
           resolveLoad = resolve;
         }),
     );
+
     const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])]);
     const { unmount } = render(
-      <OfficeViewer conversationId="conv_1" path="slow.docx" blob={blob} />,
+      <OfficeViewer conversationId="conv_1" path="docs/slow.docx" blob={blob} />,
     );
-
     await waitFor(() => expect(mocks.instances).toHaveLength(1));
+
     unmount();
     resolveLoad();
-    await Promise.resolve();
-    expect(mocks.instances[0].destroy).toHaveBeenCalled();
+    await waitFor(() => expect(mocks.instances[0].destroy).toHaveBeenCalled());
   });
 });

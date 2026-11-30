@@ -8,13 +8,6 @@ import type { OfficeFormat } from "./codeViewerHelpers";
 
 export type OfficeCjkFallback = "sc" | "tc" | "hk" | "jp" | "kr";
 
-/** Bounded OOXML archive limits passed to `@silurus/ooxml` viewers. */
-export const OFFICE_RESOURCE_LIMITS = {
-  maxArchiveEntryBytes: 64 * 1024 * 1024,
-  maxTotalInflatedBytes: 192 * 1024 * 1024,
-  maxArchiveEntries: 4096,
-} as const;
-
 function parseCjkLocale(tag: string | null | undefined): OfficeCjkFallback | null {
   const trimmed = tag?.trim();
   if (!trimmed) return null;

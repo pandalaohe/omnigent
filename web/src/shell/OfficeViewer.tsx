@@ -2,18 +2,12 @@
 //
 // Powered by `@silurus/ooxml` (MIT, Rust/WASM parsers + HTML5 Canvas 2D), loaded
 // lazily per format so neither the main bundle nor unopened Office formats pay
-// for unused WASM/JS. Runs fully offline with system font fallback and CJK
-// script resolution — no server conversion and no outbound network requests.
+// for unused WASM/JS. Runs fully offline with system font fallback, CJK script
+// resolution, built-in archive limits (256 MiB total inflated, 128 MiB entry,
+// 4096 entries), and disabled document hyperlinks — no server conversion and no
+// outbound network requests.
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   AlertTriangleIcon,
   ChevronDownIcon,
@@ -40,19 +34,18 @@ import {
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { cn } from "@/lib/utils";
 import { getOfficeFormat, type OfficeFormat } from "./codeViewerHelpers";
-import { DataTableView } from "./DataTablePreview";
 import {
   describeOfficeLoadError,
-  OFFICE_RESOURCE_LIMITS,
   officeFormatLabel,
   officeFormatShortLabel,
   officeViewerDeskTheme,
   resolveOfficeCjkFallback,
   type OfficeLoadErrorInfo,
 } from "./officeHelpers";
-import { readWorkbook, WorkbookError, type WorkbookSheet } from "./xlsx";
+import { PreviewSearchBar } from "./PreviewSearchBar";
+import { SpreadsheetPreview } from "./SpreadsheetPreview";
+import { useScrollRestore } from "./useScrollRestore";
 
 interface OfficeViewerHandle {
   zoomIn: () => void;
@@ -84,9 +77,10 @@ export interface OfficeViewerProps {
 interface DegradedCardProps {
   info: OfficeLoadErrorInfo;
   onDownload: () => void;
+  onOpenTable?: () => void;
 }
 
-function OfficeDegradedCard({ info, onDownload }: DegradedCardProps) {
+function OfficeDegradedCard({ info, onDownload, onOpenTable }: DegradedCardProps) {
   return (
     <div
       role="alert"
@@ -98,139 +92,28 @@ function OfficeDegradedCard({ info, onDownload }: DegradedCardProps) {
         <p className="text-sm font-medium text-foreground">{info.title}</p>
         <p className="text-sm text-muted-foreground">{info.detail}</p>
       </div>
-      <Button type="button" variant="outline" size="sm" onClick={onDownload}>
-        <DownloadIcon className="size-4" aria-hidden="true" />
-        Download file
-      </Button>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        {onOpenTable && (
+          <Button type="button" variant="default" size="sm" onClick={onOpenTable}>
+            <TableIcon className="size-4" aria-hidden="true" />
+            Open in Table view
+          </Button>
+        )}
+        <Button type="button" variant="outline" size="sm" onClick={onDownload}>
+          <DownloadIcon className="size-4" aria-hidden="true" />
+          Download file
+        </Button>
+      </div>
     </div>
   );
 }
 
-/** Fallback sortable/filterable data-table mode for `.xlsx` workbooks. */
-function XlsxTableFallback({
-  sourceBlob,
-  path,
-  onDownload,
-}: {
-  sourceBlob: Blob;
-  path: string;
-  onDownload: () => void;
-}) {
-  const [state, setState] = useState<
-    | { status: "loading" }
-    | { status: "error"; message: string }
-    | { status: "ready"; sheets: WorkbookSheet[] }
-  >({ status: "loading" });
-  const [activeSheet, setActiveSheet] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    setState({ status: "loading" });
-    sourceBlob
-      .arrayBuffer()
-      .then((buf) => readWorkbook(new Uint8Array(buf)))
-      .then(
-        (sheets) => {
-          if (cancelled) return;
-          setActiveSheet(0);
-          setState({ status: "ready", sheets });
-        },
-        (error: unknown) => {
-          if (cancelled) return;
-          setState({
-            status: "error",
-            message:
-              error instanceof WorkbookError
-                ? error.message
-                : "This workbook could not be read as a table.",
-          });
-        },
-      );
-    return () => {
-      cancelled = true;
-    };
-  }, [sourceBlob]);
-
-  if (state.status === "loading") {
-    return (
-      <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
-        Reading workbook table…
-      </div>
-    );
-  }
-  if (state.status === "error") {
-    return (
-      <OfficeDegradedCard
-        info={{ title: "Table view unavailable", detail: state.message }}
-        onDownload={onDownload}
-      />
-    );
-  }
-  if (state.sheets.length === 0) {
-    return (
-      <div className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
-        This workbook has no sheets.
-      </div>
-    );
-  }
-
-  const index = Math.min(activeSheet, state.sheets.length - 1);
-  const sheet = state.sheets[index];
-  const moveTab = (event: KeyboardEvent<HTMLDivElement>) => {
-    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-    if (!step) return;
-    event.preventDefault();
-    const next = (index + step + state.sheets.length) % state.sheets.length;
-    setActiveSheet(next);
-    event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
-  };
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {state.sheets.length > 1 && (
-        <div
-          role="tablist"
-          aria-label="Sheets"
-          onKeyDown={moveTab}
-          className="flex shrink-0 gap-1 overflow-x-auto border-b px-2 pt-1.5"
-        >
-          {state.sheets.map((candidate, candidateIndex) => (
-            <button
-              // eslint-disable-next-line react/no-array-index-key
-              key={candidateIndex}
-              type="button"
-              role="tab"
-              aria-selected={candidateIndex === index}
-              tabIndex={candidateIndex === index ? 0 : -1}
-              onClick={() => setActiveSheet(candidateIndex)}
-              className={cn(
-                "shrink-0 rounded-t-md border border-b-0 px-3 py-1 text-sm",
-                candidateIndex === index
-                  ? "bg-background font-medium text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {candidate.name}
-            </button>
-          ))}
-        </div>
-      )}
-      <div role={state.sheets.length > 1 ? "tabpanel" : undefined} className="min-h-0 flex-1">
-        {sheet.table ? (
-          <DataTableView
-            key={index}
-            table={sheet.table}
-            path={state.sheets.length > 1 ? `${path}, sheet ${sheet.name}` : path}
-            truncated={false}
-          />
-        ) : (
-          <div className="p-8 text-sm text-muted-foreground">
-            {sheet.message ?? "This sheet is empty."}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+function extractMatchIndex(match: unknown): number | null {
+  if (!match || typeof match !== "object") return null;
+  const candidate = (match as { matchIndex?: unknown }).matchIndex;
+  return typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 0
+    ? candidate
+    : null;
 }
 
 export function OfficeViewer({
@@ -268,6 +151,11 @@ export function OfficeViewer({
   const localSearchInputRef = useRef<HTMLInputElement | null>(null);
   const effectiveSearchInputRef = searchInputRef ?? localSearchInputRef;
 
+  // Shared refs for upstream SpreadsheetPreview in XLSX Table mode (Find + scroll restore).
+  const tablePreviewRef = useRef<HTMLDivElement>(null);
+  const [tableScroller, setTableScroller] = useState(false);
+  const [tableRowsVersion, setTableRowsVersion] = useState(0);
+
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorInfo, setErrorInfo] = useState<OfficeLoadErrorInfo | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -276,7 +164,7 @@ export function OfficeViewer({
   const [partFailureCount, setPartFailureCount] = useState(0);
   const [xlsxMode, setXlsxMode] = useState<"visual" | "table">("visual");
 
-  // In-document search state.
+  // In-document search state (used for DOCX/PPTX visual find and XLSX Table PreviewSearchBar).
   const [localSearchOpen, setLocalSearchOpen] = useState(false);
   const isSearchOpen = setSearchOpen ? searchOpen : localSearchOpen;
   const setEffectiveSearchOpen = useCallback(
@@ -290,24 +178,66 @@ export function OfficeViewer({
   const [matchCount, setMatchCount] = useState(0);
   const [matchIndex, setMatchIndex] = useState(0);
   const findGenRef = useRef(0);
+  // Serialize in-flight async loads per component so a cancelled PPTX acquisition
+  // cannot race a freshly started viewer mount.
+  const activeLoadRef = useRef<Promise<void>>(Promise.resolve());
+
+  const canToggleTable = format === "xlsx" && sourceBlob !== null && !truncated;
+  const showTableMode = canToggleTable && xlsxMode === "table";
+  // Visual XLSX find scans hidden sheets inside @silurus/ooxml@0.90.2 even with
+  // hiddenSheetMode: "skip", so visual Find is limited to DOCX/PPTX while XLSX
+  // search uses upstream SpreadsheetPreview (visible sheets only) in Table mode.
+  const supportsVisualFind = format === "docx" || format === "pptx";
+  const canOpenFind = (supportsVisualFind && status === "ready") || showTableMode;
+
+  const tableScrollKey = conversationId && path ? `viewer-preview:${conversationId}:${path}` : null;
+  const handleTableScroll = useScrollRestore(
+    tablePreviewRef,
+    tableScrollKey,
+    showTableMode && tableScroller,
+  );
+  const handleTableRowsChange = useCallback(
+    () => setTableRowsVersion((version) => version + 1),
+    [],
+  );
+  const tableSearchVersion = useMemo(
+    () => [sourceBlob, tableRowsVersion],
+    [sourceBlob, tableRowsVersion],
+  );
 
   // Reset xlsx mode and find state when navigating to a different file.
   useEffect(() => {
+    findGenRef.current++;
     setXlsxMode("visual");
     setSearchQuery("");
     setMatchCount(0);
     setMatchIndex(0);
     setPartFailureCount(0);
+    setTableScroller(false);
   }, [conversationId, path]);
 
   const handleDownload = useCallback(() => {
     downloadWorkspaceFile(conversationId, path).catch(() => toast.error("Download failed"));
   }, [conversationId, path]);
 
+  const handleToggleXlsxMode = useCallback(() => {
+    findGenRef.current++;
+    setSearchQuery("");
+    setMatchCount(0);
+    setMatchIndex(0);
+    setEffectiveSearchOpen(false);
+    setXlsxMode((m) => (m === "visual" ? "table" : "visual"));
+  }, [setEffectiveSearchOpen]);
+
   // Mount and load the format-specific `@silurus/ooxml` viewer lazily.
   useEffect(() => {
-    if (format === "xlsx" && xlsxMode === "table") {
-      viewerRef.current?.destroy();
+    if (showTableMode) {
+      findGenRef.current++;
+      try {
+        viewerRef.current?.destroy();
+      } catch {
+        // Ignore already-destroyed viewer.
+      }
       viewerRef.current = null;
       return;
     }
@@ -346,6 +276,22 @@ export function OfficeViewer({
 
     let disposed = false;
     let instance: OfficeViewerHandle | null = null;
+
+    const disposeInstance = () => {
+      disposed = true;
+      findGenRef.current++;
+      if (instance) {
+        try {
+          instance.destroy();
+        } catch {
+          // Viewer may already have been destroyed.
+        }
+        if (viewerRef.current === instance) viewerRef.current = null;
+        instance = null;
+      }
+      container.replaceChildren();
+    };
+
     setStatus("loading");
     setErrorInfo(null);
     setCurrentIndex(0);
@@ -354,6 +300,11 @@ export function OfficeViewer({
     setPartFailureCount(0);
 
     const mountViewer = async (officeFormat: OfficeFormat) => {
+      // Wait for any previous load teardown to settle so an in-flight PPTX
+      // acquisition cannot hold overlapping packages or mutate the container.
+      await activeLoadRef.current.catch(() => {});
+      if (disposed) return;
+
       const buffer = await sourceBlob.arrayBuffer();
       if (disposed) return;
 
@@ -364,6 +315,7 @@ export function OfficeViewer({
       };
       const commonRuntimeError = (err: Error) => {
         if (disposed) return;
+        disposeInstance();
         setErrorInfo(describeOfficeLoadError(err, officeFormat));
         setStatus("error");
       };
@@ -373,9 +325,8 @@ export function OfficeViewer({
         if (disposed) return;
         const viewer = new DocxScrollViewer(container, {
           cjkFallback,
-          resourceLimits: OFFICE_RESOURCE_LIMITS,
           enableTextSelection: true,
-          enableHyperlinks: true,
+          enableHyperlinks: false,
           enableZoom: true,
           refitOnResize: true,
           gap: isMobileRef.current ? 12 : 20,
@@ -400,7 +351,7 @@ export function OfficeViewer({
         viewerRef.current = viewer;
         await viewer.load(buffer);
         if (disposed) {
-          viewer.destroy();
+          disposeInstance();
           return;
         }
         setTotalCount(viewer.pageCount);
@@ -412,9 +363,8 @@ export function OfficeViewer({
         if (disposed) return;
         const viewer = new PptxScrollViewer(container, {
           cjkFallback,
-          resourceLimits: OFFICE_RESOURCE_LIMITS,
           enableTextSelection: true,
-          enableHyperlinks: true,
+          enableHyperlinks: false,
           enableZoom: true,
           refitOnResize: true,
           gap: isMobileRef.current ? 12 : 20,
@@ -439,7 +389,7 @@ export function OfficeViewer({
         viewerRef.current = viewer;
         await viewer.load(buffer);
         if (disposed) {
-          viewer.destroy();
+          disposeInstance();
           return;
         }
         setTotalCount(viewer.slideCount);
@@ -451,8 +401,8 @@ export function OfficeViewer({
         if (disposed) return;
         const viewer = new XlsxViewer(container, {
           cjkFallback,
-          resourceLimits: OFFICE_RESOURCE_LIMITS,
-          enableHyperlinks: true,
+          hiddenSheetMode: "skip",
+          enableHyperlinks: false,
           showZoomSlider: !isMobileRef.current,
           onReady: (sheetNames) => {
             if (!disposed) setTotalCount(sheetNames.length);
@@ -472,7 +422,7 @@ export function OfficeViewer({
         viewerRef.current = viewer;
         await viewer.load(buffer);
         if (disposed) {
-          viewer.destroy();
+          disposeInstance();
           return;
         }
         setTotalCount(viewer.sheetCount);
@@ -483,39 +433,23 @@ export function OfficeViewer({
       }
     };
 
-    mountViewer(format).catch((err: unknown) => {
-      if (instance) {
-        try {
-          instance.destroy();
-        } catch {
-          // Best-effort cleanup on failed load.
-        }
-        if (viewerRef.current === instance) viewerRef.current = null;
-        instance = null;
-      }
-      if (disposed) return;
+    const loadTask = mountViewer(format).catch((err: unknown) => {
+      const wasDisposed = disposed;
+      disposeInstance();
+      if (wasDisposed) return;
       setErrorInfo(describeOfficeLoadError(err, format));
       setStatus("error");
     });
+    activeLoadRef.current = loadTask;
 
     return () => {
-      disposed = true;
-      if (instance) {
-        try {
-          instance.destroy();
-        } catch {
-          // Viewer may already have been destroyed on error.
-        }
-        if (viewerRef.current === instance) viewerRef.current = null;
-        instance = null;
-      }
-      container.replaceChildren();
+      disposeInstance();
     };
-  }, [format, sourceBlob, truncated, xlsxMode]);
+  }, [format, sourceBlob, truncated, showTableMode]);
 
-  // Keep Cmd/Ctrl+F wired to this viewer's in-document find bar while open.
+  // Keep Cmd/Ctrl+F wired to visual Find (DOCX/PPTX) or Table PreviewSearchBar (XLSX).
   useEffect(() => {
-    if (!panelOpen || (format === "xlsx" && xlsxMode === "table")) return;
+    if (!panelOpen || !canOpenFind) return;
     const handler = (e: globalThis.KeyboardEvent) => {
       if (
         hasCommandModifier(e) &&
@@ -537,18 +471,19 @@ export function OfficeViewer({
     return () => window.removeEventListener("keydown", handler);
   }, [
     panelOpen,
-    format,
-    xlsxMode,
+    canOpenFind,
     ownsFindShortcut,
     isSearchOpen,
     setEffectiveSearchOpen,
     effectiveSearchInputRef,
   ]);
 
-  // Run or clear `@silurus/ooxml` find whenever the query or open state changes.
+  // Run or clear `@silurus/ooxml` visual find for DOCX/PPTX whenever query,
+  // mode, open state, or viewer readiness changes.
   useEffect(() => {
+    const gen = ++findGenRef.current;
     const viewer = viewerRef.current;
-    if (!isSearchOpen) {
+    if (!isSearchOpen || !supportsVisualFind || showTableMode) {
       setSearchQuery("");
       setMatchCount(0);
       setMatchIndex(0);
@@ -561,9 +496,12 @@ export function OfficeViewer({
     }
     if (!viewer || status !== "ready") return;
     const trimmed = searchQuery.trim();
-    const gen = ++findGenRef.current;
     if (!trimmed) {
-      viewer.clearFind();
+      try {
+        viewer.clearFind();
+      } catch {
+        // Ignore clear on unmounted viewer.
+      }
       setMatchCount(0);
       setMatchIndex(0);
       return;
@@ -571,31 +509,42 @@ export function OfficeViewer({
     viewer
       .findText(trimmed)
       .then((matches) => {
-        if (findGenRef.current !== gen) return;
+        if (findGenRef.current !== gen || viewerRef.current !== viewer) return;
         setMatchCount(matches.length);
         setMatchIndex(matches.length > 0 ? 1 : 0);
       })
       .catch(() => {
-        if (findGenRef.current !== gen) return;
+        if (findGenRef.current !== gen || viewerRef.current !== viewer) return;
         setMatchCount(0);
         setMatchIndex(0);
       });
-  }, [isSearchOpen, searchQuery, status]);
+  }, [isSearchOpen, searchQuery, status, supportsVisualFind, showTableMode]);
 
   const handleFindStep = useCallback(
     (direction: "next" | "prev") => {
       const viewer = viewerRef.current;
-      if (!viewer || matchCount === 0) return;
+      if (!viewer || !supportsVisualFind || showTableMode || matchCount === 0) return;
+      const gen = ++findGenRef.current;
       const op = direction === "next" ? viewer.findNext() : viewer.findPrev();
-      void op.then(() => {
-        setMatchIndex((prev) => {
-          if (matchCount <= 0) return 0;
-          if (direction === "next") return (prev % matchCount) + 1;
-          return ((prev - 2 + matchCount) % matchCount) + 1;
+      void op
+        .then((match) => {
+          if (findGenRef.current !== gen || viewerRef.current !== viewer || match === null) return;
+          const reportedIndex = extractMatchIndex(match);
+          if (reportedIndex !== null) {
+            setMatchIndex(reportedIndex + 1);
+            return;
+          }
+          setMatchIndex((prev) => {
+            if (matchCount <= 0) return 0;
+            if (direction === "next") return (prev % matchCount) + 1;
+            return ((prev - 2 + matchCount) % matchCount) + 1;
+          });
+        })
+        .catch(() => {
+          // Ignore navigation errors from a disposed or invalidated viewer.
         });
-      });
     },
-    [matchCount],
+    [matchCount, showTableMode, supportsVisualFind],
   );
 
   const handlePageStep = useCallback(
@@ -610,7 +559,7 @@ export function OfficeViewer({
   );
 
   const isPaged = format === "docx" || format === "pptx";
-  const showTableMode = format === "xlsx" && xlsxMode === "table" && sourceBlob !== null;
+  const showToolbar = Boolean(format) && (status !== "error" || canToggleTable);
   const scalePct = Math.round(scale * 100);
 
   return (
@@ -620,7 +569,7 @@ export function OfficeViewer({
       className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background"
     >
       {/* Compact control bar: format badge, page/slide/sheet indicator, zoom, find, table toggle */}
-      {format && status !== "error" && (
+      {showToolbar && format && (
         <div
           data-testid="office-toolbar"
           className="flex min-w-0 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-card/80 px-2.5 py-1.5 text-xs"
@@ -629,7 +578,7 @@ export function OfficeViewer({
             <span className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground">
               {officeFormatShortLabel(format)}
             </span>
-            {isPaged && totalCount > 0 && (
+            {isPaged && status !== "error" && totalCount > 0 && (
               <div className="flex shrink-0 items-center gap-0.5">
                 <Button
                   type="button"
@@ -661,7 +610,7 @@ export function OfficeViewer({
                 </Button>
               </div>
             )}
-            {format === "xlsx" && !showTableMode && totalCount > 0 && (
+            {format === "xlsx" && !showTableMode && status !== "error" && totalCount > 0 && (
               <span
                 data-testid="office-sheet-indicator"
                 className="truncate text-xs text-muted-foreground tabular-nums"
@@ -672,7 +621,7 @@ export function OfficeViewer({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {!showTableMode && (
+            {!showTableMode && status !== "error" && (
               <>
                 <Button
                   type="button"
@@ -713,31 +662,32 @@ export function OfficeViewer({
                 >
                   <Maximize2Icon className="size-3.5" />
                 </Button>
-                <Button
-                  type="button"
-                  variant={isSearchOpen ? "default" : "ghost"}
-                  size="icon-sm"
-                  className="size-6"
-                  aria-label="Find in document"
-                  disabled={status !== "ready"}
-                  onClick={() => {
-                    const next = !isSearchOpen;
-                    setEffectiveSearchOpen(next);
-                    if (next) setTimeout(() => effectiveSearchInputRef.current?.focus(), 0);
-                  }}
-                >
-                  <SearchIcon className="size-3.5" />
-                </Button>
               </>
             )}
-            {format === "xlsx" && sourceBlob && (
+            {canOpenFind && (
+              <Button
+                type="button"
+                variant={isSearchOpen ? "default" : "ghost"}
+                size="icon-sm"
+                className="size-6"
+                aria-label="Find in document"
+                onClick={() => {
+                  const next = !isSearchOpen;
+                  setEffectiveSearchOpen(next);
+                  if (next) setTimeout(() => effectiveSearchInputRef.current?.focus(), 0);
+                }}
+              >
+                <SearchIcon className="size-3.5" />
+              </Button>
+            )}
+            {canToggleTable && (
               <Button
                 type="button"
                 variant={showTableMode ? "default" : "ghost"}
                 size="sm"
                 className="h-6 gap-1 px-2 text-xs"
                 aria-label={showTableMode ? "Switch to sheet view" : "Switch to table view"}
-                onClick={() => setXlsxMode((m) => (m === "visual" ? "table" : "visual"))}
+                onClick={handleToggleXlsxMode}
               >
                 {showTableMode ? (
                   <>
@@ -756,8 +706,8 @@ export function OfficeViewer({
         </div>
       )}
 
-      {/* In-document find bar */}
-      {isSearchOpen && !showTableMode && status !== "error" && (
+      {/* In-document find bar (DOCX/PPTX visual find) */}
+      {isSearchOpen && supportsVisualFind && !showTableMode && status !== "error" && (
         <div
           data-testid="office-find-bar"
           className="flex min-w-0 shrink-0 items-center gap-1.5 border-b border-border bg-card/90 px-3 py-1.5"
@@ -850,8 +800,29 @@ export function OfficeViewer({
       )}
 
       {/* Main surface */}
-      {showTableMode ? (
-        <XlsxTableFallback sourceBlob={sourceBlob} path={path} onDownload={handleDownload} />
+      {showTableMode && sourceBlob ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <PreviewSearchBar
+            containerRef={tablePreviewRef}
+            contentVersion={tableSearchVersion}
+            open={isSearchOpen}
+            onClose={() => setEffectiveSearchOpen(false)}
+            inputRef={effectiveSearchInputRef}
+          />
+          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            <SpreadsheetPreview
+              blob={sourceBlob}
+              content=""
+              encoding="base64"
+              path={path}
+              truncated={truncated}
+              rootRef={tablePreviewRef}
+              onScroll={handleTableScroll}
+              onRowsChange={handleTableRowsChange}
+              onScrollerChange={setTableScroller}
+            />
+          </div>
+        </div>
       ) : (
         <div
           className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
@@ -869,7 +840,11 @@ export function OfficeViewer({
           )}
           {status === "error" && errorInfo && (
             <div className="absolute inset-0 bg-background">
-              <OfficeDegradedCard info={errorInfo} onDownload={handleDownload} />
+              <OfficeDegradedCard
+                info={errorInfo}
+                onDownload={handleDownload}
+                onOpenTable={canToggleTable ? handleToggleXlsxMode : undefined}
+              />
             </div>
           )}
         </div>
