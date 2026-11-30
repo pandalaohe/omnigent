@@ -1176,6 +1176,11 @@ class GooseExecutor(Executor):
             yield ExecutorError(message=describe_exception(exc), retryable=False)
             return
 
+        await self._mcp.sync_tools(
+            tools=self._omnigent_tools,
+            tool_executor=getattr(self, "_tool_executor", None),
+        )
+
         # A fresh ACP session (first turn of a new/respawned process, or after
         # a reset) holds no prior context. Captured before we flip the latch
         # below so we know whether to replay history into this turn.
