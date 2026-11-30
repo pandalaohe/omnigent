@@ -403,42 +403,25 @@ def test_managed_agent_dir_follows_actual_sdk_resources(tmp_path, monkeypatch, t
     active_agent = agent if route == "own" else tmp_path / "managed"
     if route != "own":
         prepare_managed_pi_agent_dir(active_agent, global_agent_dir=agent)
-    # Replace only the CLI front end; keep the real SDK loader and built-ins.
+    # A probe module that drives the real SDK loader and built-ins directly.
     sdk = tmp_path / "sdk"
-    (sdk / "cli").mkdir(parents=True)
-    (sdk / "core").mkdir()
-    (sdk / "utils").mkdir()
+    sdk.mkdir()
     (sdk / "package.json").write_text('{"type":"module"}')
-    (sdk / "cli.js").write_text("")
-    (sdk / "cli" / "setup.js").write_text("export function setupCli() {}")
     resource_loader = (dist / "core" / "resource-loader.js").as_uri()
     settings_manager = (dist / "core" / "settings-manager.js").as_uri()
     builtins = (dist / "extensions" / "index.js").as_uri()
-    (sdk / "core" / "resource-loader.js").write_text(
-        f"export {{DefaultResourceLoader}} from {json.dumps(resource_loader)};"
-    )
-    for name, symbol in (
-        ("package-manager", "DefaultPackageManager"),
-        ("settings-manager", "SettingsManager"),
-    ):
-        (sdk / "core" / f"{name}.js").write_text(
-            f"export {{{symbol}}} from {json.dumps((dist / 'core' / f'{name}.js').as_uri())};"
-        )
-    (sdk / "utils" / "paths.js").write_text(
-        f"export {{resolvePath}} from {json.dumps((dist / 'utils' / 'paths.js').as_uri())};"
-    )
     (sdk / "main.js").write_text(
         f"""
 import {{DefaultResourceLoader}} from {json.dumps(resource_loader)};
 import {{SettingsManager}} from {json.dumps(settings_manager)};
 import {{builtInExtensions}} from {json.dumps(builtins)};
 import {{loadMcpConfig}} from {json.dumps((dist / "extensions" / "mcp" / "config.js").as_uri())};
-export async function main(args, options) {{
+export async function main(args) {{
   const settingsManager = SettingsManager.create(args[0], args[1],
     {{projectTrusted: {str(trusted).lower()}}});
   const loader = new DefaultResourceLoader({{cwd: args[0], agentDir: args[1],
     settingsManager,
-    extensionFactories: [...builtInExtensions, ...(options.extensionFactories ?? [])]}});
+    extensionFactories: builtInExtensions}});
   await loader.reload();
   console.log(JSON.stringify({{
     paths: loader.getExtensions().extensions.map(entry => entry.path),
@@ -454,7 +437,7 @@ export async function main(args, options) {{
 """
     )
     (sdk / "probe.js").write_text(
-        "import {main} from './main.js'; await main(process.argv.slice(2), {});"
+        "import {main} from './main.js'; await main(process.argv.slice(2));"
     )
     monkeypatch.setenv("PI_CODING_AGENT_DIR", agent.as_uri())
     launcher, args = str(sdk / "probe.js"), [str(project), str(active_agent)]
