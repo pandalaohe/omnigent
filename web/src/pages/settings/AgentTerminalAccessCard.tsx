@@ -4,6 +4,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   agentAllowTerminals,
   cleanAgentControlsDocument,
+  fetchAgentControls,
   useAgentControls,
   useAgentControlsMutations,
   type AgentControlsDocument,
@@ -58,8 +59,14 @@ export function AgentTerminalAccessCard({ harness }: AgentTerminalAccessCardProp
     setSaving(true);
     setStatusNotice(null);
     try {
+      // Re-read the latest server snapshot so concurrent edits in another tab
+      // (permission tiers or another agent's switch) are not clobbered.
+      const latest = (await fetchAgentControls().catch(() => null)) ?? snapshot;
+      if (latest.unreadable) {
+        throw new Error(interfaceText("agentControlsUnreadableBanner"));
+      }
       const baseDoc: AgentControlsDocument = structuredClone(
-        snapshot.document && snapshot.document.version === 1 ? snapshot.document : { version: 1 },
+        latest.document && latest.document.version === 1 ? latest.document : { version: 1 },
       );
       baseDoc.agents = { ...(baseDoc.agents ?? {}) };
       const existing = { ...(baseDoc.agents[canonicalKey] ?? {}) };

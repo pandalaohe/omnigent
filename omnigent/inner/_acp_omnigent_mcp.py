@@ -151,14 +151,16 @@ def _mcp_enabled() -> bool:
     return os.environ.get(_ENV_KILL_SWITCH, "1").strip().lower() not in ("0", "false", "no")
 
 
-def _notify_acp_tools_changed(bridge_dir: Path) -> None:
+def _notify_acp_tools_changed(bridge_dir: Path) -> bool:
     """Best-effort notify a live stdio serve-mcp process that tools changed."""
     try:
         from omnigent.harnesses.claude_native.bridge import post_tools_changed
 
         post_tools_changed(bridge_dir)
+        return True
     except Exception:
         logger.debug("acp tools_changed notify skipped for %s", bridge_dir, exc_info=True)
+        return False
 
 
 def _to_acp_mcp_servers(config: _JsonObject) -> list[_JsonObject]:
@@ -201,6 +203,7 @@ class OmnigentAcpMcp:
         # ``None`` = not yet resolved; a list (possibly empty) = resolved+cached.
         self._acp_servers: list[_JsonObject] | None = None
         self._advertised_tool_names: tuple[str, ...] = ()
+        self._tools_changed_pending: bool = False
 
     def session_new_servers(
         self,
@@ -288,15 +291,41 @@ class OmnigentAcpMcp:
             for spec in relay_tools
             if isinstance(spec, dict) and isinstance((name := spec.get("name")), str) and name
         )
-        if next_names == self._advertised_tool_names:
+        if next_names == self._advertised_tool_names and not self._tools_changed_pending:
             return
-        self._relay.update_tools(relay_tools, tool_executor)
-        self._advertised_tool_names = next_names
+        if next_names != self._advertised_tool_names:
+            try:
+                self._relay.update_tools(relay_tools, tool_executor)
+            except Exception:
+                logger.warning(
+                    "acp[%s] Omnigent MCP relay tool update failed; will retry on next turn",
+                    self._label,
+                    exc_info=True,
+                )
+                self._tools_changed_pending = True
+                return
+            self._advertised_tool_names = next_names
+        self._tools_changed_pending = True
         bridge_dir = self._bridge_dir
+        published_names = self._advertised_tool_names
+
+        def _on_notify_done(fut: asyncio.Future[bool]) -> None:
+            if (
+                not fut.cancelled()
+                and fut.exception() is None
+                and fut.result() is True
+                and self._advertised_tool_names == published_names
+            ):
+                self._tools_changed_pending = False
+
         try:
-            asyncio.get_running_loop().run_in_executor(None, _notify_acp_tools_changed, bridge_dir)
+            future = asyncio.get_running_loop().run_in_executor(
+                None, _notify_acp_tools_changed, bridge_dir
+            )
+            future.add_done_callback(_on_notify_done)
         except RuntimeError:
-            _notify_acp_tools_changed(bridge_dir)
+            if _notify_acp_tools_changed(bridge_dir):
+                self._tools_changed_pending = False
 
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""

@@ -10830,6 +10830,32 @@ async def _resolve_skill_meta_text_via_runner(
     return meta_text
 
 
+_server_allow_terminals_resolver: Callable[[Conversation], bool | Awaitable[bool]] | None = None
+
+
+def set_server_allow_terminals_resolver(
+    resolver: Callable[[Conversation], bool | Awaitable[bool]] | None,
+) -> None:
+    """Register the server-level per-agent terminal tools resolver for shared dispatch."""
+    global _server_allow_terminals_resolver
+    _server_allow_terminals_resolver = resolver
+
+
+async def resolve_server_session_allow_terminals(conv: Conversation) -> bool | None:
+    """Resolve *conv*'s live ``allow_terminals`` flag via the registered server resolver."""
+    import inspect
+
+    resolver = _server_allow_terminals_resolver
+    if resolver is None:
+        return None
+    if inspect.iscoroutinefunction(resolver):
+        return bool(await resolver(conv))
+    result = await asyncio.to_thread(resolver, conv)
+    if inspect.isawaitable(result):
+        return bool(await result)
+    return bool(result)
+
+
 def resolve_session_allow_terminals(
     conv: Conversation | None,
     *,

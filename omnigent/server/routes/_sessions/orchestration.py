@@ -11547,7 +11547,7 @@ async def _forward_event_to_runner(
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
-    allow_terminals: bool = True,
+    allow_terminals: bool | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11766,9 +11766,10 @@ async def _forward_event_to_runner(
         # registration), so a non-renderer viewer keeps tools advertised
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
-        "allow_terminals": allow_terminals,
         **browser_agent_tools_turn_flag(conv.labels),
     }
+    if allow_terminals is not None:
+        runner_body["allow_terminals"] = allow_terminals
     runner_body.pop("workflow_run_id", None)
     if body.workflow_run_id is not None:
         runner_body["workflow_run_id"] = body.workflow_run_id
@@ -12856,7 +12857,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
-    allow_terminals: bool = True,
+    allow_terminals: bool | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13468,6 +13469,13 @@ async def _dispatch_session_event_to_runner_impl(
             if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
                 raise HTTPException(409, "Session binding changed; retry the message")
             conv = current
+        resolved_allow_terminals = allow_terminals
+        if resolved_allow_terminals is None:
+            from omnigent.server.routes._sessions.helpers import (
+                resolve_server_session_allow_terminals,
+            )
+
+            resolved_allow_terminals = await resolve_server_session_allow_terminals(conv)
         item_id = await _forward_event_to_runner(
             session_id,
             conv,
@@ -13489,7 +13497,7 @@ async def _dispatch_session_event_to_runner_impl(
             startup_context=startup_input,
             before_forward=before_forward,
             delivery_outcome_out=sdk_delivery_outcomes,
-            allow_terminals=allow_terminals,
+            allow_terminals=resolved_allow_terminals,
         )
     return _SessionEventDispatchResult(
         item_id=item_id,

@@ -3988,8 +3988,10 @@ def create_app(
     # tasks with no request in scope.
     set_server_host_registry(host_registry)
     from omnigent.server.routes._sessions.common import set_server_auth_provider
+    from omnigent.server.routes._sessions.helpers import set_server_allow_terminals_resolver
 
     set_server_auth_provider(auth_provider)
+    set_server_allow_terminals_resolver(_allow_terminals)
     # Mirror per-session live state (turn status, pending-approval count,
     # runner liveness) onto the conversations row so replicas that don't
     # hold a session's runner tunnel serve the same sidebar fields. The

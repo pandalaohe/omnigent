@@ -208,6 +208,66 @@ describe("AgentTerminalAccessCard", () => {
     expect(screen.getByTestId("agent-allow-terminals-pi-native")).toBeDisabled();
   });
 
+  it("re-reads latest server agent_controls before saving so concurrent edits are preserved", async () => {
+    let serverDoc: AgentControlsDocument = { version: 1 };
+    let getCount = 0;
+    const savedDocs: AgentControlsDocument[] = [];
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/v1/agent-controls") && method === "GET") {
+        getCount += 1;
+        // Simulate another tab saving a permission override + codex restriction after mount.
+        if (getCount >= 2) {
+          serverDoc = {
+            version: 1,
+            agents: {
+              "claude-native": {
+                permission: { entries: { auto: { native: { mode: "custom-auto" } } } },
+              },
+              "codex-native": { allow_terminals: false },
+              ...(serverDoc.agents ?? {}),
+            },
+          };
+        }
+        return new Response(JSON.stringify(makeSnapshot(serverDoc)), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/me/preferences/agent_controls") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { value: AgentControlsDocument };
+        serverDoc = body.value;
+        savedDocs.push(body.value);
+        return new Response(JSON.stringify({ namespace: "agent_controls", value: serverDoc }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    renderCard("pi-native");
+
+    const toggle = await screen.findByTestId("agent-allow-terminals-pi-native");
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    await user.click(toggle);
+
+    await waitFor(() => expect(savedDocs).toHaveLength(1));
+    expect(savedDocs[0]).toEqual({
+      version: 1,
+      agents: {
+        "claude-native": {
+          permission: { entries: { auto: { native: { mode: "custom-auto" } } } },
+        },
+        "codex-native": { allow_terminals: false },
+        "pi-native": { allow_terminals: false },
+      },
+    });
+  });
+
   it("cleanAgentControlsDocument keeps allow_terminals=false even when permission is absent", () => {
     expect(
       cleanAgentControlsDocument({

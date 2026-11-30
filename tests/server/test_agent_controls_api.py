@@ -577,12 +577,16 @@ def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
 
         pi_id = builtin_agent_id("pi-native-ui")
         claude_id = builtin_agent_id("claude-native-ui")
+        sdk_id = builtin_agent_id("claude-sdk")
         pi_sess = client.post("/v1/sessions", json={"agent_id": pi_id})
         claude_sess = client.post("/v1/sessions", json={"agent_id": claude_id})
+        sdk_sess = client.post("/v1/sessions", json={"agent_id": sdk_id})
         assert pi_sess.status_code == 201
         assert claude_sess.status_code == 201
+        assert sdk_sess.status_code == 201
         pi_sid = pi_sess.json()["id"]
         claude_sid = claude_sess.json()["id"]
+        sdk_sid = sdk_sess.json()["id"]
 
         # Turn off terminal use for pi-native only.
         patch_off = client.patch(
@@ -704,6 +708,84 @@ def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
                 assert r2.status_code == 200
                 assert init_payloads[-1]["session_init"]["snapshot"]["allow_terminals"] is True
                 assert await initializer.allow_terminals_flag_stale(conv_pi, init_client) is False
+
+                # Alternate prompt paths (scheduled/initial_items) call shared dispatch without
+                # allow_terminals: it must resolve the owner's saved False (never reopen to True)
+                # and omit the key when no server resolver is registered.
+                from omnigent.server.routes._sessions.helpers import (
+                    set_server_allow_terminals_resolver,
+                )
+                from omnigent.server.routes._sessions.orchestration import (
+                    _dispatch_session_event_to_runner_impl,
+                )
+                from omnigent.server.schemas import SessionEventInput
+
+                client.patch(
+                    "/v1/me/preferences/agent_controls",
+                    json={
+                        "value": {
+                            "version": 1,
+                            "agents": {"pi-native": {"allow_terminals": False}},
+                        }
+                    },
+                )
+                dispatched_bodies: list[dict[str, object]] = []
+
+                async def _dispatch_handler(request: httpx.Request) -> httpx.Response:
+                    dispatched_bodies.append(json.loads(request.content.decode("utf-8")))
+                    return httpx.Response(200, json={"accepted": True})
+
+                dispatch_client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(_dispatch_handler),
+                    base_url="http://runner.invalid",
+                )
+                conv_sdk = convs.get_conversation(sdk_sid)
+                assert conv_sdk is not None
+                client.patch(
+                    "/v1/me/preferences/agent_controls",
+                    json={
+                        "value": {
+                            "version": 1,
+                            "agents": {
+                                "pi-native": {"allow_terminals": False},
+                                "claude-sdk": {"allow_terminals": False},
+                            },
+                        }
+                    },
+                )
+                await _dispatch_session_event_to_runner_impl(
+                    conv_sdk.id,
+                    conv_sdk,
+                    SessionEventInput(
+                        type="message",
+                        data={"role": "user", "content": [{"type": "input_text", "text": "ping"}]},
+                    ),
+                    convs,
+                    dispatch_client,
+                    agent_name="claude-sdk",
+                    file_store=None,
+                    artifact_store=None,
+                )
+                assert dispatched_bodies[-1]["allow_terminals"] is False
+
+                set_server_allow_terminals_resolver(None)
+                await _dispatch_session_event_to_runner_impl(
+                    conv_sdk.id,
+                    conv_sdk,
+                    SessionEventInput(
+                        type="message",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "ping2"}],
+                        },
+                    ),
+                    convs,
+                    dispatch_client,
+                    agent_name="claude-sdk",
+                    file_store=None,
+                    artifact_store=None,
+                )
+                assert "allow_terminals" not in dispatched_bodies[-1]
 
             asyncio.run(_exercise_init())
         finally:

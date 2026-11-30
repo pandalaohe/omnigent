@@ -4668,6 +4668,9 @@ def create_runner_app(
             snapshot.peer_messaging_enabled and snapshot.parent_session_id is None
         )
         _session_allow_terminals[session_id] = snapshot.allow_terminals
+        from omnigent.harnesses.pi_native.bridge import sync_terminal_access_state
+
+        sync_terminal_access_state(session_id, allow_terminals=snapshot.allow_terminals)
         _session_project_code.setdefault(session_id, snapshot.project_code)
         _session_has_parent[session_id] = snapshot.parent_session_id is not None
         _session_global_instructions[session_id] = (
@@ -11261,19 +11264,23 @@ def create_runner_app(
 
         if isinstance(msg_body.get("allow_terminals"), bool):
             _session_allow_terminals[conv] = bool(msg_body["allow_terminals"])
+            from omnigent.harnesses.pi_native.bridge import sync_terminal_access_state
+
+            sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
 
         from omnigent.runner.tool_dispatch import (
             filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
 
+        _turn_allow_terminals = _session_allow_terminals.get(conv, True)
         _spec_tools = filter_workflow_tool_schemas(
             _session_tool_schemas.get(conv) or [],
             enabled=await server_workflows_enabled(server_client),
         )
         _spec_tools = filter_terminal_tool_schemas(
             _spec_tools,
-            enabled=_session_allow_terminals.get(conv, True),
+            enabled=_turn_allow_terminals,
         )
         # Request-driven harnesses should not advertise browser tools when no
         # renderer is subscribed. Native harnesses ignore this per-turn list
@@ -11289,6 +11296,8 @@ def create_runner_app(
 
         _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
+        if not _turn_allow_terminals:
+            _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
         if merged_tools:
             harness_body["tools"] = merged_tools
