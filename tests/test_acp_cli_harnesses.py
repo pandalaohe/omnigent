@@ -471,3 +471,35 @@ def test_ag_acp_row_config_spawn_env_and_managed_command(
     assert normalize_permission_tier("full", harness="acp:example", legacy=False) == "full"
     with pytest.raises(ValueError, match="Unknown harness"):
         normalize_permission_tier("full", harness="unknown-harness", legacy=False)
+
+
+def test_ag_acp_spawn_env_logs_model_override(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ACP CLI catalog rows map to HARNESS_ACP_MODEL so the launch log shows the override."""
+    import logging
+
+    from omnigent.runner.app import _build_spawn_env_from_spec
+
+    monkeypatch.setattr(
+        "omnigent._platform.resolve_cli_binary",
+        lambda name, **k: "/opt/tools/agy" if name == "agy" else None,
+    )
+    monkeypatch.delenv("OMNIGENT_AG_ACP_PATH", raising=False)
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", dict)
+    caplog.set_level(logging.INFO, logger="omnigent.runner.app")
+
+    env = _build_spawn_env_from_spec(
+        _spec("ag-acp"),
+        "ag-acp",
+        model_override="model-requested",
+        session_id="conv_ag_acp_log",
+    )
+    assert env is not None
+    assert env["HARNESS_ACP_MODEL"] == "model-requested"
+    assert any(
+        "ag-acp gateway routing:" in record.getMessage()
+        and "model=model-requested" in record.getMessage()
+        for record in caplog.records
+    )

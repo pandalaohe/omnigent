@@ -395,3 +395,148 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
     assert [switch[model_field] for switch in switches] == expected_switches
     assert len({switch["sessionId"] for switch in switches}) == 1
     assert sum(r.get("method") == "session/prompt" for r in requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+async def test_acp_history_resume_first_turn_applies_session_model_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+) -> None:
+    """A history_resume turn on ACP switches to the session's model_override before prompt."""
+    import asyncio
+    from typing import Any
+
+    import httpx
+
+    from omnigent.entities import Conversation
+    from omnigent.runner import create_runner_app
+    from omnigent.runner.app import _session_histories_ref
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP_AGENT)
+    record_path = tmp_path / "requests.jsonl"
+    session_id = f"conv_acp_replay_{protocol}"
+    agent_id = "ag_acp_replay"
+    _session_histories_ref.pop(session_id, None)
+
+    # send_model=False and no configured default_model mirrors ag-acp:
+    # session/new starts on the agent's initial default ("model-a") and
+    # HARNESS_ACP_DEFAULT_MODEL is "". The runner replay turn must still
+    # forward model_override so AcpExecutor calls set_config_option/set_model
+    # before sending session/prompt.
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-acp-replay",
+        instructions="Test agent",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={
+                "harness": "acp:fake",
+                "acp_agent": {
+                    "name": "Fake ACP",
+                    "command": shlex.join(
+                        [sys.executable, str(script), str(record_path), protocol, ""]
+                    ),
+                    "send_model": False,
+                    "omnigent_mcp": False,
+                },
+            },
+        ),
+    )
+
+    class _PrePersistedServerClient:
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._payload = payload
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+            def raise_for_status(self) -> None:
+                pass
+
+        async def get(self, url: str, **kwargs: Any) -> _Resp:
+            del kwargs
+            if url.rstrip("/").endswith("/items"):
+                return self._Resp(
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "msg_replay_001",
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "first turn"}],
+                            }
+                        ],
+                        "has_more": False,
+                    }
+                )
+            return self._Resp({})
+
+        async def post(self, url: str, **kwargs: Any) -> _Resp:
+            del url, kwargs
+            return self._Resp({})
+
+        async def patch(self, url: str, **kwargs: Any) -> _Resp:
+            del url, kwargs
+            return self._Resp({})
+
+    async def _resolver(aid: str, sid: str | None = None) -> AgentSpec:
+        del aid, sid
+        return spec
+
+    with tempfile.TemporaryDirectory(
+        prefix="acp-pm-", dir="/tmp" if sys.platform != "win32" else None
+    ) as socket_root:
+        manager = HarnessProcessManager(tmp_parent=Path(socket_root))
+        await manager.start(sweep_orphans=False)
+        try:
+            app = create_runner_app(
+                process_manager=manager,
+                spec_resolver=_resolver,
+                server_client=_PrePersistedServerClient(),  # type: ignore[arg-type]
+            )
+            conv = Conversation(
+                id=session_id,
+                agent_id=agent_id,
+                runner_id="runner_test",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id=session_id,
+                model_override="model-b",
+            )
+            payload = build_runner_session_init_payload(
+                conv,
+                server_version="0.0.0-test",
+                suppress_recovery_turn=False,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testrunner",
+            ) as client:
+                init_resp = await client.post("/v1/sessions", json=payload)
+                assert init_resp.status_code == 201, init_resp.text
+                assert init_resp.json()["recovery_turn"] == "history_resume"
+                turn = app.state.active_turns.get(session_id)
+                assert turn is not None
+                await asyncio.wait_for(turn, timeout=30)
+        finally:
+            _session_histories_ref.pop(session_id, None)
+            await manager.shutdown()
+
+    requests = [json.loads(line) for line in record_path.read_text().splitlines()]
+    methods = [req.get("method") for req in requests]
+    switch_method = "session/set_model" if protocol == "catalog" else "session/set_config_option"
+    model_field = "modelId" if protocol == "catalog" else "value"
+    assert switch_method in methods, f"expected {switch_method} before prompt; got {methods}"
+    assert methods.index(switch_method) < methods.index("session/prompt")
+    switches = [req["params"] for req in requests if req.get("method") == switch_method]
+    assert [switch[model_field] for switch in switches] == ["model-b"]
+    assert sum(method == "session/prompt" for method in methods) == 1

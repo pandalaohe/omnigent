@@ -1861,3 +1861,266 @@ async def test_native_activity_during_initialization_distinguishes_turns_from_re
             assert "Continue the existing task" not in content
         assert (await client.post("/v1/sessions", json=payload)).status_code == 201
         assert len(harness.posted_bodies) == int(startup_repaint is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_spec_resolver", [True, False], ids=["with-spec", "no-spec-resolver"]
+)
+async def test_history_resume_forwards_session_model_override(
+    caplog: pytest.LogCaptureFixture,
+    with_spec_resolver: bool,
+) -> None:
+    """A history_resume first turn carries the session's model_override and logs it."""
+    from omnigent.runner.app import _session_histories_ref
+
+    _session_histories_ref.pop(SESSION_ID, None)
+    sse_frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse({"type": "response.output_text.delta", "delta": "hi"}),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    harness = _ScriptedHarnessClient(sse_frames)
+    pm = _FakeProcessManager(harness)
+    if with_spec_resolver:
+        app, pm, harness = _build_sdk_app(_HistoryServerClient())
+    else:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            spec_resolver=None,
+            server_client=_HistoryServerClient(),  # type: ignore[arg-type]
+        )
+
+    payload = _session_init_payload(suppress_recovery_turn=False)
+    payload["session_init"]["snapshot"]["model_override"] = "model-requested"
+    caplog.set_level(logging.INFO, logger="omnigent.runner.app")
+    async with _runner_client(app) as client:
+        init_resp = await client.post("/v1/sessions", json=payload)
+        assert init_resp.status_code == 201, init_resp.text
+        turn = app.state.active_turns.get(SESSION_ID)
+        if turn is not None:
+            await asyncio.wait_for(turn, timeout=5)
+
+    assert len(harness.posted_bodies) == 1
+    assert harness.posted_bodies[0].get("model_override") == "model-requested"
+    assert "input_stable_id" not in harness.posted_bodies[0]
+    assert any(
+        "received model_override=model-requested" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", ["model-requested", None], ids=["with-override", "unset"])
+async def test_recovery_prompt_forwards_session_model_override(override: str | None) -> None:
+    """An explicit recovery_prompt turn carries the session's model_override when set."""
+    from omnigent.runner.app import _session_histories_ref
+
+    _session_histories_ref.pop(SESSION_ID, None)
+    app, _pm, harness = _build_sdk_app(_HistoryServerClient())
+    payload = _session_init_payload(suppress_recovery_turn=False)
+    payload["session_init"].update(resume_interrupted_turn=True, recovery_id="rec-model-1")
+    payload["session_init"]["snapshot"]["model_override"] = override
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post("/v1/sessions", json=payload)
+        assert init_resp.status_code == 201, init_resp.text
+        assert init_resp.json()["recovery_turn"] == "recovery_prompt"
+        turn = app.state.active_turns.get(SESSION_ID)
+        if turn is not None:
+            await asyncio.wait_for(turn, timeout=5)
+
+    assert len(harness.posted_bodies) == 1
+    if override is None:
+        assert "model_override" not in harness.posted_bodies[0]
+    else:
+        assert harness.posted_bodies[0].get("model_override") == override
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_override", ["model-updated", None], ids=["updated", "cleared"])
+async def test_catch_up_scan_fetches_fresh_model_override(fresh_override: str | None) -> None:
+    """Catch-up scan reads the current server model_override rather than a stale init value."""
+    from omnigent.runner.app import _session_histories_ref
+
+    class _OverrideCatchUpServer(_CatchUpServerClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current_model_override: str | None = "model-initial"
+
+        async def get(self, url: str, **kwargs: Any) -> _HistoryServerClient._Resp:
+            if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}"):
+                return self._Resp({"model_override": self.current_model_override})
+            return await super().get(url, **kwargs)
+
+    server = _OverrideCatchUpServer()
+    app, _pm, harness = _build_sdk_app(server)
+    payload = _session_init_payload(suppress_recovery_turn=True)
+    payload["session_init"]["snapshot"]["model_override"] = "model-initial"
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post("/v1/sessions", json=payload)
+        assert init_resp.status_code == 201, init_resp.text
+        _session_histories_ref[SESSION_ID] = []
+        server.current_model_override = fresh_override
+        server.expose_item = True
+        try:
+            await app.state.catch_up_scan()
+            turn = app.state.active_turns.get(SESSION_ID)
+            if turn is not None:
+                await asyncio.wait_for(turn, timeout=5)
+        finally:
+            _session_histories_ref.pop(SESSION_ID, None)
+
+    assert len(harness.posted_bodies) == 1
+    if fresh_override is None:
+        assert "model_override" not in harness.posted_bodies[0]
+    else:
+        assert harness.posted_bodies[0].get("model_override") == fresh_override
+
+
+@pytest.mark.asyncio
+async def test_catch_up_scan_skips_turn_if_forward_starts_during_model_override_fetch() -> None:
+    """A live forward arriving during catch-up's model_override GET must not double-start."""
+    from omnigent.runner.app import _session_histories_ref
+
+    fetch_entered = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    class _GatedOverrideCatchUpServer(_CatchUpServerClient):
+        async def get(self, url: str, **kwargs: Any) -> _HistoryServerClient._Resp:
+            if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}"):
+                fetch_entered.set()
+                await release_fetch.wait()
+                return self._Resp({"model_override": "model-updated"})
+            return await super().get(url, **kwargs)
+
+    server = _GatedOverrideCatchUpServer()
+    app, _pm, harness = _build_sdk_app(server)
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions", json=_session_init_payload(suppress_recovery_turn=True)
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        _session_histories_ref[SESSION_ID] = []
+        server.expose_item = True
+        scan_task = asyncio.create_task(app.state.catch_up_scan())
+        try:
+            await asyncio.wait_for(fetch_entered.wait(), timeout=5)
+            forward_resp = await client.post(
+                f"/v1/sessions/{SESSION_ID}/events",
+                params={"stream": "true"},
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": AGENT_ID,
+                    "content": [{"type": "input_text", "text": "hello from history"}],
+                    "persisted_item_id": "msg_001",
+                    "model_override": "model-updated",
+                },
+            )
+            assert forward_resp.status_code == 200, forward_resp.text
+            release_fetch.set()
+            await asyncio.wait_for(scan_task, timeout=5)
+            turn = app.state.active_turns.get(SESSION_ID)
+            if turn is not None:
+                await asyncio.wait_for(turn, timeout=5)
+            history_ids = [
+                item.get("id")
+                for item in _session_histories_ref.get(SESSION_ID, [])
+                if item.get("role") == "user"
+            ]
+            assert history_ids == ["msg_001"]
+        finally:
+            release_fetch.set()
+            if not scan_task.done():
+                await asyncio.wait_for(scan_task, timeout=5)
+            _session_histories_ref.pop(SESSION_ID, None)
+
+    assert len(harness.posted_bodies) == 1
+    assert harness.posted_bodies[0].get("model_override") == "model-updated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["transient-503", "exhausted-503", "cancelled"])
+async def test_catch_up_scan_keeps_cursor_when_model_override_lookup_fails_or_cancels(
+    failure_mode: str,
+) -> None:
+    """Catch-up retries transient model_override errors and preserves cursor on cancel/exhaust."""
+    from omnigent.runner.app import _session_histories_ref
+
+    fetch_entered = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    class _FlakyOverrideCatchUpServer(_CatchUpServerClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.remaining_failures = 1 if failure_mode == "transient-503" else 3
+            self.items_after_params: list[str | None] = []
+            self.override_timeouts: list[float | None] = []
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}/items"):
+                params = kwargs.get("params") or {}
+                self.items_after_params.append(params.get("after"))
+                if params.get("after") == "msg_001":
+                    return self._Resp({"data": [], "has_more": False})
+                return await super().get(url, **kwargs)
+            if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}"):
+                self.override_timeouts.append(kwargs.get("timeout"))
+                if self.remaining_failures > 0:
+                    self.remaining_failures -= 1
+                    if failure_mode == "cancelled":
+                        fetch_entered.set()
+                        await release_fetch.wait()
+                    resp = self._Resp({"detail": "unavailable"})
+                    resp.status_code = 503
+                    return resp
+                return self._Resp({"model_override": "model-updated"})
+            return await super().get(url, **kwargs)
+
+    server = _FlakyOverrideCatchUpServer()
+    app, _pm, harness = _build_sdk_app(server)
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions", json=_session_init_payload(suppress_recovery_turn=True)
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        _session_histories_ref[SESSION_ID] = []
+        server.items_after_params.clear()
+        server.expose_item = True
+        try:
+            if failure_mode == "transient-503":
+                await app.state.catch_up_scan()
+                turn = app.state.active_turns.get(SESSION_ID)
+                assert turn is not None
+                await asyncio.wait_for(turn, timeout=5)
+            else:
+                if failure_mode == "exhausted-503":
+                    await app.state.catch_up_scan()
+                else:
+                    scan_task = asyncio.create_task(app.state.catch_up_scan())
+                    await asyncio.wait_for(fetch_entered.wait(), timeout=5)
+                    scan_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await scan_task
+                    server.remaining_failures = 0
+
+                assert not harness.posted_bodies
+                assert _session_histories_ref[SESSION_ID] == []
+
+                await app.state.catch_up_scan()
+                turn = app.state.active_turns.get(SESSION_ID)
+                assert turn is not None
+                await asyncio.wait_for(turn, timeout=5)
+        finally:
+            release_fetch.set()
+            _session_histories_ref.pop(SESSION_ID, None)
+
+    assert all(timeout == 10.0 for timeout in server.override_timeouts)
+    expected_item_calls = [None] if failure_mode == "transient-503" else [None, None]
+    assert server.items_after_params == expected_item_calls
+    assert len(harness.posted_bodies) == 1
+    assert harness.posted_bodies[0].get("model_override") == "model-updated"
