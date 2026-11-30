@@ -667,7 +667,22 @@ _HOST_RUNTIME_MODULES = frozenset(
         "omnigent.runner._zygote",
     }
 )
-_PYTHON_VALUE_FLAGS = frozenset({"-w", "-x", "--check-hash-based-pycs"})
+_HOST_MANAGEMENT_SUBCOMMANDS = frozenset(
+    {
+        "enable",
+        "disable",
+        "stop",
+        "status",
+        "sessions",
+        "logs",
+        "update",
+        "rebind",
+        "restart",
+        "doctor",
+        "list",
+        "info",
+    }
+)
 _PYTHON_NAME_RE = re.compile(r"pythonw?\d+(?:\.\d+)*")
 
 
@@ -690,13 +705,28 @@ def cmdline_invokes_python_module(args: Sequence[str], modules: frozenset[str]) 
     index = 1
     while index < len(lowered):
         token = lowered[index]
-        if token == "-m":
-            return index + 1 < len(lowered) and lowered[index + 1] in modules
-        if token.startswith("-m") and len(token) > 2:
-            return token[2:] in modules
-        if token in ("-c", "-", "--") or not token.startswith("-"):
+        if token in ("-", "--") or not token.startswith("-"):
             return False
-        index += 2 if token in _PYTHON_VALUE_FLAGS else 1
+        if token.startswith("--"):
+            index += 2 if token == "--check-hash-based-pycs" else 1
+            continue
+        # Parse CPython short-option clusters (e.g. -P, -Ic<code>, -Pm<mod>, -IW<opt>).
+        consumed_next = False
+        for pos in range(1, len(token)):
+            ch = token[pos]
+            if ch == "c":
+                return False
+            if ch == "m":
+                mod = (
+                    token[pos + 1 :]
+                    if pos + 1 < len(token)
+                    else (lowered[index + 1] if index + 1 < len(lowered) else "")
+                )
+                return mod in modules
+            if ch in ("w", "x"):
+                consumed_next = pos == len(token) - 1
+                break
+        index += 2 if consumed_next else 1
     return False
 
 
@@ -711,12 +741,13 @@ def cmdline_is_host_runtime(args: Sequence[str]) -> bool:
         and len(lowered) >= 4
         and lowered[1:3] == ["host", "--server"]
         and bool(lowered[3])
+        and not any(arg in _HOST_MANAGEMENT_SUBCOMMANDS for arg in lowered[4:])
     ):
         return True
-    if cmdline_invokes_python_module(args, _HOST_RUNTIME_MODULES):
-        return True
-    # Wrapper service entry: <wrapper...> host-service-entry (--local | --server <url>)
-    for index in range(1, len(lowered)):
+    if _is_python_executable(args[0]):
+        return cmdline_invokes_python_module(args, _HOST_RUNTIME_MODULES)
+    # Non-Python wrapper entry: <wrapper> [subcmd] host-service-entry (--local | --server <url>)
+    for index in range(1, min(len(lowered), 3)):
         if lowered[index] == "host-service-entry":
             tail = lowered[index + 1 :]
             valid_tail = tail == ["--local"] or (
@@ -745,32 +776,6 @@ def _launchd_service_pid(label: str) -> int | None:
             if pid > 0:
                 return pid
     return None
-
-
-def _launchd_ancestor_matches_home(chain: Sequence[psutil.Process], job_pid: int) -> bool:
-    """Return True when the ancestor launchd job belongs to the caller's ``HOME``."""
-    caller_home = os.environ.get("HOME", "").strip()
-    if not caller_home:
-        return True
-    try:
-        resolved_caller = Path(caller_home).expanduser().resolve()
-    except OSError:
-        return True
-    for proc in chain:
-        if proc.pid != job_pid:
-            continue
-        try:
-            proc_env = proc.environ()
-        except (AttributeError, psutil.Error, OSError):
-            return True
-        proc_home = proc_env.get("HOME", "").strip() if isinstance(proc_env, Mapping) else ""
-        if not proc_home:
-            return True
-        try:
-            return Path(proc_home).expanduser().resolve() == resolved_caller
-        except OSError:
-            return True
-    return True
 
 
 def _in_systemd_unit_cgroup(unit: str, cgroup_path: Path = Path("/proc/self/cgroup")) -> bool:
@@ -816,18 +821,17 @@ def is_descendant_of_host_service(
     ancestor_pids = {proc.pid for proc in chain}
     if service.kind == "launchd":
         job_pid = _launchd_service_pid(service.label)
-        if job_pid is None or job_pid not in ancestor_pids:
-            return False
-        if service.path.exists():
-            return True
-        return _launchd_ancestor_matches_home(chain, job_pid)
+        return job_pid is not None and job_pid in ancestor_pids
     if service.kind == "systemd_user":
         if _in_systemd_unit_cgroup(service.label):
             return True
         main_pid = _systemd_service_pid(service.label)
         return main_pid is not None and main_pid in ancestor_pids
     if service.kind == "windows_task" and platform.system() == "Windows":
+        own_pid = os.getpid()
         for proc in chain:
+            if proc.pid == own_pid:
+                continue
             try:
                 args = proc.cmdline()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -880,31 +884,29 @@ def _ancestor_matches_local_server(
     )
 
     existing = _read_local_server_pid_file()
-    tracked_alive = False
-    tracked_port: int | None = None
     if existing is not None:
-        pid, tracked_port = existing
-        tracked_alive = _pid_alive(pid)
-        if tracked_alive and pid in ancestor_pids:
+        pid, _tracked_port = existing
+        if _pid_alive(pid) and pid in ancestor_pids:
             return True
-    if not tracked_alive or tracked_port != _DEFAULT_LOCAL_PORT:
-        needs_port_sweep = False
-        for proc in ancestors:
-            if not isinstance(proc, psutil.Process):
-                needs_port_sweep = True
-                continue
-            listens = _process_listens_on_port(proc, _DEFAULT_LOCAL_PORT)
-            if listens is True:
-                if _process_uses_local_data_dir(proc.pid) and _local_server_health_ok(
-                    f"http://127.0.0.1:{_DEFAULT_LOCAL_PORT}"
-                ):
-                    return True
-            elif listens is None and _process_uses_local_data_dir(proc.pid):
-                needs_port_sweep = True
-        if needs_port_sweep:
-            untracked_pid = find_untracked_local_server_pid()
-            if untracked_pid is not None and untracked_pid in ancestor_pids:
+    # Always check whether an ancestor is the live listener on the canonical port,
+    # even when local_server.pid holds a stale/recycled PID.
+    needs_port_sweep = False
+    for proc in ancestors:
+        if not isinstance(proc, psutil.Process):
+            needs_port_sweep = True
+            continue
+        listens = _process_listens_on_port(proc, _DEFAULT_LOCAL_PORT)
+        if listens is True:
+            if _process_uses_local_data_dir(proc.pid) and _local_server_health_ok(
+                f"http://127.0.0.1:{_DEFAULT_LOCAL_PORT}"
+            ):
                 return True
+        elif listens is None and _process_uses_local_data_dir(proc.pid):
+            needs_port_sweep = True
+    if needs_port_sweep:
+        untracked_pid = find_untracked_local_server_pid()
+        if untracked_pid is not None and untracked_pid in ancestor_pids:
+            return True
     return False
 
 
@@ -914,6 +916,7 @@ def ensure_not_inside_host_tree(
     service: HostService | None = None,
     services: Sequence[HostService] = (),
     daemon_records: Sequence[HostDaemonRecord] = (),
+    extra_pids: Sequence[int] | set[int] = (),
     check_local_server: bool = False,
     check_session_env: bool = True,
     allow_if_other_daemon_is_ancestor: Sequence[HostDaemonRecord] = (),
@@ -928,6 +931,11 @@ def ensure_not_inside_host_tree(
     ancestor_pids = {proc.pid for proc in ancestors}
     if _ancestor_matches_daemon_records(daemon_records, ancestor_pids):
         raise HostServiceError(format_inside_host_refusal(action))
+    if extra_pids and ancestor_pids:
+        from omnigent.host.local_server import _pid_alive
+
+        if any(pid in ancestor_pids and _pid_alive(pid) for pid in extra_pids):
+            raise HostServiceError(format_inside_host_refusal(action))
     if check_local_server and _ancestor_matches_local_server(ancestors, ancestor_pids):
         raise HostServiceError(format_inside_host_refusal(action))
     target_services = [*([] if service is None else [service]), *services]

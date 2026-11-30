@@ -670,6 +670,12 @@ def test_cmdline_is_host_runtime_rejects_argument_text_and_accepts_entrypoints()
         ["python.exe", "-c", "pass", "-m", "omnigent.host.service_entry"]
     )
     assert not service.cmdline_is_host_runtime(
+        ["python.exe", '-Ic"pass"', "-m", "omnigent.host.service_entry"]
+    )
+    assert not service.cmdline_is_host_runtime(
+        ["python.exe", "script.py", "host-service-entry", "--local"]
+    )
+    assert not service.cmdline_is_host_runtime(
         [r"C:\Python312\python.exe", "script.py", "-m", "omnigent.host.service_entry"]
     )
     assert not service.cmdline_is_host_runtime(
@@ -677,6 +683,9 @@ def test_cmdline_is_host_runtime_rejects_argument_text_and_accepts_entrypoints()
     )
     assert not service.cmdline_is_host_runtime(
         ["pwsh.exe", "-Command", "echo", "host-service-entry", "--local"]
+    )
+    assert not service.cmdline_is_host_runtime(
+        [r"C:\Tools\omni.exe", "host", "--server", "https://example.test", "enable"]
     )
     assert not service.cmdline_is_host_runtime(["omni.exe", "upgrade", "--force"])
 
@@ -692,7 +701,7 @@ def test_cmdline_is_host_runtime_rejects_argument_text_and_accepts_entrypoints()
             "https://example.test",
         ]
     )
-    assert service.cmdline_is_host_runtime(["python3.12", "-m", "omnigent.runner._zygote"])
+    assert service.cmdline_is_host_runtime(["python3.12", "-Pm", "omnigent.runner._zygote"])
     assert service.cmdline_is_host_runtime(["python", "-momnigent.host._daemon_entry"])
     assert service.cmdline_is_host_runtime(
         ["/opt/bin/wrapper", "omni", "host-service-entry", "--local"]
@@ -896,10 +905,10 @@ def test_host_disable_and_enable_refuse_with_missing_or_malformed_plist(
     assert "inside the Omnigent host process tree" in enable_res.output
 
 
-def test_missing_plist_ignores_launchd_ancestor_from_different_home(
+def test_missing_plist_still_refuses_launchd_ancestor_even_with_different_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An isolated test HOME without a plist does not collide with another HOME's launchd job."""
+    """``launchctl bootout gui/<uid>/<label>`` ignores HOME, so the guard must too."""
     isolated_home = tmp_path / "isolated"
     other_home = tmp_path / "other"
     isolated_home.mkdir()
@@ -922,10 +931,119 @@ def test_missing_plist_ignores_launchd_ancestor_from_different_home(
         isolated_home / "Library" / "LaunchAgents" / f"{service.LAUNCHD_LABEL}.plist",
         service.LAUNCHD_LABEL,
     )
-    assert not service.is_descendant_of_host_service(
+    assert service.is_descendant_of_host_service(
         missing,
         ancestors=cast(list[service.psutil.Process], [_FakeProcess(500), _OtherHomeProcess(100)]),
     )
+
+
+def test_stale_local_server_pidfile_does_not_suppress_untracked_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live unrelated PID recorded on port 6767 must not bypass the untracked listener guard."""
+    _clear_session_env(monkeypatch)
+    monkeypatch.setattr(cli_module, "_list_daemon_records", list)
+    monkeypatch.setattr(cli_module, "_find_daemon_record", lambda _target: None)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr(
+        "omnigent.host.local_server._read_local_server_pid_file", lambda: (999, 6767)
+    )
+    monkeypatch.setattr("omnigent.host.local_server._pid_alive", lambda pid: pid in (100, 999))
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: 100)
+    monkeypatch.setattr(
+        cli_module,
+        "stop_untracked_local_server",
+        lambda: pytest.fail("must not stop untracked local server"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_stop_local_server_and_daemon",
+        lambda **_: pytest.fail("must not stop local server"),
+    )
+
+    result = CliRunner().invoke(cli, ["stop", "--force"])
+    assert result.exit_code == 1, result.output
+    assert "inside the Omnigent host process tree" in result.output
+
+
+def test_posix_uninstall_refuses_one_line_pidfile_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Destructive POSIX uninstall checks one-line pidfiles that ``uninstall_oss.sh`` signals."""
+    from omnigent.install_ledger import new_ledger
+
+    _clear_session_env(monkeypatch)
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli_module, "data_dir", lambda: tmp_path)
+    (tmp_path / "local_server.pid").write_text("100\n", encoding="utf-8")
+    ledger = new_ledger(source="installer", strategy="install", deep=False)
+    script = tmp_path / "uninstall_oss.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(cli_module, "_uninstall_script_path", lambda: script)
+    monkeypatch.setattr("omnigent.install_ledger.resolve_uninstall_ledger", lambda: ledger)
+    monkeypatch.setattr(cli_module, "_list_daemon_records", list)
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server._pid_alive", lambda pid: pid == 100)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr(
+        cli_module.subprocess,
+        "run",
+        lambda *_, **__: pytest.fail("must not invoke uninstall_oss.sh"),
+    )
+
+    result = CliRunner().invoke(cli, ["uninstall", "--yes"])
+    assert result.exit_code == 1, result.output
+    assert "inside the Omnigent host process tree" in result.output
+
+
+def test_posix_host_disable_allows_unrelated_daemon_when_no_service_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX ``host disable`` allows descending only from an unrelated manual daemon."""
+    _clear_session_env(monkeypatch)
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    unrelated = HostDaemonRecord(
+        pid=100,
+        target="https://unrelated.example.test",
+        mode="server",
+        server_url="https://unrelated.example.test",
+        log_path=None,
+        started_at=100,
+    )
+    monkeypatch.setattr(service, "installed_user_host_service", lambda: None)
+    monkeypatch.setattr(cli_module, "_list_daemon_records", lambda: [unrelated])
+    monkeypatch.setattr("omnigent.host.daemon_lifecycle.pid_is_recorded_daemon", lambda _r: True)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr(service, "_launchd_service_pid", lambda _label: None)
+    disabled: list[bool] = []
+    monkeypatch.setattr(
+        service,
+        "disable_user_host_service",
+        lambda: (
+            disabled.append(True),
+            service.HostService("launchd", tmp_path / "svc.plist", service.LAUNCHD_LABEL),
+        )[1],
+    )
+
+    result = CliRunner().invoke(cli, ["host", "disable"])
+    assert result.exit_code == 0, result.output
+    assert disabled == [True]
 
 
 def test_posix_uninstall_refuses_destructive_inside_host_but_allows_dry_run(

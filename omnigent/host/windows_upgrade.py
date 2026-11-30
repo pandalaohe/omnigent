@@ -127,6 +127,7 @@ def capture_host_tree(
         try:
             lowered = [arg.casefold() for arg in args]
             from omnigent.host.service import (
+                _HOST_MANAGEMENT_SUBCOMMANDS,
                 cmdline_invokes_python_module,
                 cmdline_is_host_runtime,
             )
@@ -139,6 +140,7 @@ def capture_host_tree(
                 and len(args) >= 4
                 and args[1:3] == ["host", "--server"]
                 and bool(args[3])
+                and not any(arg in _HOST_MANAGEMENT_SUBCOMMANDS for arg in lowered[4:])
             )
             recorded_host = recorded is not None and proc.create_time() <= recorded.started_at + 5
             if proc.pid in protected:

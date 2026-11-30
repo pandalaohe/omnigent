@@ -5440,6 +5440,7 @@ def _ensure_not_inside_host_tree(
     service: HostService | None = None,
     services: Sequence[HostService] = (),
     daemon_records: Sequence[_HostDaemonRecord] = (),
+    extra_pids: Sequence[int] | set[int] = (),
     check_local_server: bool = False,
     check_session_env: bool = True,
     allow_if_other_daemon_is_ancestor: Sequence[_HostDaemonRecord] = (),
@@ -5454,6 +5455,7 @@ def _ensure_not_inside_host_tree(
             service=service,
             services=services,
             daemon_records=daemon_records,
+            extra_pids=extra_pids,
             check_local_server=check_local_server,
             check_session_env=check_session_env,
             allow_if_other_daemon_is_ancestor=allow_if_other_daemon_is_ancestor,
@@ -5462,6 +5464,35 @@ def _ensure_not_inside_host_tree(
         error = click.ClickException(str(exc))
         setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
         raise error from exc
+
+
+def _uninstall_pidfile_pids(state_home: Path) -> set[int]:
+    """Collect PIDs that ``scripts/uninstall_oss.sh`` will signal from state pidfiles."""
+    pids: set[int] = set()
+    if not state_home.is_dir():
+        return pids
+    candidates: list[Path] = []
+    for sub in ("run", "daemons", "runners", "local_server"):
+        root = state_home / sub
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file() and (path.suffix == ".pid" or path.name == "local_server.pid"):
+                    candidates.append(path)
+    for direct in ("local_server.pid", "host.pid"):
+        path = state_home / direct
+        if path.is_file():
+            candidates.append(path)
+    for pidfile in candidates:
+        try:
+            first_line = pidfile.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        match = re.match(r"^(\d+)", first_line)
+        if match:
+            pid = int(match.group(1))
+            if pid > 0:
+                pids.add(pid)
+    return pids
 
 
 def _stop_local_server_and_daemon(*, force: bool) -> bool:
@@ -6140,6 +6171,7 @@ def uninstall(
             action=f"{cli_invocation()} uninstall",
             services=ledger_services,
             daemon_records=_list_daemon_records(),
+            extra_pids=_uninstall_pidfile_pids(data_dir()),
             check_local_server=True,
             check_session_env=True,
         )
@@ -12565,11 +12597,24 @@ def host_disable() -> None:
         target_service is not None and target_service.path.exists()
     )
     if target_service is not None:
+        service_daemons: list[_HostDaemonRecord] = []
+        if IS_WINDOWS:
+            service_daemons = list(_list_daemon_records())
+        elif snapshot is not None:
+            target_key = (
+                _normalize_daemon_target(snapshot[1])
+                if snapshot[1] is not None
+                else _LOCAL_DAEMON_MARKER
+            )
+            matched = _find_daemon_record(target_key)
+            if matched is not None:
+                service_daemons = [matched]
         _ensure_not_inside_host_tree(
             action=f"{cli_invocation()} host disable",
             service=target_service,
-            daemon_records=_list_daemon_records(),
+            daemon_records=service_daemons,
             check_session_env=service_present,
+            allow_if_other_daemon_is_ancestor=_list_daemon_records(),
         )
     try:
         service = disable_user_host_service()

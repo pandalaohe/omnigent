@@ -315,6 +315,14 @@ def test_host_status_subcommand_still_dispatches(
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_live_os_host_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host CLI unit tests isolated from a developer's live OS host service."""
+    monkeypatch.setattr("omnigent.host.service._launchd_service_pid", lambda _label: None)
+    monkeypatch.setattr("omnigent.host.service._systemd_service_pid", lambda _label: None)
+    monkeypatch.setattr("omnigent.host.service._in_systemd_unit_cgroup", lambda _unit: False)
+
+
 def test_host_enable_subcommand_installs_user_service(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
