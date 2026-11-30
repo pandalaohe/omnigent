@@ -3947,17 +3947,30 @@ async def _auto_create_pi_terminal(
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
+            session_skill_registry,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
+        workflows_enabled = await server_workflows_enabled(server_client)
+        skill_registry = (
+            await asyncio.to_thread(
+                session_skill_registry,
+                pi_spec,
+                "pi-native",
+                launch_config.workspace,
+                _resolved_spec_workdir(agent_spec),
+                workflows_enabled=workflows_enabled,
+            )
+            if pi_spec is not None
+            else None
+        )
         pi_tools = build_native_relay_tool_schemas(
             pi_spec,
             peer_messaging_enabled=peer_messaging_enabled,
             session_open_enabled=session_open_enabled,
+            skill_registry=skill_registry,
         )
-        pi_tools = filter_workflow_tool_schemas(
-            pi_tools, enabled=await server_workflows_enabled(server_client)
-        )
+        pi_tools = filter_workflow_tool_schemas(pi_tools, enabled=workflows_enabled)
         pi_tools = await filter_native_relay_browser_tools(
             pi_tools, session_id=session_id, server_client=server_client
         )
