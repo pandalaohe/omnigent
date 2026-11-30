@@ -125,7 +125,10 @@ function isAgentControlsSnapshot(data: unknown): data is AgentControlsSnapshot {
 }
 
 export async function fetchAgentControls(): Promise<AgentControlsSnapshot | null> {
-  const response = await authenticatedFetch("/v1/agent-controls", { method: "GET" });
+  const response = await authenticatedFetch("/v1/agent-controls", {
+    method: "GET",
+    cache: "no-store",
+  });
   if (response.status === 404 || response.status === 405 || response.status === 501) {
     return null;
   }

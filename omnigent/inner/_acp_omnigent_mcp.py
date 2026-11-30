@@ -204,6 +204,7 @@ class OmnigentAcpMcp:
         self._acp_servers: list[_JsonObject] | None = None
         self._advertised_tool_names: tuple[str, ...] = ()
         self._tools_changed_pending: bool = False
+        self._tools_changed_seq: int = 0
 
     def session_new_servers(
         self,
@@ -306,15 +307,16 @@ class OmnigentAcpMcp:
                 return
             self._advertised_tool_names = next_names
         self._tools_changed_pending = True
+        self._tools_changed_seq += 1
+        notify_seq = self._tools_changed_seq
         bridge_dir = self._bridge_dir
-        published_names = self._advertised_tool_names
 
         def _on_notify_done(fut: asyncio.Future[bool]) -> None:
             if (
                 not fut.cancelled()
                 and fut.exception() is None
                 and fut.result() is True
-                and self._advertised_tool_names == published_names
+                and self._tools_changed_seq == notify_seq
             ):
                 self._tools_changed_pending = False
 
@@ -324,7 +326,7 @@ class OmnigentAcpMcp:
             )
             future.add_done_callback(_on_notify_done)
         except RuntimeError:
-            if _notify_acp_tools_changed(bridge_dir):
+            if _notify_acp_tools_changed(bridge_dir) and self._tools_changed_seq == notify_seq:
                 self._tools_changed_pending = False
 
     def close(self) -> None:

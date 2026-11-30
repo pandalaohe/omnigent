@@ -2744,7 +2744,9 @@ def create_app(
             preferences=user_preferences_store,
         )
 
-    def _allow_terminals(conversation: Conversation) -> bool:
+    def _allow_terminals(
+        conversation: Conversation, *, harness_override: str | None = None
+    ) -> bool:
         from omnigent.server.routes._sessions.helpers import resolve_session_allow_terminals
 
         return resolve_session_allow_terminals(
@@ -2754,6 +2756,7 @@ def create_app(
             agent_store=agent_store,
             agent_cache=agent_cache,
             user_preferences_store=user_preferences_store,
+            harness_override=harness_override,
         )
 
     from omnigent.server.model_resolution import resolve_session_model

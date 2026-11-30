@@ -550,6 +550,14 @@ const factory = require({json.dumps(str(ext_path))});
     await fn({{}}, {{}});
   }}
   const onStart = [...active];
+  // Simulate dynamic unrelated tool changes after startup: remove "read", add "custom_dynamic".
+  active = active.filter((name) => name !== "read");
+  active.push("custom_dynamic");
+  // Unchanged flag must not overwrite unrelated active tools.
+  for (const fn of handlers.get("before_agent_start") || []) {{
+    await fn({{ systemPrompt: "" }}, {{}});
+  }}
+  const afterUnchanged = [...active];
   fs.writeFileSync(
     path.join({json.dumps(str(bridge_dir))}, "terminal_access.json"),
     JSON.stringify({{ allow_terminals: false }}),
@@ -566,7 +574,7 @@ const factory = require({json.dumps(str(ext_path))});
     await fn({{ systemPrompt: "" }}, {{}});
   }}
   const afterOn = [...active];
-  console.log(JSON.stringify({{ onStart, afterOff, afterOn }}));
+  console.log(JSON.stringify({{ onStart, afterUnchanged, afterOff, afterOn }}));
   process.exit(0);
 }})().catch((err) => {{ console.error(err); process.exit(1); }});
 """
@@ -582,8 +590,123 @@ const factory = require({json.dumps(str(ext_path))});
     assert {"sys_terminal_launch", "sys_terminal_send", "sys_terminal_request_access"} <= set(
         result["onStart"]
     )
+    assert "custom_dynamic" in result["afterUnchanged"]
+    assert "read" not in result["afterUnchanged"]
     assert _TERMINAL_TOOLS.isdisjoint(set(result["afterOff"]))
     assert "list_comments" in result["afterOff"]
+    assert "custom_dynamic" in result["afterOff"]
+    assert "read" not in result["afterOff"]
     assert {"sys_terminal_launch", "sys_terminal_send", "sys_terminal_request_access"} <= set(
         result["afterOn"]
     )
+    assert "custom_dynamic" in result["afterOn"]
+    assert "read" not in result["afterOn"]
+
+
+def test_filter_terminal_tool_schemas_handles_non_dicts_and_nested_function_names() -> None:
+    schemas: list[Any] = [
+        "malformed-entry",
+        {"type": "function", "name": "harmless", "function": {"name": "sys_terminal_launch"}},
+        {"type": "function", "function": {"name": "custom_tool"}},
+        {"name": "sys_terminal_send"},
+    ]
+    filtered = filter_terminal_tool_schemas(schemas, enabled=False)
+    assert filtered == [
+        "malformed-entry",
+        {"type": "function", "function": {"name": "custom_tool"}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_acp_sync_tools_generation_prevents_stale_completion_clearing_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.inner import _acp_omnigent_mcp as mod
+
+    mcp = mod.OmnigentAcpMcp(label="test-acp-gen")
+    mcp._relay = SimpleNamespace(update_tools=lambda *_a, **_kw: None)  # type: ignore[assignment]
+    mcp._bridge_dir = Path("/tmp/fake-acp-gen")
+    mcp._advertised_tool_names = ("sys_terminal_launch",)
+
+    pending_futs: list[asyncio.Future[bool]] = []
+    loop = asyncio.get_running_loop()
+
+    def _fake_run_in_executor(
+        _executor: object, _fn: object, *_args: object
+    ) -> asyncio.Future[bool]:
+        fut: asyncio.Future[bool] = loop.create_future()
+        pending_futs.append(fut)
+        return fut
+
+    monkeypatch.setattr(loop, "run_in_executor", _fake_run_in_executor)
+
+    async def _executor(_name: str, _args: dict[str, object]) -> dict[str, object]:
+        return {}
+
+    for names in ([], ["sys_terminal_launch"], []):
+        mcp.sync_tools(
+            tools=[{"name": name} for name in names],
+            tool_executor=_executor,
+        )
+    assert len(pending_futs) == 3
+
+    async def _flush_loop_callbacks() -> None:
+        done = loop.create_future()
+        loop.call_soon(done.set_result, None)
+        await done
+
+    # Newer #2 fails, then older #0 succeeds with the same advertised_tool_names (()).
+    pending_futs[1].set_result(True)
+    pending_futs[2].set_result(False)
+    await _flush_loop_callbacks()
+    assert mcp._tools_changed_pending is True
+
+    pending_futs[0].set_result(True)
+    await _flush_loop_callbacks()
+    # Older completion must NOT clear pending retry for the newer failed publication.
+    assert mcp._tools_changed_pending is True
+
+    # Next sync retries and succeeds.
+    mcp.sync_tools(tools=[], tool_executor=_executor)
+    assert len(pending_futs) == 4
+    pending_futs[3].set_result(True)
+    await _flush_loop_callbacks()
+    assert mcp._tools_changed_pending is False
+
+
+@pytest.mark.asyncio
+async def test_init_omitted_allow_terminals_preserves_cached_false() -> None:
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import (
+        build_runner_session_init_payload,
+        parse_runner_session_init_envelope,
+    )
+
+    conv = Conversation(
+        id="conv_omit_init",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_omit_init",
+        agent_id="agent-1",
+        harness_override="pi-native",
+    )
+    payload_omitted = build_runner_session_init_payload(
+        conv,
+        server_version="1.0.0",
+        allow_terminals=None,
+    )
+    env_omitted = parse_runner_session_init_envelope(payload_omitted)
+    assert env_omitted is not None
+    assert "allow_terminals" not in env_omitted.snapshot.model_fields_set
+
+    payload_false = build_runner_session_init_payload(
+        conv,
+        server_version="1.0.0",
+        allow_terminals=False,
+    )
+    env_false = parse_runner_session_init_envelope(payload_false)
+    assert env_false is not None
+    assert "allow_terminals" in env_false.snapshot.model_fields_set
+    assert env_false.snapshot.allow_terminals is False

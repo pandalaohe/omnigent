@@ -2367,6 +2367,7 @@ module.exports = function (pi) {
   const bridgedTools = new Set();
   const piNativeTools = new Set(["read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search"]);
   let baselineActiveTools = null;
+  let lastAppliedAllowTerminals = null;
   if (config && Array.isArray(config.tools)) {
     for (const tool of config.tools) {
       if (!tool || typeof tool !== "object") continue;
@@ -3073,19 +3074,34 @@ module.exports = function (pi) {
     },
   });
 
-  function syncTerminalAccessActiveTools() {
+  function syncTerminalAccessActiveTools(force = false) {
     if (!Array.isArray(baselineActiveTools)) return;
-    const permissionState = readPermissionState(config);
-    if (permissionState) {
-      activeToolsForTier(pi, config, baselineActiveTools, permissionState.tier);
-      return;
-    }
+    const allowTerminals = readAllowTerminals(config);
+    if (!force && lastAppliedAllowTerminals === allowTerminals) return;
     if (typeof pi.setActiveTools !== "function") return;
-    const desired = readAllowTerminals(config)
-      ? baselineActiveTools
-      : baselineActiveTools.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
+    const liveCurrent = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+    const current = Array.isArray(liveCurrent) && liveCurrent.every((name) => typeof name === "string")
+      ? liveCurrent
+      : baselineActiveTools;
+    let desired;
+    if (!allowTerminals) {
+      desired = current.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
+    } else {
+      const permissionState = readPermissionState(config);
+      const planTools = Array.isArray(config && config.planVisibleTools)
+        ? config.planVisibleTools
+        : null;
+      const tierAllows = (name) =>
+        !(permissionState && permissionState.tier === "plan" && planTools) || planTools.includes(name);
+      const currentSet = new Set(current);
+      const restored = baselineActiveTools.filter(
+        (name) => TERMINAL_TOOL_NAMES.has(name) && tierAllows(name) && !currentSet.has(name),
+      );
+      desired = restored.length ? [...current, ...restored] : current;
+    }
     try {
       pi.setActiveTools(desired);
+      lastAppliedAllowTerminals = allowTerminals;
     } catch (_err) {
       // Best-effort refresh; server MCP proxy still enforces allow_terminals.
     }
@@ -3174,9 +3190,10 @@ module.exports = function (pi) {
         baselineActiveTools = currentTools;
         if (permissionState) {
           const active = activeToolsForTier(pi, config, baselineActiveTools, permissionState.tier);
+          lastAppliedAllowTerminals = readAllowTerminals(config);
           markPermissionInstallation(pi, config, permissionState, active);
         } else {
-          syncTerminalAccessActiveTools();
+          syncTerminalAccessActiveTools(true);
         }
       }
     }
@@ -3247,6 +3264,7 @@ module.exports = function (pi) {
         const active = valid
           ? activeToolsForTier(pi, config, baselineActiveTools, target)
           : null;
+        if (active) lastAppliedAllowTerminals = readAllowTerminals(config);
         const revision = valid ? state.revision + (target === state.tier ? 0 : 1) : null;
         if (active) markPermissionInstallation(pi, config, { ...state, tier: target, revision }, active);
         try {

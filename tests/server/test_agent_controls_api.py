@@ -768,7 +768,65 @@ def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
                 )
                 assert dispatched_bodies[-1]["allow_terminals"] is False
 
+                # Legacy session-init fallback (used by scheduled fires without initializer)
+                # also resolves live allow_terminals from the server resolver, and honors
+                # routed concrete harnesses when conv.harness_override == "auto".
+                from omnigent.server.routes._sessions.helpers import (
+                    resolve_server_session_allow_terminals,
+                )
+                from omnigent.server.routes._sessions.orchestration import (
+                    _ensure_runner_session_initialized,
+                )
+
+                legacy_init_payloads: list[dict[str, object]] = []
+
+                async def _legacy_init_handler(request: httpx.Request) -> httpx.Response:
+                    legacy_init_payloads.append(json.loads(request.content.decode("utf-8")))
+                    return httpx.Response(200, json={"session_id": conv_sdk.id})
+
+                legacy_init_client = httpx.AsyncClient(
+                    transport=httpx.MockTransport(_legacy_init_handler),
+                    base_url="http://runner.invalid",
+                )
+                await _ensure_runner_session_initialized(
+                    conv_sdk.id,
+                    conv_sdk,
+                    legacy_init_client,
+                    convs,
+                    initializer=None,
+                )
+                assert (
+                    legacy_init_payloads[-1]["session_init"]["snapshot"]["allow_terminals"]
+                    is False
+                )
+
+                import dataclasses
+
+                auto_conv = dataclasses.replace(conv_sdk, harness_override="auto")
+                assert (
+                    await resolve_server_session_allow_terminals(
+                        auto_conv, harness_override="pi-native"
+                    )
+                    is False
+                )
+                assert (
+                    await resolve_server_session_allow_terminals(
+                        auto_conv, harness_override="codex-native"
+                    )
+                    is True
+                )
+
                 set_server_allow_terminals_resolver(None)
+                await _ensure_runner_session_initialized(
+                    conv_sdk.id,
+                    conv_sdk,
+                    legacy_init_client,
+                    convs,
+                    initializer=None,
+                )
+                assert (
+                    "allow_terminals" not in legacy_init_payloads[-1]["session_init"]["snapshot"]
+                )
                 await _dispatch_session_event_to_runner_impl(
                     conv_sdk.id,
                     conv_sdk,

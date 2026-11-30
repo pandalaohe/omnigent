@@ -10215,9 +10215,13 @@ async def _ensure_runner_session_initialized(
             )
         else:
             from omnigent.server.feature_flags import Feature, resolve_feature_flags
+            from omnigent.server.routes._sessions.helpers import (
+                resolve_server_session_allow_terminals,
+            )
             from omnigent.version import VERSION
 
             global_instructions = await session_instructions_text(conv)
+            resolved_allow_terminals = await resolve_server_session_allow_terminals(conv)
             resp = await runner_client.post(
                 "/v1/sessions",
                 json=build_runner_session_init_payload(
@@ -10229,6 +10233,7 @@ async def _ensure_runner_session_initialized(
                     peer_messaging_enabled=resolve_feature_flags().enabled(
                         Feature.SESSION_PEER_MESSAGING
                     ),
+                    allow_terminals=resolved_allow_terminals,
                     global_instructions=global_instructions,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
@@ -12162,6 +12167,16 @@ async def _forward_event_to_runner(
     _effective_harness = _routed_harness or conv.harness_override
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
+    if _routed_harness is not None and _routed_harness != "auto":
+        from omnigent.server.routes._sessions.helpers import (
+            resolve_server_session_allow_terminals,
+        )
+
+        _routed_allow_terminals = await resolve_server_session_allow_terminals(
+            conv, harness_override=_routed_harness
+        )
+        if _routed_allow_terminals is not None:
+            runner_body["allow_terminals"] = _routed_allow_terminals
 
     if persisted_items is None and not strict_steer:
         from omnigent.server.session_journal import require_current_workflow_run

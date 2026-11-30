@@ -59,9 +59,12 @@ export function AgentTerminalAccessCard({ harness }: AgentTerminalAccessCardProp
     setSaving(true);
     setStatusNotice(null);
     try {
-      // Re-read the latest server snapshot so concurrent edits in another tab
-      // (permission tiers or another agent's switch) are not clobbered.
-      const latest = (await fetchAgentControls().catch(() => null)) ?? snapshot;
+      // Require a fresh server snapshot so concurrent edits in another tab
+      // are preserved and a failed refresh never overwrites newer state.
+      const latest = await fetchAgentControls();
+      if (!latest) {
+        throw new Error(interfaceText("agentControlsRefreshFailed"));
+      }
       if (latest.unreadable) {
         throw new Error(interfaceText("agentControlsUnreadableBanner"));
       }

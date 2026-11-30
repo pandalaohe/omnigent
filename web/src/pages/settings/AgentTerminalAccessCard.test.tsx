@@ -268,6 +268,50 @@ describe("AgentTerminalAccessCard", () => {
     });
   });
 
+  it("aborts save without PATCH when pre-save refresh fails", async () => {
+    let getCount = 0;
+    let patchCount = 0;
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/v1/agent-controls") && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Response(JSON.stringify(makeSnapshot()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("server error", { status: 503 });
+      }
+      if (url.endsWith("/v1/me/preferences/agent_controls") && method === "PATCH") {
+        patchCount += 1;
+        return new Response(
+          JSON.stringify({ namespace: "agent_controls", value: { version: 1 } }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    renderCard("pi-native");
+
+    const toggle = await screen.findByTestId("agent-allow-terminals-pi-native");
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    await user.click(toggle);
+
+    const status = await screen.findByTestId("agent-terminal-access-status");
+    expect(status).toHaveAttribute("role", "alert");
+    expect(status).toHaveTextContent(/503/);
+    expect(patchCount).toBe(0);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+  });
+
   it("cleanAgentControlsDocument keeps allow_terminals=false even when permission is absent", () => {
     expect(
       cleanAgentControlsDocument({

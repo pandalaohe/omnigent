@@ -10830,27 +10830,50 @@ async def _resolve_skill_meta_text_via_runner(
     return meta_text
 
 
-_server_allow_terminals_resolver: Callable[[Conversation], bool | Awaitable[bool]] | None = None
+_server_allow_terminals_resolver: Callable[..., bool | Awaitable[bool]] | None = None
 
 
 def set_server_allow_terminals_resolver(
-    resolver: Callable[[Conversation], bool | Awaitable[bool]] | None,
+    resolver: Callable[..., bool | Awaitable[bool]] | None,
 ) -> None:
     """Register the server-level per-agent terminal tools resolver for shared dispatch."""
     global _server_allow_terminals_resolver
     _server_allow_terminals_resolver = resolver
 
 
-async def resolve_server_session_allow_terminals(conv: Conversation) -> bool | None:
+async def resolve_server_session_allow_terminals(
+    conv: Conversation,
+    *,
+    harness_override: str | None = None,
+) -> bool | None:
     """Resolve *conv*'s live ``allow_terminals`` flag via the registered server resolver."""
     import inspect
 
     resolver = _server_allow_terminals_resolver
     if resolver is None:
         return None
+    accepts_override = False
+    if harness_override is not None:
+        try:
+            params = inspect.signature(resolver).parameters
+            accepts_override = "harness_override" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_override = False
+    target_conv = conv
+    kwargs: dict[str, object] = {}
+    if harness_override is not None:
+        if accepts_override:
+            kwargs["harness_override"] = harness_override
+        else:
+            import dataclasses
+
+            if dataclasses.is_dataclass(conv) and not isinstance(conv, type):
+                target_conv = dataclasses.replace(conv, harness_override=harness_override)
     if inspect.iscoroutinefunction(resolver):
-        return bool(await resolver(conv))
-    result = await asyncio.to_thread(resolver, conv)
+        return bool(await resolver(target_conv, **kwargs))
+    result = await asyncio.to_thread(resolver, target_conv, **kwargs)
     if inspect.isawaitable(result):
         return bool(await result)
     return bool(result)
@@ -10865,6 +10888,7 @@ def resolve_session_allow_terminals(
     agent_cache: AgentCache | None = None,
     user_preferences_store: Any | None = None,
     fallback_owner: str | None = None,
+    harness_override: str | None = None,
 ) -> bool:
     """Resolve whether *conv*'s bound agent may use Omnigent terminal tools."""
     if conv is None or user_preferences_store is None:
@@ -10887,11 +10911,15 @@ def resolve_session_allow_terminals(
     document, unreadable = loaded
     if unreadable or not isinstance(document, Mapping):
         return True
-    harness = _resolve_harness(
-        conv,
-        agent_store=agent_store,
-        agent_cache=agent_cache,
-        preserve_acp_namespace=True,
+    harness = (
+        harness_override.strip()
+        if isinstance(harness_override, str) and harness_override.strip()
+        else _resolve_harness(
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            preserve_acp_namespace=True,
+        )
     )
     return allow_terminals_for_agent(harness, document)
 

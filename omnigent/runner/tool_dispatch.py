@@ -785,11 +785,15 @@ def _strip_tool_schemas(
 ) -> list[_JsonObject]:
     kept: list[_JsonObject] = []
     for schema in schemas:
-        name: object = schema.get("name")
-        if not isinstance(name, str):
-            function = _string_object_dict(schema.get("function"))
-            name = function.get("name") if function is not None else None
-        if isinstance(name, str) and name in names:
+        if not isinstance(schema, dict):
+            kept.append(schema)
+            continue
+        top_name: object = schema.get("name")
+        function = _string_object_dict(schema.get("function"))
+        fn_name: object = function.get("name") if function is not None else None
+        if (isinstance(top_name, str) and top_name in names) or (
+            isinstance(fn_name, str) and fn_name in names
+        ):
             continue
         kept.append(schema)
     return kept
