@@ -277,10 +277,9 @@ def _build_sys_session_send_schema(
             "when peer messaging is enabled on this server — any session "
             "you own that appears in sys_session_list (peer message: the "
             "receiver sees it labelled as coming from your session, not "
-            "from its user). Child sessions are separate Omnigent agent "
-            "sessions (own conversation, visible in the session tree) — not "
-            "your harness's built-in subagent/Task tool, which remains the "
-            "right choice for quick in-context delegation. "
+            "from its user). Child sessions are separate Omnigent sessions "
+            "(not the harness's built-in subagent/Task tool, which handles "
+            "quick in-context work). "
             "Returns the child's output when its turn completes, or the peer "
             "disposition with an optional reply. To run multiple sessions "
             "in parallel, emit multiple sys_session_send tool_calls in "
@@ -363,11 +362,9 @@ def _build_sys_session_send_schema(
                         "type": "string",
                         "description": (
                             "By-session-id mode: post to an existing "
-                            "child session, or — when peer messaging is "
-                            "enabled on this server — to any session you "
-                            "own that appears in sys_session_list (peer "
-                            "message: the receiver sees it labelled as "
-                            "coming from your session, not from its user)."
+                            "child session, or when peer messaging is "
+                            "enabled, any session you own in "
+                            "sys_session_list."
                         ),
                     },
                     "correlation_id": {
@@ -405,9 +402,9 @@ def _build_sys_session_send_schema(
                         "type": "string",
                         "enum": ["queue", "steer"],
                         "description": (
-                            "Optional: 'queue' runs as next turn; 'steer' "
-                            "injects into a running turn only (refuses if idle, "
-                            "unsupported, or blocked); omit for default."
+                            "'queue': next turn; 'steer': running turn only "
+                            "(refuses if idle, blocked, or unsupported); "
+                            "omit for default."
                         ),
                     },
                     "args": {
