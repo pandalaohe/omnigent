@@ -524,7 +524,7 @@ export function useResizableInlinePanel(
     function onMouseMove(e: MouseEvent) {
       const target = dragTargetRef.current;
       if (!target) return;
-      if (!target.moved && e.clientX === target.startClientX) return;
+      if (!target.moved && pending === null && e.clientX === target.startClientX) return;
       pending = window.innerWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }

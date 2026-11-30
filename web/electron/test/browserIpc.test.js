@@ -3397,6 +3397,15 @@ describe("browserIpc — extended agent browser actions", () => {
       },
     );
 
+    // Later loads in the same tab do not push a second width that could race activation replay.
+    currentUrl = "https://example.com/page-2";
+    wc.emit("did-finish-load");
+    await new Promise((r) => {
+      setTimeout(r, 10);
+    });
+    assert.equal(measuredCalls, 1);
+    assert.equal(sent.filter((m) => m.channel === "browser-content-width").length, 1);
+
     // On-demand IPC measurement (double-click re-fit), replay on setActive, and revocation checks.
     const ipcMain = makeIpcMain();
     let activeEntry = { view: { webContents: wc }, agentContext: { revoked: false } };
@@ -3424,6 +3433,18 @@ describe("browserIpc — extended agent browser actions", () => {
         payload: { conversationId: "browser-tab:conv_1:b1", width: 1132 },
       },
     ]);
+
+    // Blanking a revoked tab clears cached width so setActive never replays prior page width.
+    currentUrl = "about:blank";
+    wc.emit("did-navigate", {}, "about:blank");
+    activeEntry.agentContext = null;
+    pushedOnActive.length = 0;
+    await ipcMain.invoke("omnigent:browser-set-active", fakeEvent, {
+      conversationId: "browser-tab:conv_1:b1",
+    });
+    assert.equal(pushedOnActive.length, 0);
+    currentUrl = "https://example.com/report";
+    activeEntry.agentContext = { revoked: false };
 
     const res = await ipcMain.invoke(
       "omnigent:browser-measure-content-width",

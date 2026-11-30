@@ -542,4 +542,24 @@ describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
     act(() => window.dispatchEvent(new MouseEvent("mouseup")));
     expect(readPanelKindWidth("subagents")).toBe(900);
   });
+
+  it("captures the latest pointer position when moving away and back to startClientX in one frame", () => {
+    setInnerWidth(2000);
+    writePanelKindWidth("subagents", 600);
+    resetWidthStoreForTesting();
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION, makeContent("subagents")));
+    expect(result.current.panelWidth).toBe(600);
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 1400,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1400 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1400 }));
+    });
+    expect(readPanelKindWidth("subagents")).toBe(600);
+  });
 });

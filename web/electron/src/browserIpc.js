@@ -343,7 +343,10 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
     send("browser-nav-state", { conversationId, canGoBack, canGoForward });
   };
   // Full main-frame navigation (loadURL, redirects, back/forward, reload).
-  webContents.on("did-navigate", (_e, url) => emitUrl(url));
+  webContents.on("did-navigate", (_e, url) => {
+    if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+    emitUrl(url);
+  });
   // SPA route changes / hash links / history.pushState within the same doc.
   webContents.on("did-navigate-in-page", (_e, url, isMainFrame) => {
     if (isMainFrame) emitUrl(url);
@@ -354,7 +357,11 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   webContents.on("did-finish-load", () => {
     const url = webContents.getURL();
     emitPageMetadata(url);
-    if (!url || url === "about:blank") return;
+    if (!url || url === "about:blank") {
+      firstContentWidths.delete(webContents);
+      return;
+    }
+    if (firstContentWidths.has(webContents)) return;
     const entryBefore = getEntry?.();
     if (entryBefore?.agentContext?.revoked) return;
     const contextBefore = entryBefore?.agentContext;
@@ -366,8 +373,8 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
       if (entryAfter?.agentContext?.revoked || entryAfter?.agentContext !== contextBefore) return;
       if (!firstContentWidths.has(webContents)) {
         firstContentWidths.set(webContents, { width: res.width });
+        send("browser-content-width", { conversationId, width: res.width });
       }
-      send("browser-content-width", { conversationId, width: res.width });
     });
   });
 }
@@ -622,6 +629,7 @@ function registerBrowserIpc({
         if (args?.action === "check_page") {
           return { error: "this tab shows a page from this session's previous host" };
         }
+        firstContentWidths.delete(entry.view.webContents);
         await gated.registry.revokeAgentView(args.conversationId);
         return { error: "Session host changed; the previous browser page is no longer available" };
       }
@@ -780,6 +788,8 @@ function registerBrowserIpc({
     const navigate = async (registry, context = agentContext) => {
       if (!isCurrent()) return cancelled;
       if (registry.needsAgentViewRevocation?.(registry.get(conversationId), context)) {
+        const revoking = registry.get(conversationId);
+        if (revoking?.view?.webContents) firstContentWidths.delete(revoking.view.webContents);
         const cleared = await registry.revokeAgentView(conversationId, isCurrent);
         if (!isCurrent()) return cancelled;
         if (!cleared.ok) return cleared;
@@ -931,9 +941,15 @@ function registerBrowserIpc({
       // Replay the first completed content-width measurement so tabs loaded in the
       // background or surviving an SPA reload restore their fit without waiting for reload.
       if (entry && !entry.agentContext?.revoked) {
-        const cached = firstContentWidths.get(entry.view.webContents);
-        if (cached) {
-          senderFor(event)("browser-content-width", { conversationId, width: cached.width });
+        const wc = entry.view.webContents;
+        const activeUrl = wc.getURL?.() ?? "";
+        if (!activeUrl || activeUrl === "about:blank") {
+          firstContentWidths.delete(wc);
+        } else {
+          const cached = firstContentWidths.get(wc);
+          if (cached) {
+            senderFor(event)("browser-content-width", { conversationId, width: cached.width });
+          }
         }
       }
     }

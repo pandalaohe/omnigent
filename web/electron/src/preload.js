@@ -305,6 +305,13 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     fit: (need) => ipcRenderer.send("omnigent:right-sidebar-visibility", { fit: Number(need) }),
     /** Return a grown window to its pre-growth base width when the right panel closes. */
     release: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { release: true }),
+    /** Subscribe to changes of the window-fitting setting broadcast from main across windows. */
+    onWidensWindowChanged: (callback) => {
+      const listener = (_event, enabled) => callback(enabled === true);
+      ipcRenderer.on("omnigent:right-sidebar-widens-window-changed", listener);
+      return () =>
+        ipcRenderer.removeListener("omnigent:right-sidebar-widens-window-changed", listener);
+    },
   },
   /** The runner picked during onboarding for this server ("local" |
    *  "remote"), returned once, else null. */

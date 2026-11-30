@@ -5926,7 +5926,20 @@ function registerIpc() {
         "set-right-sidebar-widens-window is only available to a connected server page",
       );
     }
-    return rightSidebarWindow.setEnabled(enabled === true);
+    const next = enabled === true;
+    const saved = rightSidebarWindow.setEnabled(next);
+    if (saved) {
+      for (const [win] of windows) {
+        if (!win.isDestroyed() && serverPageShown(win) === "app") {
+          try {
+            win.webContents.send("omnigent:right-sidebar-widens-window-changed", next);
+          } catch {
+            /* window tearing down */
+          }
+        }
+      }
+    }
+    return saved;
   });
   ipcMain.on("omnigent:right-sidebar-visibility", (event, report) => {
     const win = BrowserWindow.fromWebContents(event.sender);

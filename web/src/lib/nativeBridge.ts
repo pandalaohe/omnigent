@@ -500,6 +500,8 @@ export interface RightSidebarWindowBridge {
   fit?: (need: number) => void;
   /** Return a grown window to its pre-growth width; absent on older shells. */
   release?: () => void;
+  /** Subscribe to changes of the window-fitting setting broadcast across windows. */
+  onWidensWindowChanged?: (callback: (enabled: boolean) => void) => () => void;
 }
 
 /** Why the shell didn't open a path from the floating panel in a main window. */
@@ -1400,12 +1402,25 @@ export async function setWidenWindowForRightSidebar(enabled: boolean): Promise<b
 export function subscribeWidenWindowForRightSidebarChange(
   callback: (enabled: boolean) => void,
 ): () => void {
-  if (typeof window === "undefined") return () => {};
-  const handler = (event: Event) => {
-    callback((event as CustomEvent<boolean>).detail === true);
+  const unsubs: (() => void)[] = [];
+  if (typeof window !== "undefined") {
+    const handler = (event: Event) => {
+      callback((event as CustomEvent<boolean>).detail === true);
+    };
+    window.addEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
+    unsubs.push(() => window.removeEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler));
+  }
+  const onShellChange = electronApi()?.rightSidebarWindow?.onWidensWindowChanged;
+  if (typeof onShellChange === "function") {
+    try {
+      unsubs.push(onShellChange(callback));
+    } catch {
+      /* shell bridge unavailable */
+    }
+  }
+  return () => {
+    for (const unsub of unsubs) unsub();
   };
-  window.addEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
-  return () => window.removeEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
 }
 
 /** A session switch starts fresh window-growth tracking without resizing the window. */

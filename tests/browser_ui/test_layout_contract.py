@@ -724,9 +724,11 @@ def test_right_panel_width_journey_desktop_and_phone(
     )
 
     # Seed initial prefs ONCE (guarded by sessionStorage so reload proves true persistence).
+    # Leave inlinePanelKindWidthsPx empty so the real handle resize creates the Agents entry.
     ws_state = [{"id": sid, "state": {"open": True, "rightRailTab": "subagents"}}]
     prefs = {
         "sidebarWidthPx": 320,
+        "inlinePanelWidthPx": 480,
         "inlinePanelKindWidthsPx": {},
         "inlinePanelChatReserveWidthPx": 600,
         "chatPreferredWidthPx": 900,
@@ -761,8 +763,8 @@ def test_right_panel_width_journey_desktop_and_phone(
     expect(rail).to_be_visible(timeout=15_000)
     expect(rail).to_have_css("width", "540px", timeout=10_000)
 
-    # Wide 1960px desktop: HTML fixture reaches its full measured fit (1032px).
-    page.set_viewport_size({"width": 1960, "height": 900})
+    # Wide 2040px desktop (A - Cmin = 1112 > 1032): HTML reaches its exact uncapped fit (1032px).
+    page.set_viewport_size({"width": 2040, "height": 900})
     page.goto(f"{chat.url}?file={html_path}&preview=1")
     expect(rail).to_be_visible(timeout=15_000)
     expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
