@@ -1080,6 +1080,75 @@ def _windows_workspace_root_norm(cwd: str) -> str | None:
         _close_windows_handle(handle)
 
 
+def _open_windows_pinned_dir_handle(path: str) -> int | None:
+    """Open a non-reparse Windows directory handle that blocks concurrent delete/rename."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        create_file = windll.kernel32.CreateFileW
+        create_file.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        create_file.restype = ctypes.c_void_p
+        invalid_handle = ctypes.c_void_p(-1).value
+        # FILE_READ_ATTRIBUTES (0x80) with FILE_SHARE_READ | FILE_SHARE_WRITE (3, no
+        # FILE_SHARE_DELETE) pins the directory against concurrent rename/replacement while
+        # FILE_FLAG_OPEN_REPARSE_POINT avoids traversing junctions or symlinks.
+        flags = 0x02000000 | 0x00200000
+        handle = create_file(path, 0x80, 3, None, 3, flags, None)
+        if not handle or handle == invalid_handle:
+            return None
+        handle_int = int(handle)
+
+        class _ByHandleFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", ctypes.c_uint32),
+                ("ftCreationTimeLow", ctypes.c_uint32),
+                ("ftCreationTimeHigh", ctypes.c_uint32),
+                ("ftLastAccessTimeLow", ctypes.c_uint32),
+                ("ftLastAccessTimeHigh", ctypes.c_uint32),
+                ("ftLastWriteTimeLow", ctypes.c_uint32),
+                ("ftLastWriteTimeHigh", ctypes.c_uint32),
+                ("dwVolumeSerialNumber", ctypes.c_uint32),
+                ("nFileSizeHigh", ctypes.c_uint32),
+                ("nFileSizeLow", ctypes.c_uint32),
+                ("nNumberOfLinks", ctypes.c_uint32),
+                ("nFileIndexHigh", ctypes.c_uint32),
+                ("nFileIndexLow", ctypes.c_uint32),
+            ]
+
+        try:
+            get_info = windll.kernel32.GetFileInformationByHandle
+            get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ByHandleFileInfo)]
+            get_info.restype = ctypes.c_int
+            info = _ByHandleFileInfo()
+            if not get_info(handle_int, ctypes.byref(info)):
+                _close_windows_handle(handle_int)
+                return None
+            attrs = info.dwFileAttributes
+            # Require FILE_ATTRIBUTE_DIRECTORY (0x10) and reject FILE_ATTRIBUTE_REPARSE_POINT.
+            if not (attrs & 0x10) or (attrs & 0x400):
+                _close_windows_handle(handle_int)
+                return None
+            return handle_int
+        except Exception:
+            _close_windows_handle(handle_int)
+            raise
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 @dataclass(frozen=True)
 class _AgyReadSpec:
     perm_name: str
@@ -1613,31 +1682,60 @@ def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int,
                     with contextlib.suppress(OSError):
                         os.close(dir_fd)
     else:
-        if (
-            not _require_non_reparse_dir(root)
-            or not _require_non_reparse_dir(session_dir)
-            or not _require_non_reparse_dir(session_dir / file_id)
-            or _is_reparse_or_symlink(validated_path)
-        ):
-            return None
+        win_handles: list[int] = []
+        root_norm: str | None = None
         try:
-            fd = os.open(
-                validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary
-            )
-        except OSError:
-            return None
-        if IS_WINDOWS:
-            root_norm = _windows_workspace_root_norm(str(root))
-            final_norm = _windows_final_handle_path(fd)
-            expected_norm = (
-                os.path.normcase(os.path.join(root_norm, session_dir.name, file_id, local_name))
-                if root_norm is not None
-                else None
-            )
-            if expected_norm is None or final_norm is None or final_norm != expected_norm:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+            if IS_WINDOWS:
+                root_handle = _open_windows_pinned_dir_handle(str(root))
+                if root_handle is None:
+                    return None
+                win_handles.append(root_handle)
+                root_norm = _windows_final_handle_path_raw(root_handle)
+                if root_norm is None:
+                    return None
+                session_handle = _open_windows_pinned_dir_handle(str(session_dir))
+                if session_handle is None:
+                    return None
+                win_handles.append(session_handle)
+                if _windows_final_handle_path_raw(session_handle) != os.path.normcase(
+                    os.path.join(root_norm, session_dir.name)
+                ):
+                    return None
+                target_dir_handle = _open_windows_pinned_dir_handle(str(session_dir / file_id))
+                if target_dir_handle is None:
+                    return None
+                win_handles.append(target_dir_handle)
+                if _windows_final_handle_path_raw(target_dir_handle) != os.path.normcase(
+                    os.path.join(root_norm, session_dir.name, file_id)
+                ):
+                    return None
+                if _is_reparse_or_symlink(validated_path):
+                    return None
+            elif (
+                not _require_non_reparse_dir(root)
+                or not _require_non_reparse_dir(session_dir)
+                or not _require_non_reparse_dir(session_dir / file_id)
+                or _is_reparse_or_symlink(validated_path)
+            ):
                 return None
+            try:
+                fd = os.open(
+                    validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary
+                )
+            except OSError:
+                return None
+            if IS_WINDOWS and root_norm is not None:
+                final_norm = _windows_final_handle_path(fd)
+                expected_norm = os.path.normcase(
+                    os.path.join(root_norm, session_dir.name, file_id, local_name)
+                )
+                if final_norm is None or final_norm != expected_norm:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    return None
+        finally:
+            for handle in reversed(win_handles):
+                _close_windows_handle(handle)
 
     try:
         st = os.fstat(fd)
@@ -1733,31 +1831,46 @@ def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> P
                 if dir_fd != -1:
                     with contextlib.suppress(OSError):
                         os.close(dir_fd)
+    win_handles: list[int] = []
     try:
-        if not _require_non_reparse_dir(root):
-            return None
-        root_norm = _windows_workspace_root_norm(str(root)) if IS_WINDOWS else None
-        if IS_WINDOWS and root_norm is None:
+        root_norm: str | None = None
+        if IS_WINDOWS:
+            root_handle = _open_windows_pinned_dir_handle(str(root))
+            if root_handle is None:
+                return None
+            win_handles.append(root_handle)
+            root_norm = _windows_final_handle_path_raw(root_handle)
+            if root_norm is None:
+                return None
+        elif not _require_non_reparse_dir(root):
             return None
         with contextlib.suppress(FileExistsError):
             os.mkdir(session_dir, 0o700)
-        if not _require_non_reparse_dir(session_dir):
-            return None
         if IS_WINDOWS and root_norm is not None:
-            session_norm = _windows_workspace_root_norm(str(session_dir))
-            if session_norm != os.path.normcase(os.path.join(root_norm, session_dir.name)):
+            session_handle = _open_windows_pinned_dir_handle(str(session_dir))
+            if session_handle is None:
                 return None
+            win_handles.append(session_handle)
+            if _windows_final_handle_path_raw(session_handle) != os.path.normcase(
+                os.path.join(root_norm, session_dir.name)
+            ):
+                return None
+        elif not _require_non_reparse_dir(session_dir):
+            return None
         target_dir = session_dir / file_id
         with contextlib.suppress(FileExistsError):
             os.mkdir(target_dir, 0o700)
-        if not _require_non_reparse_dir(target_dir):
-            return None
         if IS_WINDOWS and root_norm is not None:
-            target_dir_norm = _windows_workspace_root_norm(str(target_dir))
-            if target_dir_norm != os.path.normcase(
+            target_dir_handle = _open_windows_pinned_dir_handle(str(target_dir))
+            if target_dir_handle is None:
+                return None
+            win_handles.append(target_dir_handle)
+            if _windows_final_handle_path_raw(target_dir_handle) != os.path.normcase(
                 os.path.join(root_norm, session_dir.name, file_id)
             ):
                 return None
+        elif not _require_non_reparse_dir(target_dir):
+            return None
         try:
             existing = os.lstat(target_path)
         except FileNotFoundError:
@@ -1799,6 +1912,9 @@ def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> P
                     tmp_path.unlink()
     except OSError:
         return None
+    finally:
+        for handle in reversed(win_handles):
+            _close_windows_handle(handle)
 
 
 def _build_resource_or_link_from_fd(

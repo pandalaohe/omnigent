@@ -15867,7 +15867,7 @@ def create_runner_app(
         ):
             return False, False, []
         commands = [row for row in rows if isinstance(row, dict)]
-        if len(commands) != len(rows):
+        if len(commands) != len(rows) or (not raw_known and commands):
             return False, False, []
         return raw_ready, raw_known, commands
 

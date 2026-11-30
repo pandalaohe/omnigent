@@ -7895,6 +7895,86 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
     assert leftover_tmps == []
 
 
+def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows fallback pins root/session/target handles before open/write and closes after."""
+    from omnigent.inner import acp_executor as acp_mod
+    from omnigent.inner.native_attachments import attachments_root, session_attachment_dir
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "win-data"))
+    monkeypatch.setattr(acp_mod, "IS_WINDOWS", True)
+    # Force fallback branch by masking dir_fd support on os.open.
+    monkeypatch.setattr(acp_mod.os, "supports_dir_fd", set())
+
+    root = attachments_root()
+    root.mkdir(parents=True, exist_ok=True)
+    session_id = "conv-win-pin"
+    events: list[str] = []
+    handle_paths: dict[int, str] = {}
+    next_handle = 100
+
+    def _pin(path: str) -> int | None:
+        nonlocal next_handle
+        if Path(path).is_symlink():
+            return None
+        next_handle += 1
+        handle_paths[next_handle] = os.path.normcase(os.path.normpath(path))
+        events.append(f"pin:{Path(path).name}")
+        return next_handle
+
+    def _raw_path(handle: int) -> str | None:
+        return handle_paths.get(handle)
+
+    def _close(handle: int) -> None:
+        p = handle_paths.pop(handle, "?")
+        events.append(f"close:{Path(p).name}")
+
+    real_replace = os.replace
+    real_open = os.open
+
+    def _tracked_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    def _final_fd_path(fd: int) -> str | None:
+        del fd
+        return last_opened_path[0]
+
+    last_opened_path: list[str | None] = [None]
+
+    def _tracked_open(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+        last_opened_path[0] = os.path.normcase(os.path.normpath(str(path)))
+        events.append("open")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(acp_mod, "_open_windows_pinned_dir_handle", _pin)
+    monkeypatch.setattr(acp_mod, "_windows_final_handle_path_raw", _raw_path)
+    monkeypatch.setattr(acp_mod, "_windows_final_handle_path", _final_fd_path)
+    monkeypatch.setattr(acp_mod, "_close_windows_handle", _close)
+    monkeypatch.setattr(acp_mod.os, "replace", _tracked_replace)
+    monkeypatch.setattr(acp_mod.os, "open", _tracked_open)
+
+    written = acp_mod._materialize_inline_upload(session_id, "spec.pdf", b"%PDF-1.7\nbody")
+    assert written is not None and written.read_bytes() == b"%PDF-1.7\nbody"
+    # All 3 ancestor handles pinned before open+replace, and closed only after replace.
+    assert events.index("replace") < events.index(f"close:{written.parent.name}")
+    assert events.index("open") < events.index("replace")
+
+    events.clear()
+    opened = acp_mod._open_session_attachment_file(session_id, str(written))
+    assert opened is not None
+    fd, validated = opened
+    os.close(fd)
+    assert validated == written
+    assert events.index("open") < events.index(f"close:{written.parent.name}")
+
+    # Redirected final handle path is rejected on read.
+    monkeypatch.setattr(acp_mod, "_windows_final_handle_path", lambda _fd: "c:\\outside\\evil")
+    assert acp_mod._open_session_attachment_file(session_id, str(written)) is None
+    assert session_attachment_dir(session_id).exists()
+
+
 @pytest.mark.asyncio
 async def test_executor_adapter_forwards_conversation_id_for_by_path_attachments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
