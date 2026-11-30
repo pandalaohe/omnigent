@@ -200,11 +200,23 @@ def auto_rotation_for(
             or _label_int(conv.labels.get("omnigent.last_auto_compact_token_limit"), 1) is None
         ):
             status.approximate.append("compaction_point")
-        if harness in {"pi", "antigravity-native"} or "omnigent.import.source" in conv.labels:
+        if (
+            harness in {"pi", "antigravity-native", "ag-acp"}
+            or "omnigent.import.source" in conv.labels
+        ):
             status.approximate.append("compactions")
         if harness == "antigravity-native":
             status.compactions = _label_int(conv.labels.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0
             status.round_marker = status.compactions
+        elif harness == "ag-acp":
+            stats = _round_compaction_stats(conv, conversation_store)
+            inferred = _label_int(conv.labels.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0
+            if stats.count >= inferred and stats.count > 0:
+                status.compactions = stats.count
+                status.round_marker = (stats.last_compaction_at or 0) * 1_000_000
+            else:
+                status.compactions = inferred
+                status.round_marker = inferred
         else:
             stats = _round_compaction_stats(conv, conversation_store)
             status.compactions = stats.count
@@ -285,7 +297,7 @@ def record_auto_rotation_usage(
         status = auto_rotation_for(latest, conversation_store, permission_store, prefs_store)
         if not status.eligible or not status.enabled:
             return LabelGroupChange(updates, deletes)
-        if status.harness == "antigravity-native":
+        if status.harness in {"antigravity-native", "ag-acp"}:
             point = compaction_point(latest, status.harness)
             before = _label_int(current.get("omnigent.last_context_tokens"))
             after = _label_int(labels.get("omnigent.last_context_tokens"))
@@ -296,9 +308,11 @@ def record_auto_rotation_usage(
                 and before * 2 >= point
                 and after * 2 < before
             ):
-                status.compactions += 1
-                status.round_marker = status.compactions
-                updates[INFERRED_COMPACTIONS_LABEL_KEY] = str(status.compactions)
+                inferred = (_label_int(current.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0) + 1
+                updates[INFERRED_COMPACTIONS_LABEL_KEY] = str(inferred)
+                if status.harness == "antigravity-native" or inferred > status.compactions:
+                    status.compactions = inferred
+                    status.round_marker = inferred
         if (
             status.remaining_pct is not None
             and status.remaining_pct > status.remaining_pct_setting

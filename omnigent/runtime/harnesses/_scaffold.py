@@ -1179,6 +1179,11 @@ class HarnessApp:
         # Lock for ``_in_flight`` / ``_active_turn_ctx`` mutations —
         # route handlers run concurrently in FastAPI's event loop.
         self._lock = asyncio.Lock()
+        # True while a keep-warm ping holds the harness; serialized with turn
+        # admission and in-place clear so pings never race live turns.
+        self._keep_warm_active: bool = False
+        self._keep_warm_done = asyncio.Event()
+        self._keep_warm_done.set()
         # Set by graceful-shutdown signal handlers; checked by the
         # ``message`` /events handler to refuse new turns once
         # shutdown started.
@@ -1874,11 +1879,28 @@ class HarnessApp:
         :param body: The decoded :class:`KeepWarmEvent`.
         :returns: 200 with the normalized receipt body.
         """
-        if any(ctx._pending_human_waits > 0 for ctx in self._in_flight.values()):
-            return JSONResponse(
-                content=_keep_warm_receipt(body.attempt_id, outcome="skipped", reason="card")
-            )
-        receipt = await self._keep_warm(attempt_id=body.attempt_id, family=body.family)
+        async with self._lock:
+            if any(ctx._pending_human_waits > 0 for ctx in self._in_flight.values()):
+                return JSONResponse(
+                    content=_keep_warm_receipt(body.attempt_id, outcome="skipped", reason="card")
+                )
+            if (
+                self._active_turn_ctx is not None
+                or self._in_flight
+                or self._keep_warm_active
+                or self._shutting_down.is_set()
+            ):
+                return JSONResponse(
+                    content=_keep_warm_receipt(body.attempt_id, outcome="skipped", reason="busy")
+                )
+            self._keep_warm_active = True
+            self._keep_warm_done.clear()
+        try:
+            receipt = await self._keep_warm(attempt_id=body.attempt_id, family=body.family)
+        finally:
+            async with self._lock:
+                self._keep_warm_active = False
+                self._keep_warm_done.set()
         return JSONResponse(content=receipt)
 
     async def _keep_warm(self, *, attempt_id: str, family: str) -> dict[str, Any]:
@@ -2035,61 +2057,66 @@ class HarnessApp:
             ctx._push_injection(request)
             return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-        async with self._lock:
-            # Sessions-native steering: no previous_response_id on
-            # the wire, but a turn is actively streaming. Inject.
-            # Serialized under _lock so two concurrent requests
-            # can't both pass the guard before either sets
-            # _active_turn_ctx.
-            if (
-                request.previous_response_id is None
-                and self._active_turn_ctx is not None
-                and not self._active_turn_ctx.cancelled.is_set()
-            ):
-                if request.retry_guard is not None or self._active_turn_ctx.retry_input:
-                    return Response(status_code=status.HTTP_409_CONFLICT)
-                if not await self._admit_live_injection(request, self._active_turn_ctx):
-                    return Response(status_code=status.HTTP_409_CONFLICT)
-                self._active_turn_ctx._push_injection(request)
-                return Response(status_code=status.HTTP_204_NO_CONTENT)
+        while True:
+            async with self._lock:
+                if not self._keep_warm_active:
+                    # Sessions-native steering: no previous_response_id on
+                    # the wire, but a turn is actively streaming. Inject.
+                    # Serialized under _lock so two concurrent requests
+                    # can't both pass the guard before either sets
+                    # _active_turn_ctx.
+                    if (
+                        request.previous_response_id is None
+                        and self._active_turn_ctx is not None
+                        and not self._active_turn_ctx.cancelled.is_set()
+                    ):
+                        if request.retry_guard is not None or self._active_turn_ctx.retry_input:
+                            return Response(status_code=status.HTTP_409_CONFLICT)
+                        if not await self._admit_live_injection(request, self._active_turn_ctx):
+                            return Response(status_code=status.HTTP_409_CONFLICT)
+                        self._active_turn_ctx._push_injection(request)
+                        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-            if request.peer_delivery is not None and not request.peer_delivery_start:
-                # The active turn ended between runner admission and this hop.
-                return Response(status_code=status.HTTP_409_CONFLICT)
-            if request.injection_id is not None:
-                # The steered turn already ended or was interrupted. The runner
-                # keeps the message buffered for its continuation turn, so a turn
-                # started here would run unseen and make that continuation a 204.
-                raise OmnigentError(
-                    "no active turn to inject into",
-                    code=ErrorCode.CONFLICT,
-                )
+                    if request.peer_delivery is not None and not request.peer_delivery_start:
+                        # The active turn ended between runner admission and this hop.
+                        return Response(status_code=status.HTTP_409_CONFLICT)
+                    if request.injection_id is not None:
+                        # The steered turn already ended or was interrupted. The runner
+                        # keeps the message buffered for its continuation turn, so a turn
+                        # started here would run unseen and make that continuation a 204.
+                        raise OmnigentError(
+                            "no active turn to inject into",
+                            code=ErrorCode.CONFLICT,
+                        )
 
-            if self._shutting_down.is_set():
-                raise OmnigentError(
-                    "harness is shutting down; refusing new turn",
-                    code=ErrorCode.CONFLICT,
-                )
+                    if self._shutting_down.is_set():
+                        raise OmnigentError(
+                            "harness is shutting down; refusing new turn",
+                            code=ErrorCode.CONFLICT,
+                        )
 
-            model = request.model
-            if model is None:
-                raise OmnigentError(
-                    "model is required when starting a new turn",
-                    code=ErrorCode.INVALID_INPUT,
-                )
+                    model = request.model
+                    if model is None:
+                        raise OmnigentError(
+                            "model is required when starting a new turn",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
 
-            response_id = f"resp_{uuid.uuid4().hex[:24]}"
-            event_queue: asyncio.Queue[HarnessStreamEvent | None] = asyncio.Queue()
-            cancelled = asyncio.Event()
-            ctx = TurnContext(
-                response_id=response_id,
-                event_queue=event_queue,
-                cancelled=cancelled,
-                session_id=session_id,
-            )
-            self._in_flight[response_id] = ctx
-            ctx.retry_input = request.retry_guard is not None
-            self._active_turn_ctx = ctx
+                    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+                    event_queue: asyncio.Queue[HarnessStreamEvent | None] = asyncio.Queue()
+                    cancelled = asyncio.Event()
+                    ctx = TurnContext(
+                        response_id=response_id,
+                        event_queue=event_queue,
+                        cancelled=cancelled,
+                        session_id=session_id,
+                    )
+                    self._in_flight[response_id] = ctx
+                    ctx.retry_input = request.retry_guard is not None
+                    self._active_turn_ctx = ctx
+                    break
+                keep_warm_done = self._keep_warm_done
+            await keep_warm_done.wait()
 
         return StreamingResponse(
             self._stream_turn(request, ctx, model),

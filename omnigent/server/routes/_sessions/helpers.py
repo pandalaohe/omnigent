@@ -14335,7 +14335,17 @@ def _reject_server_reserved_label_seed(
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
-    from omnigent.stores.conversation_store import _may_collate_to
+    from omnigent.stores.conversation_store import (
+        HISTORY_CLEAR_AFTER_LABEL_KEY,
+        _may_collate_to,
+    )
+
+    if any(_may_collate_to(key, HISTORY_CLEAR_AFTER_LABEL_KEY, prefix=False) for key in labels):
+        raise OmnigentError(
+            f"label {HISTORY_CLEAR_AFTER_LABEL_KEY!r} is server-internal and cannot be set by "
+            "clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
     if any(_may_collate_to(key, STARTUP_WITHDRAWN_MOVE_PREFIX, prefix=True) for key in labels):
         raise OmnigentError(

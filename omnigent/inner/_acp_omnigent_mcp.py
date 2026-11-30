@@ -810,6 +810,7 @@ class OmnigentAcpMcp:
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""
         self._cleanup()
+        self._acp_servers = None
 
     def _cleanup(self) -> None:
         if self._relay is not None:

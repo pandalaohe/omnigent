@@ -177,7 +177,11 @@ _ACP_RESOURCE_NOT_FOUND_CODE = -32002
 _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_AUTHENTICATE = "authenticate"
 _AGENT_METHOD_SESSION_NEW = "session/new"
+_AGENT_METHOD_SESSION_CLOSE = "session/close"
 _AGENT_METHOD_SESSION_PROMPT = "session/prompt"
+_ACP_SESSION_CLOSE_TIMEOUT_S = 10.0
+_ACP_KEEP_WARM_PROMPT = "Reply with OK. Do not call any tools."
+_ACP_KEEP_WARM_TIMEOUT_S = 60.0
 # Browser/device-login method ids that cannot complete on a headless sandbox.
 _ACP_INTERACTIVE_AUTH_METHODS = frozenset({"grok.com"})
 # ACP error code an agent returns when a request requires ``authenticate``
@@ -2483,6 +2487,10 @@ class AcpExecutor(Executor):
         self._initialized: bool = False
         self._initialization_deadline: float | None = None
         self._image_supported: bool = False
+        self._session_close_supported: bool = False
+        self._clear_active: bool = False
+        self._keep_warm_active: bool = False
+        self._keep_warm_tool_attempted: bool = False
         self._embedded_context_supported: bool = False
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
@@ -3345,6 +3353,16 @@ class AcpExecutor(Executor):
         )
         self._image_supported = prompt_caps.get("image") is True
         self._embedded_context_supported = prompt_caps.get("embeddedContext") is True
+        session_caps = (
+            result.get("agentCapabilities", {}).get("sessionCapabilities", {})
+            if isinstance(result, dict)
+            else {}
+        )
+        self._session_close_supported = (
+            isinstance(session_caps, dict)
+            and session_caps.get("close") is not None
+            and session_caps.get("close") is not False
+        )
         # Stash the advertised auth methods but do NOT authenticate here:
         # sending an unsolicited ``authenticate`` would change the handshake
         # for every agent that advertises methods informationally (or is
@@ -3523,9 +3541,11 @@ class AcpExecutor(Executor):
             self._update_effort_catalog()
 
     def _mcp_tool_executor(self) -> _ToolExecutor | None:
-        if self._managed_agy and self._tool_executor is not None:
-            return self._dispatch_bridge_tool
-        return self._tool_executor
+        if self._tool_executor is None:
+            return None
+        return (
+            self._dispatch_bridge_tool if self._managed_agy else self._dispatch_guarded_bridge_tool
+        )
 
     def _refresh_bridge_tool_aliases(self) -> None:
         if not self._mcp_server_names:
@@ -3584,8 +3604,23 @@ class AcpExecutor(Executor):
         )
         self._refresh_bridge_tool_aliases()
 
+    async def _dispatch_guarded_bridge_tool(
+        self, name: str, arguments: _AcpJsonObject
+    ) -> _AcpJsonObject:
+        """Veto bridged MCP calls during keep-warm; pass through on normal turns."""
+        if self._keep_warm_active:
+            self._keep_warm_tool_attempted = True
+            return {"error": "Tools are disabled during keep-warm ping."}
+        executor = self._tool_executor
+        if executor is None:
+            return {"error": "No active ACP tool executor."}
+        return await executor(name, arguments)
+
     async def _dispatch_bridge_tool(self, name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
         """Review and execute the same advertised MCP request."""
+        if self._keep_warm_active:
+            self._keep_warm_tool_attempted = True
+            return {"error": "Tools are disabled during keep-warm ping."}
         executor = self._tool_executor
         session_id, prompt_id = self._session_id, self._active_turn_prompt_id
         if (
@@ -3653,7 +3688,13 @@ class AcpExecutor(Executor):
         result: _AcpJsonObject | None = None
         error: _AcpJsonObject | None = None
         try:
-            if method == _AGENT_REQUEST_REQUEST_PERMISSION:
+            if self._keep_warm_active:
+                self._keep_warm_tool_attempted = True
+                if method == _AGENT_REQUEST_REQUEST_PERMISSION:
+                    result = {"outcome": {"outcome": "cancelled"}}
+                else:
+                    raise _AcpRequestError(-32000, "Tools are disabled during keep-warm ping.")
+            elif method == _AGENT_REQUEST_REQUEST_PERMISSION:
                 if self._is_agy_acp and self._is_agy_interaction_shaped(params):
                     result = await self._handle_agy_interaction_request(params)
                     outcome = result.get("outcome")
@@ -7349,6 +7390,233 @@ class AcpExecutor(Executor):
         """Close a named session (no-op; the ACP session is per-process)."""
         del session_key
         self._context_source.per_key_close()
+
+    async def clear_session(self, session_key: str) -> bool:
+        """Close the current ACP session and open a fresh one on the same process."""
+        del session_key
+        if (
+            self._active_prompt_request_id is not None
+            or self._turn_prompt_id is not None
+            or self._keep_warm_active
+            or self._clear_active
+        ):
+            raise RuntimeError("ACP session is running a turn.")
+        self._clear_active = True
+        try:
+            if self._proc is None or self._proc.returncode is not None:
+                self._reset_session_state()
+                return True
+            old_session_id = self._session_id
+            if old_session_id is not None and self._session_close_supported:
+                try:
+                    await self._rpc(
+                        _AGENT_METHOD_SESSION_CLOSE,
+                        {"sessionId": old_session_id},
+                        timeout=min(_ACP_SESSION_CLOSE_TIMEOUT_S, self._config.init_timeout_s),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "acp[%s] session/close failed during /clear: %s",
+                        self._config.name,
+                        exc,
+                    )
+            self._reset_session_state()
+            await self._drain_stale_queue()
+            try:
+                await self._ensure_session()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "acp[%s] session/new during /clear failed (%s); closing subprocess",
+                    self._config.name,
+                    exc,
+                )
+                old_proc = self._proc
+                await self.close()
+                return old_proc is None or old_proc.returncode is not None
+            return True
+        finally:
+            self._clear_active = False
+
+    async def keep_warm(self, *, attempt_id: str, family: str) -> dict[str, Any]:
+        """Ping the live ACP session with tools vetoed so its prompt cache stays warm."""
+        del family
+
+        def _receipt(
+            outcome: str,
+            reason: str | None,
+            *,
+            input_total: int | None = None,
+            cache_read: int | None = None,
+            cache_write: int | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "attempt_id": attempt_id,
+                "outcome": outcome,
+                "reason": reason,
+                "input_total": input_total,
+                "cache_read": cache_read,
+                "cache_write": cache_write,
+                "cost_usd": None,
+                "estimated": False,
+            }
+
+        if self._proc is None or self._proc.returncode is not None or self._session_id is None:
+            return _receipt("skipped", "no_live_client")
+        if (
+            self._active_prompt_request_id is not None
+            or self._turn_prompt_id is not None
+            or self._keep_warm_active
+            or self._clear_active
+        ):
+            return _receipt("skipped", "busy")
+        if self._config.permission_mode == "bypassPermissions" or (
+            self._is_agy_command() and self._active_mode != "default"
+        ):
+            return _receipt("skipped", "tools_unvetoable")
+
+        session_id = self._session_id
+        self._keep_warm_active = True
+        self._keep_warm_tool_attempted = False
+        req_id: int | None = None
+        fut: asyncio.Future[_AcpJsonObject] | None = None
+        queue_task: asyncio.Task[_AcpJsonObject] | None = None
+
+        async def _cancel_and_settle_ping() -> None:
+            nonlocal queue_task
+            await self.interrupt_session("")
+            if fut is None:
+                return
+            cancel_deadline = self._now() + ACP_CANCEL_GRACE_SECONDS
+            while not fut.done():
+                remaining = cancel_deadline - self._now()
+                if remaining <= 0:
+                    break
+                if queue_task is None:
+                    queue_task = asyncio.create_task(self._queue.get())
+                done, _ = await asyncio.wait(
+                    {fut, queue_task},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                if queue_task in done:
+                    msg = queue_task.result()
+                    queue_task = None
+                    if isinstance(msg, dict) and msg.get("id") is not None and msg.get("method"):
+                        await self._respond_to_agent_request(msg)
+            if not fut.done():
+                await self.close()
+
+        try:
+            await self._drain_stale_queue()
+            self._rpc_id += 1
+            req_id = self._rpc_id
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._pending[req_id] = fut
+            self._active_prompt_request_id = req_id
+            await self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": _AGENT_METHOD_SESSION_PROMPT,
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": [{"type": "text", "text": _ACP_KEEP_WARM_PROMPT}],
+                    },
+                }
+            )
+            deadline = self._now() + _ACP_KEEP_WARM_TIMEOUT_S
+            while not fut.done():
+                remaining = deadline - self._now()
+                if remaining <= 0:
+                    await _cancel_and_settle_ping()
+                    return _receipt("failed", "timeout")
+                if queue_task is None:
+                    queue_task = asyncio.create_task(self._queue.get())
+                done, _ = await asyncio.wait(
+                    {fut, queue_task},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    await _cancel_and_settle_ping()
+                    return _receipt("failed", "timeout")
+                if queue_task in done:
+                    msg = queue_task.result()
+                    queue_task = None
+                    if isinstance(msg, dict) and msg.get("id") is not None and msg.get("method"):
+                        await self._respond_to_agent_request(msg)
+                    elif (
+                        isinstance(msg, dict)
+                        and msg.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE
+                    ):
+                        params = msg.get("params")
+                        update = params.get("update") if isinstance(params, dict) else None
+                        if isinstance(update, dict) and update.get("sessionUpdate") == "tool_call":
+                            self._keep_warm_tool_attempted = True
+                            await _cancel_and_settle_ping()
+                            return _receipt("failed", "tool_attempt")
+            await self._drain_stale_queue()
+            response = fut.result()
+            if self._keep_warm_tool_attempted:
+                return _receipt("failed", "tool_attempt")
+            if _prompt_response_error_message(response) is not None:
+                return _receipt("failed", "harness_error")
+            result = response.get("result", {}) if isinstance(response, dict) else {}
+            usage = self._usage_from_result(result) if isinstance(result, dict) else None
+            raw_read = usage.get("cache_read_input_tokens") if isinstance(usage, dict) else None
+            raw_write = (
+                usage.get("cache_creation_input_tokens") if isinstance(usage, dict) else None
+            )
+            raw_input = usage.get("input_tokens") if isinstance(usage, dict) else None
+            cache_read = (
+                raw_read if isinstance(raw_read, int) and not isinstance(raw_read, bool) else None
+            )
+            cache_write = (
+                raw_write
+                if isinstance(raw_write, int) and not isinstance(raw_write, bool)
+                else None
+            )
+            input_uncached = (
+                raw_input
+                if isinstance(raw_input, int) and not isinstance(raw_input, bool)
+                else None
+            )
+            parts = [v for v in (input_uncached, cache_read, cache_write) if v is not None]
+            input_total: int | None = sum(parts) if parts else None
+            return _receipt(
+                "ok",
+                None,
+                input_total=input_total,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
+        except asyncio.CancelledError:
+            if fut is not None and not fut.done():
+                try:
+                    await _cancel_and_settle_ping()
+                except BaseException:  # noqa: BLE001 — close subprocess if cancel cleanup fails
+                    with contextlib.suppress(BaseException):
+                        await self.close()
+            raise
+        except Exception:
+            logger.debug("acp[%s] keep-warm ping failed", self._config.name, exc_info=True)
+            if fut is not None and not fut.done():
+                await self.close()
+            return _receipt("failed", "harness_error")
+        finally:
+            if queue_task is not None and not queue_task.done():
+                queue_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await queue_task
+            if req_id is not None:
+                self._pending.pop(req_id, None)
+            if self._active_prompt_request_id == req_id:
+                self._active_prompt_request_id = None
+            self._keep_warm_active = False
+            self._keep_warm_tool_attempted = False
 
     async def prepare_context_inventory_v2(
         self, session_id: str, read_id: str, *, timeout_s: float = 5.0

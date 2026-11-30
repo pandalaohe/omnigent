@@ -968,6 +968,8 @@ def _upsert_prepared_labels(
     updated_at: int,
 ) -> None:
     """UPSERT label values already normalized for the persistence schema."""
+    if not updates:
+        return
     dialect = session.bind.dialect.name if session.bind is not None else ""
     rows = [
         {

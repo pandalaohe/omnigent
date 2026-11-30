@@ -2495,7 +2495,8 @@ export function composerOffersClear(harness: string | null, info: ServerInfo | "
     (harness === "claude-native" ||
       harness === "codex-native" ||
       harness === "antigravity-native" ||
-      harness === "pi-native") &&
+      harness === "pi-native" ||
+      harness === "ag-acp") &&
     !!info.session_event_types?.includes("clear")
   );
 }

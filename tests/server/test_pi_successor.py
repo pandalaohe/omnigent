@@ -162,9 +162,31 @@ async def test_agy_successor_carries_tier_and_bridge_without_runtime_authority(
     assert HANDOVER_ITEM_LABEL_KEY not in target.labels
 
 
+@pytest.mark.parametrize("tier", ["ask", "plan", "full"])
+async def test_ag_acp_successor_preserves_active_permission_tier(
+    app: FastAPI, store: SqlAlchemyConversationStore, tier: PermissionTier
+) -> None:
+    source = _source(store, harness="ag-acp", tier=tier)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = await client.post(f"/v1/sessions/{source}/successor")
+        again = await client.post(f"/v1/sessions/{source}/successor")
+    assert first.status_code == 200, first.text
+    assert again.json() == first.json()
+    target = store.get_conversation(first.json()["id"])
+    assert target is not None
+    assert (
+        ConfirmedPermissionState(tier, 1, "ready").labels("ag-acp").items()
+        <= target.labels.items()
+    )
+    assert PERMISSION_CAPABILITY_LABEL_KEY not in target.labels
+    assert HANDOVER_ITEM_LABEL_KEY not in target.labels
+
+
 @pytest.mark.parametrize("deleted_project", [False, True])
 @pytest.mark.parametrize("title", ["Saved name", None])
-@pytest.mark.parametrize("harness", ["claude-native", "codex-native", "pi", "pi-native"])
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native", "pi", "pi-native", "ag-acp"])
 async def test_native_successor_preserves_project_and_title(
     app: FastAPI,
     store: SqlAlchemyConversationStore,

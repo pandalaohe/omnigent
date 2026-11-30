@@ -49,15 +49,22 @@ describe("keep-warm preferences", () => {
       "plugin-cli": { keep_warm_family: "claude" },
       codex: { keep_warm_family: "codex" },
       pi: { keep_warm_family: "pi" },
+      "ag-acp": { keep_warm_family: "antigravity" },
       "claude-native": { keep_warm_family: null },
       other: { keep_warm_family: "unknown" },
     };
     expect(keepWarmFamilyForHarness("plugin-cli", capabilities)).toBe("claude");
     expect(keepWarmFamilyForHarness("codex", capabilities)).toBe("codex");
     expect(keepWarmFamilyForHarness("pi", capabilities)).toBe("pi");
+    expect(keepWarmFamilyForHarness("ag-acp", capabilities)).toBe("antigravity");
     expect(keepWarmFamilyForHarness("claude-native", capabilities)).toBeNull();
     expect(keepWarmFamilyForHarness("other", capabilities)).toBeNull();
     expect(keepWarmFamilyForHarness("missing", capabilities)).toBeNull();
+    expect(resolveKeepWarmAgent(KEEP_WARM_DEFAULTS, "missing", "antigravity").intervalSeconds).toBe(
+      1500,
+    );
+    expect(clampKeepWarmIntervalSeconds("antigravity", 99999)).toBe(3540);
+    expect(clampKeepWarmIntervalSeconds("antigravity", 60)).toBe(300);
   });
 
   it("stores the shared default without an interval and resolves absent exceptions by family", () => {

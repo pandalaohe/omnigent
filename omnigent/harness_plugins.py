@@ -808,6 +808,10 @@ for _acp_cli_name, _acp_cli in ACP_CLI_HARNESSES.items():
         if _acp_cli.workspace_file_mentions is not None
         else _BUILTIN_CAPABILITIES["acp"]
     )
+_BUILTIN_CAPABILITIES["ag-acp"] = replace(
+    _BUILTIN_CAPABILITIES["ag-acp"],
+    keep_warm_family="antigravity",
+)
 
 # The capability record owns the settings affordance; these values match the
 # pre-registry model-options and SDK fallback paths.

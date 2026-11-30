@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import urllib.parse
 from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, cast
 
@@ -23,7 +24,8 @@ from omnigent.runner.app_support import (
     _resolve_forwarded_message_content,
     _SpecEntry,
 )
-from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runner.native import _SESSION_METADATA_PARAMS, _unwrap_resolved_spec
+from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -55,6 +57,7 @@ class SessionHistory:
     append_cancellation_items: Callable[[str], None]
     convert_raw_items_to_input: Callable[[list[_JsonObject]], list[_JsonObject]]
     extract_last_assistant_text: Callable[[str], str]
+    fetch_clear_after_cursor: Callable[[str], Coroutine[Any, Any, tuple[bool, str | None]]]
     fetch_history_items: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
     handle_harness_compaction: Callable[[str, _JsonObject], Coroutine[Any, Any, bool]]
     load_history_as_input: _LoadHistoryAsInputFn
@@ -131,9 +134,56 @@ def build_session_history(
         if last_id:
             _last_server_item_id[session_id] = last_id
 
+    async def _fetch_clear_after_cursor(session_id: str) -> tuple[bool, str | None]:
+        """Return ``(ok, clear_after_id)`` from session metadata; fail closed on outages."""
+        try:
+            meta_resp = await server_client.get(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                params=_SESSION_METADATA_PARAMS,
+                timeout=10.0,
+            )
+        except httpx.HTTPError:
+            _logger.warning(
+                "History clear-boundary metadata load failed for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return False, None
+        if meta_resp.status_code == 404:
+            return True, None
+        if meta_resp.status_code != 200:
+            _logger.warning(
+                "History clear-boundary metadata returned %d for session=%s",
+                meta_resp.status_code,
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return False, None
+        try:
+            meta = meta_resp.json()
+        except ValueError:
+            _logger.warning(
+                "History clear-boundary metadata returned invalid JSON for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return False, None
+        labels = meta.get("labels") if isinstance(meta, dict) else None
+        clear_after = (
+            labels.get(HISTORY_CLEAR_AFTER_LABEL_KEY) if isinstance(labels, dict) else None
+        )
+        if isinstance(clear_after, str) and clear_after:
+            return True, clear_after
+        return True, None
+
     async def _fetch_history_items(session_id: str) -> list[_JsonObject]:
         all_items: list[_JsonObject] = []
-        after_cursor: str | None = None
+        meta_ok, after_cursor = await _fetch_clear_after_cursor(session_id)
+        if not meta_ok:
+            return []
+        if after_cursor is not None:
+            _last_server_item_id[session_id] = after_cursor
         while True:
             params: dict[str, str] = {
                 "limit": "100",
@@ -513,6 +563,7 @@ def build_session_history(
         append_cancellation_items=_append_cancellation_items,
         convert_raw_items_to_input=_convert_raw_items_to_input,
         extract_last_assistant_text=_extract_last_assistant_text,
+        fetch_clear_after_cursor=_fetch_clear_after_cursor,
         fetch_history_items=_fetch_history_items,
         handle_harness_compaction=_handle_harness_compaction,
         load_history_as_input=_load_history_as_input,

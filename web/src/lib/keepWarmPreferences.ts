@@ -22,14 +22,16 @@ import {
 export const KEEP_WARM_STORAGE_KEY = "omnigent:keep-warm";
 export const KEEP_WARM_CHANGED_EVENT = "omnigent:keep-warm-changed";
 
-export type KeepWarmFamily = "claude" | "codex" | "pi";
+export type KeepWarmFamily = "claude" | "codex" | "pi" | "antigravity";
 
 export function keepWarmFamilyForHarness(
   harness: string | null | undefined,
   capabilitiesByHarness: Record<string, { keep_warm_family?: string | null }>,
 ): KeepWarmFamily | null {
   const family = harness ? capabilitiesByHarness[harness]?.keep_warm_family : null;
-  return family === "claude" || family === "codex" || family === "pi" ? family : null;
+  return family === "claude" || family === "codex" || family === "pi" || family === "antigravity"
+    ? family
+    : null;
 }
 
 /** The legacy migration and mirror only ever cover the native CLIs. */
@@ -39,11 +41,13 @@ export function isLegacyNativeKeepWarmHarness(harness: string | null | undefined
 
 export const KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_SECONDS = 3300;
 export const KEEP_WARM_CODEX_DEFAULT_INTERVAL_SECONDS = 1500;
+export const KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_SECONDS = 1500;
 export const KEEP_WARM_DEFAULT_MAX_SECONDS = 14400;
 export const KEEP_WARM_DEFAULT_HOST_OFFLINE_ARCHIVE_SECONDS = 0;
 
 export const KEEP_WARM_CLAUDE_INTERVAL_BOUNDS_SECONDS = { min: 300, max: 3540 } as const;
 export const KEEP_WARM_CODEX_INTERVAL_BOUNDS_SECONDS = { min: 300, max: 1740 } as const;
+export const KEEP_WARM_ANTIGRAVITY_INTERVAL_BOUNDS_SECONDS = { min: 300, max: 3540 } as const;
 export const KEEP_WARM_MAX_BOUNDS_SECONDS = { min: 3600, max: 172800 } as const;
 /** 0 means never cold; every other value lives between these bounds. */
 export const KEEP_WARM_COLD_AFTER_BOUNDS_SECONDS = { min: 60, max: 172800 } as const;
@@ -54,18 +58,18 @@ export const KEEP_WARM_HOST_OFFLINE_ARCHIVE_BOUNDS_SECONDS = {
 } as const;
 
 export function defaultKeepWarmIntervalSeconds(family: KeepWarmFamily): number {
-  return family === "claude"
-    ? KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_SECONDS
-    : KEEP_WARM_CODEX_DEFAULT_INTERVAL_SECONDS;
+  if (family === "claude") return KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_SECONDS;
+  if (family === "antigravity") return KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_SECONDS;
+  return KEEP_WARM_CODEX_DEFAULT_INTERVAL_SECONDS;
 }
 
 export function keepWarmIntervalBoundsSeconds(family: KeepWarmFamily): {
   min: number;
   max: number;
 } {
-  return family === "claude"
-    ? KEEP_WARM_CLAUDE_INTERVAL_BOUNDS_SECONDS
-    : KEEP_WARM_CODEX_INTERVAL_BOUNDS_SECONDS;
+  if (family === "claude") return KEEP_WARM_CLAUDE_INTERVAL_BOUNDS_SECONDS;
+  if (family === "antigravity") return KEEP_WARM_ANTIGRAVITY_INTERVAL_BOUNDS_SECONDS;
+  return KEEP_WARM_CODEX_INTERVAL_BOUNDS_SECONDS;
 }
 
 export function clampKeepWarmIntervalSeconds(family: KeepWarmFamily, seconds: number): number {

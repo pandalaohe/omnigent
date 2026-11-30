@@ -526,6 +526,30 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
                 return JSONResponse({"models": []}, status_code=503)
             return JSONResponse({"models": executor.model_options(include_observation=True)})
 
+    @app.post("/v1/sessions/{conversation_id}/clear")
+    async def clear_session_route(conversation_id: str, request: Request) -> Response:
+        if (denied := adapter._check_auth(request)) is not None:
+            return denied
+        adapter._check_conversation_id(request, conversation_id)
+        async with adapter._lock:
+            if (
+                adapter._active_turn_ctx is not None
+                or adapter._in_flight
+                or adapter._keep_warm_active
+            ):
+                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
+            if executor is None:
+                return JSONResponse({"cleared": True})
+            try:
+                cleared = await executor.clear_session(adapter._session_key)
+            except RuntimeError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=409)
+            if not cleared:
+                return JSONResponse(
+                    {"detail": "ACP session reset could not be confirmed."}, status_code=503
+                )
+            return JSONResponse({"cleared": True})
+
     @app.get("/v1/available-commands")
     async def available_commands(request: Request) -> Response:
         if (denied := adapter._check_auth(request)) is not None:

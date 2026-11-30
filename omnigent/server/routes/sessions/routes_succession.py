@@ -59,6 +59,7 @@ from omnigent.server.permission_tiers import (
     AGY_PERMISSION_TIER_LABEL_KEY,
     TIER_HARNESSES,
     ConfirmedPermissionState,
+    permission_tier_active,
     read_permission_state,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -109,7 +110,7 @@ _logger = logging.getLogger(__name__)
 #: The only native harnesses whose rotation (a new session taking over the
 #: old one's live children) this fork's runner implements.
 _ROTATION_NATIVE_HARNESSES = frozenset(
-    {"claude-native", "codex-native", "pi", "pi-native", "antigravity-native"}
+    {"claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"}
 )
 
 #: Visible notice persisted alongside ``omnigent.rotate_requested``.
@@ -182,7 +183,7 @@ def _successor_labels(
                 retained[key] = source.labels[key]
         retained.update(managed_repo_labels(read_managed_repo_workspaces(source.labels)))
     if tier is not None:
-        if harness in TIER_HARNESSES:
+        if harness in TIER_HARNESSES or harness == "ag-acp":
             retained.update(ConfirmedPermissionState(tier, 1, "ready").labels(harness))
         elif harness == "antigravity-native":
             retained[AGY_PERMISSION_TIER_LABEL_KEY] = tier
@@ -381,7 +382,7 @@ def register_succession_routes(
                     INJECTED_REVISION_LABEL_KEY: str(revision),
                     INJECTED_ATTEMPT_LABEL_KEY: attempt,
                     INJECTED_AT_LABEL_KEY: str(claimed_at or time.time_ns() // 1_000_000),
-                    **({DRAFT_LABEL_KEY: "true"} if harness != "pi" else {}),
+                    **({DRAFT_LABEL_KEY: "true"} if harness not in {"pi", "ag-acp"} else {}),
                 },
                 set(),
             )
@@ -427,7 +428,9 @@ def register_succession_routes(
                 session_id, "unsupported_harness", "Harness does not support session succession"
             )
         tier = None
-        if harness in {"pi", "pi-native", "antigravity-native"}:
+        if harness in {"pi", "pi-native", "antigravity-native"} or (
+            harness == "ag-acp" and permission_tier_active(harness, source.labels)
+        ):
             try:
                 permission = read_permission_state(source.labels, harness=harness)
             except ValueError:
@@ -521,7 +524,7 @@ def register_succession_routes(
         )
         if harness not in _ROTATION_NATIVE_HARNESSES:
             raise OmnigentError(
-                "not_native: handover rotation supports claude-native, codex-native, pi, pi-native and antigravity-native sessions",
+                "not_native: handover rotation supports claude-native, codex-native, pi, pi-native, antigravity-native and ag-acp sessions",
                 code=ErrorCode.INVALID_INPUT,
             )
 

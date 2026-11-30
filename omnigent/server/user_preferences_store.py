@@ -920,6 +920,7 @@ _COLLAB_SETTING_FIELDS: tuple[tuple[str, str, _CollabFieldKind], ...] = (
 # the reader takes any positive int, so the sweeper works on clamped values.
 KEEP_WARM_CLAUDE_INTERVAL_BOUNDS_S = (300, 3540)
 KEEP_WARM_CODEX_INTERVAL_BOUNDS_S = (300, 1740)
+KEEP_WARM_ANTIGRAVITY_INTERVAL_BOUNDS_S = (300, 3540)
 KEEP_WARM_MAX_BOUNDS_S = (3600, 172800)
 KEEP_WARM_COLD_AFTER_BOUNDS_S = (60, 172800)
 
@@ -1092,8 +1093,11 @@ def read_collab_settings(
 KEEP_WARM_NAMESPACE = "keep_warm"
 KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S = 3300
 KEEP_WARM_CODEX_DEFAULT_INTERVAL_S = 1500
+KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S = 1500
 KEEP_WARM_DEFAULT_MAX_S = 14400
 KEEP_WARM_DEFAULT_HOST_OFFLINE_ARCHIVE_S = 0
+_KEEP_WARM_FAMILIES = ("claude", "codex", "pi", "antigravity")
+_SERVER_KEEP_WARM_FAMILIES = ("claude", "codex", "antigravity")
 
 
 @dataclass(frozen=True)
@@ -1417,7 +1421,7 @@ def _keep_warm_family(harness: str | None) -> str | None:
 
     capability = capability_for_harness(harness)
     family = capability.keep_warm_family if capability is not None else None
-    return family if family in ("claude", "codex", "pi") else None
+    return family if family in _KEEP_WARM_FAMILIES else None
 
 
 def _keep_warm_layer_row(
@@ -1544,7 +1548,7 @@ def keep_warm_row(
 def keep_warm_for_agent(
     settings: KeepWarmSettings,
     agent_id: str | None,
-    family: Literal["claude", "codex"],
+    family: Literal["claude", "codex", "antigravity"],
     *,
     template_id: str | None = None,
     harness: str | None = None,
@@ -1572,6 +1576,9 @@ def keep_warm_for_agent(
     if family == "claude":
         default_interval = KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S
         bounds = KEEP_WARM_CLAUDE_INTERVAL_BOUNDS_S
+    elif family == "antigravity":
+        default_interval = KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S
+        bounds = KEEP_WARM_ANTIGRAVITY_INTERVAL_BOUNDS_S
     else:
         default_interval = KEEP_WARM_CODEX_DEFAULT_INTERVAL_S
         bounds = KEEP_WARM_CODEX_INTERVAL_BOUNDS_S
@@ -1683,15 +1690,18 @@ def _legacy_keep_warm_namespace(
 
 def _effective_keep_warm(row: AgentKeepWarm, family: str | None) -> tuple[Any, ...]:
     """Compare meaningful switches and clamped runtime durations."""
+    resolved_family: Literal["claude", "codex", "antigravity"] = (
+        "claude" if family == "claude" else "antigravity" if family == "antigravity" else "codex"
+    )
     resolved = keep_warm_for_agent(
         KeepWarmSettings({}, 0, None, True, default=row),
         None,
-        "claude" if family == "claude" else "codex",
+        resolved_family,
     )
     return (
         row.main if family else False,
         row.child if family else False,
-        resolved.interval_s if family in ("claude", "codex") else None,
+        resolved.interval_s if family in _SERVER_KEEP_WARM_FAMILIES else None,
         min(resolved.max_s, 1800) if family == "pi" else resolved.max_s,
         row.cold_after_s,
     )
@@ -1708,6 +1718,8 @@ def _encode_keep_warm_cell(row: AgentKeepWarm, family: str | None) -> dict[str, 
         default_interval = (
             KEEP_WARM_CLAUDE_DEFAULT_INTERVAL_S
             if family == "claude"
+            else KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S
+            if family == "antigravity"
             else KEEP_WARM_CODEX_DEFAULT_INTERVAL_S
         )
         if family != "pi" and row.interval_s is not None and row.interval_s != default_interval:
@@ -1785,7 +1797,7 @@ def _convert_keep_warm_layers(
     families = {
         harness: caps.keep_warm_family
         for harness, caps in harness_capabilities().items()
-        if caps.keep_warm_family in ("claude", "codex", "pi")
+        if caps.keep_warm_family in _KEEP_WARM_FAMILIES
     }
     products = {
         harness: builtin_agent_id(name) for name, harness in product_agent_harnesses().items()
@@ -1893,7 +1905,7 @@ def _convert_keep_warm_cells(
     families = {
         harness: caps.keep_warm_family
         for harness, caps in harness_capabilities().items()
-        if caps.keep_warm_family in ("claude", "codex", "pi")
+        if caps.keep_warm_family in _KEEP_WARM_FAMILIES
     }
     identities = sorted(
         set(identities),

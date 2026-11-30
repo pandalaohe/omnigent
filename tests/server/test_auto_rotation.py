@@ -108,7 +108,7 @@ async def test_settings_round_trip(runtime_init, db_uri, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native"]
+    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"]
 )
 async def test_eligibility(runtime_init, db_uri, tmp_path, harness):
     app = _build_app(db_uri, tmp_path)
@@ -304,10 +304,11 @@ async def test_no_compaction_round_marker_starts_at_zero(runtime_init, db_uri):
     assert "round_marker" not in status.model_dump()
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_antigravity_drop_count_and_switch_off(runtime_init, db_uri, enabled):
+async def test_antigravity_drop_count_and_switch_off(runtime_init, db_uri, harness, enabled):
     store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation(harness_override="antigravity-native")
+    conv = store.create_conversation(harness_override=harness)
     store.set_labels(
         conv.id,
         {
@@ -329,6 +330,44 @@ async def test_antigravity_drop_count_and_switch_off(runtime_init, db_uri, enabl
         assert labels[FRESH_ROUND_LABEL_KEY] == "1"
     else:
         assert not any(key.startswith(AUTO_ROTATION_STATE_PREFIX) for key in labels)
+
+
+async def test_ag_acp_auto_rotation_becomes_due_from_context_fraction(runtime_init, db_uri):
+    """ag-acp auto-rotation tracks compactions and triggers off context_tokens/context_window."""
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="ag-acp")
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.auto_rotation": "on",
+            "omnigent.auto_rotation.compactions": "1",
+            "omnigent.auto_rotation.remaining_pct": "25",
+            "omnigent.last_context_window": "200000",
+        },
+    )
+    state = SimpleNamespace(permission_store=None, user_preferences_store=None)
+
+    async def report(tokens: int):
+        await _persist_external_session_usage(
+            conv.id,
+            SessionEventInput(type="external_session_usage", data={"context_tokens": tokens}),
+            store,
+            auto_rotation_app_state=state,
+        )
+        return auto_rotation_for(store.get_conversation(conv.id), store)
+
+    # First report near cap, then a >50% drop infers compaction 1 and opens a fresh round.
+    assert not (await report(180000)).due
+    after_drop = await report(60000)
+    assert after_drop.compactions == 1
+    assert after_drop.remaining_pct == 70
+    assert not after_drop.due
+    # Crossing 75% usage (25% remaining) makes ag-acp auto-rotation due.
+    assert not (await report(148000)).due
+    due = await report(152000)
+    assert due.compactions == 1
+    assert due.remaining_pct == 24
+    assert due.due is True
 
 
 async def test_antigravity_drop_after_model_bound_context_write(runtime_init, db_uri):
@@ -544,6 +583,7 @@ def test_inactive_usage_preserves_context_without_reloading_conversation(
         ("pi", ["usage", "compaction_point", "compactions"]),
         ("pi-native", ["compaction_point"]),
         ("antigravity-native", ["compaction_point", "compactions"]),
+        ("ag-acp", ["compaction_point", "compactions"]),
         ("codex-native", ["compaction_point"]),
     ],
 )
@@ -645,6 +685,7 @@ def test_stats_and_fork_successor_labels(db_uri):
                 "claude-native",
                 "codex-native",
                 "antigravity-native",
+                "ag-acp",
             )
         ],
     ]:
@@ -721,3 +762,83 @@ async def test_overlapping_token_reports_infer_a_drop_only_once(runtime_init, db
     labels = store.get_conversation(conv.id).labels
     assert labels[INFERRED_COMPACTIONS_LABEL_KEY] == "1"
     assert labels[FRESH_ROUND_LABEL_KEY] == "1"
+
+
+@pytest.mark.asyncio
+async def test_ag_acp_stream_relay_completion_schedules_auto_rotation(
+    runtime_init: None,
+    db_uri: str,
+) -> None:
+    """An AG ACP streamed response.completed crossing the threshold triggers mark_due."""
+    import contextlib
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    del runtime_init
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="ag-acp")
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.auto_rotation": "on",
+            "omnigent.auto_rotation.compactions": "1",
+            "omnigent.auto_rotation.remaining_pct": "25",
+            "omnigent.last_auto_compact_token_limit": "200000",
+            INFERRED_COMPACTIONS_LABEL_KEY: "1",
+            FRESH_ROUND_LABEL_KEY: "1",
+        },
+    )
+    marked: list[tuple[str, object]] = []
+    notices = SimpleNamespace(mark_due=lambda sid, marker: marked.append((sid, marker)))
+    app_state = SimpleNamespace(
+        permission_store=None,
+        user_preferences_store=None,
+        auto_rotation_notices=notices,
+    )
+
+    frame = (
+        "data: "
+        + json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_acp_due",
+                    "usage": {
+                        "context_tokens": 160000,
+                        "context_window": 200000,
+                        "input_tokens": 3000,
+                        "cache_read_input_tokens": 157000,
+                        "output_tokens": 200,
+                    },
+                },
+            }
+        )
+        + "\n\n"
+    )
+
+    class _StreamTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=frame.encode("utf-8"),
+            )
+
+    async with httpx.AsyncClient(transport=_StreamTransport(), base_url="http://runner") as client:
+        with contextlib.suppress(Exception):
+            await _relay_runner_stream_once(
+                conv.id,
+                client,
+                store,
+                auto_rotation_app_state=app_state,
+            )
+
+    assert marked == [(conv.id, 1)]
+    updated = store.get_conversation(conv.id)
+    assert updated is not None
+    assert updated.labels["omnigent.last_context_tokens"] == "160000"

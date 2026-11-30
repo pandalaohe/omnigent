@@ -147,6 +147,86 @@ async def test_clear_is_forwarded_to_the_runner(
     assert captured == [{"type": "clear"}]
 
 
+@pytest.mark.parametrize("harness", ["ag-acp", "pi"])
+async def test_in_place_clear_clears_context_meter_and_maps_busy(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+) -> None:
+    """Server forwards clear for ag-acp and pi, clears context label on 200, maps 409 to 400."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes._sessions.common import _LAST_CONTEXT_TOKENS_LABEL_KEY
+
+    resolve_harness_as(monkeypatch, harness)
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client)
+    sid = await _create_session(client, agent["id"])
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
+
+    store.append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_pre",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "pre-clear question"}],
+                ),
+            )
+        ],
+    )
+    last_pre_clear_id = store.list_items(sid, order="desc", limit=1).data[0].id
+    store.set_labels(sid, {_LAST_CONTEXT_TOKENS_LABEL_KEY: "42000"})
+
+    busy_runner, busy_captured = _fake_runner_returning(409)
+    set_runner_client(busy_runner)
+    try:
+        busy_resp = await client.post(
+            f"/v1/sessions/{sid}/events", json={"type": "clear", "data": {}}
+        )
+    finally:
+        await busy_runner.aclose()
+        set_runner_client(None)
+    assert busy_resp.status_code == 400, busy_resp.text
+    assert "Stop the current turn" in busy_resp.text
+    assert busy_captured == [{"type": "clear"}]
+    assert store.get_conversation(sid).labels[_LAST_CONTEXT_TOKENS_LABEL_KEY] == "42000"
+    assert HISTORY_CLEAR_AFTER_LABEL_KEY not in store.get_conversation(sid).labels
+
+    ok_runner, ok_captured = _fake_runner_returning(200)
+    set_runner_client(ok_runner)
+    try:
+        ok_resp = await client.post(
+            f"/v1/sessions/{sid}/events", json={"type": "clear", "data": {}}
+        )
+    finally:
+        await ok_runner.aclose()
+        set_runner_client(None)
+    assert ok_resp.status_code == 202, ok_resp.text
+    assert ok_resp.json() == {"queued": False}
+    assert ok_captured == [{"type": "clear"}]
+    labels_after = store.get_conversation(sid).labels
+    assert _LAST_CONTEXT_TOKENS_LABEL_KEY not in labels_after
+    assert labels_after[HISTORY_CLEAR_AFTER_LABEL_KEY] == last_pre_clear_id
+    # Visible transcript stays intact in the store.
+    assert [it.id for it in store.list_items(sid).data] == [last_pre_clear_id]
+
+    # Client label writes cannot forge or clear omnigent.history_clear_after.
+    patch_forged = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"labels": {HISTORY_CLEAR_AFTER_LABEL_KEY: "forged_item"}},
+    )
+    assert patch_forged.status_code == 400, patch_forged.text
+    create_forged = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {HISTORY_CLEAR_AFTER_LABEL_KEY: "forged_item"}},
+    )
+    assert create_forged.status_code == 400, create_forged.text
+
+
 async def test_clear_reports_unsupported_session_types(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

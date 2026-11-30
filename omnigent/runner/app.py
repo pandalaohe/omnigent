@@ -7428,7 +7428,7 @@ def create_runner_app(
             "keep-warm attempt session=%s attempt=%s family=%s outcome=%s reason=%s",
             conversation_id,
             attempt_id,
-            family if family in ("claude", "codex") else "unknown",
+            family if family in ("claude", "codex", "antigravity") else "unknown",
             receipt.get("outcome")
             if receipt.get("outcome") in ("ok", "skipped", "failed")
             else "unknown",
@@ -7619,16 +7619,17 @@ def create_runner_app(
             if isinstance(injected, str) and injected.isascii() and injected.isdecimal():
                 if not labels.get(ATTEMPT_LABEL_KEY) and int(injected) >= revision:
                     return "unconfirmed"
-        completed_pi_source = (
-            harness == "pi"
+        completed_subprocess_source = (
+            harness in {"pi", "ag-acp"}
             and isinstance(labels, dict)
             and isinstance(labels.get("omnigent.succeeded_by"), str)
         )
         if snapshot.get("parent_session_id"):
             if not require_label:
-                raise HTTPException(409, "Only a top-level Pi session can rotate")
+                harness_label = "Pi" if harness == "pi" else str(harness or "session")
+                raise HTTPException(409, f"Only a top-level {harness_label} session can rotate")
             return "not_requested"
-        if snapshot.get("archived") is True and not completed_pi_source:
+        if snapshot.get("archived") is True and not completed_subprocess_source:
             return "not_requested"
         if require_label and (
             not isinstance(labels, dict) or not labels.get(ROTATE_REQUESTED_LABEL_KEY)
@@ -7714,20 +7715,70 @@ def create_runner_app(
                     context="pi-native new",
                     terminal_name="pi",
                 )
-            elif harness == "pi":
+            elif harness in {"pi", "ag-acp"}:
                 if process_manager is None:
-                    raise RuntimeError("Pi runner has no process manager")
-                successor_id = await _create_pi_rotation_successor(conv_id, snapshot)
-                succession = await server_client.post(
-                    f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}/succession",
-                    json={"target_session_id": successor_id, "allow_empty": True},
-                    timeout=30.0,
-                )
-                succession.raise_for_status()
-                succession_body = succession.json()
+                    if require_label:
+                        await _release_rotation_claim(
+                            conv_id, snapshot["archive_revision"], labels
+                        )
+                    raise RuntimeError(f"{harness} runner has no process manager")
+                try:
+                    successor_id = await _create_pi_rotation_successor(conv_id, snapshot)
+                except Exception:
+                    if require_label:
+                        await _release_rotation_claim(
+                            conv_id, snapshot["archive_revision"], labels
+                        )
+                    raise
+                try:
+                    succession = await server_client.post(
+                        f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}/succession",
+                        json={"target_session_id": successor_id, "allow_empty": True},
+                        timeout=30.0,
+                    )
+                    succession.raise_for_status()
+                    succession_body = succession.json()
+                    if not isinstance(succession_body, dict):
+                        raise ValueError("Invalid succession response payload")
+                except Exception:
+                    if require_label:
+                        try:
+                            recheck = await server_client.get(
+                                f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}",
+                                params=_SESSION_METADATA_PARAMS,
+                                timeout=10.0,
+                            )
+                            recheck.raise_for_status()
+                            recheck_body = recheck.json()
+                            recheck_labels = (
+                                recheck_body.get("labels")
+                                if isinstance(recheck_body, dict)
+                                else None
+                            )
+                            if isinstance(recheck_body, dict) and (
+                                recheck_body.get("archived") is True
+                                or (
+                                    isinstance(recheck_labels, dict)
+                                    and recheck_labels.get("omnigent.succeeded_by")
+                                )
+                            ):
+                                await process_manager.release(conv_id)
+                                rotations_started.pop(conv_id, None)
+                                return "superseded"
+                            await _release_rotation_claim(
+                                conv_id, snapshot["archive_revision"], labels
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Could not reconcile %s succession failure for %s",
+                                harness,
+                                conv_id,
+                                exc_info=True,
+                            )
+                    raise
                 if succession_body.get("status") == "retired":
                     if require_label:
-                        _logger.warning("Pi succession retired for session %s", conv_id)
+                        _logger.warning("%s succession retired for session %s", harness, conv_id)
                         return "not_requested"
                     raise HTTPException(
                         409,
@@ -7737,6 +7788,10 @@ def create_runner_app(
                         },
                     )
                 if succession_body.get("status") != "done":
+                    if require_label:
+                        await _release_rotation_claim(
+                            conv_id, snapshot["archive_revision"], labels
+                        )
                     return "not_requested"
                 await process_manager.release(conv_id)
                 if require_label and conv_id not in _succeeded_parents:
@@ -8724,7 +8779,7 @@ def create_runner_app(
                 (admission_refused or error is None)
                 and not cancelled
                 and not has_buffered
-                and _session_harness_name(conv_id) == "pi"
+                and _session_harness_name(conv_id) in {"pi", "ag-acp"}
             ):
                 _schedule_pending_rotation(conv_id)
         if inbox_recovery_checked:
@@ -16841,6 +16896,8 @@ def create_runner_app(
                 and body.get("continue_in_new_session") is True
             ):
                 return await _handle_claude_sdk_clear(conversation_id)
+            if _session_harness_name(conversation_id) in ("ag-acp", "pi"):
+                return await _handle_in_place_clear(conversation_id)
             return Response(status_code=204)
 
         if body_type == "cost_approval_popup":
@@ -17398,9 +17455,73 @@ def create_runner_app(
             return False
         return confirmed
 
-    async def _release_session_harness(session_id: str) -> None:
+    async def _release_session_harness(session_id: str) -> bool:
         if process_manager is not None:
-            await process_manager.release(session_id)
+            return await process_manager.release(session_id)
+        return True
+
+    async def _handle_in_place_clear(conv_id: str) -> Response:
+        """Reset an in-place harness session (ag-acp, pi) in the same Omnigent session."""
+
+        async def _clear() -> Response:
+            reset_confirmed = process_manager is None
+            if process_manager is not None:
+                try:
+                    harness_client = await process_manager.get_client(conv_id, "any")
+                except NoLiveHarnessError:
+                    harness_client = None
+                    reset_confirmed = True
+                except RuntimeError:
+                    harness_client = None
+                    reset_confirmed = await _release_session_harness(conv_id)
+                if harness_client is not None:
+                    try:
+                        resp = await harness_client.post(
+                            f"/v1/sessions/{conv_id}/clear",
+                            timeout=30.0,
+                        )
+                    except (httpx.HTTPError, RuntimeError):
+                        reset_confirmed = await _release_session_harness(conv_id)
+                    else:
+                        if resp.status_code == 409:
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "session_clear_busy",
+                                    "detail": "A turn is running; stop it before /clear.",
+                                },
+                            )
+                        if resp.status_code == 200:
+                            reset_confirmed = True
+                        else:
+                            reset_confirmed = await _release_session_harness(conv_id)
+            if not reset_confirmed:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "session_clear_failed",
+                        "detail": "Could not confirm harness reset or teardown.",
+                    },
+                )
+            # Advance the reconnect catch-up cursor under the clear gate so a
+            # reconnect scan never re-adds pre-clear items and the server records
+            # the exact same cutoff before any new message is admitted.
+            await _seed_last_server_item_id(conv_id)
+            clear_after_item_id = _last_server_item_id.get(conv_id)
+            # Keep an explicit empty list so the next turn sends only the new
+            # prompt rather than replaying pre-clear items from the server.
+            _session_histories[conv_id] = []
+            return JSONResponse(
+                status_code=200,
+                content={"clear_after_item_id": clear_after_item_id},
+            )
+
+        return await _native_controls.run_idle_clear(
+            conv_id,
+            "session_clear_gone",
+            "session_clear_busy",
+            _clear,
+        )
 
     _native_controls = build_native_controls(
         _active_turns=_active_turns,
@@ -17939,6 +18060,15 @@ def create_runner_app(
             catchup_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
             try:
                 after_id = _last_server_item_id.get(session_id)
+                if after_id is None:
+                    meta_ok, clear_after = await _session_history.fetch_clear_after_cursor(
+                        session_id
+                    )
+                    if not meta_ok:
+                        continue
+                    if clear_after is not None:
+                        after_id = clear_after
+                        _last_server_item_id[session_id] = clear_after
                 last_fetched_id: str | None = None
                 all_new: list[_JsonObject] = []
                 while True:

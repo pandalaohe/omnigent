@@ -397,6 +397,10 @@ class NativeControls:
     handle_qwen_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
     is_sdk_compact_body: Callable[[dict[str, Any]], bool]
     opencode_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
+    run_idle_clear: Callable[
+        [str, str, str, Callable[[], Coroutine[Any, Any, Response]]],
+        Coroutine[Any, Any, Response],
+    ]
     teardown_session_terminals: Callable[[str], Coroutine[Any, Any, None]]
 
 
@@ -422,7 +426,7 @@ def build_native_controls(
     _opencode_terminal_ensure_locks: dict[str, asyncio.Lock],
     _publish_event: Callable[[str, Mapping[str, object]], None],
     _publish_turn_status: _PublishTurnStatusFn,
-    _release_session_harness: Callable[[str], Coroutine[Any, Any, None]],
+    _release_session_harness: Callable[[str], Coroutine[Any, Any, bool]],
     _resolve_session_agent_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
     _resolve_session_claude_launch_config: Callable[
         [str], Coroutine[Any, Any, ClaudeNativeUcodeConfig | None]
@@ -3224,15 +3228,13 @@ def build_native_controls(
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
-    async def _handle_claude_sdk_clear(conv_id: str) -> Response:
-        """Drop a claude-sdk session's live client and history before ``/clear``.
-
-        Called only for a ``clear`` marked ``continue_in_new_session``: the
-        server then continues the work in a fresh session, so this one ends
-        here; a later message rebuilds its client from the transcript.
-        Refused with 409 while a turn runs or messages wait for one, through
-        the same ingest gate the message path uses.
-        """
+    async def _run_idle_clear(
+        conv_id: str,
+        gone_error: str,
+        busy_error: str,
+        on_idle: Callable[[], Coroutine[Any, Any, Response]],
+    ) -> Response:
+        """Serialize a clear control through the session ingest gate when idle."""
         _seq = _ingest_next_seq.get(conv_id, 0)
         _ingest_next_seq[conv_id] = _seq + 1
         _cond = _ingest_cond.setdefault(conv_id, asyncio.Condition())
@@ -3245,7 +3247,7 @@ def build_native_controls(
                         return JSONResponse(
                             status_code=410,
                             content={
-                                "error": "claude_sdk_clear_session_gone",
+                                "error": gone_error,
                                 "detail": "The session was deleted.",
                             },
                         )
@@ -3260,17 +3262,37 @@ def build_native_controls(
                 return JSONResponse(
                     status_code=409,
                     content={
-                        "error": "claude_sdk_clear_busy",
+                        "error": busy_error,
                         "detail": "A turn is running; stop it before /clear.",
                     },
                 )
-            _session_histories.pop(conv_id, None)
-            await _release_session_harness(conv_id)
-            return Response(status_code=200)
+            return await on_idle()
         finally:
             async with _cond:
                 _ingest_now_serving[conv_id] = _seq + 1
                 _cond.notify_all()
+
+    async def _handle_claude_sdk_clear(conv_id: str) -> Response:
+        """Drop a claude-sdk session's live client and history before ``/clear``.
+
+        Called only for a ``clear`` marked ``continue_in_new_session``: the
+        server then continues the work in a fresh session, so this one ends
+        here; a later message rebuilds its client from the transcript.
+        Refused with 409 while a turn runs or messages wait for one, through
+        the same ingest gate the message path uses.
+        """
+
+        async def _clear() -> Response:
+            _session_histories.pop(conv_id, None)
+            await _release_session_harness(conv_id)
+            return Response(status_code=200)
+
+        return await _run_idle_clear(
+            conv_id,
+            "claude_sdk_clear_session_gone",
+            "claude_sdk_clear_busy",
+            _clear,
+        )
 
     async def _handle_claude_native_cost_popup(
         conv_id: str,
@@ -3455,5 +3477,6 @@ def build_native_controls(
         handle_qwen_native_compact=_handle_qwen_native_compact,
         is_sdk_compact_body=_is_sdk_compact_body,
         opencode_native_model_options=_opencode_native_model_options,
+        run_idle_clear=_run_idle_clear,
         teardown_session_terminals=_teardown_session_terminals,
     )

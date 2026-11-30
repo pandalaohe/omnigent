@@ -314,7 +314,7 @@ async def test_handover_non_native_session_refused(
     assert _handover_messages(store, session_id) == []
 
 
-@pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native"])
+@pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("rotate", [True, False])
 async def test_pi_handover_is_recorded_for_top_level_session(
     client: httpx.AsyncClient,
@@ -339,6 +339,93 @@ async def test_pi_handover_is_recorded_for_top_level_session(
         assert ROTATE_REQUESTED_LABEL_KEY not in row.labels
 
 
+async def test_ag_acp_handover_succession_delivers_note_and_drops_clear_boundary(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end ag-acp handover rotate=true creates successor, delivers note, archives parent."""
+    from omnigent.server import session_succession
+    from omnigent.stores.conversation_store import (
+        HISTORY_CLEAR_AFTER_LABEL_KEY,
+        SUCCEEDED_BY_LABEL_KEY,
+        SUCCEEDS_LABEL_KEY,
+    )
+
+    class _FakeSuccessionRunner:
+        def __init__(self) -> None:
+            self.posts: list[tuple[str, dict[str, Any] | None]] = []
+
+        async def post(
+            self,
+            url: str,
+            *,
+            json: dict[str, Any] | None = None,
+            timeout: float | None = None,
+        ) -> httpx.Response:
+            del timeout
+            self.posts.append((url, json))
+            if url.endswith("/succession"):
+                return httpx.Response(200, json={"status": "rekeyed", "dropped": []})
+            if url.endswith("/succession/release"):
+                return httpx.Response(200, json={"status": "released", "delivered": 0})
+            return httpx.Response(200, json={})
+
+    fake_runner = _FakeSuccessionRunner()
+    delivered: list[tuple[str, str]] = []
+
+    async def _fake_get_runner_client(*_a: Any, **_kw: Any) -> _FakeSuccessionRunner:
+        return fake_runner
+
+    async def _capture_system_message(
+        target_session_id: str,
+        text: str,
+        **_kw: Any,
+    ) -> bool:
+        delivered.append((target_session_id, text))
+        return True
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", _fake_get_runner_client)
+    monkeypatch.setattr(session_succession, "_post_system_message", _capture_system_message)
+
+    agent = SqlAlchemyAgentStore(store.storage_location).create(
+        "d" * 32, "ag-acp-handover-agent", "unused-bundle"
+    )
+    source = store.create_conversation(
+        agent_id=agent.id,
+        runner_id="b1b2c3d4e5f60718293a4b5c6d7e8f02",
+        harness_override="ag-acp",
+        workspace="/opt/work/acp-handover",
+        labels={HISTORY_CLEAR_AFTER_LABEL_KEY: "item_old_clear"},
+    )
+    handover_resp = await client.post(
+        f"/v1/sessions/{source.id}/handover",
+        json={"handover": "Resume ag-acp work from checkpoint.", "rotate": True},
+    )
+    assert handover_resp.status_code == 200, handover_resp.text
+
+    succ_create = await client.post(f"/v1/sessions/{source.id}/successor")
+    assert succ_create.status_code == 200, succ_create.text
+    successor_id = succ_create.json()["id"]
+
+    succession = await client.post(
+        f"/v1/sessions/{source.id}/succession",
+        json={"target_session_id": successor_id, "allow_empty": True},
+    )
+    assert succession.status_code == 200, succession.text
+    assert succession.json()["status"] == "done"
+
+    old_row = store.get_conversation(source.id)
+    new_row = store.get_conversation(successor_id)
+    assert old_row is not None and new_row is not None
+    assert old_row.archived is True
+    assert old_row.labels[SUCCEEDED_BY_LABEL_KEY] == successor_id
+    assert new_row.labels[SUCCEEDS_LABEL_KEY] == source.id
+    assert HISTORY_CLEAR_AFTER_LABEL_KEY not in new_row.labels
+    assert delivered and delivered[0][0] == successor_id
+    assert "Resume ag-acp work from checkpoint." in delivered[0][1]
+
+
 async def test_handover_empty_text_refused(
     client: httpx.AsyncClient,
     store: SqlAlchemyConversationStore,
@@ -356,7 +443,7 @@ async def test_handover_empty_text_refused(
 
 
 @pytest.mark.parametrize(
-    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native"]
+    "harness", ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"]
 )
 @pytest.mark.parametrize("mode", ["off", "due", "compacted", "above_threshold"])
 async def test_auto_handover_rechecks_context(client, store, harness, mode):
@@ -364,7 +451,7 @@ async def test_auto_handover_rechecks_context(client, store, harness, mode):
     from tests.server.test_auto_rotation import _compact
 
     conv = store.create_conversation(harness_override=harness)
-    if harness == "antigravity-native":
+    if harness in {"antigravity-native", "ag-acp"}:
         marker = "4"
     else:
         for _ in range(4):
@@ -806,8 +893,9 @@ async def test_rotation_state_cannot_be_seeded_or_patched(client, store, key):
     assert labels == {"omnigent.auto_rotation": "on"}
 
 
-async def test_pi_claim_never_marks_terminal_draft(client, store):
-    conv = store.create_conversation(harness_override="pi")
+@pytest.mark.parametrize("harness", ["pi", "ag-acp"])
+async def test_pi_claim_never_marks_terminal_draft(client, store, harness):
+    conv = store.create_conversation(harness_override=harness)
     store.set_labels(
         conv.id,
         {ROTATE_REQUESTED_LABEL_KEY: "0", "omnigent.auto_rotation_state.attempt": "rpc-attempt"},
