@@ -19,6 +19,8 @@ export const MOBILE_MENU_PIN_IDS = [
   "session-pin",
   "share",
   "fork",
+  "file-finder",
+  "find-in-chat",
   "export",
   "instructions",
   "peer-messages",

@@ -22,9 +22,18 @@ describe("mobileMenuPins", () => {
     expect(normalizeMobileMenuPins([])).toEqual([]);
   });
 
-  it("pins Shells out of the box", () => {
+  it("pins Shells out of the box and leaves file-finder / find-in-chat unpinned by default", () => {
     expect(DEFAULT_MOBILE_MENU_PINS).toEqual(["shells"]);
     expect(MOBILE_MENU_PIN_IDS).toContain("shells");
+    expect(MOBILE_MENU_PIN_IDS).toContain("file-finder");
+    expect(MOBILE_MENU_PIN_IDS).toContain("find-in-chat");
+    expect(DEFAULT_MOBILE_MENU_PINS).not.toContain("file-finder");
+    expect(DEFAULT_MOBILE_MENU_PINS).not.toContain("find-in-chat");
+    expect(normalizeMobileMenuPins(["find-in-chat", "file-finder", "shells"])).toEqual([
+      "find-in-chat",
+      "file-finder",
+      "shells",
+    ]);
   });
 
   it("appends a new pin and removes an existing one", () => {

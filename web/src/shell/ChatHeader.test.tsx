@@ -1275,6 +1275,8 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
 
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
       "Pin",
+      "Go to file",
+      "Find in chat",
       "Export",
       "View instructions",
       "Worktree details",
@@ -1531,7 +1533,7 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
   );
 
   it.each([false, true])(
-    "renders the Find in chat header trigger and dispatches omnigent:chat-find (mobile=%s)",
+    "moves Find in chat into the conversation menu and dispatches omnigent:chat-find (mobile=%s)",
     (mobile) => {
       isMobileMock.mockReturnValue(mobile);
       const onFind = vi.fn();
@@ -1539,11 +1541,23 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
       try {
         renderHeader({
           sidebarOpen: !mobile,
-          conversationId: "conv-find-header",
-          conversationTitle: "Find header session",
+          conversationId: conversation.id,
+          conversationTitle: conversation.title,
+          actionConversation: conversation,
         });
-        const btn = screen.getByRole("button", { name: "Find in chat" });
-        fireEvent.click(btn);
+        expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+          button: 0,
+        });
+        if (mobile) {
+          expect(screen.getByTestId("pin-menu-item-find-in-chat")).toHaveAttribute(
+            "aria-label",
+            "Pin Find in chat",
+          );
+        } else {
+          expect(screen.queryByTestId("pin-menu-item-find-in-chat")).toBeNull();
+        }
+        fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
         expect(onFind).toHaveBeenCalledTimes(1);
       } finally {
         window.removeEventListener("omnigent:chat-find", onFind);
@@ -1551,35 +1565,70 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     },
   );
 
-  it("hides Find in chat on landing (no conversationId) and in settings mode", () => {
+  it("omits Find in chat and Go to file on landing, in settings mode, and in terminal view", () => {
     const landing = renderHeader({ sidebarOpen: true, conversationId: undefined });
     expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
     landing.unmount();
 
-    renderHeader({
+    const settings = renderHeader({
       sidebarOpen: true,
-      conversationId: "conv-settings",
+      conversationId: conversation.id,
+      conversationTitle: conversation.title,
+      actionConversation: conversation,
+      showFilesPanel: true,
       settingsMode: true,
     });
     expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+      button: 0,
+    });
+    expect(screen.queryByRole("menuitem", { name: "Find in chat" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Go to file" })).toBeNull();
+    settings.unmount();
+
+    renderHeaderWithSession(makeTerminalFirstCtx({ view: "terminal" }), {
+      conversationId: conversation.id,
+      conversationTitle: conversation.title,
+      actionConversation: conversation,
+      showFilesPanel: true,
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+      button: 0,
+    });
+    expect(screen.queryByRole("menuitem", { name: "Find in chat" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Go to file" })).toBeNull();
   });
 
   it.each([false, true])(
-    "renders Go to file header trigger when files are available and requests the file finder (mobile=%s)",
+    "moves Go to file into the conversation menu when files are available and requests the file finder (mobile=%s)",
     (mobile) => {
       isMobileMock.mockReturnValue(mobile);
-      useFileFinderStore.setState({ availableSessionId: "conv-files-header", request: null });
+      useFileFinderStore.setState({ availableSessionId: conversation.id, request: null });
       try {
         renderHeader({
           sidebarOpen: !mobile,
-          conversationId: "conv-files-header",
-          conversationTitle: "Files header session",
+          conversationId: conversation.id,
+          conversationTitle: conversation.title,
+          actionConversation: conversation,
           showFilesPanel: true,
         });
-        const btn = screen.getByRole("button", { name: "Go to file" });
-        fireEvent.click(btn);
+        expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+          button: 0,
+        });
+        if (mobile) {
+          expect(screen.getByTestId("pin-menu-item-file-finder")).toHaveAttribute(
+            "aria-label",
+            "Pin Go to file",
+          );
+        } else {
+          expect(screen.queryByTestId("pin-menu-item-file-finder")).toBeNull();
+        }
+        fireEvent.click(screen.getByRole("menuitem", { name: "Go to file" }));
         expect(useFileFinderStore.getState().request).toMatchObject({
-          sessionId: "conv-files-header",
+          sessionId: conversation.id,
           kind: "files",
         });
       } finally {
@@ -1587,4 +1636,40 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
       }
     },
   );
+
+  it("exposes Go to file and Find in chat in the fallback mobile menu when not owner-managed", () => {
+    isMobileMock.mockReturnValue(true);
+    const onFind = vi.fn();
+    window.addEventListener("omnigent:chat-find", onFind);
+    useFileFinderStore.setState({ availableSessionId: "conv-fallback-search", request: null });
+    try {
+      renderHeader({
+        sidebarOpen: false,
+        conversationId: "conv-fallback-search",
+        conversationTitle: "Shared session",
+        actionConversation: null,
+        hasHeaderMenu: false,
+        hasRailContent: false,
+        showFilesPanel: true,
+      });
+      expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+
+      const openFallback = () =>
+        fireEvent.pointerDown(screen.getByTestId("session-actions-menu"), { button: 0 });
+      openFallback();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Go to file" }));
+      expect(useFileFinderStore.getState().request).toMatchObject({
+        sessionId: "conv-fallback-search",
+        kind: "files",
+      });
+
+      openFallback();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
+      expect(onFind).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("omnigent:chat-find", onFind);
+      useFileFinderStore.setState({ availableSessionId: null, request: null });
+    }
+  });
 });

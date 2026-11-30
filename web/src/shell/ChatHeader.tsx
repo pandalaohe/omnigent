@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
@@ -34,12 +34,7 @@ import {
   SHOW_CANVAS_LABEL,
 } from "@/canvas/canvasHeaderActions";
 import { useCanvasHeaderPaletteCommands } from "@/canvas/useCanvasHeaderPaletteCommands";
-import {
-  ARIA_MOD_KEY,
-  MOD_KEY,
-  shortcutText,
-  useShortcutHint,
-} from "@/components/KeyboardShortcut";
+import { ARIA_MOD_KEY, useShortcutHint } from "@/components/KeyboardShortcut";
 import { requestChatFind } from "@/lib/hotkeys";
 import { requestFileFinder } from "@/store/fileFinder";
 import { Button } from "@/components/ui/button";
@@ -444,6 +439,14 @@ export function ChatHeader({
     isMobile && !!terminalFirst && (terminalFirst.isShellView || terminalFirst.view === "terminal");
   const rightPanelShortcut = useShortcutHint("toggleWorkspaceSidebar");
   const findFileShortcut = useShortcutHint("findFile");
+  const canFindFile = Boolean(
+    !pending && conversationId && showFilesPanel && !settingsMode && !showTerminal,
+  );
+  const canFindInChat = Boolean(!pending && conversationId && !settingsMode && !showTerminal);
+  const handleFindFile =
+    canFindFile && conversationId ? () => requestFileFinder(conversationId) : undefined;
+  const handleFindInChat = canFindInChat ? requestChatFind : undefined;
+  const fallbackPendingCloseActionRef = useRef<"file-finder" | "find-in-chat" | null>(null);
   // Floating panes give the switch to the chat pane's own strip.
   const viewToggleHost = useChatPaneViewToggleHost(conversationId);
   const canvas = useCanvasWorkspace();
@@ -668,6 +671,8 @@ export function ChatHeader({
         shareDisabledReason={shareDisabledReason}
         onShare={onShare}
         onFork={onFork}
+        onFindFile={handleFindFile}
+        onFindInChat={handleFindInChat}
         hasAgentInfo={isMobile && hasAgentInfo}
         onAgentInfo={onAgentInfo}
         showPeerMessages={showPeerMessages}
@@ -901,42 +906,6 @@ export function ChatHeader({
           ) : (
             <ViewModeToggle />
           ))}
-        {/* Go to file: keyboard-free trigger to the same fuzzy finder Cmd/Ctrl+P opens. */}
-        {!pending && conversationId && showFilesPanel && !settingsMode && !showTerminal && (
-          <MobileHeaderButton
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Go to file"
-            aria-keyshortcuts={findFileShortcut.aria}
-            title={
-              findFileShortcut.keys.length > 0
-                ? `Go to file (${shortcutText(findFileShortcut.keys)})`
-                : "Go to file"
-            }
-            onClick={() => requestFileFinder(conversationId)}
-            componentId="chat.header.file_finder"
-            className="shrink-0 border-none text-muted-foreground hover:text-foreground"
-          >
-            <FileSearchIcon className="size-4 max-md:size-5" />
-          </MobileHeaderButton>
-        )}
-        {/* Find in chat: keyboard-free trigger to the same bar Cmd/Ctrl+F opens. */}
-        {!pending && conversationId && !settingsMode && !showTerminal && (
-          <MobileHeaderButton
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Find in chat"
-            aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
-            title={`Find in chat (${MOD_KEY}F)`}
-            onClick={requestChatFind}
-            componentId="chat.header.find"
-            className="shrink-0 border-none text-muted-foreground hover:text-foreground"
-          >
-            <SearchIcon className="size-4 max-md:size-5" />
-          </MobileHeaderButton>
-        )}
         {!pending && !actionConversation && canFork && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -964,16 +933,24 @@ export function ChatHeader({
           </DropdownMenu>
         )}
         {/* Fallback mobile kebab for sessions with no owner-managed menu.
-            It carries Fork, Share, Agent info, and the workspace-rail entries
-            so a phone still needs only one trigger. */}
+            It carries Fork, Go to file, Find in chat, Share, Agent info, and
+            the workspace-rail entries so a phone still needs only one trigger. */}
         {!pending &&
-          (hasHeaderMenu || workspaceItems || canFork || (isMobile && mobileMenu.terminalFirst)) &&
+          (hasHeaderMenu ||
+            workspaceItems ||
+            canFork ||
+            (isMobile && (mobileMenu.terminalFirst || canFindFile || canFindInChat))) &&
           (!actionConversation || !isMobile) && (
             // Non-modal on mobile: modal mode's body-wide pointer-events:none
             // makes the menu the sole touch target, so touch-target adjustment
             // snaps outside taps onto it and the menu can't be dismissed (see
             // HeaderConversationMenu).
-            <DropdownMenu modal={!isMobile}>
+            <DropdownMenu
+              modal={!isMobile}
+              onOpenChange={(open) => {
+                if (open) fallbackPendingCloseActionRef.current = null;
+              }}
+            >
               <DropdownMenuTrigger asChild>
                 <MobileHeaderButton
                   type="button"
@@ -989,6 +966,19 @@ export function ChatHeader({
               <DropdownMenuContent
                 align="end"
                 collisionPadding={isMobile ? 16 : undefined}
+                onCloseAutoFocus={(event) => {
+                  const action = fallbackPendingCloseActionRef.current;
+                  if (!action) return;
+                  fallbackPendingCloseActionRef.current = null;
+                  event.preventDefault();
+                  if (action === "find-in-chat") {
+                    const findInput = document.querySelector<HTMLInputElement>(
+                      '[data-testid="chat-find-bar"] input',
+                    );
+                    findInput?.focus();
+                    findInput?.select();
+                  }
+                }}
                 className={cn(
                   "min-w-44 max-w-[min(20rem,calc(100vw-1rem))]",
                   MOBILE_GLASS_SURFACE,
@@ -1014,6 +1004,36 @@ export function ChatHeader({
                     <GitForkIcon className="size-4" />
                     Fork
                   </SessionActionMenuItem>
+                )}
+                {handleFindFile && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      fallbackPendingCloseActionRef.current = "file-finder";
+                      trackClick("chat.header.file_finder", "button");
+                      handleFindFile();
+                    }}
+                    data-testid="fallback-file-finder"
+                    aria-keyshortcuts={findFileShortcut.aria}
+                    className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
+                  >
+                    <FileSearchIcon className="size-4" />
+                    Go to file
+                  </DropdownMenuItem>
+                )}
+                {handleFindInChat && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      fallbackPendingCloseActionRef.current = "find-in-chat";
+                      trackClick("chat.header.find", "button");
+                      handleFindInChat();
+                    }}
+                    data-testid="fallback-find-in-chat"
+                    aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+                    className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
+                  >
+                    <SearchIcon className="size-4" />
+                    Find in chat
+                  </DropdownMenuItem>
                 )}
                 {canShare && (
                   <DropdownMenuItem
@@ -1047,7 +1067,9 @@ export function ChatHeader({
                     Agent info
                   </DropdownMenuItem>
                 )}
-                {hasHeaderMenu && workspaceItems && <DropdownMenuSeparator />}
+                {(hasHeaderMenu || canFork || canFindFile || canFindInChat) && workspaceItems && (
+                  <DropdownMenuSeparator />
+                )}
                 {workspaceItems}
               </DropdownMenuContent>
             </DropdownMenu>
