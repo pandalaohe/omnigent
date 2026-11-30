@@ -228,6 +228,30 @@ def test_upgrade_inside_recorded_daemon_outside_prefix_is_refused(
     assert trampoline.alive
 
 
+def test_capture_ignores_python_c_ancestor_with_service_entry_text(
+    monkeypatch: pytest.MonkeyPatch, process_table: list[Process], tmp_path: Path
+) -> None:
+    """Unrelated ``python -c`` text mentioning ``-m omnigent.host.service_entry`` is allowed."""
+    benign_ancestor = Process(
+        45,
+        [
+            "/opt/other-python/python.exe",
+            "-c",
+            "pass",
+            "-m",
+            "omnigent.host.service_entry",
+        ],
+    )
+    monkeypatch.setattr(windows.psutil.Process, "parents", lambda _: [benign_ancestor])
+    process_table.append(benign_ancestor)
+    captured = windows.capture_host_tree(
+        include_install_users=True,
+        prefix=tmp_path / "tools" / "omnigent",
+        bin_dir=tmp_path / "bin",
+    )
+    assert captured == []
+
+
 def test_tree_that_will_not_exit_blocks_install(
     monkeypatch: pytest.MonkeyPatch, process_table: list[Process]
 ) -> None:

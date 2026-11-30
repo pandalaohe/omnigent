@@ -126,10 +126,14 @@ def capture_host_tree(
             continue
         try:
             lowered = [arg.casefold() for arg in args]
-            service_entry = (inside(exe) or bool(args and inside(args[0]))) and any(
-                lowered[index : index + 2] == ["-m", "omnigent.host.service_entry"]
-                for index in range(1, len(lowered) - 1)
+            from omnigent.host.service import (
+                cmdline_invokes_python_module,
+                cmdline_is_host_runtime,
             )
+
+            service_entry = (
+                inside(exe) or bool(args and inside(args[0]))
+            ) and cmdline_invokes_python_module(args, frozenset({"omnigent.host.service_entry"}))
             host = (
                 exe in executables
                 and len(args) >= 4
@@ -138,21 +142,7 @@ def capture_host_tree(
             )
             recorded_host = recorded is not None and proc.create_time() <= recorded.started_at + 5
             if proc.pid in protected:
-                runtime = any(
-                    lowered[index] == "host-service-entry"
-                    or (
-                        index + 1 < len(lowered)
-                        and lowered[index : index + 2]
-                        in (
-                            ["-m", "omnigent.host._daemon_entry"],
-                            ["-m", "omnigent.host.service_entry"],
-                            ["-m", "omnigent.runner._entry"],
-                            ["-m", "omnigent.runner._zygote"],
-                        )
-                    )
-                    for index in range(1, len(lowered))
-                )
-                if service_entry or host or runtime or recorded_host:
+                if service_entry or host or recorded_host or cmdline_is_host_runtime(args):
                     raise RuntimeError(
                         "Run the upgrade from a plain PowerShell window outside the Host process "
                         "tree (outside Omnigent)."

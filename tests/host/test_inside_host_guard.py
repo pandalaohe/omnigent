@@ -257,6 +257,8 @@ def test_plain_terminal_upgrade_proceeds_on_macos(
     )
     monkeypatch.setattr(cli_module, "_list_daemon_records", list)
     monkeypatch.setattr(cli_module, "_find_daemon_record", lambda _target: None)
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
     events: list[str] = []
     monkeypatch.setattr(
         cli_module, "_drain_and_stop_local_server", lambda **_: events.append("drain")
@@ -654,8 +656,371 @@ def test_windows_launch_helper_checks_env_without_info(monkeypatch: pytest.Monke
     monkeypatch.setattr(service, "_current_process_ancestors", list)
     monkeypatch.setattr("omnigent.host.daemon_lifecycle.read_daemon_records", lambda **_: [])
     monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
 
     with pytest.raises(RuntimeError, match="outside Omnigent"):
         win_launch.launch(
             cast(_InstalledWheelInfo, None), "b" * 40, extras=(), force=True, dry_run=False
         )
+
+
+def test_cmdline_is_host_runtime_rejects_argument_text_and_accepts_entrypoints() -> None:
+    """Only genuine host/runner entrypoints match; script arguments do not."""
+    assert not service.cmdline_is_host_runtime(
+        ["python.exe", "-c", "pass", "-m", "omnigent.host.service_entry"]
+    )
+    assert not service.cmdline_is_host_runtime(
+        [r"C:\Python312\python.exe", "script.py", "-m", "omnigent.host.service_entry"]
+    )
+    assert not service.cmdline_is_host_runtime(
+        ["python", "--", "-m", "omnigent.host.service_entry"]
+    )
+    assert not service.cmdline_is_host_runtime(
+        ["pwsh.exe", "-Command", "echo", "host-service-entry", "--local"]
+    )
+    assert not service.cmdline_is_host_runtime(["omni.exe", "upgrade", "--force"])
+
+    assert service.cmdline_is_host_runtime(
+        [
+            r"C:\Python312\pythonw.exe",
+            "-P",
+            "-W",
+            "ignore",
+            "-m",
+            "omnigent.host.service_entry",
+            "--server",
+            "https://example.test",
+        ]
+    )
+    assert service.cmdline_is_host_runtime(["python3.12", "-m", "omnigent.runner._zygote"])
+    assert service.cmdline_is_host_runtime(["python", "-momnigent.host._daemon_entry"])
+    assert service.cmdline_is_host_runtime(
+        ["/opt/bin/wrapper", "omni", "host-service-entry", "--local"]
+    )
+    assert service.cmdline_is_host_runtime(
+        [r"C:\Tools\omni.exe", "host", "--server", "https://example.test"]
+    )
+
+
+def test_refusal_message_preserves_command_and_arguments() -> None:
+    """Refusal guidance tells the user to re-run the same command and arguments."""
+    message = service.format_inside_host_refusal("omni host stop")
+    assert "Re-run the same command and arguments from" in message
+
+
+def test_posix_upgrade_allows_unrelated_remote_daemon_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX ``omni up`` does not refuse when descending only from an unrelated remote daemon."""
+    _clear_session_env(monkeypatch)
+    monkeypatch.setenv("OMNIGENT", "1")
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    installed = service.HostService(
+        "launchd", tmp_path / "ai.omnigent.host.plist", service.LAUNCHD_LABEL, tmp_path / "svc.log"
+    )
+    installed.path.write_text("plist", encoding="utf-8")
+    service_daemon = HostDaemonRecord(
+        pid=200,
+        target="https://service.example.test",
+        mode="server",
+        server_url="https://service.example.test",
+        log_path=None,
+        started_at=100,
+    )
+    unrelated_daemon = HostDaemonRecord(
+        pid=100,
+        target="https://unrelated.example.test",
+        mode="server",
+        server_url="https://unrelated.example.test",
+        log_path=None,
+        started_at=100,
+    )
+    monkeypatch.setattr(
+        service, "installed_user_host_service", lambda: (installed, "https://service.example.test")
+    )
+    monkeypatch.setattr(service, "launchd_service_launcher_prefix", list)
+    monkeypatch.setattr(service, "installed_posix_wrapper_command", lambda _s: None)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr(
+        service,
+        "_run_best_effort",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, f"200\t0\t{service.LAUNCHD_LABEL}\n", ""
+        ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_find_daemon_record",
+        lambda target: service_daemon if target == "https://service.example.test" else None,
+    )
+    monkeypatch.setattr(
+        cli_module, "_list_daemon_records", lambda: [service_daemon, unrelated_daemon]
+    )
+    monkeypatch.setattr("omnigent.host.daemon_lifecycle.pid_is_recorded_daemon", lambda _r: True)
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        cli_module,
+        "_drain_and_stop_local_server",
+        lambda *, force: events.append(f"drain:{force}"),
+    )
+    monkeypatch.setattr(service, "stop_user_host_service", lambda _s: events.append("stop"))
+    monkeypatch.setattr(
+        cli_module.subprocess,
+        "run",
+        lambda cmd, **kwargs: (
+            events.append("refresh"),
+            subprocess.CompletedProcess(cmd, 0),
+        )[1],
+    )
+
+    with cli_module._upgrade_host_service(force=True):
+        events.append("install")
+
+    assert events == ["drain:True", "stop", "install", "refresh"]
+
+
+def test_untracked_local_server_ancestor_refuses_stop_server_stop_and_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An orphaned local server found via the canonical port sweep refuses self-stop."""
+    _clear_session_env(monkeypatch)
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli_module, "_list_daemon_records", list)
+    monkeypatch.setattr(cli_module, "_find_daemon_record", lambda _target: None)
+    monkeypatch.setattr(service, "installed_user_host_service", lambda: None)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: 100)
+    monkeypatch.setattr(cli_module, "find_untracked_local_server_pid", lambda: 100)
+    monkeypatch.setattr(
+        cli_module,
+        "stop_untracked_local_server",
+        lambda: pytest.fail("must not stop untracked local server"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_stop_local_server_and_daemon",
+        lambda **_: pytest.fail("must not stop local server"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_drain_and_stop_local_server",
+        lambda **_: pytest.fail("must not drain/stop local server"),
+    )
+
+    stop_res = CliRunner().invoke(cli, ["stop", "--force"])
+    assert stop_res.exit_code == 1, stop_res.output
+    assert "inside the Omnigent host process tree" in stop_res.output
+
+    server_stop_res = CliRunner().invoke(cli, ["server", "stop", "--force"])
+    assert server_stop_res.exit_code == 1, server_stop_res.output
+    assert "inside the Omnigent host process tree" in server_stop_res.output
+
+    with pytest.raises(cli_module.click.ClickException, match="inside the Omnigent host"):
+        with cli_module._upgrade_host_service(force=True):
+            pytest.fail("upgrade body must not run")
+
+
+@pytest.mark.parametrize("snapshot_mode", ["missing", "malformed"])
+def test_host_disable_and_enable_refuse_with_missing_or_malformed_plist(
+    snapshot_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loaded launchd job is still guarded even when its plist is missing or malformed."""
+    _clear_session_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    plist_path = tmp_path / "Library" / "LaunchAgents" / f"{service.LAUNCHD_LABEL}.plist"
+    if snapshot_mode == "malformed":
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        plist_path.write_text("<<<not-a-plist>>>", encoding="utf-8")
+
+    def _snapshot():
+        if snapshot_mode == "malformed":
+            raise service.HostServiceError("Malformed plist")
+        return
+
+    class _HomeProcess(_FakeProcess):
+        def environ(self) -> dict[str, str]:
+            return {"HOME": str(tmp_path)}
+
+    monkeypatch.setattr(service, "installed_user_host_service", _snapshot)
+    monkeypatch.setattr(service, "validate_user_host_service", lambda *_, **__: None)
+    monkeypatch.setattr(cli_module, "_build_host_daemon_env", lambda **_: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(cli_module, "_find_daemon_record", lambda _target: None)
+    monkeypatch.setattr(cli_module, "_list_daemon_records", list)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _HomeProcess(100)],
+    )
+    monkeypatch.setattr(
+        service,
+        "_run_best_effort",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, f"100\t0\t{service.LAUNCHD_LABEL}\n", ""
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "disable_user_host_service",
+        lambda: pytest.fail("must not bootout/disable host service"),
+    )
+    monkeypatch.setattr(
+        service,
+        "enable_user_host_service",
+        lambda *_, **__: pytest.fail("must not bootout/re-enable host service"),
+    )
+
+    disable_res = CliRunner().invoke(cli, ["host", "disable"])
+    assert disable_res.exit_code == 1, disable_res.output
+    assert "inside the Omnigent host process tree" in disable_res.output
+
+    enable_res = CliRunner().invoke(cli, ["host", "enable", "--server", "", "--force"])
+    assert enable_res.exit_code == 1, enable_res.output
+    assert "inside the Omnigent host process tree" in enable_res.output
+
+
+def test_missing_plist_ignores_launchd_ancestor_from_different_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An isolated test HOME without a plist does not collide with another HOME's launchd job."""
+    isolated_home = tmp_path / "isolated"
+    other_home = tmp_path / "other"
+    isolated_home.mkdir()
+    other_home.mkdir()
+    monkeypatch.setenv("HOME", str(isolated_home))
+
+    class _OtherHomeProcess(_FakeProcess):
+        def environ(self) -> dict[str, str]:
+            return {"HOME": str(other_home)}
+
+    monkeypatch.setattr(
+        service,
+        "_run_best_effort",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, f"100\t0\t{service.LAUNCHD_LABEL}\n", ""
+        ),
+    )
+    missing = service.HostService(
+        "launchd",
+        isolated_home / "Library" / "LaunchAgents" / f"{service.LAUNCHD_LABEL}.plist",
+        service.LAUNCHD_LABEL,
+    )
+    assert not service.is_descendant_of_host_service(
+        missing,
+        ancestors=cast(list[service.psutil.Process], [_FakeProcess(500), _OtherHomeProcess(100)]),
+    )
+
+
+def test_posix_uninstall_refuses_destructive_inside_host_but_allows_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Destructive POSIX uninstall refuses inside host tree while dry-run still previews."""
+    from omnigent.install_ledger import LaunchAgentEntry, new_ledger
+
+    _clear_session_env(monkeypatch)
+    monkeypatch.setattr(cli_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    plist_path = tmp_path / "ai.omnigent.host.plist"
+    plist_path.write_text("plist", encoding="utf-8")
+    ledger = new_ledger(source="installer", strategy="install", deep=False)
+    ledger.entries.launch_agents.append(
+        LaunchAgentEntry(
+            kind="launchd",
+            path=str(plist_path),
+            label=service.LAUNCHD_LABEL,
+            source="recorded",
+            confidence="certain",
+        )
+    )
+    script = tmp_path / "uninstall_oss.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(cli_module, "_uninstall_script_path", lambda: script)
+    monkeypatch.setattr("omnigent.install_ledger.resolve_uninstall_ledger", lambda: ledger)
+    monkeypatch.setattr(cli_module, "_list_daemon_records", list)
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr(
+        service,
+        "_run_best_effort",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, f"100\t0\t{service.LAUNCHD_LABEL}\n", ""
+        ),
+    )
+
+    script_calls: list[list[str]] = []
+
+    def _fake_run(args, *, env, check):
+        del env, check
+        script_calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cli_module.subprocess, "run", _fake_run)
+
+    destructive = CliRunner().invoke(cli, ["uninstall", "--yes"])
+    assert destructive.exit_code == 1, destructive.output
+    assert "inside the Omnigent host process tree" in destructive.output
+    assert script_calls == []
+
+    preview = CliRunner().invoke(cli, ["uninstall"])
+    assert preview.exit_code == 0, preview.output
+    assert script_calls == [[str(script), "--dry-run"]]
+
+
+def test_terminate_host_unit_refuses_self_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Automatic daemon replacement refuses before recording or signaling our own ancestor."""
+    _clear_session_env(monkeypatch)
+    record = HostDaemonRecord(
+        pid=100,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=None,
+        started_at=100,
+    )
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [_FakeProcess(500), _FakeProcess(100)],
+    )
+    monkeypatch.setattr("omnigent.host.daemon_lifecycle.pid_is_recorded_daemon", lambda _r: True)
+    monkeypatch.setattr(
+        cli_module,
+        "_record_daemon_stop_requested",
+        lambda *_, **__: pytest.fail("must not record stop request"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_terminate_daemon",
+        lambda *_, **__: pytest.fail("must not signal daemon"),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "stop_local_omnigent_server",
+        lambda: pytest.fail("must not stop local server"),
+    )
+
+    with pytest.raises(cli_module.click.ClickException, match="inside the Omnigent host"):
+        cli_module._terminate_host_unit(record, reason="config changed (auth)")

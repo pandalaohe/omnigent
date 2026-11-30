@@ -931,14 +931,17 @@ def _pid_listening_on_port(port: int) -> int | None:
     :returns: The first listening PID, or ``None``.
     """
     try:
-        out = subprocess.run(
-            ["lsof", f"-tiTCP:{port}", "-sTCP:LISTEN"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5.0,
-        ).stdout
-    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        out = (
+            subprocess.run(
+                ["lsof", f"-tiTCP:{port}", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5.0,
+            ).stdout
+            or ""
+        )
+    except (FileNotFoundError, OSError, subprocess.SubprocessError, TypeError):
         return None
     for line in out.split():
         with contextlib.suppress(ValueError):
@@ -998,6 +1001,17 @@ def _process_uses_local_data_dir(pid: int) -> bool:
         return False
 
 
+def find_untracked_local_server_pid(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
+    """Return the PID of an orphaned local server on *port* matching our data dir."""
+    base_url = f"http://127.0.0.1:{port}"
+    if not _local_server_health_ok(base_url):
+        return None
+    pid = _pid_listening_on_port(port)
+    if pid is None or not _pid_alive(pid) or not _process_uses_local_data_dir(pid):
+        return None
+    return pid
+
+
 def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     """Stop an orphaned local server on *port* that the pidfile doesn't track.
 
@@ -1016,11 +1030,8 @@ def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     :param port: Canonical loopback port to sweep, e.g. ``6767``.
     :returns: The PID stopped, or ``None`` if there was nothing to stop.
     """
-    base_url = f"http://127.0.0.1:{port}"
-    if not _local_server_health_ok(base_url):
-        return None
-    pid = _pid_listening_on_port(port)
-    if pid is None or not _pid_alive(pid) or not _process_uses_local_data_dir(pid):
+    pid = find_untracked_local_server_pid(port)
+    if pid is None:
         return None
     _terminate_pid(pid)
     return pid
