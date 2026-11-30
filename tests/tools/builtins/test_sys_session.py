@@ -1905,6 +1905,18 @@ def test_peek_empty_conversation_id_returns_error(session_fixture: _Fixture) -> 
     assert "conversation_id" in payload["error"]
 
 
+def test_sys_session_send_schema_advertises_delivery_modes() -> None:
+    """``sys_session_send`` advertises optional ``delivery`` (queue / steer) in all variants."""
+    named_schema = SysSessionSendTool({"worker": AgentSpec(spec_version=1)}).get_schema()
+    by_id_schema = SysSessionSendTool({}, peer_enabled=True).get_schema()
+    child_only_schema = SysSessionSendTool({}, peer_enabled=False).get_schema()
+    for schema in (named_schema, by_id_schema, child_only_schema):
+        params = schema["function"]["parameters"]
+        assert "delivery" in params["properties"]
+        assert params["properties"]["delivery"]["enum"] == ["queue", "steer"]
+        assert "delivery" not in params["required"]
+
+
 # Tree-scoping resolution via the parent task is exercised by
 # ``test_peek_returns_items_chronological`` (happy path) and
 # ``test_peek_out_of_tree_conversation_is_rejected`` (rejection

@@ -11257,6 +11257,7 @@ class _SessionEventDispatchResult:
     pending_id: str | None
     forwarded: bool = True
     native_receipt_pending: bool = False
+    delivery_outcome: str | None = None
 
     @property
     def accepted(self) -> bool:

@@ -28,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-from omnigent.db.utils import generate_agent_id
+from omnigent.db.utils import generate_agent_id, now_epoch
 from omnigent.entities import SessionPeerMessage
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
@@ -3553,3 +3553,187 @@ async def test_archived_peer_send_restrictions_preserve_other_modes(
     else:
         assert redirected.status_code == 200, redirected.text
         assert redirected.json()["redirected_to"] == successor.id
+
+
+async def test_peer_delivery_queue_waits_for_idle_even_when_steerable(
+    peer_client: httpx.AsyncClient,
+    peer_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``delivery='queue'`` never steers a steerable receiver; sweeper waits for idle."""
+    sender = peer_env["sender"]
+    fake: _FakePostEvent = peer_env["fake"]
+    receiver = _steerable_receiver(monkeypatch, peer_env)
+
+    resp = await peer_client.post(
+        f"/v1/sessions/{receiver.id}/peer-messages",
+        json={
+            "sender_session_id": sender.id,
+            "text": f"queue-next-{uuid.uuid4().hex}",
+            "delivery": "queue",
+        },
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["disposition"] == "queued"
+    assert fake.calls == []
+
+    sweeper = peer_env["app"].state.peer_sweeper
+    sweeper._app = peer_env["app"]
+    record = peer_env["peer_store"].get(body["peer_id"])
+    assert record is not None
+
+    # Still steerable (running): sweeper must NOT deliver a queue-mode record.
+    await sweeper._process_due(record, now_epoch())
+    assert fake.calls == []
+    assert peer_env["peer_store"].get(record.id).state == "queued"
+
+    # Once idle: sweeper delivers it with delivery_mode='queue'.
+    monkeypatch.setitem(cast(Any, sessions_module._session_status_cache), receiver.id, "idle")
+    await sweeper._process_due(peer_env["peer_store"].get(record.id), now_epoch())
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["data"].get("delivery_mode") == "queue"
+    assert peer_env["peer_store"].get(record.id).state == "delivered"
+
+
+async def test_peer_delivery_steer_boundary_and_refusal_reasons(
+    peer_client: httpx.AsyncClient,
+    peer_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``delivery='steer'`` delivers only to a steerable turn and refuses otherwise."""
+    sender = peer_env["sender"]
+    fake: _FakePostEvent = peer_env["fake"]
+
+    # 1. Idle receiver -> refused: no_active_turn.
+    idle_receiver = peer_env["receiver"]
+    resp_idle = await peer_client.post(
+        f"/v1/sessions/{idle_receiver.id}/peer-messages",
+        json={
+            "sender_session_id": sender.id,
+            "text": f"steer-idle-{uuid.uuid4().hex}",
+            "delivery": "steer",
+        },
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert resp_idle.status_code == 200, resp_idle.text
+    assert resp_idle.json()["disposition"] == "refused"
+    assert resp_idle.json()["reason"] == "no_active_turn"
+    assert fake.calls == []
+
+    # 2. Offline receiver with wait_seconds > 0 -> refused: offline (never parked pending).
+    peer_env["offline_ids"].add(idle_receiver.id)
+    try:
+        resp_offline = await peer_client.post(
+            f"/v1/sessions/{idle_receiver.id}/peer-messages",
+            json={
+                "sender_session_id": sender.id,
+                "text": f"steer-off-{uuid.uuid4().hex}",
+                "delivery": "steer",
+                "wait_seconds": 60,
+            },
+            headers=_headers(ALICE, peer_env["sender_token"]),
+        )
+    finally:
+        peer_env["offline_ids"].discard(idle_receiver.id)
+    assert resp_offline.json()["disposition"] == "refused"
+    assert resp_offline.json()["reason"] == "offline"
+    assert fake.calls == []
+
+    # 3. Busy non-steerable receiver -> refused: harness_unsupported.
+    busy_non_steerable = peer_env["conv_store"].create_conversation(
+        title="acp-peer", agent_id=AGENT_ID, runner_id="r_acp"
+    )
+    peer_env["perm_store"].grant(ALICE, busy_non_steerable.id, LEVEL_OWNER)
+    monkeypatch.setitem(
+        cast(Any, sessions_module._session_status_cache), busy_non_steerable.id, "running"
+    )
+    resp_unsup = await peer_client.post(
+        f"/v1/sessions/{busy_non_steerable.id}/peer-messages",
+        json={
+            "sender_session_id": sender.id,
+            "text": f"steer-unsup-{uuid.uuid4().hex}",
+            "delivery": "steer",
+        },
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert resp_unsup.json()["disposition"] == "refused"
+    assert resp_unsup.json()["reason"] == "harness_unsupported"
+    assert fake.calls == []
+
+    # 4. Steerable receiver -> delivered inline with delivery_mode='steer'.
+    steerable = _steerable_receiver(monkeypatch, peer_env)
+    resp_ok = await peer_client.post(
+        f"/v1/sessions/{steerable.id}/peer-messages",
+        json={
+            "sender_session_id": sender.id,
+            "text": f"steer-ok-{uuid.uuid4().hex}",
+            "delivery": "steer",
+        },
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert resp_ok.status_code == 200, resp_ok.text
+    assert resp_ok.json()["disposition"] == "delivered"
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["data"].get("delivery_mode") == "steer"
+
+
+async def test_peer_queue_mode_survives_hold_and_release(
+    peer_client: httpx.AsyncClient,
+    peer_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``delivery='queue'`` stays idle-only even after receiver hold -> user release."""
+    from omnigent.sdk_peer_delivery import sdk_attempt, sdk_attempt_delivery, sdk_attempt_reason
+
+    # Verify SDK attempt reason preserves queue / steer tags cleanly within String(64).
+    att_id = "a" * 32
+    q_reason = sdk_attempt_reason(att_id, "refused", released=True, delivery="queue")
+    assert len(q_reason) <= 64
+    assert sdk_attempt(q_reason) == (att_id, "refused")
+    assert sdk_attempt_delivery(q_reason) == "queue"
+    s_reason = sdk_attempt_reason(att_id, "refused", released=True, delivery="steer")
+    assert len(s_reason) <= 64
+    assert sdk_attempt(s_reason) == (att_id, "refused")
+    assert sdk_attempt_delivery(s_reason) == "steer"
+
+    sender = peer_env["sender"]
+    fake: _FakePostEvent = peer_env["fake"]
+    receiver = _steerable_receiver(monkeypatch, peer_env)
+    peer_env["conv_store"].set_labels(receiver.id, {"peer_inbound": "hold"})
+
+    held = await peer_client.post(
+        f"/v1/sessions/{receiver.id}/peer-messages",
+        json={
+            "sender_session_id": sender.id,
+            "text": f"held-queue-{uuid.uuid4().hex}",
+            "delivery": "queue",
+        },
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert held.status_code == 200, held.text
+    assert held.json()["disposition"] == "held"
+    peer_id = held.json()["peer_id"]
+
+    released = await peer_client.post(
+        f"/v1/sessions/{receiver.id}/peer-messages/{peer_id}/action",
+        json={"action": "release"},
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert released.status_code == 200, released.text
+    rec = peer_env["peer_store"].get(peer_id)
+    assert rec is not None and rec.state == "pending"
+
+    sweeper = peer_env["app"].state.peer_sweeper
+    sweeper._app = peer_env["app"]
+    # Receiver is still steerable (running): sweeper must keep waiting for idle!
+    await sweeper._process_due(rec, now_epoch())
+    assert fake.calls == []
+    assert peer_env["peer_store"].get(peer_id).state == "pending"
+
+    # Once idle: sweeper delivers with delivery_mode='queue'.
+    monkeypatch.setitem(cast(Any, sessions_module._session_status_cache), receiver.id, "idle")
+    await sweeper._process_due(peer_env["peer_store"].get(peer_id), now_epoch())
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["data"].get("delivery_mode") == "queue"

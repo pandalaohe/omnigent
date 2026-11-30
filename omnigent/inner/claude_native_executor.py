@@ -649,7 +649,33 @@ class ClaudeNativeExecutor(Executor):
                 undelivered=True,
             )
             return
+        strict_steer = config is not None and (config.extra or {}).get("delivery_mode") == "steer"
+        if strict_steer:
+            if self._holding_message:
+                yield ExecutorError(
+                    message="Claude terminal is holding an earlier message and cannot be steered.",
+                    code="blocked_on_prompt",
+                    undelivered=True,
+                    preserve_session=True,
+                )
+                return
+            if not await asyncio.to_thread(self._pane_turn_running):
+                yield ExecutorError(
+                    message="No active Claude turn to steer.",
+                    code="no_active_turn",
+                    undelivered=True,
+                    preserve_session=True,
+                )
+                return
         if await asyncio.to_thread(_transcript_disk_full, self._bridge_dir):
+            if strict_steer:
+                yield ExecutorError(
+                    message="Host disk is full; Claude terminal cannot accept mid-turn steering.",
+                    code="disk_full",
+                    undelivered=True,
+                    preserve_session=True,
+                )
+                return
             _logger.warning(
                 "claude-native: host disk is full; holding the message",
                 extra={"session_id": self._request_session_id},
@@ -717,6 +743,16 @@ class ClaudeNativeExecutor(Executor):
                             ) from exc
                         owner: ClaudeDeliveryOwner | None = None
                         try:
+                            if strict_steer and not await asyncio.to_thread(
+                                self._pane_turn_running
+                            ):
+                                yield ExecutorError(
+                                    message="No active Claude turn to steer.",
+                                    code="no_active_turn",
+                                    undelivered=True,
+                                    preserve_session=True,
+                                )
+                                return
                             owner = read_delivery_owner(self._bridge_dir)
                             submit_confirmed = await self._inject_turn(
                                 text, notices, wanted_model, wanted_model_arg
@@ -740,6 +776,18 @@ class ClaudeNativeExecutor(Executor):
                         ClaudeTerminalDialog,
                         ClaudeComposerNotCleared,
                     ) as exc:
+                        if strict_steer:
+                            yield ExecutorError(
+                                message=str(exc),
+                                code=(
+                                    "blocked_on_prompt"
+                                    if isinstance(exc, ClaudeUserPromptPending)
+                                    else "dialog_open"
+                                ),
+                                undelivered=True,
+                                preserve_session=True,
+                            )
+                            return
                         # Refused before the message was typed: hold it and retry.
                         if not _can_hold_refusal(exc):
                             raise

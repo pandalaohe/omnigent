@@ -926,6 +926,74 @@ class _NativePeerBuffered(HTTPException):
     """A claim-capable runner holds this peer message until its terminal can take it."""
 
 
+class SteerRefusedError(Exception):
+    """A strict ``delivery_mode='steer'`` request could not be honoured."""
+
+    def __init__(self, reason: str, detail: str, *, status_code: int = 409) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+        self.status_code = status_code
+
+
+def _parse_steer_refused_response(resp: httpx.Response) -> SteerRefusedError | None:
+    """Return :class:`SteerRefusedError` if *resp* is a 409 refusal or 502 ambiguous steer."""
+    if resp.status_code not in (409, 502):
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    err = payload.get("error")
+    if resp.status_code == 409 and err == "steer_refused":
+        reason = payload.get("reason")
+        detail = payload.get("detail")
+        return SteerRefusedError(
+            reason if isinstance(reason, str) and reason else "steer_rejected",
+            detail if isinstance(detail, str) and detail else "Steering was refused.",
+            status_code=409,
+        )
+    if resp.status_code == 502 and err == "steer_ambiguous":
+        reason = payload.get("reason")
+        detail = payload.get("detail")
+        return SteerRefusedError(
+            reason if isinstance(reason, str) and reason else "delivery_ambiguous",
+            detail
+            if isinstance(detail, str) and detail
+            else "Steering delivery outcome could not be confirmed.",
+            status_code=502,
+        )
+    return None
+
+
+def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
+    """Extract optional ``delivery_outcome`` from a 2xx runner response."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    outcome = payload.get("delivery_outcome")
+    return outcome if isinstance(outcome, str) and outcome else None
+
+
+def _has_blocking_pending_elicitation(conv: Conversation, session_id: str) -> bool:
+    """Whether a blocking (non-async) elicitation owns the session's input."""
+    events = pending_elicitations.snapshot_for(session_id)
+    for event in events:
+        params = event.get("params")
+        if not isinstance(params, dict) or params.get("async_kind") not in (
+            "question",
+            "approval",
+        ):
+            return True
+    persisted = conv.pending_elicitation_count or 0
+    return persisted > len(events)
+
+
 @dataclass
 class _CardAnswerWake:
     app_state: State | None
@@ -10678,6 +10746,9 @@ def _build_native_terminal_message_event(
         event["agent_revision"] = agent_revision
     if body.workflow_run_id is not None:
         event["workflow_run_id"] = body.workflow_run_id
+    raw_delivery_mode = body.data.get("delivery_mode")
+    if raw_delivery_mode in ("queue", "steer"):
+        event["delivery_mode"] = raw_delivery_mode
     if data.auto_retry is not None:
         event["auto_retry"] = data.auto_retry.model_dump(mode="json")
     # The web's stable id for this message rides along so the runner can name
@@ -10724,6 +10795,7 @@ async def _forward_native_terminal_message(
     startup_context: StartupInputContext | None = None,
     native_shell_authorized: bool = False,
     before_forward: Callable[[], Awaitable[None]] | None = None,
+    delivery_outcome_out: list[str] | None = None,
 ) -> bool:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -10866,16 +10938,29 @@ async def _forward_native_terminal_message(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        error_type = (
-            NativeForwardRejected
-            if isinstance(exc, (TunnelRequestNotSent, httpx.ConnectError, httpx.ConnectTimeout))
-            else _NativeForwardReplyLost
+        not_sent = isinstance(
+            exc, (TunnelRequestNotSent, httpx.ConnectError, httpx.ConnectTimeout)
         )
+        if body.data.get("delivery_mode") == "steer":
+            if not_sent:
+                raise SteerRefusedError(
+                    "runner_offline",
+                    f"{display_name} runner is unreachable; steering was not sent.",
+                    status_code=409,
+                ) from exc
+            raise SteerRefusedError(
+                "delivery_ambiguous",
+                f"{display_name} steering reply was lost; inspect the session before retrying.",
+                status_code=502,
+            ) from exc
+        error_type = NativeForwardRejected if not_sent else _NativeForwardReplyLost
         raise error_type(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
     if resp.status_code >= 400:
+        if (steer_err := _parse_steer_refused_response(resp)) is not None:
+            raise steer_err
         if startup_context is not None:
             startup_context.forward_rejected = True
         _logger.warning(
@@ -10957,6 +11042,15 @@ async def _forward_native_terminal_message(
             input_delivery,
         ),
     )
+    outcome = _extract_delivery_outcome(resp)
+    if body.data.get("delivery_mode") == "steer" and outcome != "steered":
+        raise SteerRefusedError(
+            "steer_unconfirmed",
+            f"{display_name} runner did not positively confirm mid-turn steering.",
+            status_code=502,
+        )
+    if delivery_outcome_out is not None and outcome is not None:
+        delivery_outcome_out.append(outcome)
     return supports_claim
 
 
@@ -11442,6 +11536,7 @@ async def _forward_event_to_runner(
     usage_admission: dict[str, Any] | None = None,
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
+    delivery_outcome_out: list[str] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11574,7 +11669,10 @@ async def _forward_event_to_runner(
             )
         return persisted_items
 
-    persisted_items = await persist_input() if body.workflow_run_id is None else None
+    strict_steer = body.data.get("delivery_mode") == "steer"
+    persisted_items = (
+        await persist_input() if body.workflow_run_id is None and not strict_steer else None
+    )
     if not sdk_peer and persisted_items is not None:
         await _seed_missing_title_from_user_message(conv, item, conversation_store)
     # Don't publish status="running" or input.consumed here —
@@ -12052,7 +12150,7 @@ async def _forward_event_to_runner(
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
 
-    if persisted_items is None:
+    if persisted_items is None and not strict_steer:
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -12061,7 +12159,7 @@ async def _forward_event_to_runner(
             await _seed_missing_title_from_user_message(conv, item, conversation_store)
         await apply_input_identity(persisted_items[0].id)
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
-    if not sdk_peer:
+    if not sdk_peer and persisted_items is not None:
         runner_body["persisted_item_id"] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
@@ -12112,6 +12210,8 @@ async def _forward_event_to_runner(
         # status rather than via ``raise_for_status`` so the runner-client fakes
         # that only expose ``status_code`` behave as they do in production.
         if _forward_resp.status_code >= 400:
+            if (steer_err := _parse_steer_refused_response(_forward_resp)) is not None:
+                raise steer_err
             if retry_guard is not None:
                 from omnigent.server.subagent_retry_admission import RetryDispatchRefused
 
@@ -12120,6 +12220,12 @@ async def _forward_event_to_runner(
                 startup_context.forward_rejected = True
             if sdk_peer or startup_attempt is not None:
                 raise HTTPException(status_code=502, detail="SDK peer forward has no receipt")
+            if strict_steer and persisted_items is None:
+                _reject_detail = _runner_reject_detail(_forward_resp)
+                raise OmnigentError(
+                    f"Runner rejected strict steer: {_reject_detail}",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             # The live runner took nothing, so ``idle`` would read as a finished
             # turn that never ran. Persist the reason: the status edge is
             # SSE-only and would vanish on reload. Not strictly terminal — the
@@ -12138,6 +12244,11 @@ async def _forward_event_to_runner(
                     detail=_reject_detail,
                 ),
             )
+            if strict_steer and persisted_items is None:
+                raise OmnigentError(
+                    f"Runner rejected the steering message: {_reject_detail}",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             _reject_error = ErrorDetail(code="runner_rejected_event", message=_reject_detail)
             # Persist before publishing: a client that reloads on the ``failed``
             # edge must not race a snapshot that has no ``last_task_error`` yet.
@@ -12148,7 +12259,7 @@ async def _forward_event_to_runner(
                 _reject_error,
                 conversation_store,
                 owner_runner_id=conv.runner_id,
-                item_id=persisted_items[0].id,
+                item_id=persisted_items[0].id if persisted_items is not None else None,
             )
             _publish_status(
                 session_id,
@@ -12161,6 +12272,22 @@ async def _forward_event_to_runner(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         shell_forwarded = True
+        _outcome = _extract_delivery_outcome(_forward_resp)
+        if strict_steer and not sdk_peer and _outcome != "steered":
+            raise SteerRefusedError(
+                "steer_unconfirmed",
+                "Runner did not positively confirm mid-turn steering.",
+                status_code=502,
+            )
+        if delivery_outcome_out is not None and _outcome is not None:
+            delivery_outcome_out.append(_outcome)
+        if strict_steer and persisted_items is None:
+            persisted_items = await persist_input()
+            if not sdk_peer:
+                await _seed_missing_title_from_user_message(conv, item, conversation_store)
+            await apply_input_identity(persisted_items[0].id)
+        if persisted_items is None:
+            raise RuntimeError("persisted_items missing after runner acceptance")
         launched_model_seq = _next_launched_model_seq(session_id)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
@@ -12278,6 +12405,13 @@ async def _forward_event_to_runner(
             or (startup_context is not None and startup_context.recovery_id is not None)
         ):
             raise HTTPException(status_code=502, detail="SDK peer forward has no receipt") from exc
+        if strict_steer and persisted_items is None:
+            raise SteerRefusedError(
+                "delivery_ambiguous",
+                "Steering delivery outcome could not be confirmed due to a transport error; "
+                "inspect the target session before retrying.",
+                status_code=502,
+            ) from exc
         # Transport failure — the runner never answered. The message is already
         # persisted (invariant I1), and a trailing user item is what
         # ``create_session`` replays as a recovery turn when the runner
@@ -12625,6 +12759,12 @@ async def _forward_codex_side_chat_turn(
         return None
     if body.workflow_run_id is not None:
         raise HTTPException(409, "Workflow controls are unavailable in Codex side chats.")
+    side_delivery_mode = body.data.get("delivery_mode")
+    if side_delivery_mode == "steer":
+        raise SteerRefusedError(
+            "harness_unsupported",
+            "Codex side-child turns do not support mid-turn steering; use delivery='queue'.",
+        )
     if before_forward is not None:
         await before_forward()
     resp = await runner_client.post(
@@ -12633,6 +12773,7 @@ async def _forward_codex_side_chat_turn(
             "type": "message",
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
+            **({"delivery_mode": "queue"} if side_delivery_mode == "queue" else {}),
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
             **(
                 {"reasoning_effort": conv.reasoning_effort}
@@ -12643,8 +12784,14 @@ async def _forward_codex_side_chat_turn(
         },
     )
     if resp.status_code >= 400:
+        if (steer_err := _parse_steer_refused_response(resp)) is not None:
+            raise steer_err
         raise _codex_side_chat_runner_error(resp)
-    return _SessionEventDispatchResult(item_id=None, pending_id=None)
+    return _SessionEventDispatchResult(
+        item_id=None,
+        pending_id=None,
+        delivery_outcome=_extract_delivery_outcome(resp),
+    )
 
 
 def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
@@ -12817,6 +12964,18 @@ async def _dispatch_session_event_to_runner_impl(
                 )
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
+    if body.type == "message":
+        raw_delivery_mode = body.data.get("delivery_mode")
+        if raw_delivery_mode is not None and raw_delivery_mode not in ("queue", "steer"):
+            raise OmnigentError(
+                "delivery_mode must be 'queue' or 'steer'",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if raw_delivery_mode == "steer" and _has_blocking_pending_elicitation(conv, session_id):
+            raise SteerRefusedError(
+                "awaiting_approval",
+                "Session is waiting on an approval or prompt and cannot be steered.",
+            )
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
@@ -12842,6 +13001,11 @@ async def _dispatch_session_event_to_runner_impl(
             )
         )
         if ensure_outcome.error is not None:
+            if body.data.get("delivery_mode") == "steer":
+                raise SteerRefusedError(
+                    "not_ready",
+                    f"Cannot steer: native terminal is not ready ({ensure_outcome.error}).",
+                )
             if startup_input is not None:
                 raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
             item_id = await _persist_native_terminal_failure(
@@ -13156,6 +13320,7 @@ async def _dispatch_session_event_to_runner_impl(
                 )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            native_delivery_outcomes: list[str] = []
             supports_claim = await _forward_native_terminal_message(
                 runner_client,
                 session_id,
@@ -13174,6 +13339,7 @@ async def _dispatch_session_event_to_runner_impl(
                 startup_context=startup_input,
                 native_shell_authorized=native_shell_authorized,
                 before_forward=before_forward,
+                delivery_outcome_out=native_delivery_outcomes,
             )
             forwarded = True
             if pending_id is not None:
@@ -13266,7 +13432,10 @@ async def _dispatch_session_event_to_runner_impl(
                     decision_id=_native_decision_id,
                 )
         return _SessionEventDispatchResult(
-            item_id=None, pending_id=pending_id, native_receipt_pending=native_receipt_pending
+            item_id=None,
+            pending_id=pending_id,
+            native_receipt_pending=native_receipt_pending,
+            delivery_outcome=native_delivery_outcomes[0] if native_delivery_outcomes else None,
         )
     if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
@@ -13276,6 +13445,7 @@ async def _dispatch_session_event_to_runner_impl(
     confirmed_settings_turn = message_harness == "pi" or is_acp_harness(message_harness)
     live_change = _live_settings_change(session_id) if confirmed_settings_turn else None
     guard = live_change.lock if live_change is not None else contextlib.nullcontext()
+    sdk_delivery_outcomes: list[str] = []
     async with guard:
         if confirmed_settings_turn:
             # A settings PATCH can finish while this input awaits admission.
@@ -13305,8 +13475,13 @@ async def _dispatch_session_event_to_runner_impl(
             usage_admission=usage_admission,
             startup_context=startup_input,
             before_forward=before_forward,
+            delivery_outcome_out=sdk_delivery_outcomes,
         )
-    return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+    return _SessionEventDispatchResult(
+        item_id=item_id,
+        pending_id=None,
+        delivery_outcome=sdk_delivery_outcomes[0] if sdk_delivery_outcomes else None,
+    )
 
 
 # Sized to the runner liveness lease so the relay give-up, the disconnect
@@ -21539,6 +21714,7 @@ __all__ = [
     "_ARCHIVE_IDLE_MAX_WAIT_S",
     "_ARCHIVE_IDLE_POLL_S",
     "_ARCHIVE_IDLE_SETTLE_S",
+    "SteerRefusedError",
     "_accumulate_session_usage",
     "_archive_idle_deferred",
     "_archive_stop",

@@ -484,6 +484,33 @@ _WAITING_STATUS_MIN_SERVER_VERSION = "0.3.0"
 # runner alive too. A ``running`` turn parked on a dialog is a human wait
 # instead, bounded by ``_resolve_human_wait_hold_s``.
 _IN_FLIGHT_SESSION_STATUSES = ("running", "waiting")
+_STEERABLE_NATIVE_HARNESSES = frozenset(
+    {
+        "claude-native",
+        "codex-native",
+        "antigravity-native",
+    }
+)
+_NON_STEERABLE_SLASH_COMMANDS = frozenset(
+    {"/clear", "/new", "/compact", "/login", "/logout", "/side"}
+)
+
+
+def _is_non_steerable_slash_command(content: object) -> bool:
+    text = side_chat_text_from_content(content).strip()
+    if not text.startswith("/"):
+        return False
+    first = text.split(None, 1)[0].lower()
+    return first in _NON_STEERABLE_SLASH_COMMANDS
+
+
+def _steer_refused_response(reason: str, detail: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"error": "steer_refused", "reason": reason, "detail": detail},
+    )
+
+
 _HUMAN_WAIT_HOLD_ENV = "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S"
 # One day, matching the default ASK wait in ``pending_approvals``: a human gate
 # should outlive a user stepping away without pinning the runner forever.
@@ -2512,6 +2539,11 @@ def create_runner_app(
     # every spec-derived read (native-vs-SDK checks above all) still answers
     # with the harness the spec declared, which a routed session is not on.
     _session_harness_overrides: dict[str, str] = {}
+    app.state.session_harness_names = _session_harness_overrides
+    _codex_side_queues: dict[tuple[str, str], list[_JsonObject]] = {}
+    _codex_side_drain_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+    _codex_side_locks: dict[tuple[str, str], asyncio.Lock] = {}
+    _codex_side_pending_turns: dict[tuple[str, str], str] = {}
     _session_spec_start_harness: dict[str, tuple[_SpecEntry, str]] = {}
 
     def _gated_session_spec_entry(
@@ -9094,6 +9126,14 @@ def create_runner_app(
                 _rewake_parent_if_inbox_stranded(session_id)
                 return
 
+            if (
+                _is_native_harness(session_id)
+                and _native_pane_status.get(session_id) in _IN_FLIGHT_SESSION_STATUSES
+                and buf[0].get("delivery_mode") == "queue"
+            ):
+                # Explicit queue waits for the native turn's idle edge instead of steering it.
+                return
+
             if _sign_in_hold_waiting(session_id):
                 _start_claude_prompt_waiter(session_id)
                 return
@@ -9131,8 +9171,19 @@ def create_runner_app(
                 or any(_is_sdk_compact_body(b) for b in buf)
                 or any(b.get("input_admission_required") is True for b in buf)
                 or any(b.get("workflow_run_id") is not None for b in buf)
+                or buf[0].get("delivery_mode") == "queue"
             ):
                 drained = [buf.pop(0)]
+                if not buf:
+                    _session_message_buffers.pop(session_id, None)
+            elif any(b.get("delivery_mode") == "queue" for b in buf):
+                # Preserve legacy coalescing for leading omitted-mode messages while
+                # keeping every explicit delivery_mode="queue" message in its own turn.
+                first_queue_idx = next(
+                    idx for idx, item in enumerate(buf) if item.get("delivery_mode") == "queue"
+                )
+                drained = list(buf[:first_queue_idx])
+                del buf[:first_queue_idx]
                 if not buf:
                     _session_message_buffers.pop(session_id, None)
             else:
@@ -10946,9 +10997,12 @@ def create_runner_app(
             "retry_guard",
             "auto_retry",
             "input_admission_deadline",
+            "strict_native_steer",
         ):
             if admission_field in msg_body:
                 harness_body[admission_field] = msg_body[admission_field]
+        if msg_body.get("delivery_mode") == "queue":
+            harness_body["delivery_mode"] = "queue"
         # Resolve the effort for this turn — an explicit per-event value, else
         # the session's remembered one — then deliver only what this harness can
         # accept. The persisted effort is validated at create against the union
@@ -13161,16 +13215,216 @@ def create_runner_app(
                         _side_client, str(_side_thread_id), _side_turn_id
                     )
                 else:
-                    await side_chat.submit_side_turn(
-                        _side_client,
-                        str(_side_thread_id),
-                        _side_text,
-                        transport=_side_state.socket_path,
-                        model=body.get("model_override"),
-                        effort=body.get("reasoning_effort"),
-                        reset_effort="reasoning_effort" in body
-                        and body["reasoning_effort"] is None,
-                    )
+                    _side_delivery_mode = body.get("delivery_mode")
+                    if _side_delivery_mode == "steer":
+                        return _steer_refused_response(
+                            "harness_unsupported",
+                            "Codex side-child turns do not support mid-turn steering; "
+                            "use delivery='queue'.",
+                        )
+                    from omnigent.harnesses.codex_native.bridge import read_active_child_turns
+
+                    _side_key = (conversation_id, str(_side_thread_id))
+                    _side_lock = _codex_side_locks.setdefault(_side_key, asyncio.Lock())
+                    _side_bridge_dir: Path | None = None
+                    if _side_delivery_mode == "queue":
+                        _, _side_bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
+                            conversation_id, action="side chat queue"
+                        )
+
+                    async def _side_turn_still_active(
+                        _sc_client: Any,
+                        _tid: str,
+                        _turn_id: str | None,
+                    ) -> bool:
+                        if not _turn_id:
+                            return False
+                        try:
+                            _resp = await _sc_client.request(
+                                "thread/read",
+                                {"threadId": _tid, "includeTurns": True},
+                            )
+                            _res = _resp.get("result")
+                            _thr = _res.get("thread") if isinstance(_res, dict) else None
+                            _turns = _thr.get("turns") if isinstance(_thr, dict) else None
+                            if isinstance(_turns, list):
+                                for _t_item in reversed(_turns):
+                                    if isinstance(_t_item, dict) and _t_item.get("id") == _turn_id:
+                                        return _t_item.get("status") not in (
+                                            "completed",
+                                            "failed",
+                                            "interrupted",
+                                            "cancelled",
+                                        )
+                            # Turn not visible yet: fail closed until terminal.
+                            return True
+                        except CodexAppServerResponseError as _exc:
+                            if "thread not found" in (_exc.message or str(_exc)).casefold():
+                                return False
+                            return True
+                        except (
+                            ConnectionError,
+                            OSError,
+                            TimeoutError,
+                            WebSocketException,
+                        ):
+                            return True
+
+                    async with _side_lock:
+                        if _side_delivery_mode == "queue":
+                            _pending_turn = _codex_side_pending_turns.get(_side_key)
+                            if _pending_turn is not None and not await _side_turn_still_active(
+                                _side_client, str(_side_thread_id), _pending_turn
+                            ):
+                                _codex_side_pending_turns.pop(_side_key, None)
+                                _pending_turn = None
+                            _side_busy = _pending_turn is not None or (
+                                _side_bridge_dir is not None
+                                and str(_side_thread_id)
+                                in read_active_child_turns(_side_bridge_dir)
+                            )
+                            if _side_busy or _codex_side_queues.get(_side_key):
+                                _codex_side_queues.setdefault(_side_key, []).append(
+                                    {
+                                        "text": _side_text,
+                                        "model": body.get("model_override"),
+                                        "effort": body.get("reasoning_effort"),
+                                        "reset_effort": "reasoning_effort" in body
+                                        and body["reasoning_effort"] is None,
+                                    }
+                                )
+                                _existing_drain = _codex_side_drain_tasks.get(_side_key)
+                                if _existing_drain is None or _existing_drain.done():
+                                    _get_side = _codex_native_bridge_state_and_dir_for_session
+
+                                    async def _drain_codex_side_queue(
+                                        _conv_id: str = conversation_id,
+                                        _tid: str = str(_side_thread_id),
+                                    ) -> None:
+                                        _q_key = (_conv_id, _tid)
+                                        _lock = _codex_side_locks.setdefault(
+                                            _q_key, asyncio.Lock()
+                                        )
+                                        try:
+                                            while not _shutting_down.is_set():
+                                                _q = _codex_side_queues.get(_q_key)
+                                                if not _q:
+                                                    _codex_side_queues.pop(_q_key, None)
+                                                    return
+                                                _st, _bdir = await _get_side(
+                                                    _conv_id, action="side chat queue drain"
+                                                )
+                                                if _st is None or _bdir is None:
+                                                    _codex_side_queues.pop(_q_key, None)
+                                                    _codex_side_pending_turns.pop(_q_key, None)
+                                                    return
+                                                if _tid in read_active_child_turns(_bdir):
+                                                    await asyncio.sleep(0.5)
+                                                    continue
+                                                _sc = client_for_transport(
+                                                    _st.socket_path,
+                                                    client_name="omnigent-codex-native-runner",
+                                                )
+                                                _wait_again = False
+                                                try:
+                                                    await _sc.connect()
+                                                    async with _lock:
+                                                        _pending_tid = (
+                                                            _codex_side_pending_turns.get(_q_key)
+                                                        )
+                                                        if _tid in read_active_child_turns(
+                                                            _bdir
+                                                        ) or await _side_turn_still_active(
+                                                            _sc, _tid, _pending_tid
+                                                        ):
+                                                            _wait_again = True
+                                                        else:
+                                                            _codex_side_pending_turns.pop(
+                                                                _q_key, None
+                                                            )
+                                                            _q = _codex_side_queues.get(_q_key)
+                                                            if not _q:
+                                                                _codex_side_queues.pop(
+                                                                    _q_key, None
+                                                                )
+                                                                return
+                                                            _entry = _q.pop(0)
+                                                            if not _q:
+                                                                _codex_side_queues.pop(
+                                                                    _q_key, None
+                                                                )
+                                                            _started = (
+                                                                await side_chat.submit_side_turn(
+                                                                    _sc,
+                                                                    _tid,
+                                                                    str(_entry["text"]),
+                                                                    transport=_st.socket_path,
+                                                                    model=cast(
+                                                                        str | None,
+                                                                        _entry.get("model"),
+                                                                    ),
+                                                                    effort=cast(
+                                                                        str | None,
+                                                                        _entry.get("effort"),
+                                                                    ),
+                                                                    reset_effort=bool(
+                                                                        _entry.get("reset_effort")
+                                                                    ),
+                                                                )
+                                                            )
+                                                            if _started:
+                                                                _codex_side_pending_turns[
+                                                                    _q_key
+                                                                ] = _started
+                                                except (
+                                                    CodexAppServerResponseError,
+                                                    side_chat.SideChatEffortUnavailable,
+                                                    ConnectionError,
+                                                    OSError,
+                                                    TimeoutError,
+                                                    WebSocketException,
+                                                ):
+                                                    _logger.warning(
+                                                        "Queued side-chat turn failed %s/%s",
+                                                        _conv_id,
+                                                        _tid,
+                                                        exc_info=True,
+                                                    )
+                                                finally:
+                                                    await _sc.close()
+                                                if _wait_again or _codex_side_queues.get(_q_key):
+                                                    await asyncio.sleep(0.5)
+                                        finally:
+                                            if (
+                                                _codex_side_drain_tasks.get(_q_key)
+                                                is asyncio.current_task()
+                                            ):
+                                                _codex_side_drain_tasks.pop(_q_key, None)
+
+                                    _t = asyncio.create_task(_drain_codex_side_queue())
+                                    _codex_side_drain_tasks[_side_key] = _t
+                                    _t.add_done_callback(_background_tasks.discard)
+                                    _background_tasks.add(_t)
+                                return JSONResponse(
+                                    status_code=202,
+                                    content={
+                                        "status": "queued",
+                                        "delivery_outcome": "queued",
+                                        "detail": "Side-chat message queued for the next turn.",
+                                    },
+                                )
+                        _started_side = await side_chat.submit_side_turn(
+                            _side_client,
+                            str(_side_thread_id),
+                            _side_text,
+                            transport=_side_state.socket_path,
+                            model=body.get("model_override"),
+                            effort=body.get("reasoning_effort"),
+                            reset_effort="reasoning_effort" in body
+                            and body["reasoning_effort"] is None,
+                        )
+                        if _started_side:
+                            _codex_side_pending_turns[_side_key] = _started_side
             except CodexAppServerResponseError as exc:
                 # Codex refused the turn (e.g. typing into a multi-agent-v2
                 # sub-agent, or a thread that no longer exists).
@@ -13248,6 +13502,13 @@ def create_runner_app(
                 )
                 return Response(status_code=202)
         if body_type in ("message", None) and isinstance(body, dict):
+            if body.get("delivery_mode") == "steer" and _is_non_steerable_slash_command(
+                body.get("content")
+            ):
+                return _steer_refused_response(
+                    "slash_command_not_steerable",
+                    "Slash commands cannot steer an active turn; use delivery='queue'.",
+                )
             if "peer_delivery" not in body and side_chat_text_from_content(
                 body.get("content")
             ).strip() in {"/clear", "/new"}:
@@ -13416,6 +13677,26 @@ def create_runner_app(
                         )
                         return JSONResponse(status_code=202, content={"status": "refused"})
 
+                    _peer_delivery_mode = message_body.get("delivery_mode")
+                    if _peer_delivery_mode == "queue" and conversation_id in _active_turns:
+                        _track_sdk_peer(conversation_id, _peer_delivery)
+                        _settle_sdk_peer(
+                            conversation_id,
+                            SDKPeerOutcome.for_input(
+                                _peer_delivery, "refused", "runner_peer_queue_waits_for_idle"
+                            ),
+                        )
+                        return JSONResponse(status_code=202, content={"status": "refused"})
+                    if _peer_delivery_mode == "steer" and conversation_id not in _active_turns:
+                        _track_sdk_peer(conversation_id, _peer_delivery)
+                        _settle_sdk_peer(
+                            conversation_id,
+                            SDKPeerOutcome.for_input(
+                                _peer_delivery, "refused", "runner_peer_no_active_turn"
+                            ),
+                        )
+                        return JSONResponse(status_code=202, content={"status": "refused"})
+
                     if conversation_id in _active_turns:
                         _track_sdk_peer(conversation_id, _peer_delivery)
                         if (
@@ -13484,11 +13765,349 @@ def create_runner_app(
                 if _replayed_forward is not None:
                     return _replayed_forward
 
+                _delivery_mode = message_body.get("delivery_mode")
+                if _delivery_mode is not None and _delivery_mode not in ("queue", "steer"):
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "error": "invalid_delivery_mode",
+                            "detail": "delivery_mode must be 'queue' or 'steer'.",
+                        },
+                    )
+
+                if _delivery_mode == "steer" and _peer_delivery is None:
+                    if _is_non_steerable_slash_command(message_body.get("content")):
+                        return _steer_refused_response(
+                            "slash_command_not_steerable",
+                            "Slash commands cannot steer an active turn; use delivery='queue'.",
+                        )
+                    if pending_approvals.has_pending(conversation_id):
+                        return _steer_refused_response(
+                            "awaiting_approval",
+                            "Session is waiting on an approval prompt and cannot be steered.",
+                        )
+                    _steer_harness = _session_harness_name(conversation_id)
+                    if _is_native_harness(conversation_id):
+                        if (
+                            _steer_harness is None
+                            or _steer_harness not in _STEERABLE_NATIVE_HARNESSES
+                        ):
+                            return _steer_refused_response(
+                                "harness_unsupported",
+                                f"Harness {_steer_harness or 'unknown'!r} does not support "
+                                "mid-turn steering.",
+                            )
+                        if conversation_id in _native_dialog_waits:
+                            return _steer_refused_response(
+                                "dialog_open",
+                                f"Cannot steer: terminal is blocked "
+                                f"({_native_dialog_waits[conversation_id][0]}).",
+                            )
+                        if _steer_harness == "claude-native" and (
+                            _sign_in_hold_waiting(conversation_id)
+                            or await _pending_claude_prompt_bridge_dir(
+                                conversation_id, message_body
+                            )
+                            is not None
+                        ):
+                            return _steer_refused_response(
+                                "blocked_on_prompt",
+                                "Cannot steer: Claude terminal is waiting on a prompt or sign-in.",
+                            )
+                        if conversation_id in _active_turns:
+                            return _steer_refused_response(
+                                "turn_starting",
+                                "Session turn is still starting; retry once it is running.",
+                            )
+                        if (
+                            _native_pane_status.get(conversation_id)
+                            not in _IN_FLIGHT_SESSION_STATUSES
+                        ):
+                            return _steer_refused_response(
+                                "no_active_turn",
+                                "No active turn to steer.",
+                            )
+                        if _steer_harness == _CODEX_NATIVE_HARNESS:
+                            try:
+                                (
+                                    _codex_state,
+                                    _,
+                                ) = await _codex_native_bridge_state_and_dir_for_session(
+                                    conversation_id, action="strict steer"
+                                )
+                            except (OSError, RuntimeError, ValueError):
+                                _codex_state = None
+                            if _codex_state is None or _codex_state.active_turn_id is None:
+                                return _steer_refused_response(
+                                    "no_active_turn",
+                                    "No active Codex turn to steer.",
+                                )
+                        # Drive the native injection synchronously against the harness client
+                        # with strict_native_steer, relaying input.execution.claim frames so
+                        # Claude-native pending claims settle while stale-turn / compaction
+                        # refusals return 409 without starting a new turn or publishing failure.
+                        _native_steer_body = dict(message_body)
+                        _native_steer_body.pop("delivery_mode", None)
+                        _native_steer_body["strict_native_steer"] = True
+                        _steer_startup_env = _fresh_session_init_envelope(conversation_id)
+                        _steer_startup_labels = (
+                            _steer_startup_env.snapshot.labels
+                            if _steer_startup_env is not None
+                            else None
+                        )
+                        _steer_spawn_env = await _resolve_native_spawn_env(
+                            _steer_harness,
+                            conversation_id,
+                            server_client=server_client,
+                            optional_labels=_steer_startup_labels,
+                            existing_bridge_dir=(
+                                _binding.bridge_dir
+                                if (_binding := _session_comment_relays.get(conversation_id))
+                                else None
+                            ),
+                        )
+                        try:
+                            _native_client = await process_manager.get_client(
+                                conversation_id, _steer_harness, env=_steer_spawn_env
+                            )
+                        except RuntimeError as exc:
+                            return _steer_refused_response(
+                                "harness_unavailable",
+                                _client_safe_error_detail(
+                                    exc, context="native strict steer harness"
+                                ),
+                            )
+                        _native_event_body = _wrap_as_message_event(_native_steer_body)
+                        _native_event_body.pop("workflow_run_id", None)
+                        _refusal_code: str | None = None
+                        _refusal_detail: str | None = None
+                        _refusal_ambiguous = False
+                        _completed_steer = False
+                        _prev_live_resp = _live_response_id.get(conversation_id)
+                        _steer_pending_id = message_body.get("pending_id")
+                        if isinstance(_steer_pending_id, str) and _steer_pending_id:
+                            _turn_pending_ids.setdefault(conversation_id, set()).add(
+                                _steer_pending_id
+                            )
+                        try:
+                            async with _native_client.stream(
+                                "POST",
+                                f"/v1/sessions/{conversation_id}/events",
+                                json=_native_event_body,
+                                timeout=30.0,
+                            ) as _native_resp:
+                                if _native_resp.status_code != 200:
+                                    return _steer_refused_response(
+                                        "steer_rejected",
+                                        f"Native harness rejected steering "
+                                        f"(HTTP {_native_resp.status_code}).",
+                                    )
+                                _sse_buf = ""
+                                async for _chunk in _native_resp.aiter_text():
+                                    _sse_buf += _chunk
+                                    while "\n\n" in _sse_buf:
+                                        _frame, _, _sse_buf = _sse_buf.partition("\n\n")
+                                        for _line in _frame.splitlines():
+                                            if not _line.startswith("data:"):
+                                                continue
+                                            try:
+                                                _evt = json.loads(_line[5:].strip())
+                                            except ValueError:
+                                                continue
+                                            if not isinstance(_evt, dict):
+                                                continue
+                                            _evt_type = _evt.get("type")
+                                            if _evt_type == "response.created":
+                                                _resp_obj = _evt.get("response")
+                                                _rid = (
+                                                    _resp_obj.get("id")
+                                                    if isinstance(_resp_obj, dict)
+                                                    else None
+                                                )
+                                                if isinstance(_rid, str) and _rid:
+                                                    _live_response_id[conversation_id] = _rid
+                                            elif _evt_type == "input.execution.claim":
+                                                await _relay_input_execution_claim(
+                                                    _native_client, conversation_id, _evt
+                                                )
+                                            elif _evt_type == "response.completed":
+                                                _completed_steer = True
+                                            elif _evt_type == "response.failed":
+                                                _resp_obj = _evt.get("response")
+                                                _err = (
+                                                    _resp_obj.get("error")
+                                                    if isinstance(_resp_obj, dict)
+                                                    else None
+                                                )
+                                                if isinstance(_err, dict):
+                                                    _refusal_code = (
+                                                        _err.get("code")
+                                                        if isinstance(_err.get("code"), str)
+                                                        else "steer_rejected"
+                                                    )
+                                                    _refusal_detail = (
+                                                        _err.get("message")
+                                                        if isinstance(_err.get("message"), str)
+                                                        else "Native harness refused steering."
+                                                    )
+                                                    if (
+                                                        _refusal_code
+                                                        in {
+                                                            "codex_delivery_unconfirmed",
+                                                            "claude_delivery_unconfirmed",
+                                                            "native_input_delivery_uncertain",
+                                                            "delivery_ambiguous",
+                                                        }
+                                                        or _err.get("undelivered") is False
+                                                    ):
+                                                        _refusal_ambiguous = True
+                        except (TimeoutError, httpx.HTTPError, RuntimeError) as exc:
+                            return JSONResponse(
+                                status_code=502,
+                                content={
+                                    "error": "steer_ambiguous",
+                                    "reason": "delivery_ambiguous",
+                                    "detail": f"Native steering transport failed: {exc}",
+                                },
+                            )
+                        finally:
+                            if _prev_live_resp is None:
+                                _live_response_id.pop(conversation_id, None)
+                            else:
+                                _live_response_id[conversation_id] = _prev_live_resp
+                            if isinstance(_steer_pending_id, str) and _steer_pending_id:
+                                _pending_set = _turn_pending_ids.get(conversation_id)
+                                if _pending_set is not None:
+                                    _pending_set.discard(_steer_pending_id)
+                                    if not _pending_set:
+                                        _turn_pending_ids.pop(conversation_id, None)
+                        if _completed_steer:
+                            return JSONResponse(
+                                status_code=202,
+                                content={
+                                    "status": "steered",
+                                    "delivery_outcome": "steered",
+                                    "detail": "Message steered into the active native turn.",
+                                },
+                            )
+                        if _refusal_ambiguous:
+                            return JSONResponse(
+                                status_code=502,
+                                content={
+                                    "error": "steer_ambiguous",
+                                    "reason": _refusal_code or "delivery_ambiguous",
+                                    "detail": (
+                                        _refusal_detail
+                                        or "Native steering outcome could not be confirmed."
+                                    ),
+                                },
+                            )
+                        return _steer_refused_response(
+                            _refusal_code or "steer_rejected",
+                            _refusal_detail or "Native harness refused mid-turn steering.",
+                        )
+
+                    # Non-native (SDK / ACP / Pi RPC): must inject into a live harness turn.
+                    if (
+                        conversation_id not in _active_turns
+                        or conversation_id not in _live_response_id
+                        or process_manager is None
+                        or not process_manager.has_session(conversation_id)
+                        or not process_manager.has_active_turn(conversation_id)
+                    ):
+                        return _steer_refused_response(
+                            "no_active_turn",
+                            "No active turn to steer.",
+                        )
+                    _steer_payload = {
+                        **message_body,
+                        "delivery_mode": "steer",
+                        "previous_response_id": _live_response_id[conversation_id],
+                        "injection_id": f"inj_{uuid.uuid4().hex[:16]}",
+                    }
+                    try:
+                        _hc = await process_manager.get_client(conversation_id, "any")
+                        _steer_resp = await _hc.post(
+                            f"/v1/sessions/{conversation_id}/events",
+                            json=_steer_payload,
+                            timeout=15.0,
+                        )
+                    except (TimeoutError, httpx.HTTPError, RuntimeError) as exc:
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "error": "steer_ambiguous",
+                                "reason": "delivery_ambiguous",
+                                "detail": f"Steering transport failed: {exc}",
+                            },
+                        )
+                    if 200 <= _steer_resp.status_code < 300:
+                        _confirmed_steer = False
+                        if _steer_resp.status_code != 204:
+                            try:
+                                _ok_body = _steer_resp.json()
+                                _confirmed_steer = (
+                                    isinstance(_ok_body, dict)
+                                    and _ok_body.get("status") == "steered"
+                                )
+                            except ValueError:
+                                _confirmed_steer = False
+                        if _confirmed_steer:
+                            _session_histories.setdefault(conversation_id, []).append(
+                                _history_message_from_body(message_body)
+                            )
+                            return JSONResponse(
+                                status_code=202,
+                                content={
+                                    "status": "steered",
+                                    "delivery_outcome": "steered",
+                                    "detail": "Message steered into the active turn.",
+                                },
+                            )
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "error": "steer_ambiguous",
+                                "reason": "steer_unconfirmed",
+                                "detail": "Harness did not positively confirm mid-turn steering.",
+                            },
+                        )
+                    if _steer_resp.status_code == 409:
+                        _reason = "steer_rejected"
+                        _detail = "Harness refused mid-turn steering."
+                        try:
+                            _err_body = _steer_resp.json()
+                            if isinstance(_err_body, dict):
+                                if isinstance(_err_body.get("reason"), str):
+                                    _reason = _err_body["reason"]
+                                if isinstance(_err_body.get("detail"), str):
+                                    _detail = _err_body["detail"]
+                        except ValueError:
+                            pass
+                        if _reason == "harness_unsupported" and _steer_harness:
+                            _detail = (
+                                f"Harness {_steer_harness!r} does not support mid-turn steering; "
+                                "use delivery='queue' or cancel the turn."
+                            )
+                        return _steer_refused_response(_reason, _detail)
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "error": "steer_ambiguous",
+                            "reason": "delivery_ambiguous",
+                            "detail": (
+                                f"Harness returned unexpected status {_steer_resp.status_code} "
+                                "during steering."
+                            ),
+                        },
+                    )
+
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
                     _can_forward = (
-                        not _native
+                        _delivery_mode != "queue"
+                        and not _native
                         and not _awaiting_approval
                         and message_body.get("workflow_run_id") is None
                         and conversation_id in _live_response_id
@@ -13497,10 +14116,11 @@ def create_runner_app(
                         message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
                     _logger.info(
                         "post_session_events: buffering message for active turn conv=%s "
-                        "native=%s awaiting_approval=%s",
+                        "native=%s awaiting_approval=%s delivery_mode=%s",
                         conversation_id,
                         _native,
                         _awaiting_approval,
+                        _delivery_mode,
                         extra={"session_id": conversation_id},
                     )
                     _session_message_buffers.setdefault(
@@ -13540,11 +14160,35 @@ def create_runner_app(
                                 exc_info=True,
                                 extra={"session_id": conversation_id},
                             )
+                    if _delivery_mode == "queue":
+                        return JSONResponse(
+                            status_code=202,
+                            content={
+                                "status": "queued",
+                                "delivery_outcome": "queued",
+                                "detail": "Message queued for the next turn.",
+                            },
+                        )
                     return JSONResponse(
                         status_code=202,
                         content={
                             "status": "buffered",
                             "detail": ("Message buffered; active turn will process it."),
+                        },
+                    )
+
+                if (
+                    _delivery_mode == "queue"
+                    and _is_native_harness(conversation_id)
+                    and _native_pane_status.get(conversation_id) in _IN_FLIGHT_SESSION_STATUSES
+                ):
+                    _session_message_buffers.setdefault(conversation_id, []).append(message_body)
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "status": "queued",
+                            "delivery_outcome": "queued",
+                            "detail": "Message queued for the next turn.",
                         },
                     )
 
@@ -13722,6 +14366,7 @@ def create_runner_app(
                     content={
                         "status": "accepted",
                         "detail": "Turn started.",
+                        **({"delivery_outcome": "started"} if _delivery_mode == "queue" else {}),
                     },
                 )
             finally:
@@ -13868,6 +14513,22 @@ def create_runner_app(
                 )
             if not superseded_response and status in ("idle", "failed"):
                 pr_reports.notify(conversation_id)
+
+            def _maybe_drain_queued_native_turn() -> None:
+                if (
+                    status in ("idle", "completed", "failed")
+                    and _native_pane_status.get(conversation_id) not in _IN_FLIGHT_SESSION_STATUSES
+                    and any(
+                        m.get("delivery_mode") == "queue"
+                        for m in _session_message_buffers.get(conversation_id, ())
+                    )
+                ):
+                    _drain_task = asyncio.create_task(_check_and_start_next_turn(conversation_id))
+                    _drain_task.add_done_callback(_background_tasks.discard)
+                    _background_tasks.add(_drain_task)
+
+            if not superseded_response and status == "completed":
+                _record_native_pane_status(conversation_id, "idle")
             if not superseded_response and status in ("running", "waiting", "idle", "failed"):
                 # Forwarders report these edges straight to the server, so record
                 # them here too: GET/rebind serve them without emitting a second
@@ -13906,6 +14567,7 @@ def create_runner_app(
                 # PARENT's runner; this runner gets it as a mirror only, for
                 # the pane / exit bookkeeping above. Attempting local delivery
                 # would register work whose parent inbox never exists here.
+                _maybe_drain_queued_native_turn()
                 return Response(status_code=204)
             if status in ("idle", "completed", "failed", "stopped", "killed"):
                 if await _is_mirrored_claude_agent_tool_child(conversation_id):
@@ -13913,6 +14575,7 @@ def create_runner_app(
                     # back to its parent itself (the forwarder derives this edge
                     # from that hand-back), so an inbox entry and a wake notice
                     # would deliver it twice.
+                    _maybe_drain_queued_native_turn()
                     return Response(status_code=204)
                 if superseded_response:
                     response_id = data.get("response_id") if isinstance(data, dict) else None
@@ -13936,6 +14599,7 @@ def create_runner_app(
                     ):
                         # A bare idle the forwarder would later confirm proves
                         # nothing; leave it for the confirmed completion edge.
+                        _maybe_drain_queued_native_turn()
                         return Response(status_code=204)
                     if isinstance(terminal_status, str):
                         copy_status = terminal_status
@@ -13950,6 +14614,7 @@ def create_runner_app(
                         result_key=result_key,
                         output=output,
                     )
+                    _maybe_drain_queued_native_turn()
                     return Response(status_code=204)
                 current_entry = get_subagent_work(conversation_id)
                 undispatched = (
@@ -13963,6 +14628,7 @@ def create_runner_app(
                     # The master switch is off: a result of a turn this
                     # runner did not dispatch is acknowledged without
                     # recovery or wake, the pre-existing duplicate handling.
+                    _maybe_drain_queued_native_turn()
                     return Response(status_code=204)
                 recovered_entry = await _ensure_subagent_work_entry(
                     conversation_id, result_key=result_key, terminal=external_terminal
@@ -14038,6 +14704,7 @@ def create_runner_app(
                 # reported aborted turns as successes.
                 entry = get_subagent_work(conversation_id)
                 if entry is None or entry.status not in _SUBAGENT_TERMINAL_STATUSES:
+                    _maybe_drain_queued_native_turn()
                     return Response(status_code=204)
                 # An already-settled outcome may still await parent delivery
                 # (the forwarder's 503-retry contract): retry the recorded
@@ -14148,6 +14815,7 @@ def create_runner_app(
                     # Acknowledge instead of asking the forwarder to poll. The
                     # entry stays terminal and undelivered; it is handed over
                     # only if this runner ever creates the parent's inbox.
+                    _maybe_drain_queued_native_turn()
                     return Response(status_code=204)
                 is_known = (
                     conversation_id in _session_sub_agent_names or recovered_entry is not None
@@ -14158,6 +14826,9 @@ def create_runner_app(
                 )
                 if not_confirmed is not None:
                     return not_confirmed
+            # Drain any explicit delivery_mode="queue" messages buffered for a native
+            # pane AFTER the preceding turn's result settlement and parent wake finish.
+            _maybe_drain_queued_native_turn()
             return Response(status_code=204)
 
         if body_type == "stop_session":

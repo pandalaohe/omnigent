@@ -1027,6 +1027,45 @@ async function testModelChangePrecedesItsUsage(window, provider = "provider-1", 
     usage >= 0 && posted[usage].data.context_model === `${provider}/${id}`);
 }
 
+async function testExplicitDeliverAsHonouredByInboxPoller() {
+  const h = makeHarness({ captureEvents: true });
+  const ctx = makeCtx({ idle: false });
+  const delivered = [];
+  h.pi.sendUserMessage = (content, opts) => {
+    delivered.push({ content, deliverAs: opts && opts.deliverAs });
+  };
+  await h.handlers.session_start({}, ctx);
+  await h.handlers.agent_start({}, ctx);
+
+  // Explicit followUp overrides active-turn default ("steer").
+  const qPath = path.join(h.inboxDir, "01-queue.json");
+  fs.writeFileSync(
+    qPath,
+    JSON.stringify({ id: "01-queue", type: "user_message", content: "next turn", deliverAs: "followUp" }),
+  );
+  // Explicit steer stays "steer".
+  const sPath = path.join(h.inboxDir, "02-steer.json");
+  fs.writeFileSync(
+    sPath,
+    JSON.stringify({ id: "02-steer", type: "user_message", content: "right now", deliverAs: "steer" }),
+  );
+  const deadline = Date.now() + 3000;
+  while (delivered.length < 2) {
+    if (Date.now() > deadline) throw new Error(`expected 2 deliveries, got ${JSON.stringify(delivered)}`);
+    await sleep(20);
+  }
+  assert(
+    "explicit deliverAs=followUp is honoured even during an active turn",
+    delivered[0].content === "next turn" && delivered[0].deliverAs === "followUp",
+    JSON.stringify(delivered),
+  );
+  assert(
+    "explicit deliverAs=steer is honoured during an active turn",
+    delivered[1].content === "right now" && delivered[1].deliverAs === "steer",
+    JSON.stringify(delivered),
+  );
+}
+
 (async () => {
   try {
     for (const window of [128000, 550000]) await testModelChangePrecedesItsUsage(window);
@@ -1036,6 +1075,7 @@ async function testModelChangePrecedesItsUsage(window, provider = "provider-1", 
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
+    await testExplicitDeliverAsHonouredByInboxPoller();
     for (const fault of ["none", "lost-response", "bind", "pending", "refused", "startup-recovery", "retired"])
       await testPiRotation(fault);
     await testChildResetDoesNotCreateParent();

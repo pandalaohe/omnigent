@@ -23,7 +23,7 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
@@ -76,6 +76,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _MID_TURN_STATUSES,
+    SteerRefusedError,
     _ensure_native_terminal_ready,
     _is_native_terminal_session,
     _native_terminal_runtime,
@@ -128,10 +129,38 @@ _PEER_INBOUND_REFUSE = "refuse"
 # Marker on a record the user released from hold: the sweeper must not
 # re-hold it while the receiver's inbound policy is still ``hold``.
 _PEER_RELEASED_REASON = "released"
+# Marker on a record sent with explicit ``delivery="queue"``: the sweeper
+# must wait until the receiver is ``idle`` and never steer into a running turn.
+_PEER_QUEUE_NEXT_TURN_REASON = "queue_next_turn"
+_PEER_NON_STEERABLE_SLASH_COMMANDS = frozenset(
+    {"/clear", "/new", "/compact", "/login", "/logout", "/side"}
+)
 _NATIVE_ATTEMPT_REASON_PREFIX = "native_attempt:"
 # A Claude runner claimed (may have pasted) this copy under the suffixed
 # delivery attempt; it is never resent.
 _NATIVE_CLAIMED_REASON_PREFIX = "native_claimed:"
+
+
+def _is_queue_next_turn_reason(reason: str | None) -> bool:
+    """Whether *reason* marks a record that must wait for an idle turn."""
+    if not reason:
+        return False
+    from omnigent.sdk_peer_delivery import sdk_attempt_delivery
+
+    if sdk_attempt_delivery(reason) == "queue":
+        return True
+    return (
+        reason == _PEER_QUEUE_NEXT_TURN_REASON
+        or reason == f"{_PEER_RELEASED_REASON}:{_PEER_QUEUE_NEXT_TURN_REASON}"
+        or reason.startswith(f"{_PEER_QUEUE_NEXT_TURN_REASON}:")
+    )
+
+
+def _is_non_steerable_peer_slash(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return False
+    return stripped.split(None, 1)[0].lower() in _PEER_NON_STEERABLE_SLASH_COMMANDS
 
 
 def _native_claimed(reason: str | None) -> bool:
@@ -149,7 +178,10 @@ def _native_attempt_id(reason: str | None) -> str | None:
 
 
 def _released_peer_reason(reason: str | None) -> bool:
-    return reason == _PEER_RELEASED_REASON or bool(
+    return reason in (
+        _PEER_RELEASED_REASON,
+        f"{_PEER_RELEASED_REASON}:{_PEER_QUEUE_NEXT_TURN_REASON}",
+    ) or bool(
         reason
         and reason.startswith(f"{_PEER_RELEASED_REASON}:")
         and (_native_attempt_id(reason) is not None or sdk_attempt(reason) is not None)
@@ -759,6 +791,7 @@ class PeerSend(Protocol):
         text: str,
         correlation_id: str | None,
         wait_seconds: int = 0,
+        delivery: Literal["queue", "steer"] | None = None,
         peer_id: str | None = None,
         deferred_until: int | None = None,
         require_init_success: bool = False,
@@ -821,6 +854,7 @@ class _PeerDeliveryRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
     correlation_id: str | None = Field(default=None, min_length=1, max_length=64)
     wait_seconds: int = Field(default=0, ge=0)
+    delivery: Literal["queue", "steer"] | None = None
 
     @field_validator("text")
     @classmethod
@@ -959,6 +993,10 @@ def _public_peer_reason(record: SessionPeerMessage) -> str | None:
         )
     if _native_attempt_id(record.reason) is not None or _native_claimed(record.reason):
         return "awaiting_native_receipt" if record.state == "delivering" else None
+    if _is_queue_next_turn_reason(record.reason):
+        if record.reason and record.reason.startswith(f"{_PEER_QUEUE_NEXT_TURN_REASON}:"):
+            return record.reason.removeprefix(f"{_PEER_QUEUE_NEXT_TURN_REASON}:") or None
+        return None
     return record.reason
 
 
@@ -1201,6 +1239,7 @@ def register_peer_routes(
         expected_reason: str | None = None,
         acting_user_id: Any = _ACTING_USER_ID_NOT_GIVEN,
         require_init_success: bool = False,
+        delivery_mode: Literal["queue", "steer"] | None = None,
     ) -> tuple[str, str | None]:
         """Deliver one peer message via the events path.
 
@@ -1269,10 +1308,15 @@ def register_peer_routes(
                             else {}
                         ),
                         **({"stable_id": attempt_id} if attempt_id is not None else {}),
+                        **({"delivery_mode": delivery_mode} if delivery_mode is not None else {}),
                     },
                 ),
                 **kwargs,
             )
+        except SteerRefusedError as exc:
+            if exc.status_code == 502:
+                return "uncertain", exc.reason
+            return "rejected", f"steer_refused:{exc.reason}"
         except OmnigentError as exc:
             if exc.code == ErrorCode.QUOTA_STOPPED:
                 return "rejected", exc.message
@@ -1395,6 +1439,7 @@ def register_peer_routes(
             text=body.text,
             correlation_id=body.correlation_id,
             wait_seconds=body.wait_seconds,
+            delivery=body.delivery,
             request=request,
         )
 
@@ -1405,6 +1450,7 @@ def register_peer_routes(
         text: str,
         correlation_id: str | None,
         wait_seconds: int = 0,
+        delivery: Literal["queue", "steer"] | None = None,
         peer_id: str | None = None,
         deferred_until: int | None = None,
         require_init_success: bool = False,
@@ -1421,6 +1467,7 @@ def register_peer_routes(
             text=text,
             correlation_id=correlation_id,
             wait_seconds=wait_seconds,
+            delivery=delivery,
         )
         async with _PEER_ADMISSION._lock_for(sender.id):
             from omnigent.server.session_collab import require_session_action_allowed
@@ -1645,7 +1692,12 @@ def register_peer_routes(
             return queued_response
 
         async def _queued_response(
-            ref: str, now: int, runner_online: bool | None, depth: int
+            ref: str,
+            now: int,
+            runner_online: bool | None,
+            depth: int,
+            *,
+            reason: str | None = None,
         ) -> dict[str, Any]:
             # Narrowed once at function entry (the flag-off/store-absent
             # checks above already returned/raised); a nested closure loses
@@ -1660,12 +1712,31 @@ def register_peer_routes(
                     text=body.text,
                     state="queued",
                     correlation_id=body.correlation_id,
+                    reason=reason,
                     relay_depth=depth,
                     created_at=now,
                     expires_at=deferred_until or now + cfg.undelivered_ttl_s,
                 ),
             )
             return await _queued_response_for_record(queued, runner_online)
+
+        def _steer_busy_reason() -> str:
+            if receiver.parent_conversation_id is not None:
+                return "peer_steer_disallowed_for_child"
+            if _has_blocking_elicitation(receiver, pending_elicitations.snapshot_for(receiver.id)):
+                return "awaiting_approval"
+            return "harness_unsupported"
+
+        def _refused_steer_response(reason: str) -> dict[str, Any]:
+            nonlocal terminal_verdict
+            terminal_verdict = f"failed:{reason}"
+            return {
+                "disposition": "refused",
+                "reason": reason,
+                "peer_id": None,
+                "ref": body.correlation_id or "",
+                "receiver": _receiver_summary(receiver, runner_online=runner_online),
+            }
 
         try:
             now = now_epoch()
@@ -1685,8 +1756,18 @@ def register_peer_routes(
                 is_session_closed(receiver.labels, receiver.title)
                 or receiver.archived_at is not None
             ):
+                if body.delivery == "steer":
+                    return _refused_steer_response("closed")
                 terminal_verdict = "failed:closed"
+            if (
+                terminal_verdict is None
+                and body.delivery == "steer"
+                and _is_non_steerable_peer_slash(body.text)
+            ):
+                return _refused_steer_response("slash_command_not_steerable")
             if terminal_verdict is None and depth > cfg.relay_depth_max:
+                if body.delivery == "steer":
+                    return _refused_steer_response("relay_limit")
                 record = await _create_peer_record(
                     SessionPeerMessage(
                         id=peer_id or _new_record_id(body.correlation_id),
@@ -1696,7 +1777,11 @@ def register_peer_routes(
                         text=body.text,
                         state="held",
                         correlation_id=body.correlation_id,
-                        reason="relay_limit",
+                        reason=(
+                            f"{_PEER_QUEUE_NEXT_TURN_REASON}:relay_limit"
+                            if body.delivery == "queue"
+                            else "relay_limit"
+                        ),
                         relay_depth=depth,
                         created_at=now,
                         expires_at=deferred_until or now + cfg.undelivered_ttl_s,
@@ -1717,6 +1802,8 @@ def register_peer_routes(
                 terminal_verdict is None
                 and (receiver.labels or {}).get(_PEER_INBOUND_LABEL) == _PEER_INBOUND_HOLD
             ):
+                if body.delivery == "steer":
+                    return _refused_steer_response("receiver_holds")
                 record = await _create_peer_record(
                     SessionPeerMessage(
                         id=peer_id or _new_record_id(body.correlation_id),
@@ -1726,6 +1813,7 @@ def register_peer_routes(
                         text=body.text,
                         state="held",
                         correlation_id=body.correlation_id,
+                        reason=_PEER_QUEUE_NEXT_TURN_REASON if body.delivery == "queue" else None,
                         relay_depth=depth,
                         created_at=now,
                         expires_at=deferred_until or now + cfg.undelivered_ttl_s,
@@ -1746,6 +1834,8 @@ def register_peer_routes(
                 receiver_state, runner_online = await _true_state(receiver, receiver=True)
                 if receiver_state in ("offline", "not_ready"):
                     reason = receiver_state
+                    if body.delivery == "steer":
+                        return _refused_steer_response(reason)
                     if effective_wait == 0 and deferred_until is None:
                         terminal_verdict = f"failed:{reason}"
                     else:
@@ -1761,7 +1851,11 @@ def register_peer_routes(
                                 text=body.text,
                                 state="pending",
                                 correlation_id=body.correlation_id,
-                                reason=reason,
+                                reason=(
+                                    _PEER_QUEUE_NEXT_TURN_REASON
+                                    if body.delivery == "queue"
+                                    else reason
+                                ),
                                 relay_depth=depth,
                                 not_before=not_before,
                                 created_at=now,
@@ -1780,6 +1874,8 @@ def register_peer_routes(
                             response["reply_to"] = reply_to
                         return response
                 if terminal_verdict is None and delay > 0:
+                    if body.delivery == "steer":
+                        return _refused_steer_response("rate_limited")
                     record = await _create_peer_record(
                         SessionPeerMessage(
                             id=peer_id or _new_record_id(body.correlation_id),
@@ -1789,7 +1885,11 @@ def register_peer_routes(
                             text=body.text,
                             state="queued",
                             correlation_id=body.correlation_id,
-                            reason="rate_delay",
+                            reason=(
+                                _PEER_QUEUE_NEXT_TURN_REASON
+                                if body.delivery == "queue"
+                                else "rate_delay"
+                            ),
                             relay_depth=depth,
                             not_before=not_before,
                             created_at=now,
@@ -1797,9 +1897,35 @@ def register_peer_routes(
                         ),
                     )
                     return await _queued_response_for_record(record, runner_online)
+                if terminal_verdict is None and body.delivery == "steer":
+                    if receiver_state == "idle":
+                        return _refused_steer_response("no_active_turn")
+                    if receiver_state == "busy":
+                        return _refused_steer_response(_steer_busy_reason())
+                    if receiver_state == "steerable" and await asyncio.to_thread(
+                        has_older_undelivered,
+                        peer_message_store,
+                        sender_id,
+                        receiver_id,
+                    ):
+                        return _refused_steer_response("older_messages_queued")
                 if terminal_verdict is None and receiver_state == "busy":
-                    return await _queued_response(ref, now, runner_online, depth)
+                    return await _queued_response(
+                        ref,
+                        now,
+                        runner_online,
+                        depth,
+                        reason=_PEER_QUEUE_NEXT_TURN_REASON if body.delivery == "queue" else None,
+                    )
                 if terminal_verdict is None and receiver_state == "steerable":
+                    if body.delivery == "queue":
+                        return await _queued_response(
+                            ref,
+                            now,
+                            runner_online,
+                            depth,
+                            reason=_PEER_QUEUE_NEXT_TURN_REASON,
+                        )
                     # A steerable receiver may take this message at its next
                     # tool boundary, but this sender's older undelivered
                     # record must not be overtaken (per-pair FIFO).
@@ -1824,7 +1950,7 @@ def register_peer_routes(
                     text=body.text,
                     state="queued",
                     reason=(
-                        sdk_attempt_reason(secrets.token_hex(16), "wait")
+                        sdk_attempt_reason(secrets.token_hex(16), "wait", delivery=body.delivery)
                         if _sdk_capable(receiver)
                         else f"{_NATIVE_ATTEMPT_REASON_PREFIX}{secrets.token_hex(16)}"
                         if _needs_native_peer_receipt(receiver)
@@ -1841,6 +1967,23 @@ def register_peer_routes(
             if not await asyncio.to_thread(
                 peer_message_store.claim_oldest, record.id, attempt_reason, ("queued",)
             ):
+                if body.delivery == "steer":
+                    await asyncio.to_thread(
+                        peer_message_store.transition,
+                        record.id,
+                        "failed",
+                        "older_messages_queued",
+                        ("queued",),
+                    )
+                    return _refused_steer_response("older_messages_queued")
+                if body.delivery == "queue":
+                    await asyncio.to_thread(
+                        peer_message_store.transition,
+                        record.id,
+                        "queued",
+                        _PEER_QUEUE_NEXT_TURN_REASON,
+                        ("queued",),
+                    )
                 return await _queued_response_for_record(record, runner_online)
             record.state = "delivering"
             # Re-check right before delivering: the readiness probe above and
@@ -1852,13 +1995,30 @@ def register_peer_routes(
             # with a genuinely running turn reads back steerable and is
             # steered to its next tool boundary.
             recheck_state, _recheck_runner_online = await _true_state(receiver, receiver=True)
-            if recheck_state == "busy":
+            if body.delivery == "steer" and recheck_state != "steerable":
+                recheck_reason = (
+                    "no_active_turn"
+                    if recheck_state == "idle"
+                    else (_steer_busy_reason() if recheck_state == "busy" else recheck_state)
+                )
+                await asyncio.to_thread(
+                    peer_message_store.transition,
+                    record.id,
+                    "failed",
+                    recheck_reason,
+                    ("delivering",),
+                    exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
+                )
+                return _refused_steer_response(recheck_reason)
+            if recheck_state == "busy" or (
+                body.delivery == "queue" and recheck_state == "steerable"
+            ):
                 # A copy a runner claimed meanwhile keeps delivering for its retry and mirror.
                 await asyncio.to_thread(
                     peer_message_store.transition,
                     record.id,
                     "queued",
-                    None,
+                    _PEER_QUEUE_NEXT_TURN_REASON if body.delivery == "queue" else None,
                     ("delivering",),
                     exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
                 )
@@ -1878,7 +2038,23 @@ def register_peer_routes(
                 ),
                 acting_user_id=acting_user_id,
                 require_init_success=require_init_success,
+                delivery_mode=body.delivery,
             )
+            if (
+                body.delivery == "steer"
+                and result_state == "rejected"
+                and isinstance(reason, str)
+                and reason.startswith("steer_refused:")
+            ):
+                refusal_reason = reason.removeprefix("steer_refused:")
+                await asyncio.to_thread(
+                    peer_message_store.transition,
+                    record.id,
+                    "failed",
+                    refusal_reason,
+                    ("delivering",),
+                )
+                return _refused_steer_response(refusal_reason)
             if result_state == "uncertain":
                 uncertain = True
                 try:
@@ -1906,11 +2082,21 @@ def register_peer_routes(
                 and result_state in ("failed", "rejected")
                 and not (reason or "").startswith(("policy_denied:", "authorization_refused:"))
             ):
+                if body.delivery == "steer":
+                    await asyncio.to_thread(
+                        peer_message_store.transition,
+                        record.id,
+                        "failed",
+                        "no_active_turn",
+                        ("delivering",),
+                        expected_reason=attempt_reason,
+                    )
+                    return _refused_steer_response("no_active_turn")
                 await asyncio.to_thread(
                     peer_message_store.transition,
                     record.id,
                     "queued",
-                    sdk_attempt_reason(sdk_identity[0], "refused"),
+                    sdk_attempt_reason(sdk_identity[0], "refused", delivery=body.delivery),
                     ("delivering",),
                     expected_reason=attempt_reason,
                 )
@@ -2145,11 +2331,16 @@ def register_peer_routes(
         if record is None or record.receiver_session_id != session_id:
             raise OmnigentError("Peer message not found", code=ErrorCode.NOT_FOUND)
         if body.action == "release":
+            release_reason = (
+                f"{_PEER_RELEASED_REASON}:{_PEER_QUEUE_NEXT_TURN_REASON}"
+                if _is_queue_next_turn_reason(record.reason)
+                else _PEER_RELEASED_REASON
+            )
             moved = await asyncio.to_thread(
                 peer_message_store.transition,
                 peer_id,
                 "pending",
-                _PEER_RELEASED_REASON,
+                release_reason,
                 ("held",),
                 relay_depth=0,
                 exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
