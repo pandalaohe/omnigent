@@ -547,6 +547,8 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_provider_usage_limits",
         "omnigent.startup",
         "omnigent.launched_model",
+        "omnigent.acp.session_id",
+        "omnigent.auto_title_disabled",
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
         CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
         ARTIFACT_LINK_KEY_LABEL,

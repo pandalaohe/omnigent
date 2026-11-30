@@ -162,6 +162,13 @@ class ExecutorWait(ExecutorEvent):
 
 
 @dataclass
+class SessionAutoTitle(ExecutorEvent):
+    """Automatic session title proposed by the vendor agent (e.g. ACP session_info_update)."""
+
+    title: str
+
+
+@dataclass
 class TextChunk(ExecutorEvent):
     """Streaming text output.
 

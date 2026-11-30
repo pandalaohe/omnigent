@@ -3052,11 +3052,14 @@ def _build_pi_prompt(
         prompt was aborted and no prompt has followed.
     :returns: A string prompt or a list of content block dicts.
     """
-    user_messages = [m for m in messages if m.get("role") == "user"]
+    latest_user_idx = next(
+        (idx for idx in range(len(messages) - 1, -1, -1) if messages[idx].get("role") == "user"),
+        None,
+    )
 
-    if is_first_turn and len(messages) > 1 and len(user_messages) > 1:
+    if is_first_turn and latest_user_idx is not None and latest_user_idx > 0:
         lines = ["Conversation so far:"]
-        for msg in messages:
+        for msg in messages[:latest_user_idx]:
             role = str(msg.get("role") or "user").replace("_", " ")
             text = _extract_text(msg)
             lines.append(f"{role}: {text}")
@@ -3064,7 +3067,11 @@ def _build_pi_prompt(
         lines.append(
             "Respond to the latest user message, using the conversation above as context."
         )
-        return "\n".join(lines)
+        preamble = "\n".join(lines)
+        latest_user_content = _extract_latest_user_content(messages)
+        if isinstance(latest_user_content, list):
+            return [{"type": "input_text", "text": f"{preamble}\n\n"}, *latest_user_content]
+        return f"{preamble}\n\nuser: {latest_user_content}" if latest_user_content else preamble
 
     latest_user_content = _extract_latest_user_content(messages)
     marker = pending_interruption_marker(messages) if after_interrupt else None

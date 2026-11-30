@@ -1356,6 +1356,57 @@ async def test_sdk_title_event_carries_title_model_as_model_override(
 
 
 @pytest.mark.asyncio
+async def test_background_title_uses_isolated_pi_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness_client = _FakeHarnessClient()
+    process_manager = _FakeProcessManager(harness_client)
+
+    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
+        assert kwargs["agent_id"] == "agent_test"
+        assert kwargs["session_id"] == "conv_test"
+        return "pi", {
+            "HARNESS_PI_MODEL": "openai/gpt-5.4-mini",
+            "HARNESS_PI_AGENT_NAME": "custom-pi",
+            "HARNESS_PI_BUNDLE_DIR": "/opt/work/bundle",
+        }
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._resolve_harness_config",
+        resolve_harness_config,
+    )
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_test/background-title",
+            json={
+                "prompt": "please investigate the authentication timeout",
+                "agent_id": "agent_test",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "generated",
+        "title": "Debug authentication timeout",
+    }
+    [(process_key, harness, env)] = process_manager.get_client_calls
+    assert harness == "pi"
+    assert env == {
+        "HARNESS_PI_MODEL": "openai/gpt-5.4-mini",
+        "HARNESS_PI_SKILLS_FILTER": '"none"',
+        "HARNESS_PI_CONTEXT_FILES": "false",
+        "HARNESS_PI_SYSTEM_PROMPT_MODE": "replace",
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+    }
+    assert process_manager.released == [process_key]
+
+
+@pytest.mark.asyncio
 async def test_background_title_skips_unsupported_harness_without_spawning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1364,7 +1415,7 @@ async def test_background_title_skips_unsupported_harness_without_spawning(
 
     async def resolve_harness_config(**kwargs: Any) -> tuple[str, None]:
         del kwargs
-        return "pi", None
+        return "hermes", None
 
     monkeypatch.setattr(
         "omnigent.runner.app._resolve_harness_config",

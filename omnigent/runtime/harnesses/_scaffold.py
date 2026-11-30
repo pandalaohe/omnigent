@@ -84,6 +84,8 @@ from omnigent.server.schemas import (
     RetryErrorDetail,
     RetryEvent,
     ServerStreamEvent,
+    SessionAcpSessionIdEvent,
+    SessionAutoTitleEvent,
     StartupClaimRequestEvent,
     Usage,
 )
@@ -650,7 +652,15 @@ class TurnContext:
         # but heartbeats for as long as the human takes, so heartbeats hold
         # the idle window open then — via the idle-only hook, so the
         # absolute ceiling stays the hard cap even for an ignored approval.
-        if isinstance(event, (StartupClaimRequestEvent, InputExecutionClaimEvent)):
+        if isinstance(
+            event,
+            (
+                StartupClaimRequestEvent,
+                InputExecutionClaimEvent,
+                SessionAcpSessionIdEvent,
+                SessionAutoTitleEvent,
+            ),
+        ):
             self._event_queue.put_nowait(event)
             return
         if not isinstance(event, HeartbeatEvent):

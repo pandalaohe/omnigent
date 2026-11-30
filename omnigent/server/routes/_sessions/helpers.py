@@ -4004,6 +4004,71 @@ async def _persist_external_session_title(
     session_stream.publish(session_id, event.model_dump())
 
 
+async def _apply_auto_session_title(
+    session_id: str,
+    raw_title: object,
+    conversation_store: ConversationStore,
+) -> tuple[bool, str | None, str | None]:
+    """Adopt a vendor-generated title only when the session is untitled or on its seed."""
+    if not isinstance(raw_title, str) or "\n" in raw_title or "\r" in raw_title:
+        return False, None, "invalid_title"
+    title = " ".join(raw_title.split())
+    if len(title) < 2 or len(title) > USER_SESSION_TITLE_MAX_CHARS:
+        return False, None, "invalid_title"
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if conv is None:
+        return False, None, "not_found"
+    if conv.parent_conversation_id is not None:
+        return False, None, "not_top_level"
+    from omnigent.sdk_permission_modes import AUTO_TITLE_DISABLED_LABEL_KEY
+
+    if conv.labels.get(AUTO_TITLE_DISABLED_LABEL_KEY) == "1":
+        return False, None, "auto_title_disabled"
+    if conv.title is None:
+        expected_title = ""
+    else:
+        page = await asyncio.to_thread(
+            conversation_store.list_items,
+            session_id,
+            100,
+            None,
+            None,
+            "asc",
+            None,
+        )
+        seed_title: str | None = None
+        for item in page.data:
+            seed_title = synthesize_conversation_title(_title_content_from_item(item))
+            if seed_title is not None:
+                break
+        if seed_title is None:
+            return False, None, "no_seed"
+        if conv.title != seed_title:
+            return False, None, "title_changed"
+        from omnigent.server.session_journal import titled_for_workflow_run
+
+        if await asyncio.to_thread(
+            titled_for_workflow_run, conversation_store, session_id, conv.title
+        ):
+            return False, None, "title_changed"
+        expected_title = seed_title
+    updated = await asyncio.to_thread(
+        conversation_store.rename_conversation_if_title_matches,
+        session_id,
+        expected_title,
+        title,
+    )
+    if updated is None:
+        return False, None, "title_changed"
+    event = SessionTitleEvent(
+        type="session.title",
+        conversation_id=session_id,
+        title=updated.title or title,
+    )
+    session_stream.publish(session_id, event.model_dump())
+    return True, updated.title, None
+
+
 def _persist_external_model_options(
     session_id: str,
     conv: Conversation,
@@ -11981,7 +12046,10 @@ def _agent_carries_cursor_fork_history(agent: Agent) -> bool:
     :param agent: The agent whose harness to classify.
     :returns: ``True`` for the cursor-native / opencode-native harnesses.
     """
-    return _agent_canonical_harness(agent) in _CURSOR_FORK_HISTORY_HARNESSES
+    harness = _agent_canonical_harness(agent)
+    if harness is None:
+        return False
+    return harness in _CURSOR_FORK_HISTORY_HARNESSES or harness.startswith("acp:")
 
 
 def _agent_forks_opencode_native_session(agent: Agent) -> bool:
@@ -14310,8 +14378,10 @@ def _reject_server_reserved_label_seed(
     if not labels:
         return
     from omnigent.sdk_permission_modes import (
+        ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_MODE_LABEL_KEY,
         ACP_SESSION_MODE_SELECTION_LABEL_KEY,
+        AUTO_TITLE_DISABLED_LABEL_KEY,
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
@@ -14331,12 +14401,22 @@ def _reject_server_reserved_label_seed(
     if any(
         _may_collate_to(key, reserved, prefix=False)
         for key in labels
-        for reserved in (ACP_SESSION_MODE_LABEL_KEY, ACP_SESSION_MODE_SELECTION_LABEL_KEY)
+        for reserved in (
+            ACP_SESSION_MODE_LABEL_KEY,
+            ACP_SESSION_MODE_SELECTION_LABEL_KEY,
+        )
     ):
         raise OmnigentError(
             f"label {ACP_SESSION_MODE_LABEL_KEY!r} is server-internal; use permission_mode",
             code=ErrorCode.INVALID_INPUT,
         )
+
+    for reserved in (ACP_SESSION_ID_LABEL_KEY, AUTO_TITLE_DISABLED_LABEL_KEY):
+        if any(_may_collate_to(key, reserved, prefix=False) for key in labels):
+            raise OmnigentError(
+                f"label {reserved!r} is server-internal and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
     if any(
         _may_collate_to(key, prefix, prefix=True)
