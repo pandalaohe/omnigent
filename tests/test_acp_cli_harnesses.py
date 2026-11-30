@@ -28,9 +28,11 @@ from omnigent.harness_plugins import (
     harness_labels,
     harness_modules,
     install_specs,
+    model_env_keys,
     valid_harnesses,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.models.model_override import harness_supports_model_override
 from omnigent.onboarding.harness_install import ui_setup_steps
 from omnigent.runtime.workflow import _build_acp_cli_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
@@ -297,6 +299,8 @@ def test_catalog_row_is_fully_registered(name: str) -> None:
     assert name in valid_harnesses()
     assert harness_labels()[name] == row.label
     assert harness_modules()[name] == _VENDOR_WRAPS.get(name, "omnigent.inner.acp_harness")
+    assert model_env_keys()[name] == "HARNESS_ACP_MODEL"
+    assert harness_supports_model_override(name) is True
 
     caps = harness_capabilities()
     if name in _VENDOR_WRAPS:
@@ -471,3 +475,35 @@ def test_ag_acp_row_config_spawn_env_and_managed_command(
     assert normalize_permission_tier("full", harness="acp:example", legacy=False) == "full"
     with pytest.raises(ValueError, match="Unknown harness"):
         normalize_permission_tier("full", harness="unknown-harness", legacy=False)
+
+
+def test_ag_acp_spawn_env_logs_model_override(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ACP CLI catalog rows map to HARNESS_ACP_MODEL so the launch log shows the override."""
+    import logging
+
+    from omnigent.runner.app import _build_spawn_env_from_spec
+
+    monkeypatch.setattr(
+        "omnigent._platform.resolve_cli_binary",
+        lambda name, **k: "/opt/tools/agy" if name == "agy" else None,
+    )
+    monkeypatch.delenv("OMNIGENT_AG_ACP_PATH", raising=False)
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", dict)
+    caplog.set_level(logging.INFO, logger="omnigent.runner.app")
+
+    env = _build_spawn_env_from_spec(
+        _spec("ag-acp"),
+        "ag-acp",
+        model_override="model-requested",
+        session_id="conv_ag_acp_log",
+    )
+    assert env is not None
+    assert env["HARNESS_ACP_MODEL"] == "model-requested"
+    assert any(
+        "ag-acp gateway routing:" in record.getMessage()
+        and "model=model-requested" in record.getMessage()
+        for record in caplog.records
+    )

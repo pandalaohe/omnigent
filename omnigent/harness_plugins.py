@@ -980,6 +980,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     },
     model_env_keys={
         "acp": "HARNESS_ACP_MODEL",
+        **dict.fromkeys(ACP_CLI_HARNESSES, "HARNESS_ACP_MODEL"),
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
         "codex": "HARNESS_CODEX_MODEL",

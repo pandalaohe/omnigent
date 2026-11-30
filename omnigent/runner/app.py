@@ -5080,6 +5080,11 @@ def create_runner_app(
 
         spec: AgentSpec | None = None
         spec_entry: _SpecEntry | None = None
+        _model_override: str | None = (
+            init_context.envelope.snapshot.model_override
+            if init_context.envelope is not None
+            else None
+        )
         if spec_resolver is not None:
             try:
                 spec_entry = await spec_resolver(agent_id, session_id)
@@ -5167,11 +5172,8 @@ def create_runner_app(
             # fall back to a one-shot uncached GET. Both sources are read fresh
             # so a later /model switch can't reseed a stale model. Native
             # harnesses no-op (_build_spawn_env_from_spec guards on env=None).
-            _model_override = (
-                init_context.envelope.snapshot.model_override
-                if init_context.envelope is not None
-                else await _fetch_session_model_override(session_id)
-            )
+            if init_context.envelope is None:
+                _model_override = await _fetch_session_model_override(session_id)
             try:
                 spawn_env = _build_spawn_env_from_spec(
                     spec,
@@ -5847,7 +5849,7 @@ def create_runner_app(
                 recovery_turn = "history_resume"
                 _publish_turn_status(session_id, "running")
                 recovery_input_id = _trailing_user_item_id(raw_history)
-                msg_body = {
+                msg_body: _JsonObject = {
                     "usage_admission": recovery_usage_admission,
                     "input_id": recovery_input_id,
                     "turn_id": "turn_" + recovery_input_id
@@ -5859,6 +5861,8 @@ def create_runner_app(
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
+                if isinstance(_model_override, str) and _model_override:
+                    msg_body["model_override"] = _model_override
                 _begin_turn_slot(session_id, msg_body)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
@@ -5932,6 +5936,8 @@ def create_runner_app(
                         }
                     ],
                 }
+                if isinstance(_model_override, str) and _model_override:
+                    recovery_body["model_override"] = _model_override
                 if recovery_prompt is not None:
                     recovery_body["stable_id"] = recovery_id
                 if not is_native_harness(harness_name):
@@ -10919,17 +10925,17 @@ def create_runner_app(
         _model_override = msg_body.get("model_override")
         if isinstance(_model_override, str) and _model_override:
             harness_body["model_override"] = _model_override
-        # The web's stable id for this message: stamped on the turn's failure
-        # so the server can settle exactly this queued entry, not the oldest.
-        _stable_id = msg_body.get("stable_id")
-        if isinstance(_stable_id, str) and _stable_id:
-            harness_body["input_stable_id"] = _stable_id
             _logger.info(
                 "_run_turn_bg: conv=%s received model_override=%s (forwarding to harness)",
                 conv,
                 _model_override,
                 extra={"session_id": conv},
             )
+        # The web's stable id for this message: stamped on the turn's failure
+        # so the server can settle exactly this queued entry, not the oldest.
+        _stable_id = msg_body.get("stable_id")
+        if isinstance(_stable_id, str) and _stable_id:
+            harness_body["input_stable_id"] = _stable_id
         if msg_body.get("recovered") is True:
             harness_body["recovered"] = True
         harness_body.update(input_attributes(msg_body))
@@ -16201,25 +16207,43 @@ def create_runner_app(
                 if not all_new:
                     continue
                 new_items = await _load_history_as_input(session_id, items=all_new)
-                # A forward can join the queue during either history await.
+                pre_fetch_epoch = _turn_bind_epoch.get(session_id)
+                # Filtering queued messages must not promote an older input to replay.
+                replay_item = new_items[-1] if new_items else {}
+                replay_item_id = replay_item.get("id")
+                catchup_model_override: str | None = None
+                if (
+                    session_id not in _active_turns
+                    and replay_item.get("role") == "user"
+                    and not _trailing_nonreplayable_item(
+                        all_new, _session_harness_name(session_id)
+                    )
+                    and not (
+                        isinstance(replay_item_id, str)
+                        and any(
+                            body.get("persisted_item_id") == replay_item_id
+                            for body in _session_message_buffers.get(session_id, ())
+                        )
+                    )
+                ):
+                    catchup_model_override = await _fetch_session_model_override(session_id)
+                # A forward can join the queue during any catch-up await.
                 # Leave its history and admission metadata to the FIFO drain.
                 queued_item_ids = {
                     item_id
                     for body in _session_message_buffers.get(session_id, ())
                     if isinstance(item_id := body.get("persisted_item_id"), str) and item_id
                 }
-                # Filtering queued messages must not promote an older input to replay.
-                replay_item = new_items[-1] if new_items else {}
-                replay_item_id = replay_item.get("id")
                 if queued_item_ids:
                     new_items = [
                         item for item in new_items if item.get("id") not in queued_item_ids
                     ]
-                _session_histories.setdefault(session_id, []).extend(
-                    new_items,
-                )
+                if session_id not in _session_histories:
+                    continue
+                _session_histories[session_id].extend(new_items)
                 if (
                     session_id not in _active_turns
+                    and _turn_bind_epoch.get(session_id) == pre_fetch_epoch
                     and replay_item.get("role") == "user"
                     and (
                         not isinstance(replay_item_id, str)
@@ -16238,6 +16262,8 @@ def create_runner_app(
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
                     }
+                    if catchup_model_override:
+                        msg_body["model_override"] = catchup_model_override
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(
                             msg_body,
