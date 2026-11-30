@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -730,17 +730,148 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+@pytest.mark.parametrize(("harness", "prefix"), [("pi-native", "skill:"), ("pi", "")])
+def test_pi_provider_uses_cli_skill_roots(tmp_path: Path, harness: str, prefix: str) -> None:
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    repository = tmp_path / "repo"
+    workspace = repository / "child"
+    (repository / ".git").mkdir(parents=True)
+    _write_skill(workspace / ".pi" / "skills", "project")
+    _write_skill(workspace / ".agents" / "skills", "portable-child")
+    _write_skill(repository / ".agents" / "skills", "portable-repo")
+    _write_skill(home / ".pi" / "agent" / "skills", "personal")
+    _write_skill(home / ".agents" / "skills", "portable-user")
+    _write_skill(home / ".pi" / "agent" / "skills", "project")
+    _write_skill(home / ".agents" / "skills", "project")
+    (home / ".agents" / "skills" / "project" / "SKILL.md").write_text(
+        "---\nname: personal-project\ndescription: Personal project.\n---\nbody\n"
+    )
+    _write_skill(repository / ".pi" / "skills", "parent-pi")
+    _write_skill(tmp_path / ".agents" / "skills", "above-repo")
+    _write_skill(workspace / ".pi" / "skills" / "group" / "nested", "deep")
+    (home / ".pi" / "agent" / "trust.json").write_text(json.dumps({str(repository): True}))
+
+    ctx = _ctx(workspace, home)
+    out = resolve_harness_skills(ctx, harness)
+    assert [skill.name for skill in out] == [
+        f"{prefix}{name}"
+        for name in (
+            "deep",
+            "project",
+            "portable-child",
+            "portable-repo",
+            "personal",
+            "portable-user",
+            "personal-project",
+        )
+    ]
+    assert out[1].skill_dir == workspace / ".pi" / "skills" / "project"
+    assert resolve_harness_skills(replace(ctx, skills_filter="none"), harness) == []
+    selected = resolve_harness_skills(replace(ctx, skills_filter=["personal"]), harness)
+    assert [skill.name for skill in selected] == [f"{prefix}personal"]
+
+
+def test_pi_provider_uses_configured_agent_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "repo"
+    _write_skill(home / ".pi" / "agent" / "skills", "default")
+    _write_skill(workspace / "profile" / "skills", "configured")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", "profile")
+
+    ctx = skill_source_context_from_env(roots=(workspace,), harness="pi-native")
+
+    assert [skill.name for skill in resolve_harness_skills(ctx, "pi-native")] == [
+        "skill:configured"
+    ]
+
+
+def test_pi_skill_roots_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.spec.skill_sources import _pi_skill_dirs
+
+    home = PureWindowsPath(r"C:\Temp\home")
+    repo = PureWindowsPath(r"D:\work\repo")
+    workspace = repo / "app"
+    monkeypatch.setattr(
+        "omnigent.spec.skill_sources.repo_scope_dirs", lambda *_args, **_kwargs: [workspace, repo]
+    )
+    ctx = SkillSourceContext(roots=(workspace,), home=home, skills_filter="all", bundle_dir=None)
+
+    assert [path for path, _ in _pi_skill_dirs(ctx, project_trusted=True)] == [
+        PureWindowsPath(r"D:\work\repo\app\.pi\skills"),
+        PureWindowsPath(r"D:\work\repo\app\.agents\skills"),
+        PureWindowsPath(r"D:\work\repo\.agents\skills"),
+        PureWindowsPath(r"C:\Temp\home\.pi\agent\skills"),
+        PureWindowsPath(r"C:\Temp\home\.agents\skills"),
+    ]
+
+
+def test_pi_windows_trust_uses_the_first_case_insensitive_decision() -> None:
+    from omnigent.spec.skill_sources import _pi_recorded_trust
+
+    workspace = PureWindowsPath(r"D:\work\repo\app")
+    decisions = {
+        r"D:\work": True,
+        r"D:\WORK\repo": False,
+        r"d:\work\REPO": True,
+    }
+    assert _pi_recorded_trust(workspace, decisions) is False
+    assert _pi_recorded_trust(workspace, dict(reversed(list(decisions.items())))) is True
+
+
+@pytest.mark.parametrize("trust", [None, False])
+def test_pi_denied_project_skills_stay_out_of_menu_and_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust: bool | None
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    workspace = tmp_path / "workspace"
+    _write_skill(workspace / ".pi" / "skills", "project")
+    _write_skill(workspace / ".agents" / "skills", "portable-project")
+    agent_dir = home / ".pi" / "agent"
+    _write_skill(agent_dir / "skills", "personal")
+    if trust is not None:
+        (agent_dir / "settings.json").write_text('{"defaultProjectTrust":"always"}')
+        (agent_dir / "trust.json").write_text(json.dumps({str(workspace): trust}))
+    spec = _agent_spec("pi-native")
+
+    assert [skill.name for skill in resolve_session_skills(spec, (workspace,), None)] == [
+        "skill:personal"
+    ]
+    assert [skill.name for skill in resolve_session_skill_registry(spec, (workspace,), None)] == [
+        "personal"
+    ]
+
+
+@pytest.mark.posix_only
+def test_pi_trusted_project_skips_links_outside_the_allowed_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "repo"
+    agent_dir = home / ".pi" / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "settings.json").write_text('{"defaultProjectTrust":"always"}')
+    config_home = tmp_path / "config"
+    _write_config(config_home, "skills: {}\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    skills = workspace / ".pi" / "skills"
+    _write_skill(skills, "safe")
+    outside = tmp_path / "outside"
+    _write_skill(outside, "directory-link")
+    (skills / "directory-link").symlink_to(outside / "directory-link", target_is_directory=True)
+    (skills / "file-link").mkdir()
+    (skills / "file-link" / "SKILL.md").symlink_to(outside / "directory-link" / "SKILL.md")
+    (skills / "loop").symlink_to(skills, target_is_directory=True)
+
+    ctx = _ctx(workspace, home)
+    assert [skill.name for skill in resolve_harness_skills(ctx, "pi-native")] == ["skill:safe"]
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(
@@ -1626,6 +1757,7 @@ def _agent_spec(harness: str) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        tool_groups=ToolGroupsConfig(memory=False),
     )
 
 
@@ -1649,25 +1781,28 @@ def test_session_registry_keeps_a_non_invocable_claude_skill(
     assert menu == []
 
 
-def test_pi_session_registry_keeps_the_generic_walk(
+def test_pi_session_registry_keeps_the_generic_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pi's registry is bundled + the generic walk; its empty provider never runs."""
-    from omnigent.spec.parser import discover_host_skills
-
     home = tmp_path / "home"
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
     workspace = tmp_path / "ws"
     _write_skill(workspace / ".claude" / "skills", "ws-skill")
     _write_skill(home / ".claude" / "skills", "claude-skill")
     _write_skill(home / ".agents" / "skills", "agents-skill")
+    _write_skill(home / ".pi" / "agent" / "skills", "ws-skill", user_invocable=False)
     spec = _agent_spec("pi-native")
 
     registry = resolve_session_skill_registry(spec, (workspace,), None)
+    menu = resolve_session_skills(spec, (workspace,), None)
 
-    assert [s.name for s in registry] == [s.name for s in discover_host_skills(workspace, "all")]
-    assert {s.name for s in registry} == {"ws-skill", "claude-skill", "agents-skill"}
+    assert [s.name for s in registry] == ["ws-skill", "agents-skill", "claude-skill"]
+    assert registry[0].skill_dir == home / ".pi" / "agent" / "skills" / "ws-skill"
+    assert [s.name for s in menu] == ["skill:agents-skill"]
 
 
 def test_session_skill_roots_dedup_and_fallback(tmp_path: Path) -> None:
@@ -1716,6 +1851,7 @@ def test_session_registry_survives_a_deleted_cwd(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
         skills=[bundled],
+        tool_groups=ToolGroupsConfig(memory=False),
     )
     gone = tmp_path / "gone"
     gone.mkdir()

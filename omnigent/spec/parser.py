@@ -2869,7 +2869,7 @@ def _with_legacy_skill_names(skills: list[SkillSpec]) -> list[SkillSpec]:
     ]
 
 
-def _parse_skill(skill_md: Path) -> SkillSpec:
+def _parse_skill(skill_md: Path, *, text: str | None = None) -> SkillSpec:
     """
     Parse a single ``SKILL.md`` file into a :class:`SkillSpec`.
 
@@ -2881,6 +2881,7 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
 
     :param skill_md: Path to the ``SKILL.md`` file, e.g.
         ``skills/code-review/SKILL.md``.
+    :param text: Contents when the caller already performed a scoped read.
     :returns: A populated :class:`SkillSpec`.
     :raises OmnigentError: If the file cannot be read, or the
         frontmatter is missing, malformed, or lacks required fields.
@@ -2889,7 +2890,8 @@ def _parse_skill(skill_md: Path) -> SkillSpec:
         ``strict=False``) can catch them uniformly.
     """
     try:
-        text = skill_md.read_text(encoding="utf-8")
+        if text is None:
+            text = skill_md.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         # UnicodeDecodeError (a non-UTF-8 SKILL.md) is a ValueError, not an
         # OSError — funnel it through OmnigentError too so the lenient

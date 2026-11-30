@@ -8,9 +8,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from omnigent.spec.skill_files import read_scoped_skill_text
 from omnigent.spec.types import SkillSpec
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins import ReadSkillFileTool
+from omnigent.tools.builtins.load_skill import list_skill_resources
 from omnigent.tools.builtins.read_skill_file import _is_plain_relative
 
 
@@ -69,6 +71,38 @@ def test_read_skill_file_returns_content(
     )
     assert "# Style Guide" in result
     assert "snake_case" in result
+
+
+@pytest.mark.posix_only
+def test_project_skill_resource_stays_bound_to_the_discovered_directory(
+    tmp_path: Path, tool_ctx: ToolContext
+) -> None:
+    workspace = tmp_path.resolve() / "workspace"
+    skill_dir = workspace / ".pi" / "skills" / "example"
+    skill_dir.mkdir(parents=True)
+    path = skill_dir / "notes.md"
+    path.write_text("project resource", encoding="utf-8")
+    skill = SkillSpec(
+        name="example",
+        description="Example.",
+        content="Example instructions.",
+        skill_dir=skill_dir,
+        constrain_resource_reads=True,
+    )
+    tool = ReadSkillFileTool([skill])
+    arguments = json.dumps({"skill_name": "example", "path": "notes.md"})
+    assert tool.invoke(arguments, tool_ctx) == "project resource"
+
+    outside = tmp_path / "other"
+    outside.mkdir()
+    (outside / "notes.md").write_text("outside resource", encoding="utf-8")
+    skill_dir.rename(skill_dir.with_name("previous-example"))
+    skill_dir.symlink_to(outside, target_is_directory=True)
+
+    assert tool.invoke(arguments, tool_ctx).startswith("Error:")
+    assert list_skill_resources(skill) == []
+    with pytest.raises(OSError):
+        read_scoped_skill_text(path, (workspace,))
 
 
 def test_read_skill_file_unknown_skill(

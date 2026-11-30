@@ -956,6 +956,8 @@ class SkillSpec:
         ``name``, e.g. ``"Simplified Technical English (ASD-STE100)"``.
         May contain spaces. ``None`` when it equals :attr:`name` or the
         source supplies no label (in-memory or CLI-listed skills).
+    :param constrain_resource_reads: Require scoped opens from the canonical
+        directory recorded during project skill discovery.
     """
 
     name: str
@@ -964,6 +966,7 @@ class SkillSpec:
     skill_dir: Path | None = None
     user_invocable: bool = True
     display_name: str | None = None
+    constrain_resource_reads: bool = False
 
 
 @dataclass

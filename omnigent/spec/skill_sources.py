@@ -21,7 +21,7 @@ import stat
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Literal, cast
 
 import yaml
@@ -38,6 +38,7 @@ from omnigent.spec.parser import (
     skill_matches_names,
 )
 from omnigent.spec.repo_scope import repo_scope_dirs
+from omnigent.spec.skill_files import read_scoped_skill_text
 from omnigent.spec.types import AgentSpec, SkillSpec
 
 _log = logging.getLogger(__name__)
@@ -107,6 +108,8 @@ class SkillSourceContext:
         (``$CODEX_HOME``), else ``None`` for the ``home/.codex`` default;
         injected so tests can pin it. Used only for native codex, mirroring
         the terminal, which honors ``$CODEX_HOME`` for its skills.
+    :param pi_agent_dir: Pi's user config root when resolved for the host,
+        else ``None`` for the ``home/.pi/agent`` default.
     :param is_native: Whether the session's harness is a native CLI harness.
         Set by :func:`resolve_harness_skills` from the harness id. Gates the
         terminal-matching resolution (including config-home tiers)
@@ -129,6 +132,7 @@ class SkillSourceContext:
     is_native: bool = False
     claude_portable_skills: bool = True
     warnings: list[str] | None = None
+    pi_agent_dir: Path | None = None
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -144,15 +148,24 @@ def skill_source_context_from_env(
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    family = _harness_family(harness)
+    home = Path.home()
     codex_home: Path | None = None
-    if _harness_family(harness) == "codex":
+    pi_agent_dir: Path | None = None
+    if family == "codex":
         from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
         # Nested runners can inherit a private Codex home; use its original source.
         codex_home = _codex_home_config_source_from_env()
+    elif family == "pi":
+        from omnigent.harnesses.pi_native.credentials import global_pi_agent_dir
+
+        pi_agent_dir = global_pi_agent_dir(workspace=roots[0] if roots else None)
+        if os.name == "nt" and (portable_home := os.environ.get("HOME")):
+            home = Path(portable_home)
     return SkillSourceContext(
         roots=roots,
-        home=Path.home(),
+        home=home,
         skills_filter=skills_filter,
         bundle_dir=bundle_dir,
         claude_config_dir=(
@@ -161,6 +174,7 @@ def skill_source_context_from_env(
         codex_home=codex_home,
         claude_portable_skills=host_skill_settings().claude_portable_skills,
         warnings=warnings,
+        pi_agent_dir=pi_agent_dir,
     )
 
 
@@ -305,7 +319,13 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
         internal orchestration skills, not user-typeable slash commands
         (applied uniformly across every harness).
     """
-    return [s for s in _harness_skills(ctx, harness) if s.user_invocable]
+    from omnigent.harness_aliases import canonicalize_harness
+
+    skills = [s for s in _harness_skills(ctx, harness) if s.user_invocable]
+    if canonicalize_harness(harness) == "pi-native":
+        # Pi's terminal dispatches skills as /skill:<frontmatter name>.
+        return [replace(skill, name=f"skill:{skill.name}") for skill in skills]
+    return skills
 
 
 def session_skill_roots(cwd: Path | None, bundle_workdir: Path | None) -> tuple[Path, ...]:
@@ -412,6 +432,13 @@ def _session_skills(
         host_skills = resolve_harness_skills(ctx, harness)
     elif _harness_family(harness) in ("claude", "codex"):
         host_skills = _harness_skills(ctx, harness)
+    elif _harness_family(harness) == "pi":
+        # Portable skills go through Pi's project trust check. Keep the
+        # previous Claude fallback for skills explicitly requested via tools.
+        host_skills = [
+            *_harness_skills(ctx, harness),
+            *discover_host_skills(roots[0], spec.skills_filter, include_agents=False),
+        ]
     elif _harness_family(harness) == "antigravity":
         # Keep .agents/skills entries first so workspace skills preserve their
         # directory-name key alongside frontmatter aliases, then merge agy's
@@ -491,8 +518,9 @@ def resolve_session_skill_registry(
     user-invocable filter. Antigravity CLI harnesses (``antigravity-native``,
     ``ag-acp``) merge the menu's agy roots ahead of the portable-first generic
     walk so ``~/.gemini`` skills and enabled plugins are loadable alongside
-    ancestor and ``~/.agents/skills`` entries. Other harnesses use the generic
-    walk at the first root. Bundled skills take precedence in all cases.
+    ancestor and ``~/.agents/skills`` entries. Pi uses its own roots first and
+    retains the generic walk as a tool fallback. Other harnesses use the
+    generic walk at the first root. Bundled skills take precedence in all cases.
 
     :param harness: The harness whose sources to use; ``None`` means the
         spec's declared harness.
@@ -1261,9 +1289,7 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """
     agy's own skills: enabled ``~/.gemini`` plugins plus shipped builtins.
 
-    agy owns a host-skill mechanism (a ``/skills`` TUI listing backed by
-    :func:`_agy_skill_dirs`), and unlike Pi's that mechanism is enumerable — so
-    agy gets a real provider rather than a no-op. It deliberately does NOT
+    agy's ``/skills`` TUI listing is backed by :func:`_agy_skill_dirs`. It does not
     compose with :func:`_generic_host_skills` (the way ``claude`` does): the
     generic walk sources ``~/.claude/skills``, which are Claude's, not agy's.
     The menu lists what this agent actually has, matching codex/cursor.
@@ -1306,32 +1332,129 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     return out
 
 
+def _pi_recorded_trust(workspace: PurePath, decisions: dict[str, object]) -> bool | None:
+    """Use Pi's nearest directory and first matching decision on case-folding paths."""
+    recorded: dict[PurePath, bool] = {}
+    for path, decision in decisions.items():
+        if isinstance(decision, bool):
+            recorded.setdefault(type(workspace)(path), decision)
+    return next(
+        (
+            recorded[directory]
+            for directory in (workspace, *workspace.parents)
+            if directory in recorded
+        ),
+        None,
+    )
+
+
+def _pi_project_trusted(workspace: Path, agent_dir: Path) -> bool:
+    """Read the durable Pi trust decision for the workspace or its nearest ancestor."""
+    trust_path = agent_dir / "trust.json"
+    decisions = _read_json(trust_path)
+    if (decisions is None and trust_path.exists()) or any(
+        value is not None and not isinstance(value, bool) for value in (decisions or {}).values()
+    ):
+        return False
+    decision = _pi_recorded_trust(workspace, decisions or {})
+    if decision is not None:
+        return decision
+    return (_read_json(agent_dir / "settings.json") or {}).get("defaultProjectTrust") == "always"
+
+
+def _pi_skill_dirs(
+    ctx: SkillSourceContext, *, project_trusted: bool
+) -> list[tuple[Path, Path | None]]:
+    """Pi's automatic roots and the scope of each project root's file access."""
+    dirs: list[tuple[Path, Path | None]] = []
+    portable_user = ctx.home / ".agents" / "skills"
+    if ctx.roots and project_trusted:
+        workspace = ctx.roots[0]
+        project_dirs = repo_scope_dirs(workspace, home=None, outside_repo="ancestors")
+        if project_dirs and project_dirs[0] == workspace:
+            dirs.append((workspace / ".pi" / "skills", workspace))
+            dirs.extend(
+                (candidate, project)
+                for project in project_dirs
+                if (candidate := project / ".agents" / "skills") != portable_user
+            )
+    agent_dir = ctx.pi_agent_dir or ctx.home / ".pi" / "agent"
+    dirs.extend(((agent_dir / "skills", None), (portable_user, None)))
+    return dirs
+
+
+def _pi_directory_skills(root: Path, allowed_roots: tuple[Path, ...] | None) -> list[SkillSpec]:
+    """Read declared directory skills, pruning loops and out-of-scope project links."""
+
+    def permitted(resolved: Path) -> bool:
+        return allowed_roots is None or any(
+            resolved.is_relative_to(base) for base in allowed_roots
+        )
+
+    if not permitted(Path(os.path.realpath(root))):
+        return []
+    skills: list[SkillSpec] = []
+    seen: set[Path] = set()
+    for current, dirs, files in os.walk(root, followlinks=True):
+        directory = Path(current)
+        resolved = Path(os.path.realpath(directory))
+        if resolved in seen or not permitted(resolved):
+            dirs.clear()
+            continue
+        seen.add(resolved)
+        skill_md = directory / "SKILL.md"
+        if "SKILL.md" in files:
+            dirs.clear()
+            try:
+                if allowed_roots is None:
+                    if not skill_md.is_file():
+                        continue
+                    skill = _parse_skill(skill_md)
+                else:
+                    source = skill_md.resolve(strict=True)
+                    text = read_scoped_skill_text(source, allowed_roots)
+                    skill = replace(
+                        _parse_skill(skill_md, text=text),
+                        skill_dir=resolved,
+                        constrain_resource_reads=True,
+                    )
+            except (OmnigentError, OSError, UnicodeError, RuntimeError):
+                continue
+            if skill.description.strip():
+                skills.append(skill)
+            continue
+        dirs[:] = sorted(
+            name
+            for name in dirs
+            if not name.startswith(".")
+            and name != "node_modules"
+            and permitted(Path(os.path.realpath(directory / name)))
+        )
+    return skills
+
+
 def pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
-    """
-    Pi exposes no *extra* discoverable skills to the menu.
-
-    Pi has its **own** host-skill mechanism: it loads bundle skills via
-    ``--skill`` (already carried by ``spec.skills``, which the runner
-    unions in separately) and runs its own auto-discovery at runtime,
-    sourcing from Pi's internal extension layout. omnigent can't enumerate
-    that layout to name/resolve those skills for the menu, so listing any
-    would risk surfacing a command Pi can't invoke. Hence the explicit
-    no-op (under-report when unsure).
-
-    This is why Pi gets a dedicated provider rather than the generic
-    ``~/.claude/skills`` fallback: the fallback's skills are resolvable by
-    omnigent on harnesses that have *no* host-skill mechanism of their own
-    (the unregistered SDK/CLI harnesses — antigravity, qwen — which route a
-    typed skill through omnigent's own resolve+inject), but Pi's competing,
-    unenumerable mechanism makes that fallback unsafe. The distinction is
-    "does the harness own an unenumerable host-skill mechanism", not the
-    vendor.
-
-    :param ctx: Session discovery context (unused).
-    :returns: Always an empty list.
-    """
-    del ctx
-    return []
+    """Discover directory skills from Pi's workspace and user roots."""
+    if ctx.skills_filter == "none":
+        return []
+    filter_names = set(ctx.skills_filter) if isinstance(ctx.skills_filter, list) else None
+    agent_dir = ctx.pi_agent_dir or ctx.home / ".pi" / "agent"
+    if ctx.roots:
+        workspace = Path(os.path.realpath(ctx.roots[0]))
+        ctx = replace(ctx, roots=(workspace, *ctx.roots[1:]))
+        trusted = _pi_project_trusted(workspace, agent_dir)
+    else:
+        trusted = False
+    trusted_links = host_skill_settings().trusted_link_roots if trusted else ()
+    skills: list[SkillSpec] = []
+    for skills_dir, scope in _pi_skill_dirs(ctx, project_trusted=trusted):
+        allowed = None if scope is None else (scope, *trusted_links)
+        skills.extend(
+            replace(skill, name=skill.display_name or skill.name, display_name=None)
+            for skill in _pi_directory_skills(skills_dir, allowed)
+            if filter_names is None or skill_matches_names(skill, filter_names)
+        )
+    return skills
 
 
 def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
@@ -1401,17 +1524,7 @@ def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 # _generic_host_skills in resolve_harness_skills — the ~/.claude/skills walk,
 # whose skills omnigent resolves+injects regardless of vendor.
 #
-# The dividing line is whether the harness owns a host-skill mechanism, and if
-# so whether omnigent can enumerate it:
-#
-#   no mechanism            -> generic walk (omnigent injects the skill text)
-#   mechanism, enumerable   -> dedicated provider listing what the agent has
-#                              (claude, codex, cursor, antigravity/agy)
-#   mechanism, unenumerable -> explicit no-op (pi) — listing anything would
-#                              risk surfacing a command the harness can't run
-#
-# agy moved from the first row to the second when it gained plugin + builtin
-# skills; it is enumerable (see antigravity_host_skills), so it lists its own.
+# Dedicated providers list the sources belonging to each harness.
 _SKILL_SOURCES: dict[str | None, SkillSource] = {
     "claude": claude_host_skills,
     "codex": codex_host_skills,
