@@ -9937,6 +9937,28 @@ def test_automatic_clear_rechecks_live_status_before_keys(
     assert composer.submitted == [""]
 
 
+def test_automatic_clear_accepts_hook_when_screen_verification_fails(tmp_path, monkeypatch):
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=_TEST_TMUX_SOCKET, tmux_target="claude:0.0")
+    composer = _EditableComposer("", cursor=0)
+    composer.install(monkeypatch)
+    monkeypatch.setattr(claude_native_bridge, "_claude_turn_running", lambda *a: False)
+    monkeypatch.setattr(
+        claude_native_bridge, "_reclaim_and_wait_for_prompt", lambda *a, **kw: None
+    )
+
+    def verify(*args, **kwargs):
+        claude_native_bridge.record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "SessionStart", "source": "clear", "session_id": "fresh"},
+        )
+        raise claude_native_bridge.ClaudePaneBusy("Claude already started the next turn")
+
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", verify)
+    claude_native_bridge.inject_slash_command(bridge_dir, command="/clear", require_idle=True)
+    assert composer.submitted == ["/clear"]
+
+
 @pytest.mark.parametrize("phase", ["before_enter", "enter_retry"])
 @pytest.mark.parametrize("failure", ["clear_failed", "capture_unavailable"])
 def test_automatic_clear_abort_reports_unconfirmed_draft(tmp_path, monkeypatch, phase, failure):

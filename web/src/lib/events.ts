@@ -543,6 +543,11 @@ export interface CompactionFailed {
   type: "compaction_failed";
 }
 
+/** `session.compaction_count.changed` — a committed compaction or round reset. */
+export interface SessionCompactionCountChanged {
+  type: "session_compaction_count_changed";
+}
+
 // ── Async client-tool cancel ─────────────────────────────
 
 /**
@@ -1181,6 +1186,7 @@ export type StreamEvent =
   | CompactionInProgress
   | CompactionCompleted
   | CompactionFailed
+  | SessionCompactionCountChanged
   | ClientTaskCancel
   | ElicitationRequest
   | ElicitationResolved

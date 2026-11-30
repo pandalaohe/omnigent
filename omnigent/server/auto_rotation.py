@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.errors import StaleCursorError
 from omnigent.server.schemas import AutoRotationStatus, RotationRequestState
 from omnigent.server.session_collab import collab_owner_for
 from omnigent.server.user_preferences_store import SESSION_COLLAB_NAMESPACE, _parse_collab_settings
 from omnigent.stores.conversation_store import (
+    COMPACTION_COUNT_CAP,
     ROTATE_REQUESTED_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
+    CompactionStats,
     ConversationNotFoundError,
     LabelGroupChange,
 )
@@ -38,10 +41,13 @@ INFERRED_COMPACTIONS_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}inferred_compacti
 INJECTED_REVISION_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}injected_revision"
 ATTEMPT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}attempt"
 INJECTED_ATTEMPT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}injected_attempt"
+INJECTED_AT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}injected_at"
 FAILED_ATTEMPT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}failed_attempt"
 ATTEMPT_ITEM_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}attempt_item"
 ATTEMPT_COMPACTIONS_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}attempt_compactions"
 DRAFT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}draft_may_remain"
+COMPACTIONS_AFTER_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}compactions_after"
+RECONCILED_CLEAR_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}reconciled_clear"
 
 
 def rotation_attempt(labels: Mapping[str, str], revision: int | str) -> str:
@@ -97,6 +103,28 @@ def compaction_point(conv: Conversation, harness: str | None) -> int | None:
     if window is not None and harness in {"pi", "pi-native"} and window > 32768:
         return window - 16384
     return window
+
+
+def _round_compaction_stats(conv: Conversation, store: ConversationStore) -> CompactionStats:
+    baseline = conv.labels.get(COMPACTIONS_AFTER_LABEL_KEY)
+    if not baseline:
+        return store.get_compaction_stats(conv.id)
+    epoch, _, item_id = baseline.partition(":")
+    try:
+        items = store.list_items(
+            conv.id, before=item_id, order="desc", type="compaction", limit=COMPACTION_COUNT_CAP
+        ).data
+    except StaleCursorError:
+        # A deleted baseline item still marks a round boundary in time.
+        boundary = _label_int(epoch) or 0
+        items = [
+            item
+            for item in store.list_items(
+                conv.id, order="desc", type="compaction", limit=COMPACTION_COUNT_CAP
+            ).data
+            if item.created_at > boundary
+        ]
+    return CompactionStats(len(items), max((item.created_at for item in items), default=None))
 
 
 def auto_rotation_for(
@@ -178,7 +206,7 @@ def auto_rotation_for(
             status.compactions = _label_int(conv.labels.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0
             status.round_marker = status.compactions
         else:
-            stats = conversation_store.get_compaction_stats(conv.id)
+            stats = _round_compaction_stats(conv, conversation_store)
             status.compactions = stats.count
             status.round_marker = (stats.last_compaction_at or 0) * 1_000_000
         status.due = (

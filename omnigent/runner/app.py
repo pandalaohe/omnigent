@@ -7391,8 +7391,6 @@ def create_runner_app(
             if started is not None:
                 if int(started[0].split(":", 1)[0]) > revision:
                     return "superseded"
-                if started[1] == "draft_may_remain":
-                    return "draft_may_remain"
                 if started[0] == attempt:
                     return started[1]
             if labels.get(INJECTED_ATTEMPT_LABEL_KEY) == attempt:
@@ -7444,6 +7442,7 @@ def create_runner_app(
                     f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}/handover/injection",
                     json={
                         "archive_revision": str(snapshot["archive_revision"]),
+                        "injection_started_at": str(time.time_ns() // 1_000_000),
                         "attempt": labels.get(ATTEMPT_LABEL_KEY, "")
                         if isinstance(labels, dict)
                         else "",

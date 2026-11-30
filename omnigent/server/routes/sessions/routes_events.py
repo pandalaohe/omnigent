@@ -382,6 +382,7 @@ from omnigent.server.schemas import (
     ElicitationRequestParams,
     ErrorDetail,
     McpServerStartup,
+    SessionCompactionCountChangedEvent,
     SessionEventInput,
 )
 from omnigent.server.session_collab import AGENT_SESSION_HEADER, collab_owner_for
@@ -4287,6 +4288,13 @@ def register_events_routes(
                 session_id,
                 [item],
             )
+            if not persisted[0].deduplicated:
+                session_stream.publish(
+                    session_id,
+                    SessionCompactionCountChangedEvent(
+                        type="session.compaction_count.changed"
+                    ).model_dump(exclude_none=True),
+                )
             return {
                 "queued": True,
                 "item_id": persisted[0].id,

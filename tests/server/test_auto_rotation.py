@@ -203,7 +203,12 @@ async def test_fresh_round_and_due_boundaries(runtime_init, db_uri):
     assert (await usage({"context_tokens": 150000})).due
 
 
-async def test_capped_count_still_observes_new_compaction_round(runtime_init, db_uri):
+@pytest.mark.parametrize("cleared_round", [False, True])
+async def test_capped_count_still_observes_new_compaction_round(
+    runtime_init, db_uri, cleared_round
+):
+    from omnigent.server.auto_rotation import COMPACTIONS_AFTER_LABEL_KEY
+
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(harness_override="codex-native")
     store.set_labels(
@@ -217,6 +222,12 @@ async def test_capped_count_still_observes_new_compaction_round(runtime_init, db
     with patch(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", return_value=1_700_000_000
     ):
+        if cleared_round:
+            _compact(store, conv.id)
+            prior = store.list_items(conv.id, type="compaction", limit=1).data[0]
+            store.set_labels(
+                conv.id, {COMPACTIONS_AFTER_LABEL_KEY: f"{prior.created_at}:{prior.id}"}
+            )
         store.append(
             conv.id,
             [

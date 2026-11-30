@@ -30,6 +30,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.forwarder import (
     forward_claude_transcript_to_session,
 )
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -786,6 +787,172 @@ async def test_clear_successor_refusal_preserves_reason_and_handover_recovery(
     ):
         assert private_fragment not in text
         assert private_fragment not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanently_refused", [False, True])
+async def test_clear_successor_conflict_retries_receipt_without_creating_another_successor(
+    tmp_path: Path,
+    permanently_refused: bool,
+) -> None:
+    directory = prepare_bridge_dir("conv_old", bridge_id="shared", workspace=tmp_path)
+    record_hook_event(
+        directory, {"hook_event_name": "SessionStart", "source": "clear", "session_id": "cleared"}
+    )
+    successor_calls = 0
+    receipts = []
+    notices = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal successor_calls
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent",
+                    "archive_revision": 0,
+                    "labels": {
+                        "omnigent.rotate_requested": "0",
+                        "omnigent.auto_rotation_state.attempt": "active",
+                    },
+                },
+            )
+        if request.url.path.endswith("/successor"):
+            successor_calls += 1
+            return httpx.Response(409, json={"error": {"code": "conflict"}})
+        if request.url.path.endswith("/handover/injection"):
+            assert request.url.path == "/v1/sessions/conv_old/handover/injection"
+            receipts.append(json.loads(request.content))
+            if permanently_refused:
+                return httpx.Response(403)
+            if len(receipts) == 1:
+                raise httpx.ReadTimeout("reply lost")
+            return httpx.Response(200, json={"status": "reconciled"})
+        assert request.url.path == "/v1/sessions/conv_old/events"
+        notices.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        state = forwarder.HookForwardState(event_cursor=0)
+        if permanently_refused:
+            assert (
+                await forwarder._maybe_rotate_session_on_clear(
+                    client=client, session_id="conv_old", bridge_dir=directory, state=state
+                )
+                is None
+            )
+        else:
+            with pytest.raises(httpx.ReadTimeout):
+                await forwarder._maybe_rotate_session_on_clear(
+                    client=client, session_id="conv_old", bridge_dir=directory, state=state
+                )
+        for _ in range(2):
+            state = forwarder._read_hook_state(directory)
+            assert state is not None
+            assert (
+                await forwarder._maybe_rotate_session_on_clear(
+                    client=client, session_id="conv_old", bridge_dir=directory, state=state
+                )
+                is None
+            )
+            record_hook_event(
+                directory,
+                {"hook_event_name": "SessionStart", "source": "clear", "session_id": "cleared"},
+            )
+    assert successor_calls == 1
+    assert len(receipts) == (1 if permanently_refused else 2)
+    assert all(receipt == receipts[0] for receipt in receipts)
+    assert receipts[0]["attempt"] == "active" and receipts[0]["archive_revision"] == "0"
+    assert int(receipts[0]["clear_observed_at"]) > 0
+    assert len(notices) == 1
+    assert ("fresh compaction count" in notices[0]["data"]["content"][0]["text"]) is (
+        not permanently_refused
+    )
+
+
+@pytest.mark.asyncio
+async def test_forwarder_keeps_clear_checkpoint_when_a_prior_hook_is_in_the_same_poll(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = prepare_bridge_dir("conv_old", bridge_id="shared", workspace=tmp_path)
+    transcript = tmp_path / "cleared.jsonl"
+    transcript.touch()
+    record_hook_event(
+        directory, {"hook_event_name": "SessionStart", "source": "startup", "session_id": "old"}
+    )
+    record_hook_event(
+        directory,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "clear",
+            "session_id": "cleared",
+            "transcript_path": str(transcript),
+        },
+    )
+    successor_calls = []
+    receipt_calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_old" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent",
+                    "archive_revision": 0,
+                    "labels": {"omnigent.rotate_requested": "0"},
+                },
+            )
+        if request.url.path.endswith("/successor"):
+            successor_calls.append(request.url.path)
+            return httpx.Response(409, json={"error": {"reason": "host_admission_busy"}})
+        if request.url.path.endswith("/handover/injection"):
+            receipt_calls.append(request.url.path)
+            if len(receipt_calls) == 1:
+                record_hook_event(
+                    directory,
+                    {
+                        "hook_event_name": "Stop",
+                        "session_id": "cleared",
+                        "transcript_path": str(transcript),
+                    },
+                )
+            return httpx.Response(403)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        "omnigent.cli_auth.open_server_client",
+        lambda base_url, **_: httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(handler)
+        ),
+    )
+
+    def after_stop() -> bool:
+        state = forwarder._read_hook_state(directory)
+        return state is not None and state.event_cursor >= 3
+
+    task = asyncio.create_task(
+        forward_claude_transcript_to_session(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_old",
+            bridge_dir=directory,
+            agent_name="claude",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await poll_until_async(after_stop, timeout_s=5)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert len(successor_calls) == len(receipt_calls) == 1
+    state = forwarder._read_hook_state(directory)
+    assert state is not None and state.last_clear is not None and state.last_clear[0] == "cleared"
 
 
 @pytest.mark.asyncio

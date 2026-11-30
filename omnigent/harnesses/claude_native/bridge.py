@@ -7371,6 +7371,34 @@ def _inject_slash_command_into_pane(
     # not interrupt an in-flight generation.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     check_idle()
+    clear_boundary = (
+        capture_submit_boundary(bridge_dir / _HOOKS_FILE, read_claude_session_id(bridge_dir) or "")
+        if require_idle and command == "/clear"
+        else None
+    )
+    submitted = False
+
+    def clear_observed() -> bool:
+        if not submitted or clear_boundary is None:
+            return False
+        for entry in read_fresh_submit_records(clear_boundary):
+            payload = entry.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            native_id = payload.get("session_id")
+            transcript = payload.get("transcript_path")
+            if (
+                payload.get("hook_event_name") == "SessionStart"
+                and payload.get("source") == "clear"
+                and not payload.get("agent_id")
+                and not (isinstance(transcript, str) and "subagents" in Path(transcript).parts)
+                and isinstance(native_id, str)
+                and native_id
+                and native_id != clear_boundary.native_session_id
+            ):
+                return True
+        return False
+
     # ``-l`` pastes ``/`` and spaces literally; trailing Enter submits.
     try:
         protected = _require_protected_draft_clear(bridge_dir, socket_path, tmux_target)
@@ -7401,6 +7429,7 @@ def _inject_slash_command_into_pane(
             )
         check_idle()
         _check_message_readiness_budget()
+        submitted = True
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
         if draft_seen:
             # Retry only while the command remains drafted and no user decision
@@ -7413,6 +7442,7 @@ def _inject_slash_command_into_pane(
                 bridge_dir=bridge_dir,
                 wait_for_startup=startup_submit,
                 before_retry=check_idle if require_idle else None,
+                read_receipt=clear_observed if clear_boundary is not None else None,
             ):
                 raise RuntimeError(
                     f"Claude Code did not accept the slash command within "
@@ -7424,6 +7454,8 @@ def _inject_slash_command_into_pane(
     except (RuntimeError, ValueError, OSError) as exc:
         if not require_idle:
             raise
+        if clear_observed():
+            return
         draft_may_remain = True
         try:
             _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
