@@ -102,12 +102,15 @@ function fixture(records) {
     }
   }
   const windows = [];
+  let nextPopupId = 100;
   class Window extends EventEmitter {
     constructor(options) {
       super();
       this.options = options;
       windows.push(this);
       this.webContents = new EventEmitter();
+      this.webContents.id = nextPopupId++;
+      this.webContents.getURL = () => this.url || "";
       this.webContents.setWindowOpenHandler = () => {};
     }
     async loadURL(url) {
@@ -421,4 +424,154 @@ test("legitimate reload recovers fill only after current content consent is reva
   entries[0].agentFillAllowed = false;
   assert.equal(await host.verifyFillIdentity(), false);
   assert.deepEqual(host.listFillItems(), []);
+});
+
+test("isExtensionRequest matches only loaded extension popups and active service workers", async () => {
+  const { host, session, extension } = fixture();
+  const origin = `chrome-extension://${extension.id}`;
+  const view = Object.assign(new EventEmitter(), { id: 7, getURL: () => "https://site.example/" });
+  host.addView(view, { id: 1 });
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), false);
+
+  const popup = await host.openPopup({});
+  // Before the extension's service worker starts, unattributed requests stay denied.
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), false);
+
+  session.serviceWorkers.emit("running-status-changed", {
+    runningStatus: "starting",
+    versionId: 1,
+  });
+  for (const webContentsId of [undefined, 0, -1]) {
+    assert.equal(
+      host.isExtensionRequest({ webContentsId, initiatorOrigin: origin, resourceType: "xhr" }),
+      true,
+    );
+    assert.equal(
+      host.isExtensionRequest({
+        webContentsId,
+        initiatorOrigin: origin,
+        resourceType: "webSocket",
+      }),
+      true,
+    );
+  }
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    true,
+  );
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "mainFrame",
+    }),
+    false,
+  );
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: view.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    false,
+  );
+  assert.equal(
+    host.isExtensionRequest({ webContentsId: 999, initiatorOrigin: origin, resourceType: "xhr" }),
+    false,
+  );
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: "https://site.example",
+      resourceType: "xhr",
+    }),
+    false,
+  );
+  assert.equal(
+    host.isExtensionRequest({ initiatorOrigin: `chrome-extension://${"b".repeat(32)}` }),
+    false,
+  );
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: "https://site.example" }), false);
+
+  const originalUrl = popup.url;
+  popup.url = "https://site.example/";
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    false,
+  );
+  popup.url = originalUrl;
+
+  session.serviceWorkers.emit("running-status-changed", {
+    runningStatus: "stopped",
+    versionId: 1,
+  });
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), false);
+  // getAllRunning() still identifies an already-running worker registered before a listener fired.
+  session.serviceWorkers.getAllRunning = () => ({ 2: { scope: `${origin}/` } });
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), true);
+  delete session.serviceWorkers.getAllRunning;
+
+  // Native extension-unloaded revokes popup, worker eligibility, and storage relay immediately.
+  session.serviceWorkers.emit("running-status-changed", {
+    runningStatus: "starting",
+    versionId: 3,
+  });
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), true);
+  session.extensions.emit("extension-unloaded", {}, { id: extension.id });
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), false);
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    false,
+  );
+  // Native extension-loaded for an approved directory + matching runtimeId restores
+  // popup/request eligibility without restoring fill consent; unapproved loads stay ignored.
+  session.extensions.emit("extension-loaded", {}, { ...extension, path: "/opt/work/other" });
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    false,
+  );
+  session.extensions.emit("extension-loaded", {}, extension);
+  assert.equal(
+    host.isExtensionRequest({
+      webContentsId: popup.webContents.id,
+      initiatorOrigin: origin,
+      resourceType: "xhr",
+    }),
+    true,
+  );
+
+  popup.destroy();
+  await host.unload();
+  // After host.unload(), a late extension-loaded cannot restore eligibility.
+  session.extensions.emit("extension-loaded", {}, extension);
+  assert.equal(host.isExtensionRequest({ initiatorOrigin: origin, resourceType: "xhr" }), false);
+});
+
+test("storage relay drops subscribers and ignores null sender IDs on native unload", async () => {
+  const { host, session, worker, extension } = fixture();
+  await host.load();
+  session.serviceWorkers.emit("running-status-changed", {
+    runningStatus: "starting",
+    versionId: 1,
+  });
+  worker.ipc.emit("omnigent:extension-storage-subscribe");
+  session.extensions.emit("extension-unloaded", {}, { id: extension.id });
+  worker.ipc.emit("omnigent:extension-storage", {}, ["key"], "local");
+  assert.deepEqual(worker.sent, []);
 });
