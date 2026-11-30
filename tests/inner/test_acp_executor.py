@@ -7974,12 +7974,16 @@ def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publis
         assert events.index(f"pin:{ancestor}") < events.index("open")
         assert events.index("open") < events.index(f"close:{ancestor}")
 
-    # Failed-publish cleanup (unlink) must also happen while all 3 handles remain open.
+    # Failed-publish cleanup (unlink) must also happen while all 3 exact handles remain open.
+    import hashlib
+
     events.clear()
     real_unlink = Path.unlink
+    open_handles_at_unlink: list[set[str]] = []
 
     def _tracked_unlink(self: Path, missing_ok: bool = False) -> None:
         events.append("unlink")
+        open_handles_at_unlink.append(set(handle_paths.values()))
         real_unlink(self, missing_ok=missing_ok)
 
     def _fail_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
@@ -7987,15 +7991,22 @@ def test_windows_session_attachment_pins_ancestor_handles_across_open_and_publis
         events.append("replace-fail")
         raise OSError("simulated windows replace error")
 
+    fail_raw = b"%PDF-fail"
+    fail_file_id = f"acp-{hashlib.sha256(fail_raw).hexdigest()[:16]}"
+    fail_expected_handles = {
+        os.path.normcase(os.path.normpath(str(p)))
+        for p in (
+            root,
+            session_attachment_dir(session_id),
+            session_attachment_dir(session_id) / fail_file_id,
+        )
+    }
     monkeypatch.setattr(acp_mod.os, "replace", _fail_replace)
     monkeypatch.setattr(Path, "unlink", _tracked_unlink)
-    assert acp_mod._materialize_inline_upload(session_id, "fail.pdf", b"%PDF-fail") is None
-    assert "unlink" in events
-    for ancestor in expected_ancestors[:2]:
-        assert events.index("unlink") < events.index(f"close:{ancestor}")
-    assert events.index("unlink") < max(
-        i for i, e in enumerate(events) if e.startswith("close:acp-")
-    )
+    assert acp_mod._materialize_inline_upload(session_id, "fail.pdf", fail_raw) is None
+    assert events.index("open") < events.index("replace-fail") < events.index("unlink")
+    assert open_handles_at_unlink == [fail_expected_handles]
+    assert handle_paths == {}
     assert list(session_attachment_dir(session_id).rglob("*.tmp")) == []
 
     # Redirected final handle path is rejected on read.
