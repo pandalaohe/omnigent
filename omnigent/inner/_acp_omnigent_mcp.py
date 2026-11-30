@@ -147,6 +147,25 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
     return compacted
 
 
+# Bound the per-turn control-socket POST so an unresponsive serve-mcp process
+# cannot stall the turn for bridge.py's full 10-second socket timeout.
+_TOOLS_CHANGED_AWAIT_TIMEOUT_S = 2.0
+
+
+def _prepare_tools(tools: list[_JsonObject], *, compact_for_agy: bool) -> list[_JsonObject]:
+    return _fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools)
+
+
+def _tools_fingerprint(tools: list[_JsonObject]) -> str:
+    from omnigent.harnesses.claude_native.bridge import _normalize_relay_tool_specs
+
+    return json.dumps(
+        _normalize_relay_tool_specs(tools),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _mcp_enabled() -> bool:
     return os.environ.get(_ENV_KILL_SWITCH, "1").strip().lower() not in ("0", "false", "no")
 
@@ -190,6 +209,14 @@ class OmnigentAcpMcp:
         self._bridge_dir: Path | None = None
         # ``None`` = not yet resolved; a list (possibly empty) = resolved+cached.
         self._acp_servers: list[_JsonObject] | None = None
+        self._published_tools_json: str | None = None
+        self._published_tool_names: frozenset[str] | None = None
+        self._notification_pending: bool = False
+
+    @property
+    def advertised_tool_names(self) -> frozenset[str] | None:
+        """Tool names currently published in the live relay, or ``None`` if inactive."""
+        return self._published_tool_names
 
     def session_new_servers(
         self,
@@ -202,10 +229,12 @@ class OmnigentAcpMcp:
     ) -> list[_JsonObject]:
         """Return the ACP ``mcpServers`` array for ``session/new`` (may be empty).
 
-        Starts the relay once (cached thereafter). Returns ``[]`` — without
-        caching — when the inputs aren't ready yet (no ``tool_executor`` / no
-        ``tools``), so a later turn can retry; caches ``[]`` when disabled or on
-        failure so it isn't retried every turn.
+        Starts the relay once (cached thereafter) — even when the initial tool
+        list is empty, so later turns can populate it — and refreshes its
+        advertised tools whenever called again for a replacement session.
+        Returns ``[]`` without caching when ``tool_executor`` is not wired yet,
+        so a later turn can retry; caches ``[]`` when disabled or on failure so
+        it isn't retried every turn.
 
         :param tools: Omnigent tool schemas to advertise (each ``{"name", …}``).
         :param tool_executor: The adapter-injected ``_tool_executor`` bridge, or
@@ -215,11 +244,26 @@ class OmnigentAcpMcp:
         :param compact_for_agy: Fit tool descriptions to agy's MCP catalog budget.
         """
         if self._acp_servers is not None:
+            if self._relay is not None and tool_executor is not None:
+                try:
+                    self._update_relay_tools(
+                        tools=tools,
+                        tool_executor=tool_executor,
+                        compact_for_agy=compact_for_agy,
+                    )
+                    # A new session/new spawns a fresh serve-mcp that reads tool_relay.json.
+                    self._notification_pending = False
+                except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
+                    logger.warning(
+                        "acp[%s] Omnigent MCP relay refresh before session/new failed: %s",
+                        self._label,
+                        exc,
+                    )
             return self._acp_servers
         if not enabled or not _mcp_enabled():
             self._acp_servers = []
             return []
-        if tool_executor is None or not tools:
+        if tool_executor is None:
             return []  # not ready — retry on a later turn, don't cache
         try:
             from omnigent.harnesses.claude_native.bridge import (
@@ -228,16 +272,22 @@ class OmnigentAcpMcp:
                 start_tool_relay,
             )
 
+            prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
             # Secure per-relay bridge dir under the allow-listed ACP-MCP root,
             # carrying a token-only bridge.json → serve-mcp serves ONLY the relay
             # tools (no raw sys_os_* fs tools; the ACP agent owns those).
             self._bridge_dir = prepare_acp_mcp_bridge_dir()
             self._relay = start_tool_relay(
                 bridge_dir=self._bridge_dir,
-                tools=_fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools),
+                tools=prepared,
                 tool_executor=tool_executor,
                 loop=loop,
             )
+            self._published_tools_json = _tools_fingerprint(prepared)
+            self._published_tool_names = frozenset(
+                name for spec in prepared if isinstance((name := spec.get("name")), str) and name
+            )
+            self._notification_pending = False
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
             logger.info(
                 "acp[%s] Omnigent MCP relay ready (%d builtin tools bridged)",
@@ -255,6 +305,94 @@ class OmnigentAcpMcp:
             self._cleanup()
             return []
 
+    def _update_relay_tools(
+        self,
+        *,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        compact_for_agy: bool = False,
+    ) -> bool:
+        """Update the live relay if schemas changed; return True if schemas changed."""
+        if self._relay is None:
+            return False
+        prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
+        fingerprint = _tools_fingerprint(prepared)
+        if fingerprint == self._published_tools_json:
+            return False
+        self._relay.update_tools(prepared, tool_executor)
+        self._published_tools_json = fingerprint
+        self._published_tool_names = frozenset(
+            name for spec in prepared if isinstance((name := spec.get("name")), str) and name
+        )
+        return True
+
+    def _notify_tools_changed(self, bridge_dir: Path) -> bool:
+        from omnigent.harnesses.claude_native.bridge import post_tools_changed
+
+        try:
+            post_tools_changed(bridge_dir, timeout_s=0.0)
+        except (RuntimeError, OSError) as exc:
+            logger.debug(
+                "acp[%s] tools-changed notification skipped (bridge server not ready): %s",
+                self._label,
+                exc,
+            )
+            return False
+        return True
+
+    async def sync_tools(
+        self,
+        *,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor | None,
+        compact_for_agy: bool = False,
+    ) -> None:
+        """Sync the running relay to this turn's tool list and notify ``serve-mcp`` on change.
+
+        Retries a previously missed notification on subsequent turns even when
+        the tool list is unchanged. Never raises: refresh failures are logged
+        and leave the turn unaffected.
+        """
+        if self._relay is None or self._bridge_dir is None or tool_executor is None:
+            return
+        try:
+            tools_changed = self._update_relay_tools(
+                tools=tools,
+                tool_executor=tool_executor,
+                compact_for_agy=compact_for_agy,
+            )
+            if tools_changed:
+                self._notification_pending = True
+            if not self._notification_pending:
+                return
+            bridge_dir = self._bridge_dir
+            try:
+                delivered = await asyncio.wait_for(
+                    asyncio.to_thread(self._notify_tools_changed, bridge_dir),
+                    timeout=_TOOLS_CHANGED_AWAIT_TIMEOUT_S,
+                )
+            except TimeoutError:
+                logger.debug(
+                    "acp[%s] tools-changed notification timed out after %.1fs; will retry",
+                    self._label,
+                    _TOOLS_CHANGED_AWAIT_TIMEOUT_S,
+                )
+                delivered = False
+            if delivered:
+                self._notification_pending = False
+            if tools_changed:
+                logger.info(
+                    "acp[%s] Omnigent MCP relay refreshed (%d builtin tools bridged)",
+                    self._label,
+                    len(tools),
+                )
+        except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
+            logger.warning(
+                "acp[%s] Omnigent MCP relay refresh failed: %s",
+                self._label,
+                exc,
+            )
+
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""
         self._cleanup()
@@ -267,3 +405,6 @@ class OmnigentAcpMcp:
         if self._bridge_dir is not None:
             shutil.rmtree(self._bridge_dir, ignore_errors=True)
             self._bridge_dir = None
+        self._published_tools_json = None
+        self._published_tool_names = None
+        self._notification_pending = False

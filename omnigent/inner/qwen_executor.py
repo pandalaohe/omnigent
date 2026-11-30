@@ -1400,6 +1400,11 @@ class QwenExecutor(Executor):
             yield ExecutorError(message=describe_exception(exc), retryable=False)
             return
 
+        await self._mcp.sync_tools(
+            tools=self._omnigent_tools,
+            tool_executor=getattr(self, "_tool_executor", None),
+        )
+
         requested_model = config.model if config is not None and config.model else self._model
         try:
             await self._apply_model_override(session_id, requested_model)

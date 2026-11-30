@@ -2320,6 +2320,434 @@ async def test_mcp_relay_starts_and_builds_serve_mcp_entry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mcp_relay_syncs_browser_tools_across_turns_and_notifies_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-turn sync updates the relay, retries missed notices, and handles empty initial tools."""
+    from omnigent.harnesses.claude_native import bridge as bridge_mod
+
+    notified: list[tuple[Path, float]] = []
+    fail_next_notify = False
+
+    def fake_post_tools_changed(bridge_dir: Path, *, timeout_s: float = 30.0, **_: object) -> None:
+        nonlocal fail_next_notify
+        notified.append((bridge_dir, timeout_s))
+        if fail_next_notify:
+            fail_next_notify = False
+            raise bridge_mod.ClaudeBridgeNotReady("bridge not ready yet")
+
+    monkeypatch.setattr(bridge_mod, "post_tools_changed", fake_post_tools_changed)
+
+    async def fake_exec(name: str, args: dict) -> dict:
+        del name, args
+        return {"error": "no browser renderer is connected"}
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    browser_tool = {
+        "name": "browser_navigate",
+        "description": "Navigate the embedded browser.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+    }
+    turn2_tools = [*turn1_tools, browser_tool]
+
+    # Empty first catalog still registers the relay so a later turn can expose browser tools.
+    relay_helper = OmnigentAcpMcp("ag-acp")
+    loop = asyncio.get_running_loop()
+    servers = relay_helper.session_new_servers(
+        tools=[],
+        tool_executor=fake_exec,
+        loop=loop,
+        compact_for_agy=True,
+    )
+    assert len(servers) == 1
+    bridge_dir = Path(servers[0]["args"][servers[0]["args"].index("--bridge-dir") + 1])
+    try:
+        assert _handle_mcp_request("tools/list", {}, bridge_dir)["tools"] == []
+        denied = await asyncio.to_thread(
+            _handle_mcp_request,
+            "tools/call",
+            {"name": "browser_navigate", "arguments": {"url": "https://example.com"}},
+            bridge_dir,
+        )
+        assert denied["isError"] is True
+        assert "unknown tool" in denied["content"][0]["text"]
+
+        # Unchanged turn is a no-op with no bridge notification.
+        await relay_helper.sync_tools(tools=[], tool_executor=fake_exec, compact_for_agy=True)
+        assert notified == []
+
+        # Missed notification on turn 2 is retried on the next unchanged turn.
+        fail_next_notify = True
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert notified == [(bridge_dir, 0.0)]
+        assert [t["name"] for t in _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]] == [
+            "sys_agent_list",
+            "browser_navigate",
+        ]
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 2
+        # Once delivered, another unchanged turn emits no further notification.
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 2
+
+        # Turn 3 (viewer disconnected): relay drops browser_navigate and notifies again.
+        await relay_helper.sync_tools(
+            tools=turn1_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 3
+        assert [t["name"] for t in _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]] == [
+            "sys_agent_list"
+        ]
+
+        # Replacement session_new_servers refreshes even when replacing with an empty catalog.
+        assert (
+            relay_helper.session_new_servers(
+                tools=[],
+                tool_executor=fake_exec,
+                loop=loop,
+                compact_for_agy=True,
+            )
+            is servers
+        )
+        assert _handle_mcp_request("tools/list", {}, bridge_dir)["tools"] == []
+    finally:
+        relay_helper.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_executor_turn2_exposes_browser_tools_and_fails_fast_without_renderer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real serve-mcp round-trip: turn 1 headless omits browser_*; turn 2 notifies & refetches."""
+    import httpx
+    from fastapi import APIRouter, FastAPI
+
+    from omnigent.runner.tool_dispatch import _execute_browser_tool
+    from omnigent.server.routes.sessions.routes_browser import register_browser_routes
+
+    state_file = tmp_path / "agent_state.json"
+    agent_path = tmp_path / "browser_sync_agent.py"
+    agent_path.write_text(
+        f"""
+import json, os, subprocess, sys, threading
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+state = {{
+    "session_new": 0,
+    "prompt": 0,
+    "bridge_dir": None,
+    "turn_tools": [],
+    "list_changed_count": 0,
+}}
+mcp_proc = None
+mcp_lock = threading.Lock()
+mcp_responses = {{}}
+mcp_waiters = {{}}
+mcp_req_id = 0
+list_changed_event = threading.Event()
+latest_tools = []
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+
+def mcp_call(method, params=None):
+    global mcp_req_id
+    with mcp_lock:
+        mcp_req_id += 1
+        rid = mcp_req_id
+        ev = threading.Event()
+        mcp_waiters[rid] = ev
+        msg = {{"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {{}}}}
+        mcp_proc.stdin.write(json.dumps(msg) + "\\n")
+        mcp_proc.stdin.flush()
+    assert ev.wait(timeout=10.0), f"MCP timeout for {{method}}"
+    with mcp_lock:
+        return mcp_responses.pop(rid)
+
+
+def read_mcp_stdout():
+    for raw in mcp_proc.stdout:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        if msg.get("method") == "notifications/tools/list_changed":
+            state["list_changed_count"] += 1
+            list_changed_event.set()
+            continue
+        rid = msg.get("id")
+        if rid is not None:
+            with mcp_lock:
+                mcp_responses[rid] = msg.get("result", {{}})
+                ev = mcp_waiters.pop(rid, None)
+            if ev is not None:
+                ev.set()
+
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method", "")
+        if method == "initialize":
+            send({{"jsonrpc": "2.0", "id": mid,
+                   "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+        elif method == "session/new":
+            state["session_new"] += 1
+            servers = msg.get("params", {{}}).get("mcpServers", [])
+            if servers:
+                spec = servers[0]
+                args = spec.get("args", [])
+                state["bridge_dir"] = args[args.index("--bridge-dir") + 1]
+                env = dict(os.environ)
+                for entry in spec.get("env", []):
+                    env[entry["name"]] = entry["value"]
+                mcp_proc = subprocess.Popen(
+                    [spec["command"], *args],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                )
+                threading.Thread(target=read_mcp_stdout, daemon=True).start()
+                mcp_call("initialize", {{"protocolVersion": "2024-11-05", "capabilities": {{}}}})
+                latest_tools = [t["name"] for t in mcp_call("tools/list").get("tools", [])]
+            state_path.write_text(json.dumps(state))
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "sess-browser"}}}})
+        elif method == "session/prompt":
+            state["prompt"] += 1
+            if state["prompt"] == 2:
+                assert list_changed_event.wait(timeout=5.0), "expected tools/list_changed"
+                latest_tools = [t["name"] for t in mcp_call("tools/list").get("tools", [])]
+            state["turn_tools"].append(list(latest_tools))
+            state_path.write_text(json.dumps(state))
+            send({{"jsonrpc": "2.0", "id": mid,
+                   "result": {{"stopReason": "end_turn", "usage": {{}}}}}})
+finally:
+    if mcp_proc is not None:
+        mcp_proc.terminate()
+        mcp_proc.wait(timeout=3)
+"""
+    )
+
+    app = FastAPI()
+    router = APIRouter(prefix="/v1")
+    register_browser_routes(
+        router,
+        conversation_store=Mock(),
+        auth_provider=None,
+        permission_store=None,
+    )
+    app.include_router(router)
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    turn2_tools = [
+        *turn1_tools,
+        {
+            "name": "browser_navigate",
+            "description": "Navigate the embedded browser.",
+            "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+        },
+    ]
+
+    ex = AcpExecutor(
+        AcpAgentConfig(name="ag-acp", command=f"{sys.executable} {agent_path}"),
+        cwd=str(tmp_path),
+    )
+    monkeypatch.setattr(AcpExecutor, "_is_agy_acp", property(lambda _self: True))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as server_client:
+
+        async def tool_executor(name: str, arguments: dict) -> dict:
+            if name.startswith("browser_"):
+                raw = await _execute_browser_tool(
+                    name,
+                    arguments,
+                    server_client=server_client,
+                    conversation_id="conv_acp_browser",
+                )
+                return json.loads(raw)
+            return {"ok": True}
+
+        ex._tool_executor = tool_executor
+        try:
+            # Turn 1: no subscriber -> browser tools stripped.
+            events1 = [
+                event
+                async for event in ex.run_turn(
+                    [{"role": "user", "content": "turn 1"}],
+                    turn1_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events1)
+            state1 = json.loads(state_file.read_text())
+            assert state1["session_new"] == 1
+            assert state1["turn_tools"] == [["sys_agent_list"]]
+            assert state1["list_changed_count"] == 0
+            assert "mcp_omnigent_browser_navigate" not in ex._bridge_tool_aliases
+
+            # Turn 2: subscriber attached -> serve-mcp emits list_changed and agent refetches.
+            events2 = [
+                event
+                async for event in ex.run_turn(
+                    [
+                        {"role": "user", "content": "turn 1"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "turn 2"},
+                    ],
+                    turn2_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events2)
+            state2 = json.loads(state_file.read_text())
+            assert state2["session_new"] == 1
+            assert state2["prompt"] == 2
+            assert state2["list_changed_count"] == 1
+            assert state2["turn_tools"] == [
+                ["sys_agent_list"],
+                ["sys_agent_list", "browser_navigate"],
+            ]
+            assert "mcp_omnigent_browser_navigate" in ex._bridge_tool_aliases
+
+            # Calling browser_navigate with no renderer fails fast with a clear error.
+            bridge_dir = Path(state2["bridge_dir"])
+            started = time.monotonic()
+            call_result = await asyncio.to_thread(
+                _handle_mcp_request,
+                "tools/call",
+                {"name": "browser_navigate", "arguments": {"url": "https://example.com"}},
+                bridge_dir,
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 2.0
+            assert call_result["isError"] is True
+            assert json.loads(call_result["content"][0]["text"]) == {
+                "error": "no browser renderer is connected"
+            }
+        finally:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_goose_and_qwen_executors_sync_mcp_tools_on_second_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Goose and Qwen ACP executors refresh their real MCP relay catalog across turns."""
+    from omnigent.harnesses.claude_native import bridge as bridge_mod
+    from omnigent.inner.goose_executor import GooseExecutor
+    from omnigent.inner.qwen_executor import QwenExecutor
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    turn2_tools = [
+        *turn1_tools,
+        {"name": "browser_navigate", "parameters": {"type": "object", "properties": {}}},
+    ]
+
+    for executor in (GooseExecutor(), QwenExecutor()):
+        notified: list[Path] = []
+        monkeypatch.setattr(
+            bridge_mod,
+            "post_tools_changed",
+            lambda bridge_dir, _notified=notified, **_: _notified.append(bridge_dir),
+        )
+        captured_bridge_dir: list[Path] = []
+        prompt_catalogs: list[list[str]] = []
+
+        async def fake_rpc(
+            method: str,
+            params: dict,
+            timeout: float = 30.0,
+            *,
+            _captured: list[Path] = captured_bridge_dir,
+        ) -> dict:
+            del timeout
+            if method == "session/new":
+                servers = params.get("mcpServers", [])
+                args = servers[0]["args"]
+                _captured.append(Path(args[args.index("--bridge-dir") + 1]))
+                return {"result": {"sessionId": "existing-session"}}
+            return {"result": {}}
+
+        async def fake_send(
+            msg: dict,
+            *,
+            _executor: GooseExecutor | QwenExecutor = executor,
+            _captured: list[Path] = captured_bridge_dir,
+            _catalogs: list[list[str]] = prompt_catalogs,
+        ) -> None:
+            if msg.get("method") == "session/prompt":
+                listed = _handle_mcp_request("tools/list", {}, _captured[0])["tools"]
+                _catalogs.append([tool["name"] for tool in listed])
+                fut = _executor._pending.get(msg["id"])
+                if fut is not None and not fut.done():
+                    fut.set_result({"result": {"stopReason": "end_turn", "usage": {}}})
+
+        executor._proc = Mock(returncode=None)
+        executor._initialized = True
+        executor._tool_executor = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr(executor, "_rpc", fake_rpc)
+        monkeypatch.setattr(executor, "_send", fake_send)
+        try:
+            events1 = [
+                event
+                async for event in executor.run_turn(
+                    [{"role": "user", "content": "turn 1"}],
+                    turn1_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events1)
+
+            events2 = [
+                event
+                async for event in executor.run_turn(
+                    [
+                        {"role": "user", "content": "turn 1"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "turn 2"},
+                    ],
+                    turn2_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events2)
+            assert prompt_catalogs == [
+                ["sys_agent_list"],
+                ["sys_agent_list", "browser_navigate"],
+            ]
+            assert notified == [captured_bridge_dir[0]]
+        finally:
+            executor._mcp.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("command", "over_budget", "compact"),
     [("agy acp", True, True), ("agy acp", False, False), ("another-agent acp", True, False)],
