@@ -1182,11 +1182,6 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         chain_id = retry_identity("subagent-chain", terminal.child_id, terminal.turn_id)
 
         def write(db: Session) -> RetryMutation | None:
-            with self._conversation_read("read_open_chain_cancel_fence") as ap:
-                for sid in (owner.parent_id, terminal.child_id):
-                    conv_row = ap.get(SqlConversation, (current_workspace_id(), sid))
-                    if conv_row is not None and conv_row.cancel_fenced_generation is not None:
-                        return None
             bindings = self._bindings(db, {owner.parent_id, terminal.child_id})
             if terminal.child_id not in bindings or not self._owner(db, owner, bindings):
                 return None
@@ -1244,7 +1239,47 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             )
             return RetryMutation(chain=_chain(row), duplicate=False)
 
-        return run_write_transaction(self._session, "open_failed_turn_chain", write)
+        def locked(ap: Session) -> RetryMutation | None:
+            # Lock conversation lineage root-first so subtree_cancel cannot race open_chain.
+            chains: list[list[tuple[str, str | None]]] = []
+            visited: set[str] = set()
+            for start_id in (terminal.child_id, owner.parent_id):
+                if start_id in visited:
+                    continue
+                lineage: list[tuple[str, str | None]] = []
+                target: str | None = start_id
+                walk_seen: set[str] = set()
+                while target is not None and target not in walk_seen and len(walk_seen) < 256:
+                    walk_seen.add(target)
+                    conv_row = ap.get(SqlConversation, (current_workspace_id(), target))
+                    if conv_row is None:
+                        break
+                    lineage.append((conv_row.id, conv_row.parent_conversation_id))
+                    target = conv_row.parent_conversation_id
+                if lineage:
+                    ordered = list(reversed(lineage))
+                    chains.append(ordered)
+                    visited.update(sid for sid, _ in ordered)
+            chains.sort(key=lambda chain: chain[0][0])
+            locked_ids: set[str] = set()
+            for chain in chains:
+                for sid, expected_parent in chain:
+                    if sid in locked_ids:
+                        continue
+                    locked_ids.add(sid)
+                    conv_row = _current(ap, SqlConversation, (current_workspace_id(), sid))
+                    if conv_row is None:
+                        continue
+                    if (
+                        conv_row.parent_conversation_id != expected_parent
+                        or conv_row.cancel_fenced_generation is not None
+                    ):
+                        return None
+            if self._conversation_session.engine is self._session.engine:
+                return write(ap)
+            return run_write_transaction(self._session, "open_failed_turn_chain", write)
+
+        return run_write_transaction(self._conversation_session, "lock_open_chain_lineage", locked)
 
     def get_chain(self, chain_id: str) -> RetryChain | None:
         with self._read("read_retry_chain") as db:

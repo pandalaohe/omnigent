@@ -1065,7 +1065,10 @@ async def test_sp1_side_chat_submit_records_turn_id_and_interrupts_without_disk_
     async def fake_submit(*_a: Any, **_kw: Any) -> str:
         return "turn_live_ack_1"
 
-    async def fake_interrupt(_client: Any, thread_id: str, turn_id: str) -> None:
+    async def fake_interrupt(
+        _client: Any, thread_id: str, turn_id: str, *, raise_on_stale: bool = False
+    ) -> None:
+        del raise_on_stale
         interrupted.append((thread_id, turn_id))
 
     monkeypatch.setattr(app_server, "client_for_transport", lambda *_a, **_kw: _FakeSideClient())
@@ -1188,3 +1191,70 @@ async def test_sp2_claude_sdk_compact_refuses_stale_stamp_after_history_await() 
         assert compact_resp.json()["error"] == "subtree_cancelled"
         assert "s-compact" not in app.state.active_turns
         assert "s-compact" not in app.state.session_histories
+
+
+@pytest.mark.asyncio
+async def test_sp1_side_chat_stale_turn_error_rechecks_live_bridge_and_interrupts_replacement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SP-1c: stale active turn error from Codex rechecks live bridge and interrupts new turn."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+    bridge_turns = {"thr_child_stale": {"turn_id": "turn_old_1"}}
+
+    class _FakeSideClient:
+        async def connect(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            rpc_calls.append((method, dict(params)))
+            if method == "turn/interrupt" and params.get("turnId") == "turn_old_1":
+                bridge_turns["thr_child_stale"] = {"turn_id": "turn_replacement_2"}
+                raise app_server.CodexAppServerResponseError(
+                    {
+                        "code": -32600,
+                        "message": (
+                            "expected active turn id 'turn_old_1' but found 'turn_replacement_2'"
+                        ),
+                    }
+                )
+            return {}
+
+    monkeypatch.setattr(app_server, "client_for_transport", lambda *_a, **_kw: _FakeSideClient())
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_active_child_turns",
+        lambda _dir: dict(bridge_turns),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_bridge_state",
+        lambda _dir: SimpleNamespace(
+            session_id="parent", socket_path="ws://127.0.0.1:9999", thread_id="thr_parent"
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id",
+        lambda _bid: tmp_path,
+    )
+
+    async with _runner_client(app) as client:
+        can = await client.post(
+            "/v1/sessions/parent/events",
+            json={
+                "type": "subtree_cancel",
+                "generation": 1,
+                "codex_side_thread_id": "thr_child_stale",
+                "codex_side_session_id": "child_stale",
+            },
+        )
+        assert can.status_code == 200
+        assert rpc_calls == [
+            ("turn/interrupt", {"threadId": "thr_child_stale", "turnId": "turn_old_1"}),
+            ("turn/interrupt", {"threadId": "thr_child_stale", "turnId": "turn_replacement_2"}),
+        ]

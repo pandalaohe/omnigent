@@ -8091,7 +8091,9 @@ async def test_sys_cancel_task_handles_async_session_send_and_session_create() -
                     await named_send_gate.wait()
                     return json.dumps({"session_id": named_child_id})
                 if tool_name == "sys_session_create":
-                    return "Error: create failed"
+                    return json.dumps(
+                        {"error": "create post-step failed", "conversation_id": "conv_err_child"}
+                    )
                 return "{}"
 
             tool_dispatch.execute_tool = _fake_execute_tool_named  # type: ignore[assignment]
@@ -8162,7 +8164,8 @@ async def test_sys_cancel_task_handles_async_session_send_and_session_create() -
                 err_items.append(session_inbox.get_nowait())
             err_reports = [i for i in err_items if i.get("handle_id") == err_handle]
             assert err_reports and err_reports[-1]["status"] == "failed"
-            assert "create failed" in err_reports[-1]["output"]
+            assert "create post-step failed" in err_reports[-1]["output"]
+            assert "conv_err_child" in cascaded_ids
     finally:
         tool_dispatch.execute_tool = orig_execute  # type: ignore[assignment]
         for task, _ in list(session_async_tasks.values()):

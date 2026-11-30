@@ -961,3 +961,52 @@ def test_prepared_wake_captures_current_generation_when_dispatch_is_claimed(jour
         == accepted
     )
     assert journal.store.get_control(journal.parent) == newer
+
+
+def test_open_chain_refuses_when_grandparent_or_lineage_is_cancel_fenced(
+    db_uri, conversation_store
+):
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    root = conversation_store.create_conversation()
+    parent = conversation_store.create_conversation(parent_conversation_id=root.id)
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    assert conversation_store.set_runner_id(parent.id, "runner-original")
+    store = SqlAlchemySubagentRetryStore(db_uri)
+    owner = store.claim_owner(parent.id, "runner-original", expected_epoch=0)
+    assert owner is not None
+    input_id = uuid4().hex
+    control = store.record_input(
+        child.id,
+        input_id=input_id,
+        turn_id="root-turn",
+        expected_generation=0,
+        payload={"text": "original input"},
+    )
+    assert control is not None
+    terminal = TerminalEnvelope.from_data(
+        child.id,
+        parent_id=parent.id,
+        status="failed",
+        data={
+            "turn_id": "root-turn",
+            "input_id": input_id,
+            "input_generation": control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+    # Fence the grandparent subtree: open_chain must lock the lineage and refuse.
+    op = conversation_store.install_subtree_cancel(root.id)
+    assert op is not None
+    assert (
+        store.open_chain(
+            terminal,
+            owner=owner,
+            limit=3,
+            observed_at=100,
+        )
+        is None
+    )
+    assert store.list_chains(owner=owner) == []

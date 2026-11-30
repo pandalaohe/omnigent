@@ -13433,7 +13433,6 @@ def create_runner_app(
                         )
                     _side_turn_id = body.get("codex_side_turn_id")
                     _side_turn_key = (conversation_id, str(_side_thread_id))
-                    _used_cached_turn_id = False
                     _side_state = await _codex_native_bridge_state_for_session(
                         conversation_id, action="side chat subtree_cancel"
                     )
@@ -13457,9 +13456,6 @@ def create_runner_app(
                             )
                         if not isinstance(_side_turn_id, str) or not _side_turn_id:
                             _side_turn_id = _active_side_turns.get(_side_turn_key)
-                            _used_cached_turn_id = isinstance(_side_turn_id, str) and bool(
-                                _side_turn_id
-                            )
                         if isinstance(_side_turn_id, str) and _side_turn_id:
                             _side_client = client_for_transport(
                                 _side_state.socket_path,
@@ -13469,13 +13465,21 @@ def create_runner_app(
                                 await _side_client.connect()
                                 try:
                                     await side_chat.interrupt_side_turn(
-                                        _side_client, str(_side_thread_id), _side_turn_id
+                                        _side_client,
+                                        str(_side_thread_id),
+                                        _side_turn_id,
+                                        raise_on_stale=True,
                                     )
                                 except CodexAppServerResponseError as exc:
+                                    from omnigent.harnesses.codex_native.app_server import (
+                                        is_stale_active_turn_error,
+                                    )
+
                                     _rpc_message = exc.message or str(exc)
                                     _rpc_fold = _rpc_message.casefold()
                                     if (
-                                        "thread not found" not in _rpc_fold
+                                        not is_stale_active_turn_error(exc)
+                                        and "thread not found" not in _rpc_fold
                                         and "no active turn" not in _rpc_fold
                                         and "not active" not in _rpc_fold
                                     ):
@@ -13486,8 +13490,15 @@ def create_runner_app(
                                                 "detail": _rpc_message,
                                             },
                                         )
-                                    # On a stale cached turn id, recheck live bridge once.
-                                    if _used_cached_turn_id and _side_bridge_dir is not None:
+                                    # On a stale turn error, recheck live bridge inventory once.
+                                    if _side_bridge_dir is None:
+                                        (
+                                            _,
+                                            _side_bridge_dir,
+                                        ) = await _codex_native_bridge_state_and_dir_for_session(
+                                            conversation_id, action="side chat subtree_cancel"
+                                        )
+                                    if _side_bridge_dir is not None:
                                         from omnigent.harnesses.codex_native.bridge import (
                                             read_active_child_turns,
                                         )
@@ -13509,10 +13520,15 @@ def create_runner_app(
                                             )
                                 _active_side_turns.pop(_side_turn_key, None)
                             except CodexAppServerResponseError as exc:
+                                from omnigent.harnesses.codex_native.app_server import (
+                                    is_stale_active_turn_error,
+                                )
+
                                 _rpc_message = exc.message or str(exc)
                                 _rpc_fold = _rpc_message.casefold()
                                 if (
-                                    "thread not found" not in _rpc_fold
+                                    not is_stale_active_turn_error(exc)
+                                    and "thread not found" not in _rpc_fold
                                     and "no active turn" not in _rpc_fold
                                     and "not active" not in _rpc_fold
                                 ):

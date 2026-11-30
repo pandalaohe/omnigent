@@ -15918,6 +15918,7 @@ def _spawn_async_tool(
             result = execution_task.result()
             meta = _async_handle_metadata.get(handle_id)
             if meta is not None and meta.get("cascade_on_complete") is True:
+                tool_failed = flows._step_error(result) is not None
                 created_sid = _extract_created_session_id(result) or (
                     meta.get("target_session_id")
                     if isinstance(meta.get("target_session_id"), str)
@@ -15943,8 +15944,8 @@ def _spawn_async_tool(
                                 "error": f"cascade_failed: {type(exc).__name__}: {exc}",
                             }
                         )
-                        _report("failed", detail)
-                        return detail
+                        _report("failed", result if tool_failed else detail)
+                        return result if tool_failed else detail
                     if cascade_resp.status_code >= 400:
                         detail = json.dumps(
                             {
@@ -15955,8 +15956,8 @@ def _spawn_async_tool(
                                 "error": cascade_resp.text[:200],
                             }
                         )
-                        _report("failed", detail)
-                        return detail
+                        _report("failed", result if tool_failed else detail)
+                        return result if tool_failed else detail
                     try:
                         payload = cascade_resp.json()
                     except ValueError:
@@ -15978,8 +15979,11 @@ def _spawn_async_tool(
                                 else [],
                             }
                         )
-                        _report("failed", detail)
-                        return detail
+                        _report("failed", result if tool_failed else detail)
+                        return result if tool_failed else detail
+                if tool_failed:
+                    _report("failed", result)
+                    return result
                 _report("cancelled", "")
                 return ""
             status = "failed" if flows._step_error(result) is not None else "completed"
