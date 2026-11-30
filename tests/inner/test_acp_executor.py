@@ -2441,6 +2441,131 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
 
 
 @pytest.mark.asyncio
+async def test_agy_catalog_fitter_preserves_load_skill_names_under_budget() -> None:
+    """Under the 52 KB agy budget, load_skill keeps its full skill list."""
+    from omnigent.spec.types import SkillSpec
+
+    skill_names = ["build-omnigent", *(f"example-skill-{index:02d}" for index in range(40))]
+    skills = [
+        SkillSpec(name=name, description=f"{name} description", content="body")
+        for name in skill_names
+    ]
+    manager = ToolManager(
+        AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+        peer_messaging_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=skills,
+        terminal_access_requests_enabled=True,
+    )
+    try:
+        tools = [schema["function"] for schema in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+
+    expected_load_skill = next(
+        tool["description"] for tool in tools if tool["name"] == "load_skill"
+    )
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._omnigent_tools = tools
+    try:
+        (server,) = ex._session_mcp_servers()
+        bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
+        result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
+        advertised = {tool["name"]: tool for tool in result["tools"]}
+        assert advertised["load_skill"]["description"] == expected_load_skill
+        for name in skill_names:
+            assert name in advertised["load_skill"]["description"]
+        placement_inputs = advertised["sys_session_create"]["inputSchema"]["properties"]
+        for field_name in ("host_id", "workspace"):
+            assert (
+                "required for placement='host'."
+                in placement_inputs[field_name]["description"].lower()
+            )
+    finally:
+        ex._mcp.close()
+
+
+def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
+    """Non-required param prose trims first; huge load_skill still fits 52 KB."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import _fit_agy_mcp_catalog
+
+    load_skill_desc = "Load a skill's full instructions by name. Available skills: " + ", ".join(
+        f"skill-{i:02d}" for i in range(40)
+    )
+    tool_desc = "Important tool summary kept intact when param prose is trimmed. " * 4
+    tools = [
+        {
+            "name": "load_skill",
+            "description": load_skill_desc,
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Skill name."}},
+                "required": ["name"],
+            },
+        },
+        {
+            "name": "sys_example",
+            "description": tool_desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    f"param_{i}": {"type": "string", "description": f"Verbose param {i}. " * 120}
+                    for i in range(30)
+                },
+            },
+        },
+    ]
+    fitted = _fit_agy_mcp_catalog(tools)
+    payload_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert payload_bytes <= 52_000
+    assert fitted[0]["description"] == load_skill_desc
+    assert fitted[1]["description"] == tool_desc
+    assert len(fitted[1]["parameters"]["properties"]["param_0"]["description"]) < len(
+        tools[1]["parameters"]["properties"]["param_0"]["description"]
+    )
+
+    # Even if load_skill alone exceeds 52 KB, the catalog fits without dropping tools
+    # and never advertises a partial, non-existent skill name.
+    huge_skill_names = [f"very-long-skill-name-{i:04d}" for i in range(2500)]
+    huge_tools = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill. Available skills: " + ", ".join(huge_skill_names),
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_example",
+            "description": "Regular tool description.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    huge_fitted = _fit_agy_mcp_catalog(huge_tools)
+    huge_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in huge_fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert huge_bytes <= 52_000
+    assert [tool["name"] for tool in huge_fitted] == ["load_skill", "sys_example"]
+    trimmed_desc = huge_fitted[0]["description"]
+    assert len(trimmed_desc) < len(huge_tools[0]["description"])
+    _, listed = trimmed_desc.split("Available skills: ", 1)
+    advertised_names = [item.strip() for item in listed.split(",") if item.strip()]
+    assert advertised_names
+    assert set(advertised_names) <= set(huge_skill_names)
+    assert advertised_names == huge_skill_names[: len(advertised_names)]
+
+
+@pytest.mark.asyncio
 async def test_acp_session_new_carries_mcp_servers() -> None:
     """When a tool executor + tools are present, session/new carries mcpServers."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
