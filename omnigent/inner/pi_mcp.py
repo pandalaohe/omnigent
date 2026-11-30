@@ -249,7 +249,10 @@ def _read_user_config(path: Path) -> dict[str, object] | None:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        _logger.warning("Not merging host MCP servers into unreadable %s: %s", path, exc)
+        # Decode errors quote file bytes, and this file can hold credentials.
+        _logger.warning(
+            "Not merging host MCP servers into unreadable %s: %s", path, type(exc).__name__
+        )
         return None
     servers = data.get("mcpServers", {}) if isinstance(data, dict) else None
     if not isinstance(servers, dict):

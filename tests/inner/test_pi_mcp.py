@@ -560,21 +560,31 @@ def test_undecodable_digest_keeps_the_managed_config(home: Path, pi_agent: Path)
     assert (managed / "mcp.json").read_bytes() == generated
 
 
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        (b"{not json", "JSONDecodeError"),
+        (b'{"mcpServers": {"x": {"headers": {"Authorization": "\xff"}}}}', "UnicodeDecodeError"),
+    ],
+)
 def test_unreadable_user_config_is_copied_not_replaced(
-    home: Path, pi_agent: Path, caplog: pytest.LogCaptureFixture
+    home: Path, pi_agent: Path, caplog: pytest.LogCaptureFixture, content: bytes, error: str
 ) -> None:
     """Pi reports the user's own broken file instead of a copy that hides it."""
     _write_json(home / ".claude.json", {"mcpServers": {"github": {"command": "host"}}})
     user_file = pi_agent / "mcp.json"
-    user_file.write_text("{not json", encoding="utf-8")
+    user_file.write_bytes(content)
 
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.pi_mcp"):
         managed = _prepare(home, pi_agent)
 
     assert not (managed / "mcp.json").is_symlink()
     assert (managed / "mcp.json").read_bytes() == user_file.read_bytes()
-    assert user_file.read_text(encoding="utf-8") == "{not json"
+    assert user_file.read_bytes() == content
     assert "unreadable" in caplog.text
+    # The warning names the error type only; decode errors would quote file bytes.
+    assert error in caplog.text
+    assert "0xff" not in caplog.text
 
 
 @pytest.mark.parametrize("session_edited", [False, True])
