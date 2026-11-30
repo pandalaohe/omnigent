@@ -3,13 +3,20 @@ import type * as RunnerHealthModule from "@/hooks/RunnerHealthProvider";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { StrictMode, useLayoutEffect, useRef } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type TerminalInfo, useTerminals } from "@/hooks/useTerminals";
+import { StrictMode, useLayoutEffect, useRef, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  terminalTabKey,
+  terminalsQueryKey,
+  type TerminalInfo,
+  useCreateTerminal,
+  useTerminals,
+} from "@/hooks/useTerminals";
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { terminalResourceId } from "@/lib/terminals";
 import type { Session } from "@/lib/types";
 import { updateTerminalSplit } from "./terminalSplitPanesStore";
 import { MainTerminalView } from "./MainTerminalView";
@@ -854,6 +861,101 @@ describe("MainTerminalView — terminal startup in progress", () => {
 });
 
 describe("MainTerminalView — native wrapper sessions", () => {
+  it("opens the newly requested shell when its inventory update trails the view switch", async () => {
+    const conversationId = "conv_native";
+    const claudePane: TerminalInfo = {
+      id: "terminal_claude_main",
+      name: "claude",
+      session: "main",
+      running: true,
+    };
+    const actual = await vi.importActual<typeof UseTerminalsModule>("@/hooks/useTerminals");
+    useTerminalsMock.mockImplementation(actual.useTerminals);
+    const client = new QueryClient();
+    const inventoryKey = terminalsQueryKey(conversationId);
+    client.setQueryData(inventoryKey, [claudePane]);
+    let finishLaunch!: (response: Response) => void;
+    const launchResponse = new Promise<Response>((resolve) => {
+      finishLaunch = resolve;
+    });
+    let request: { terminal: string; session_key: string } | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        if (init?.method === "POST") {
+          request = JSON.parse(String(init.body));
+          return launchResponse;
+        }
+        return Promise.resolve(Response.json({ terminals: [], complete: true }));
+      }),
+    );
+    onTestFinished(() => {
+      finishLaunch(new Response(null, { status: 500 }));
+      vi.unstubAllGlobals();
+      client.clear();
+    });
+
+    function ShellLaunchProbe() {
+      const create = useCreateTerminal(conversationId);
+      const [target, setTarget] = useState<string | null>(null);
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() =>
+              create.launch("zsh", {
+                onOpen: (shell) => {
+                  // The terminal list can briefly lose its optimistic row during reconciliation.
+                  client.setQueryData(inventoryKey, [claudePane]);
+                  setTarget(terminalTabKey(shell));
+                },
+              })
+            }
+          >
+            Shell (zsh)
+          </button>
+          <button type="button" onClick={() => setTarget(terminalTabKey(claudePane))}>
+            Terminal
+          </button>
+          <MainTerminalView
+            conversationId={conversationId}
+            initialTerminalKey={target}
+            visible={target !== null}
+          />
+        </>
+      );
+    }
+    render(
+      <QueryClientProvider client={client}>
+        <TerminalFirstContextProvider value={makeCtx(true)}>
+          <ShellLaunchProbe />
+        </TerminalFirstContextProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("terminal-view")).toHaveAttribute(
+      "data-terminal-id",
+      claudePane.id,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Shell (zsh)" }));
+    await waitFor(() => expect(request?.terminal).toBe("zsh"));
+    expect(screen.getByRole("status")).toHaveTextContent("Starting up");
+    expect(screen.queryByTestId("terminal-view")).toBeNull();
+
+    const shellId = terminalResourceId("zsh", request!.session_key);
+    await act(async () =>
+      finishLaunch(
+        Response.json({
+          id: shellId,
+          metadata: { terminal_name: "zsh", session_key: request!.session_key, running: true },
+        }),
+      ),
+    );
+    expect(await screen.findByTestId("terminal-view")).toHaveAttribute("data-terminal-id", shellId);
+
+    fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+    expect(screen.getByTestId("terminal-view")).toHaveAttribute("data-terminal-id", claudePane.id);
+  });
+
   it("renders the vendor pane chrome-free, same as the SDK REPL", () => {
     const claudePane: TerminalInfo = {
       id: "terminal_claude_main",
@@ -1035,21 +1137,28 @@ describe("MainTerminalView — persistent hidden mount", () => {
     expect(screen.getByTestId("terminal-view")).toBeInTheDocument();
   });
 
-  it("falls back to the agent pane when the restored target no longer exists", () => {
+  it("falls back to the agent pane when the restored target no longer exists", async () => {
     // `?view=terminal` resolves against the per-session stored panel key, which
     // can name a shell that has since been closed. The stale key must degrade to
     // the agent terminal, not leave the pane empty.
-    renderView({
+    const props = {
       terminals: [REPL_TERMINAL],
-      initialTerminalKey: "terminal:terminal_bash_gone",
-    });
+      initialTerminalKey: `terminal:${BASH_SHELL.id}`,
+    };
+    const { rerender } = renderView(props);
 
-    expect(screen.getByTestId("terminal-view")).toHaveAttribute(
+    expect(await screen.findByTestId("terminal-view")).toHaveAttribute(
       "data-terminal-id",
       "terminal_tui_main",
     );
     // No shell header: the pane is the agent's, not a phantom shell.
     expect(screen.queryByRole("button", { name: "Back to chat" })).toBeNull();
+
+    rerender(viewTree({ ...props, terminals: [REPL_TERMINAL, BASH_SHELL] }));
+    expect(await screen.findByTestId("terminal-view")).toHaveAttribute(
+      "data-terminal-id",
+      REPL_TERMINAL.id,
+    );
   });
 
   it("resets a shell selection to the agent terminal while hidden", () => {
