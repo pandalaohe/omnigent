@@ -2546,8 +2546,10 @@ class AcpExecutor(Executor):
         # :meth:`close`). ``_omnigent_tools`` is captured each turn for the relay.
         self._mcp = OmnigentAcpMcp(label=config.name)
         self._omnigent_tools: list[ToolSpec] = []
-        # Tool names the agent can use to reach the Omnigent MCP bridge, snapshotted
-        # from what session/new advertised. Empty means nothing is a bridge call.
+        self._mcp_server_names: frozenset[str] = frozenset()
+        # Tool names the agent can use to reach the Omnigent MCP bridge, refreshed
+        # from what session/new and per-turn relay sync advertise. Empty means
+        # nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------
@@ -3433,6 +3435,35 @@ class AcpExecutor(Executor):
             self._model_options = [{"id": mid} for mid in sorted(self._session_model_ids)]
             self._update_effort_catalog()
 
+    def _mcp_tool_executor(self) -> _ToolExecutor | None:
+        if self._managed_agy and self._tool_executor is not None:
+            return self._dispatch_bridge_tool
+        return self._tool_executor
+
+    def _refresh_bridge_tool_aliases(self) -> None:
+        if not self._mcp_server_names:
+            self._bridge_tool_aliases = frozenset()
+            return
+        advertised = self._mcp.advertised_tool_names
+        tools = (
+            set(advertised)
+            if advertised is not None
+            else {
+                name
+                for name in (spec.get("name") for spec in (self._omnigent_tools or []))
+                if isinstance(name, str) and name
+            }
+        )
+        # Agents name a bridged tool one of several ways; accept every shape we have
+        # seen, plus the bare name for agents that report it unprefixed.
+        aliases = set(tools)
+        for server in self._mcp_server_names:
+            for tool in tools:
+                aliases.update(
+                    (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}")
+                )
+        self._bridge_tool_aliases = frozenset(aliases)
+
     def _session_mcp_servers(self) -> list[_AcpJsonObject]:
         """Build ``session/new.mcpServers`` and snapshot the bridge aliases.
 
@@ -3444,32 +3475,27 @@ class AcpExecutor(Executor):
         if self._config.omnigent_mcp:
             mcp_servers = self._mcp.session_new_servers(
                 tools=self._omnigent_tools,
-                tool_executor=(
-                    self._dispatch_bridge_tool
-                    if self._managed_agy and self._tool_executor is not None
-                    else self._tool_executor
-                ),
+                tool_executor=self._mcp_tool_executor(),
                 loop=asyncio.get_event_loop(),
                 enabled=True,
                 compact_for_agy=self._is_agy_acp,
             )
         servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
         servers.discard("")
-        tools = {
-            name
-            for name in (spec.get("name") for spec in (self._omnigent_tools or []))
-            if isinstance(name, str) and name
-        }
-        # Agents name a bridged tool one of several ways; accept every shape we have
-        # seen, plus the bare name for agents that report it unprefixed.
-        aliases = set(tools) if servers else set()
-        for server in servers:
-            for tool in tools:
-                aliases.update(
-                    (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}")
-                )
-        self._bridge_tool_aliases = frozenset(aliases)
+        self._mcp_server_names = frozenset(servers)
+        self._refresh_bridge_tool_aliases()
         return mcp_servers
+
+    async def _sync_session_mcp_tools(self) -> None:
+        """Keep the running Omnigent MCP relay aligned with this turn's tool surface."""
+        if not self._config.omnigent_mcp:
+            return
+        await self._mcp.sync_tools(
+            tools=self._omnigent_tools,
+            tool_executor=self._mcp_tool_executor(),
+            compact_for_agy=self._is_agy_acp,
+        )
+        self._refresh_bridge_tool_aliases()
 
     async def _dispatch_bridge_tool(self, name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
         """Review and execute the same advertised MCP request."""
@@ -5040,6 +5066,7 @@ class AcpExecutor(Executor):
         self._post_prompt_deadline = None
         self._reader_agy_bg_work = None
         self._denied_turn_tools.clear()
+        self._mcp_server_names = frozenset()
         self._bridge_tool_aliases = frozenset()
         self._context_window = None
         self._context_tokens = None
@@ -6417,6 +6444,8 @@ class AcpExecutor(Executor):
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
+
+        await self._sync_session_mcp_tools()
 
         # Apply a ``/model`` pick to the live session before prompting, so the
         # switch takes effect on this turn with the transcript intact. Drain first:

@@ -81,6 +81,9 @@ def _write_config(config_home: Path, content: str) -> None:
         ("antigravity", None),
         ("antigravity-native", "antigravity"),
         ("native-antigravity", "antigravity"),
+        ("ag-acp", "antigravity"),
+        ("ag_acp", "antigravity"),
+        ("acp", None),
         ("devin", "devin"),
         ("devin-native", "devin"),
         ("native-devin", "devin"),
@@ -1347,8 +1350,9 @@ def test_antigravity_provider_tolerates_missing_and_unreadable_dirs(
     assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "antigravity-native") == []
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 def test_antigravity_provider_surfaces_all_five_agy_sources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
     """Every source agy's own /skills panel lists is surfaced.
 
@@ -1365,7 +1369,7 @@ def test_antigravity_provider_surfaces_all_five_agy_sources(
     _write_skill(home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "antigravity-guide")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
 
-    names = sorted(s.name for s in resolve_harness_skills(_ctx(ws, home), "antigravity-native"))
+    names = sorted(s.name for s in resolve_harness_skills(_ctx(ws, home), harness))
     assert names == [
         "antigravity-guide",
         "global-skill",
@@ -1375,8 +1379,9 @@ def test_antigravity_provider_surfaces_all_five_agy_sources(
     ]
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 def test_antigravity_provider_reads_agents_skills_not_claude_skills(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
     """``.agents/skills`` in the workspace is agy's; ``.claude/skills`` is not.
 
@@ -1387,10 +1392,32 @@ def test_antigravity_provider_reads_agents_skills_not_claude_skills(
     ws = tmp_path / "ws"
     _write_skill(ws / ".agents" / "skills", "neutral-skill")
     _write_skill(ws / ".claude" / "skills", "claude-ws-skill")
+    _write_skill(home / ".claude" / "skills", "claude-home-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
 
-    names = [s.name for s in resolve_harness_skills(_ctx(ws, home), "antigravity-native")]
+    names = [s.name for s in resolve_harness_skills(_ctx(ws, home), harness)]
     assert names == ["neutral-skill"]
+
+
+def test_ag_acp_session_menu_uses_antigravity_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ag-acp session's / menu lists agy's roots and excludes ~/.claude/skills."""
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    _write_skill(ws / ".agents" / "skills", "ws-skill")
+    _write_skill(home / ".gemini" / "skills", "shared-skill")
+    _write_agy_plugin(home, "superpowers", "brainstorming")
+    _write_skill(home / ".claude" / "skills", "claude-only-skill")
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "ag-acp"}),
+        tool_groups=ToolGroupsConfig(journal=False, memory=False),
+    )
+    names = sorted(s.name for s in resolve_session_skills(spec, (ws,), None))
+    assert names == ["shared-skill", "superpowers:brainstorming", "ws-skill"]
 
 
 def test_claude_sdk_switch_off_drops_agents_tier(

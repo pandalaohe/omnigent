@@ -2323,6 +2323,434 @@ async def test_mcp_relay_starts_and_builds_serve_mcp_entry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_mcp_relay_syncs_browser_tools_across_turns_and_notifies_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-turn sync updates the relay, retries missed notices, and handles empty initial tools."""
+    from omnigent.harnesses.claude_native import bridge as bridge_mod
+
+    notified: list[tuple[Path, float]] = []
+    fail_next_notify = False
+
+    def fake_post_tools_changed(bridge_dir: Path, *, timeout_s: float = 30.0, **_: object) -> None:
+        nonlocal fail_next_notify
+        notified.append((bridge_dir, timeout_s))
+        if fail_next_notify:
+            fail_next_notify = False
+            raise bridge_mod.ClaudeBridgeNotReady("bridge not ready yet")
+
+    monkeypatch.setattr(bridge_mod, "post_tools_changed", fake_post_tools_changed)
+
+    async def fake_exec(name: str, args: dict) -> dict:
+        del name, args
+        return {"error": "no browser renderer is connected"}
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    browser_tool = {
+        "name": "browser_navigate",
+        "description": "Navigate the embedded browser.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+    }
+    turn2_tools = [*turn1_tools, browser_tool]
+
+    # Empty first catalog still registers the relay so a later turn can expose browser tools.
+    relay_helper = OmnigentAcpMcp("ag-acp")
+    loop = asyncio.get_running_loop()
+    servers = relay_helper.session_new_servers(
+        tools=[],
+        tool_executor=fake_exec,
+        loop=loop,
+        compact_for_agy=True,
+    )
+    assert len(servers) == 1
+    bridge_dir = Path(servers[0]["args"][servers[0]["args"].index("--bridge-dir") + 1])
+    try:
+        assert _handle_mcp_request("tools/list", {}, bridge_dir)["tools"] == []
+        denied = await asyncio.to_thread(
+            _handle_mcp_request,
+            "tools/call",
+            {"name": "browser_navigate", "arguments": {"url": "https://example.com"}},
+            bridge_dir,
+        )
+        assert denied["isError"] is True
+        assert "unknown tool" in denied["content"][0]["text"]
+
+        # Unchanged turn is a no-op with no bridge notification.
+        await relay_helper.sync_tools(tools=[], tool_executor=fake_exec, compact_for_agy=True)
+        assert notified == []
+
+        # Missed notification on turn 2 is retried on the next unchanged turn.
+        fail_next_notify = True
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert notified == [(bridge_dir, 0.0)]
+        assert [t["name"] for t in _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]] == [
+            "sys_agent_list",
+            "browser_navigate",
+        ]
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 2
+        # Once delivered, another unchanged turn emits no further notification.
+        await relay_helper.sync_tools(
+            tools=turn2_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 2
+
+        # Turn 3 (viewer disconnected): relay drops browser_navigate and notifies again.
+        await relay_helper.sync_tools(
+            tools=turn1_tools, tool_executor=fake_exec, compact_for_agy=True
+        )
+        assert len(notified) == 3
+        assert [t["name"] for t in _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]] == [
+            "sys_agent_list"
+        ]
+
+        # Replacement session_new_servers refreshes even when replacing with an empty catalog.
+        assert (
+            relay_helper.session_new_servers(
+                tools=[],
+                tool_executor=fake_exec,
+                loop=loop,
+                compact_for_agy=True,
+            )
+            is servers
+        )
+        assert _handle_mcp_request("tools/list", {}, bridge_dir)["tools"] == []
+    finally:
+        relay_helper.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_executor_turn2_exposes_browser_tools_and_fails_fast_without_renderer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real serve-mcp round-trip: turn 1 headless omits browser_*; turn 2 notifies & refetches."""
+    import httpx
+    from fastapi import APIRouter, FastAPI
+
+    from omnigent.runner.tool_dispatch import _execute_browser_tool
+    from omnigent.server.routes.sessions.routes_browser import register_browser_routes
+
+    state_file = tmp_path / "agent_state.json"
+    agent_path = tmp_path / "browser_sync_agent.py"
+    agent_path.write_text(
+        f"""
+import json, os, subprocess, sys, threading
+from pathlib import Path
+
+state_path = Path({str(state_file)!r})
+state = {{
+    "session_new": 0,
+    "prompt": 0,
+    "bridge_dir": None,
+    "turn_tools": [],
+    "list_changed_count": 0,
+}}
+mcp_proc = None
+mcp_lock = threading.Lock()
+mcp_responses = {{}}
+mcp_waiters = {{}}
+mcp_req_id = 0
+list_changed_event = threading.Event()
+latest_tools = []
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+
+def mcp_call(method, params=None):
+    global mcp_req_id
+    with mcp_lock:
+        mcp_req_id += 1
+        rid = mcp_req_id
+        ev = threading.Event()
+        mcp_waiters[rid] = ev
+        msg = {{"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {{}}}}
+        mcp_proc.stdin.write(json.dumps(msg) + "\\n")
+        mcp_proc.stdin.flush()
+    assert ev.wait(timeout=10.0), f"MCP timeout for {{method}}"
+    with mcp_lock:
+        return mcp_responses.pop(rid)
+
+
+def read_mcp_stdout():
+    for raw in mcp_proc.stdout:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        if msg.get("method") == "notifications/tools/list_changed":
+            state["list_changed_count"] += 1
+            list_changed_event.set()
+            continue
+        rid = msg.get("id")
+        if rid is not None:
+            with mcp_lock:
+                mcp_responses[rid] = msg.get("result", {{}})
+                ev = mcp_waiters.pop(rid, None)
+            if ev is not None:
+                ev.set()
+
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method", "")
+        if method == "initialize":
+            send({{"jsonrpc": "2.0", "id": mid,
+                   "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+        elif method == "session/new":
+            state["session_new"] += 1
+            servers = msg.get("params", {{}}).get("mcpServers", [])
+            if servers:
+                spec = servers[0]
+                args = spec.get("args", [])
+                state["bridge_dir"] = args[args.index("--bridge-dir") + 1]
+                env = dict(os.environ)
+                for entry in spec.get("env", []):
+                    env[entry["name"]] = entry["value"]
+                mcp_proc = subprocess.Popen(
+                    [spec["command"], *args],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                )
+                threading.Thread(target=read_mcp_stdout, daemon=True).start()
+                mcp_call("initialize", {{"protocolVersion": "2024-11-05", "capabilities": {{}}}})
+                latest_tools = [t["name"] for t in mcp_call("tools/list").get("tools", [])]
+            state_path.write_text(json.dumps(state))
+            send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "sess-browser"}}}})
+        elif method == "session/prompt":
+            state["prompt"] += 1
+            if state["prompt"] == 2:
+                assert list_changed_event.wait(timeout=5.0), "expected tools/list_changed"
+                latest_tools = [t["name"] for t in mcp_call("tools/list").get("tools", [])]
+            state["turn_tools"].append(list(latest_tools))
+            state_path.write_text(json.dumps(state))
+            send({{"jsonrpc": "2.0", "id": mid,
+                   "result": {{"stopReason": "end_turn", "usage": {{}}}}}})
+finally:
+    if mcp_proc is not None:
+        mcp_proc.terminate()
+        mcp_proc.wait(timeout=3)
+"""
+    )
+
+    app = FastAPI()
+    router = APIRouter(prefix="/v1")
+    register_browser_routes(
+        router,
+        conversation_store=Mock(),
+        auth_provider=None,
+        permission_store=None,
+    )
+    app.include_router(router)
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    turn2_tools = [
+        *turn1_tools,
+        {
+            "name": "browser_navigate",
+            "description": "Navigate the embedded browser.",
+            "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+        },
+    ]
+
+    ex = AcpExecutor(
+        AcpAgentConfig(name="ag-acp", command=f"{sys.executable} {agent_path}"),
+        cwd=str(tmp_path),
+    )
+    monkeypatch.setattr(AcpExecutor, "_is_agy_acp", property(lambda _self: True))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as server_client:
+
+        async def tool_executor(name: str, arguments: dict) -> dict:
+            if name.startswith("browser_"):
+                raw = await _execute_browser_tool(
+                    name,
+                    arguments,
+                    server_client=server_client,
+                    conversation_id="conv_acp_browser",
+                )
+                return json.loads(raw)
+            return {"ok": True}
+
+        ex._tool_executor = tool_executor
+        try:
+            # Turn 1: no subscriber -> browser tools stripped.
+            events1 = [
+                event
+                async for event in ex.run_turn(
+                    [{"role": "user", "content": "turn 1"}],
+                    turn1_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events1)
+            state1 = json.loads(state_file.read_text())
+            assert state1["session_new"] == 1
+            assert state1["turn_tools"] == [["sys_agent_list"]]
+            assert state1["list_changed_count"] == 0
+            assert "mcp_omnigent_browser_navigate" not in ex._bridge_tool_aliases
+
+            # Turn 2: subscriber attached -> serve-mcp emits list_changed and agent refetches.
+            events2 = [
+                event
+                async for event in ex.run_turn(
+                    [
+                        {"role": "user", "content": "turn 1"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "turn 2"},
+                    ],
+                    turn2_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events2)
+            state2 = json.loads(state_file.read_text())
+            assert state2["session_new"] == 1
+            assert state2["prompt"] == 2
+            assert state2["list_changed_count"] == 1
+            assert state2["turn_tools"] == [
+                ["sys_agent_list"],
+                ["sys_agent_list", "browser_navigate"],
+            ]
+            assert "mcp_omnigent_browser_navigate" in ex._bridge_tool_aliases
+
+            # Calling browser_navigate with no renderer fails fast with a clear error.
+            bridge_dir = Path(state2["bridge_dir"])
+            started = time.monotonic()
+            call_result = await asyncio.to_thread(
+                _handle_mcp_request,
+                "tools/call",
+                {"name": "browser_navigate", "arguments": {"url": "https://example.com"}},
+                bridge_dir,
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 2.0
+            assert call_result["isError"] is True
+            assert json.loads(call_result["content"][0]["text"]) == {
+                "error": "no browser renderer is connected"
+            }
+        finally:
+            await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_goose_and_qwen_executors_sync_mcp_tools_on_second_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Goose and Qwen ACP executors refresh their real MCP relay catalog across turns."""
+    from omnigent.harnesses.claude_native import bridge as bridge_mod
+    from omnigent.inner.goose_executor import GooseExecutor
+    from omnigent.inner.qwen_executor import QwenExecutor
+
+    turn1_tools = [
+        {"name": "sys_agent_list", "parameters": {"type": "object", "properties": {}}},
+    ]
+    turn2_tools = [
+        *turn1_tools,
+        {"name": "browser_navigate", "parameters": {"type": "object", "properties": {}}},
+    ]
+
+    for executor in (GooseExecutor(), QwenExecutor()):
+        notified: list[Path] = []
+        monkeypatch.setattr(
+            bridge_mod,
+            "post_tools_changed",
+            lambda bridge_dir, _notified=notified, **_: _notified.append(bridge_dir),
+        )
+        captured_bridge_dir: list[Path] = []
+        prompt_catalogs: list[list[str]] = []
+
+        async def fake_rpc(
+            method: str,
+            params: dict,
+            timeout: float = 30.0,
+            *,
+            _captured: list[Path] = captured_bridge_dir,
+        ) -> dict:
+            del timeout
+            if method == "session/new":
+                servers = params.get("mcpServers", [])
+                args = servers[0]["args"]
+                _captured.append(Path(args[args.index("--bridge-dir") + 1]))
+                return {"result": {"sessionId": "existing-session"}}
+            return {"result": {}}
+
+        async def fake_send(
+            msg: dict,
+            *,
+            _executor: GooseExecutor | QwenExecutor = executor,
+            _captured: list[Path] = captured_bridge_dir,
+            _catalogs: list[list[str]] = prompt_catalogs,
+        ) -> None:
+            if msg.get("method") == "session/prompt":
+                listed = _handle_mcp_request("tools/list", {}, _captured[0])["tools"]
+                _catalogs.append([tool["name"] for tool in listed])
+                fut = _executor._pending.get(msg["id"])
+                if fut is not None and not fut.done():
+                    fut.set_result({"result": {"stopReason": "end_turn", "usage": {}}})
+
+        executor._proc = Mock(returncode=None)
+        executor._initialized = True
+        executor._tool_executor = AsyncMock(return_value={"ok": True})
+        monkeypatch.setattr(executor, "_rpc", fake_rpc)
+        monkeypatch.setattr(executor, "_send", fake_send)
+        try:
+            events1 = [
+                event
+                async for event in executor.run_turn(
+                    [{"role": "user", "content": "turn 1"}],
+                    turn1_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events1)
+
+            events2 = [
+                event
+                async for event in executor.run_turn(
+                    [
+                        {"role": "user", "content": "turn 1"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "turn 2"},
+                    ],
+                    turn2_tools,
+                    "",
+                )
+            ]
+            assert any(isinstance(event, TurnComplete) for event in events2)
+            assert prompt_catalogs == [
+                ["sys_agent_list"],
+                ["sys_agent_list", "browser_navigate"],
+            ]
+            assert notified == [captured_bridge_dir[0]]
+        finally:
+            executor._mcp.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("command", "over_budget", "compact"),
     [("agy acp", True, True), ("agy acp", False, False), ("another-agent acp", True, False)],
@@ -2404,43 +2832,794 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
         bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
         result = _handle_mcp_request("tools/list", {}, bridge_dir)
         advertised = result["tools"]
-        assert [tool["name"] for tool in advertised] == [tool["name"] for tool in tools]
         assert json.dumps(tools) == original
-        original_schemas = [
-            tool.get("parameters", {"type": "object", "properties": {}}) for tool in tools
-        ]
-        advertised_schemas = [tool["inputSchema"] for tool in advertised]
-        actual = advertised[-1]
+        original_by_name = {tool["name"]: tool for tool in tools}
+        advertised_by_name = {tool["name"]: tool for tool in advertised}
         if compact:
             assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
-            assert validation_shape(advertised_schemas) == validation_shape(original_schemas)
-            assert len(actual["description"]) < len(image_tools[-1]["description"])
-            shortened = actual["inputSchema"]["$defs"]["prompt"].pop("description")
-            assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
-            assert shortened.startswith("Explain the input; it is not")
-            legacy = actual["inputSchema"]["definitions"]["query"]
-            legacy_description = synthetic_schema["definitions"]["query"]["description"]
-            assert len(legacy["description"]) < len(legacy_description)
-            legacy["description"] = legacy_description
-            assert advertised[-2]["description"] == image_tools[-2]["description"]
-            create = next(tool for tool in advertised if tool["name"] == "sys_session_create")
+            # Retained tools keep their relative order while lower-value tools drop first.
+            original_positions = {tool["name"]: idx for idx, tool in enumerate(tools)}
+            kept_positions = [original_positions[tool["name"]] for tool in advertised]
+            assert kept_positions == sorted(kept_positions)
+            assert "sys_os_read" not in advertised_by_name
+            assert validation_shape([tool["inputSchema"] for tool in advertised]) == (
+                validation_shape(
+                    [
+                        original_by_name[tool["name"]].get(
+                            "parameters", {"type": "object", "properties": {}}
+                        )
+                        for tool in advertised
+                    ]
+                )
+            )
+            create = advertised_by_name["sys_session_create"]
+            assert create["description"] == original_by_name["sys_session_create"]["description"]
+            assert create["inputSchema"] == original_by_name["sys_session_create"]["parameters"]
             placement_inputs = create["inputSchema"]["properties"]
             for name in ("host_id", "workspace"):
                 assert (
                     "required for placement='host'."
                     in placement_inputs[name]["description"].lower()
                 )
-            actual["inputSchema"]["$defs"]["prompt"]["description"] = synthetic_schema["$defs"][
+            # Trimming a retained non-core tool preserves validation keywords and non-default
+            # JSON Schema dialects while shortening long $defs/definitions descriptions.
+            trimmed_only = [
+                {
+                    "name": "sys_session_send",
+                    "description": "Send a message. " * 3050,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+                *image_tools,
+            ]
+            from omnigent.inner._acp_omnigent_mcp import _fit_agy_mcp_catalog
+
+            fitted_image = {tool["name"]: tool for tool in _fit_agy_mcp_catalog(trimmed_only)}
+            actual = fitted_image["imagegen__generate_image"]
+            assert len(actual["description"]) < len(image_tools[-1]["description"])
+            shortened = actual["parameters"]["$defs"]["prompt"].pop("description")
+            assert len(shortened) < len(synthetic_schema["$defs"]["prompt"]["description"])
+            assert shortened.startswith("Explain the input; it is not")
+            legacy = actual["parameters"]["definitions"]["query"]
+            legacy_description = synthetic_schema["definitions"]["query"]["description"]
+            assert len(legacy["description"]) < len(legacy_description)
+            legacy["description"] = legacy_description
+            assert (
+                fitted_image["imagegen__img2img"]["description"] == image_tools[-2]["description"]
+            )
+            actual["parameters"]["$defs"]["prompt"]["description"] = synthetic_schema["$defs"][
                 "prompt"
             ]["description"]
+            assert actual["parameters"] == synthetic_schema
         else:
-            assert advertised_schemas == original_schemas
+            assert [tool["name"] for tool in advertised] == [tool["name"] for tool in tools]
+            original_schemas = [
+                tool.get("parameters", {"type": "object", "properties": {}}) for tool in tools
+            ]
+            assert [tool["inputSchema"] for tool in advertised] == original_schemas
             assert [tool["description"] for tool in advertised] == [
                 tool["description"] for tool in tools
             ]
-        assert actual["inputSchema"] == synthetic_schema
+            assert (
+                advertised_by_name["imagegen__generate_image"]["inputSchema"] == synthetic_schema
+            )
     finally:
         ex._mcp.close()
+
+
+@pytest.mark.asyncio
+async def test_agy_catalog_fitter_preserves_load_skill_names_under_budget() -> None:
+    """Under the 52 KB agy budget, load_skill keeps its full skill list."""
+    from omnigent.spec.types import SkillSpec
+
+    skill_names = ["build-omnigent", *(f"example-skill-{index:02d}" for index in range(40))]
+    skills = [
+        SkillSpec(name=name, description=f"{name} description", content="body")
+        for name in skill_names
+    ]
+    manager = ToolManager(
+        AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+        peer_messaging_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=skills,
+        terminal_access_requests_enabled=True,
+    )
+    try:
+        tools = [schema["function"] for schema in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+
+    expected_load_skill = next(
+        tool["description"] for tool in tools if tool["name"] == "load_skill"
+    )
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._omnigent_tools = tools
+    try:
+        (server,) = ex._session_mcp_servers()
+        bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
+        result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
+        advertised = {tool["name"]: tool for tool in result["tools"]}
+        assert advertised["load_skill"]["description"] == expected_load_skill
+        for name in skill_names:
+            assert name in advertised["load_skill"]["description"]
+        placement_inputs = advertised["sys_session_create"]["inputSchema"]["properties"]
+        for field_name in ("host_id", "workspace"):
+            assert (
+                "required for placement='host'."
+                in placement_inputs[field_name]["description"].lower()
+            )
+    finally:
+        ex._mcp.close()
+
+
+def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
+    """Non-required param prose trims first; huge load_skill still fits 52 KB."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import _fit_agy_mcp_catalog
+
+    load_skill_desc = "Load a skill's full instructions by name. Available skills: " + ", ".join(
+        f"skill-{i:02d}" for i in range(40)
+    )
+    tool_desc = "Important tool summary kept intact when param prose is trimmed. " * 4
+    tools = [
+        {
+            "name": "load_skill",
+            "description": load_skill_desc,
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Skill name."}},
+                "required": ["name"],
+            },
+        },
+        {
+            "name": "sys_example",
+            "description": tool_desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    f"param_{i}": {"type": "string", "description": f"Verbose param {i}. " * 120}
+                    for i in range(30)
+                },
+            },
+        },
+    ]
+    fitted = _fit_agy_mcp_catalog(tools)
+    payload_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert payload_bytes <= 52_000
+    assert fitted[0]["description"] == load_skill_desc
+    assert fitted[1]["description"] == tool_desc
+    assert len(fitted[1]["parameters"]["properties"]["param_0"]["description"]) < len(
+        tools[1]["parameters"]["properties"]["param_0"]["description"]
+    )
+
+    # Even if load_skill alone exceeds 52 KB, non-core tools drop before
+    # load_skill is cut, core peers stay intact, and load_skill never advertises
+    # a partial, non-existent skill name.
+    huge_skill_names = [f"very-long-skill-name-{i:04d}" for i in range(2500)]
+    huge_tools = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill. Available skills: " + ", ".join(huge_skill_names),
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "read_skill_file",
+            "description": "Read a file from a skill directory.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_example",
+            "description": "Regular tool description.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    huge_fitted = _fit_agy_mcp_catalog(huge_tools)
+    huge_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in huge_fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert huge_bytes <= 52_000
+    assert [tool["name"] for tool in huge_fitted] == ["load_skill", "read_skill_file"]
+    trimmed_desc = huge_fitted[0]["description"]
+    assert len(trimmed_desc) < len(huge_tools[0]["description"])
+    _, listed = trimmed_desc.split("Available skills: ", 1)
+    advertised_names = [item.strip() for item in listed.split(",") if item.strip()]
+    assert advertised_names
+    assert set(advertised_names) <= set(huge_skill_names)
+    assert advertised_names == huge_skill_names[: len(advertised_names)]
+
+
+@pytest.mark.asyncio
+async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ToolManager + registry MCP catalog stays <= 52 KB with core docs intact."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import (
+        _AGY_MCP_CATALOG_BUDGET_BYTES,
+        _fit_agy_mcp_catalog,
+    )
+    from omnigent.spec.types import SkillSpec, TerminalEnvSpec
+    from omnigent.terminals.registry import TerminalRegistry
+
+    # Give one skill a bundled resource file so ToolManager registers read_skill_file.
+    skill_dir = tmp_path / "example-skill-00"
+    (skill_dir / "references").mkdir(parents=True)
+    (skill_dir / "references" / "guide.md").write_text("reference body\n")
+    skills = [
+        SkillSpec(
+            name="example-skill-00",
+            description="Skill 00",
+            content="body",
+            skill_dir=skill_dir,
+        ),
+        *(
+            SkillSpec(
+                name=f"example-skill-{index:02d}",
+                description=f"Skill {index}",
+                content="body",
+            )
+            for index in range(1, 48)
+        ),
+    ]
+    registry = TerminalRegistry()
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: registry)
+    spec = AgentSpec(
+        spec_version=1,
+        spawn=True,
+        timers=True,
+        os_env=OSEnvSpec(),
+        terminals={"bash": TerminalEnvSpec(command="bash"), "zsh": TerminalEnvSpec(command="zsh")},
+    )
+    manager = ToolManager(
+        spec,
+        peer_messaging_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=skills,
+        terminal_access_requests_enabled=True,
+    )
+    try:
+        builtin_tools = [schema["function"] for schema in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+
+    # Non-secret snapshot matching the realistic byte footprint of the current
+    # registry MCP servers (imagegen ~15 KB across 4 tools + trilium ~3 KB across 6 tools).
+    imagegen_common_props: dict[str, object] = {
+        "aspect": {
+            "type": "string",
+            "description": "Aspect ratio preset (e.g. 1:1, 16:9, 4:3, 3:2, 9:16) or auto.",
+        },
+        "background": {
+            "type": "string",
+            "description": "Background mode: opaque, transparent, or auto when supported.",
+        },
+        "google_search": {
+            "anyOf": [{"type": "boolean"}, {"type": "null"}],
+            "description": "Enable grounded search lookup for factual visual subjects.",
+        },
+        "quality": {
+            "type": "string",
+            "description": "Quality tier: fast, standard, or high; routes pick matching defaults.",
+        },
+        "route": {
+            "type": "string",
+            "description": "Explicit gateway route id; omit to let the router select by intent.",
+        },
+        "size": {
+            "type": "string",
+            "description": "Output resolution tier (1K, 2K, 4K, or WxH pixel dimensions).",
+        },
+        "thinking_level": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "Optional reasoning depth hint for thinking-capable image routes.",
+        },
+        "timeout_s": {
+            "anyOf": [{"type": "number"}, {"type": "null"}],
+            "description": "Per-request timeout override in seconds for slow high-res renders.",
+        },
+    }
+    registry_mcp_tools = [
+        {
+            "name": "imagegen__generate_image",
+            "description": (
+                "Generate images from a text prompt through the image gateway. "
+                "Supports aspect ratio, quality tier, transparent backgrounds, route selection, "
+                "intent-based routing, multiple candidates, and optional grounding. " * 14
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **imagegen_common_props,
+                    "format": {
+                        "type": "string",
+                        "description": "Output raster format: png, jpeg, or webp.",
+                    },
+                    "intent": {
+                        "type": "string",
+                        "description": (
+                            "Task intent hint such as photo, illustration, diagram, ui-mockup, "
+                            "or typography to pick a specialized route."
+                        ),
+                    },
+                    "n": {
+                        "type": "integer",
+                        "description": "Number of candidate images to generate (1-4).",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": (
+                            "Detailed visual prompt describing subject, framing, and style."
+                        ),
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "imagegen__check",
+            "description": "Run provider diagnostics and return image gateway readiness.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "imagegen__compare_image",
+            "description": (
+                "Render the same prompt across multiple routes at a matching tier and return "
+                "labeled images side by side for visual comparison. " * 18
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **imagegen_common_props,
+                    "intent": {
+                        "type": "string",
+                        "description": "Intent category used to pick default comparison routes.",
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Shared prompt sent identically to every compared route.",
+                    },
+                    "providers": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "Optional subset of provider families to compare.",
+                    },
+                    "routes": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "Explicit route list to compare side by side.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "imagegen__img2img",
+            "description": (
+                "Edit an image using one or more base64 raster references and return PNG output. "
+                "Pass ref_image for a single input or ref_images for multi-reference edits. " * 18
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **imagegen_common_props,
+                    "prompt": {
+                        "type": "string",
+                        "description": "Editing instructions referencing the supplied image(s).",
+                    },
+                    "ref_image": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "description": "Single base64-encoded raster image reference.",
+                    },
+                    "ref_images": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
+                        "description": "List of base64-encoded raster image references.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "trilium__search_notes",
+            "description": "Search for notes in the knowledge base using search syntax.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ancestorNoteId": {
+                        "type": "string",
+                        "description": "Limit search to a subtree rooted at this note ID.",
+                    },
+                    "fastSearch": {
+                        "type": "boolean",
+                        "description": "Skip content search and match only titles and attributes.",
+                    },
+                    "includeArchivedNotes": {
+                        "type": "boolean",
+                        "description": "Include archived notes in search results.",
+                    },
+                    "limit": {
+                        "type": "number",
+                        "description": "Maximum number of results to return. Defaults to 10.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query in Trilium search syntax.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "trilium__get_note",
+            "description": "Get a note's metadata by its ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "noteId": {"type": "string", "description": "The ID of the note to retrieve."}
+                },
+                "required": ["noteId"],
+            },
+        },
+        {
+            "name": "trilium__get_note_content",
+            "description": "Read the full content of a note by its ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "noteId": {"type": "string", "description": "The ID of the note to read."}
+                },
+                "required": ["noteId"],
+            },
+        },
+        {
+            "name": "trilium__get_attachment_content",
+            "description": "Read the text content of a text-based attachment.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "attachmentId": {
+                        "type": "string",
+                        "description": "The ID of the attachment to read.",
+                    }
+                },
+                "required": ["attachmentId"],
+            },
+        },
+        {
+            "name": "trilium__get_child_notes",
+            "description": "Get the immediate child notes of a note.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "noteId": {
+                        "type": "string",
+                        "description": "The ID of the parent note (use 'root' for top-level).",
+                    }
+                },
+                "required": ["noteId"],
+            },
+        },
+        {
+            "name": "trilium__get_subtree",
+            "description": "Get a nested subtree of notes starting from a given note.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "depth": {
+                        "type": "number",
+                        "description": "How many levels deep to traverse (1-5). Defaults to 2.",
+                    },
+                    "noteId": {
+                        "type": "string",
+                        "description": "The ID of the root note for the subtree.",
+                    },
+                },
+                "required": ["noteId"],
+            },
+        },
+        # Namespaced MCP tools whose server prefix matches a builtin prefix must
+        # stay in the non-core default tier rather than claiming core protection.
+        {
+            "name": "sys_terminal__lookup",
+            "description": "External MCP tool sharing a builtin prefix. " * 20,
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+
+    full_tools = [*builtin_tools, *registry_mcp_tools]
+    fitted = _fit_agy_mcp_catalog(full_tools)
+    fitted_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert fitted_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
+
+    source_by_name = {tool["name"]: tool for tool in full_tools}
+    fitted_by_name = {tool["name"]: tool for tool in fitted}
+    # Independent core expectation — never derived from the classifier under test.
+    expected_core = {
+        "load_skill",
+        "read_skill_file",
+        "sys_session_send",
+        "sys_session_list",
+        "sys_session_get_info",
+        "sys_session_get_history",
+        "sys_session_create",
+        "sys_session_close",
+        "sys_session_handover",
+        "sys_session_rename",
+        "sys_session_update",
+        "sys_session_archive",
+        "sys_session_unarchive",
+        "sys_session_message",
+        "sys_session_link_pr",
+        "sys_terminal_launch",
+        "sys_terminal_send",
+        "sys_terminal_read",
+        "sys_terminal_list",
+        "sys_terminal_close",
+        "sys_terminal_request_access",
+        "sys_read_inbox",
+        "sys_call_async",
+        "sys_cancel_async",
+        "sys_cancel_task",
+        "sys_timer_set",
+        "sys_timer_cancel",
+        "ask_user_async",
+        "open_in_panel",
+        "ui_open_file",
+        "list_comments",
+        "update_comment",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_screenshot",
+    }
+    assert expected_core <= set(source_by_name)
+    for name in expected_core:
+        assert name in fitted_by_name, f"core tool dropped: {name}"
+        assert fitted_by_name[name]["description"] == source_by_name[name]["description"]
+        assert fitted_by_name[name]["parameters"] == source_by_name[name]["parameters"]
+
+    # Redundant, low-value, and colliding-prefix external MCP tools drop first.
+    for low_value in (
+        "sys_os_read",
+        "sys_os_shell",
+        "sys_scheduled_task_create",
+        "sys_journal_read",
+        "memory_search",
+        "sys_instruction_layers_read",
+        "sys_terminal__lookup",
+    ):
+        assert low_value in source_by_name
+        assert low_value not in fitted_by_name
+
+    # Child headless session: core + all user-installed registry MCP tools stay whole
+    # while lower-priority helpers trim and redundant/admin tools drop.
+    child_headless = [
+        tool
+        for tool in full_tools
+        if not tool["name"].startswith(
+            ("browser_", "sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+        )
+        and tool["name"]
+        not in (
+            "sys_session_create",
+            "sys_scheduled_task_create",
+            "sys_scheduled_task_update",
+            "sys_terminal__lookup",
+        )
+    ]
+    child_fitted = _fit_agy_mcp_catalog(child_headless)
+    child_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in child_fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert child_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    child_by_name = {tool["name"]: tool for tool in child_fitted}
+    registry_names = {
+        tool["name"] for tool in registry_mcp_tools if tool["name"] != "sys_terminal__lookup"
+    }
+    for name in (
+        "sys_session_send",
+        "sys_terminal_launch",
+        "load_skill",
+        "read_skill_file",
+        *sorted(registry_names),
+    ):
+        assert child_by_name[name]["description"] == source_by_name[name]["description"]
+        assert child_by_name[name]["parameters"] == source_by_name[name]["parameters"]
+    assert "sys_agent_list" in child_by_name
+    assert "sys_os_read" not in child_by_name
+
+    # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._omnigent_tools = child_headless
+    try:
+        (server,) = ex._session_mcp_servers()
+        bridge_dir = Path(server["args"][server["args"].index("--bridge-dir") + 1])
+        turn1 = _handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+        turn1_names = {tool["name"] for tool in turn1}
+        assert ex._mcp.advertised_tool_names == turn1_names
+        assert "sys_session_send" in ex._bridge_tool_aliases
+        assert "sys_os_read" not in ex._bridge_tool_aliases
+        assert "browser_navigate" not in turn1_names
+
+        # Turn 2: viewer attaches and browser tools appear; sync_tools keeps browser basics
+        # whole and retains every registry MCP server tool ahead of mother-only helpers.
+        child_with_browser = [
+            tool
+            for tool in full_tools
+            if not tool["name"].startswith(
+                ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+            )
+            and tool["name"]
+            not in (
+                "sys_session_create",
+                "sys_scheduled_task_create",
+                "sys_scheduled_task_update",
+                "sys_terminal__lookup",
+            )
+        ]
+        ex._omnigent_tools = child_with_browser
+        await ex._sync_session_mcp_tools()
+        turn2_result = _handle_mcp_request("tools/list", {}, bridge_dir)
+        assert (
+            len(json.dumps(turn2_result, separators=(",", ":"))) <= _AGY_MCP_CATALOG_BUDGET_BYTES
+        )
+        turn2_by_name = {tool["name"]: tool for tool in turn2_result["tools"]}
+        assert ex._mcp.advertised_tool_names == set(turn2_by_name)
+        for basic in (
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_screenshot",
+        ):
+            assert turn2_by_name[basic]["description"] == source_by_name[basic]["description"]
+            assert turn2_by_name[basic]["inputSchema"] == source_by_name[basic]["parameters"]
+            assert basic in ex._bridge_tool_aliases
+        assert registry_names <= set(turn2_by_name)
+        assert "sys_child_cap" not in turn2_by_name
+        assert (
+            turn2_by_name["sys_terminal_launch"]["description"]
+            == source_by_name["sys_terminal_launch"]["description"]
+        )
+    finally:
+        ex._mcp.close()
+
+
+def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    """Core-only overflow drops lower core tools, restores survivor docs, and stays <= 52 KB."""
+    import copy
+
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import (
+        _AGY_MCP_CATALOG_BUDGET_BYTES,
+        _fit_agy_mcp_catalog,
+    )
+
+    # Core tools whose validation schemas alone exceed 52 KB: lower core tool drops and
+    # surviving tools recover their original descriptions within the remaining budget.
+    big_schema = {
+        "type": "object",
+        "properties": {f"field_{i:03d}": {"type": "string"} for i in range(1100)},
+    }
+    core_overflow = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Capture a screenshot.",
+            "parameters": copy.deepcopy(big_schema),
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate to URL.",
+            "parameters": copy.deepcopy(big_schema),
+        },
+    ]
+    fitted = _fit_agy_mcp_catalog(core_overflow)
+    fitted_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert fitted_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    assert [tool["name"] for tool in fitted] == ["load_skill", "browser_navigate"]
+    assert fitted[0]["description"] == "Load a skill."
+    assert fitted[1]["description"] == "Navigate to URL."
+
+    # Core-only description overflow trims higher core tiers (load_skill at skill-name
+    # boundary) before evicting any core tool like browser_navigate.
+    desc_overflow = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill. Available skills: "
+            + ", ".join(f"example-skill-{i:04d}" for i in range(3000)),
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate to URL.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    desc_fitted = _fit_agy_mcp_catalog(desc_overflow)
+    assert (
+        len(
+            json.dumps(
+                {"tools": [_mcp_tool_schema_from_spec(tool) for tool in desc_fitted]},
+                separators=(",", ":"),
+            )
+        )
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    assert [tool["name"] for tool in desc_fitted] == ["load_skill", "browser_navigate"]
+
+    # An individually-unfit >52 KB core tool is dropped before eviction touches smaller
+    # usable tools, so browser_navigate survives with its original description.
+    mixed_unfit = [
+        {
+            "name": "load_skill",
+            "description": "Load a skill.",
+            "parameters": {
+                "type": "object",
+                "properties": {f"field_{i:04d}": {"type": "string"} for i in range(2500)},
+            },
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate to URL.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    mixed_fitted = _fit_agy_mcp_catalog(mixed_unfit)
+    assert [tool["name"] for tool in mixed_fitted] == ["browser_navigate"]
+    assert mixed_fitted[0]["description"] == "Navigate to URL."
+
+    # A single tool whose schema alone exceeds 52 KB is dropped (never published over
+    # budget) and logs a warning.
+    single_huge = [mixed_unfit[0]]
+    with caplog.at_level("WARNING"):
+        single_fitted = _fit_agy_mcp_catalog(single_huge)
+    assert single_fitted == []
+    assert (
+        len(
+            json.dumps(
+                {"tools": [_mcp_tool_schema_from_spec(tool) for tool in single_fitted]},
+                separators=(",", ":"),
+            )
+        )
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    assert any("dropped all 1 tool(s)" in record.message for record in caplog.records)
 
 
 @pytest.mark.asyncio

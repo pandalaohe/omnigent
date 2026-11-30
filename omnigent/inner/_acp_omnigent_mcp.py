@@ -33,7 +33,7 @@ import shutil
 from bisect import bisect_right
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay, ToolExecutor
@@ -49,6 +49,142 @@ _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 _AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
 _MCP_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _REQUIRED_CONDITION = re.compile(r"[.;]\s+(required for [^.\n]+\.)", re.IGNORECASE)
+# Descriptions carrying enumerated catalogs (e.g. load_skill's skill list) cut
+# only at complete comma-separated name boundaries when fallback-trimmed.
+_LIST_BOUNDARY_TOOL_DESCRIPTIONS = frozenset({"load_skill"})
+# Trim verbose non-required parameter prose down to this floor before shortening
+# tool-level descriptions and required-input clauses within a tier.
+_LOW_PRIORITY_PARAM_FLOOR = 48
+
+
+class _CatalogTier(NamedTuple):
+    patterns: tuple[str, ...]
+    core: bool = False
+
+
+# Ordered highest-to-lowest priority for agy's 52 KB MCP catalog budget.
+# Each entry lists exact tool names or ``prefix*`` globs; ``"*__*"`` marks the
+# non-core tier for external namespaced MCP servers (``service__tool``) and
+# ``"*"`` marks the default tier for other unlisted tools.
+# Operational ``sys_session_*`` tools are core; opt-in ``sys_session_open`` /
+# ``sys_session_share`` and settings/diagnostic ``sys_session_*`` tools sit
+# lower so core sessions + terminals + skills + browser basics fit within 52 KB.
+# Non-core tiers are trimmed and, if still over budget, dropped from the bottom
+# up before any core tier's descriptions or parameter docs are cut.
+_AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
+    _CatalogTier(("load_skill", "read_skill_file"), core=True),
+    _CatalogTier(
+        (
+            "sys_session_send",
+            "sys_session_list",
+            "sys_session_get_info",
+            "sys_session_get_history",
+            "sys_session_create",
+            "sys_session_close",
+            "sys_session_handover",
+            "sys_session_rename",
+            "sys_session_update",
+            "sys_session_archive",
+            "sys_session_unarchive",
+            "sys_session_message",
+            "sys_session_link_pr",
+        ),
+        core=True,
+    ),
+    _CatalogTier(("sys_terminal_*",), core=True),
+    _CatalogTier(
+        (
+            "sys_read_inbox",
+            "sys_call_async",
+            "sys_cancel_async",
+            "sys_cancel_task",
+            "sys_timer_set",
+            "sys_timer_cancel",
+        ),
+        core=True,
+    ),
+    _CatalogTier(
+        (
+            "ask_user_async",
+            "open_in_panel",
+            "ui_open_file",
+            "list_comments",
+            "update_comment",
+        ),
+        core=True,
+    ),
+    _CatalogTier(
+        (
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_screenshot",
+        ),
+        core=True,
+    ),
+    _CatalogTier(("sys_session_open", "sys_session_share")),
+    _CatalogTier(("*__*",)),
+    _CatalogTier(
+        (
+            "sys_agent_list",
+            "sys_list_models",
+            "sys_advise_models",
+            "sys_host_load",
+            "sys_approval_answer",
+            "sys_child_cap",
+            "sys_child_checkin",
+            "sys_agent_get",
+            "sys_agent_download",
+        )
+    ),
+    _CatalogTier(("*",)),
+    _CatalogTier(("sys_flow_*",)),
+    _CatalogTier(("browser_*",)),
+    _CatalogTier(
+        (
+            "sys_project_list",
+            "sys_project_update",
+            "sys_files_*",
+            "web_search",
+            "web_read",
+            "web_fetch",
+            "search_conversations",
+            "export_agent",
+        )
+    ),
+    _CatalogTier(
+        (
+            "sys_add_policy",
+            "sys_policy_registry",
+            "sys_standing_*",
+            "sys_quota_floor",
+            "sys_host_restart",
+            "sys_instruction_layer*",
+            "sys_project_settings_*",
+            "sys_session_choice_*",
+            "sys_session_get_startup_observation_v1",
+        )
+    ),
+    _CatalogTier(("sys_scheduled_task_*", "sys_reminder_set")),
+    _CatalogTier(
+        (
+            "sys_journal_*",
+            "sys_workflow_*",
+            "sys_user_inbox_*",
+            "memory_*",
+            "hindsight_*",
+            "nimble_*",
+        )
+    ),
+    _CatalogTier(("sys_os_*",)),
+)
+_REGISTRY_MCP_TIER_INDEX = next(
+    index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns
+)
+_DEFAULT_AGY_TIER_INDEX = next(
+    index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*" in tier.patterns
+)
 
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -111,8 +247,192 @@ def _required_condition_first(description: str) -> str:
     return f"{match[1]}{separator}{opening}{description[match.end() :]}"
 
 
+_AVAILABLE_SKILLS_MARKER = "Available skills: "
+
+
+def _trim_description(text: str, limit: int, *, list_boundary: bool = False) -> str:
+    """Return the emitted prefix of *text* within *limit* chars.
+
+    When *list_boundary* is set and *text* carries an ``Available skills: ``
+    list, cut only at a complete comma-separated name boundary so the fallback
+    never advertises a truncated, non-existent skill name.
+    """
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    if list_boundary:
+        marker_idx = text.find(_AVAILABLE_SKILLS_MARKER)
+        if marker_idx != -1 and limit > marker_idx + len(_AVAILABLE_SKILLS_MARKER):
+            list_start = marker_idx + len(_AVAILABLE_SKILLS_MARKER)
+            if not text[limit:].startswith(", "):
+                sep = text.rfind(", ", list_start, limit + 1)
+                clipped = text[:sep] if sep != -1 else text[:list_start]
+    return clipped.rstrip()
+
+
+def _trim_descriptions_to_budget(
+    entries: list[tuple[_JsonObject, str]],
+    current_size: int,
+    *,
+    floor: int = 0,
+    list_boundary: bool = False,
+) -> int:
+    """Shorten the longest descriptions in *entries* down to *floor* to fit the budget."""
+    if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES or not entries:
+        return current_size
+    group_size = sum(_json_size(node["description"]) for node, _ in entries)
+    other_size = current_size - group_size
+    longest = max(len(text) for _, text in entries)
+    if longest <= floor:
+        return current_size
+
+    def size_at_limit(limit: int) -> int:
+        return other_size + sum(
+            _json_size(
+                _trim_description(text, limit, list_boundary=list_boundary)
+                if len(text) > limit
+                else node["description"]
+            )
+            for node, text in entries
+        )
+
+    idx = (
+        bisect_right(range(floor, longest + 1), _AGY_MCP_CATALOG_BUDGET_BYTES, key=size_at_limit)
+        - 1
+    )
+    limit = floor if idx < 0 else floor + idx
+    new_group_size = 0
+    for i, (node, text) in enumerate(entries):
+        if len(text) > limit:
+            trimmed = _trim_description(text, limit, list_boundary=list_boundary)
+            node["description"] = trimmed
+            entries[i] = (node, trimmed)
+        new_group_size += _json_size(node["description"])
+    return other_size + new_group_size
+
+
+def _classify_agy_tool(name: object) -> tuple[int, int]:
+    """Return ``(tier_index, pattern_index)`` from :data:`_AGY_TOOL_PRIORITY_TIERS`."""
+    if not isinstance(name, str):
+        return (_DEFAULT_AGY_TIER_INDEX, 0)
+    # External namespaced MCP tools (``service__tool``) always take their own
+    # non-core tier so a server named after a builtin prefix cannot claim core.
+    if "__" in name:
+        return (_REGISTRY_MCP_TIER_INDEX, 0)
+    for tier_index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS):
+        for pattern_index, pattern in enumerate(tier.patterns):
+            if pattern in ("*", "*__*"):
+                continue
+            if pattern.endswith("*"):
+                if name.startswith(pattern[:-1]):
+                    return (tier_index, pattern_index)
+            elif name == pattern:
+                return (tier_index, pattern_index)
+    return (_DEFAULT_AGY_TIER_INDEX, 0)
+
+
+def _trim_tier_descriptions(tier_tools: list[_JsonObject], current_size: int) -> int:
+    """Trim one priority tier's parameter and tool descriptions down toward the budget."""
+    low_params: list[tuple[_JsonObject, str]] = []
+    regular: list[tuple[_JsonObject, str]] = []
+    list_boundary: list[tuple[_JsonObject, str]] = []
+    for tool in tier_tools:
+        if isinstance(tool.get("description"), str):
+            entry = (tool, _required_condition_first(tool["description"]))
+            if tool.get("name") in _LIST_BOUNDARY_TOOL_DESCRIPTIONS:
+                list_boundary.append(entry)
+            else:
+                regular.append(entry)
+        for node in _schema_description_nodes(tool.get("parameters")):
+            text = _required_condition_first(node["description"])
+            if text.lower().startswith("required for "):
+                regular.append((node, text))
+            else:
+                low_params.append((node, text))
+
+    size = _trim_descriptions_to_budget(low_params, current_size, floor=_LOW_PRIORITY_PARAM_FLOOR)
+    size = _trim_descriptions_to_budget(regular + low_params, size, floor=0)
+    return _trim_descriptions_to_budget(list_boundary, size, floor=0, list_boundary=True)
+
+
+def _compact_tier(
+    compacted: list[_JsonObject],
+    tier_items: list[tuple[int, int]],
+    *,
+    current_size: int,
+    dropped: set[int],
+    remaining: int,
+) -> tuple[int, int]:
+    """Trim one tier's descriptions; drop back-to-front if still over budget.
+
+    If eviction frees room for surviving tools in the same tier, restore their
+    original descriptions and refit only the survivors so usable docs aren't
+    discarded unnecessarily.
+    """
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    originals = {idx: copy.deepcopy(compacted[idx]) for idx, _ in tier_items}
+    size = _trim_tier_descriptions([compacted[idx] for idx, _ in tier_items], current_size)
+    if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        return size, remaining
+
+    for idx, _ in sorted(tier_items, key=lambda item: (item[1], item[0]), reverse=True):
+        if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            break
+        tool_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+        dropped.add(idx)
+        size -= tool_bytes + (1 if remaining > 1 else 0)
+        remaining -= 1
+
+    survivors = [idx for idx, _ in tier_items if idx not in dropped]
+    if survivors and size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        for idx in survivors:
+            old_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+            compacted[idx] = originals[idx]
+            new_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+            size += new_bytes - old_bytes
+        if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+            size = _trim_tier_descriptions([compacted[idx] for idx in survivors], size)
+    return size, remaining
+
+
+def _description_free_size(tool: _JsonObject) -> int:
+    """Return compact JSON byte length of *tool* with all schema/tool descriptions emptied."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    stripped = copy.deepcopy(tool)
+    if isinstance(stripped.get("description"), str):
+        stripped["description"] = ""
+    for node in _schema_description_nodes(stripped.get("parameters")):
+        node["description"] = ""
+    return _json_size(_mcp_tool_schema_from_spec(stripped))
+
+
+def _drop_individually_unfit(
+    compacted: list[_JsonObject],
+    *,
+    current_size: int,
+    dropped: set[int],
+    remaining: int,
+) -> tuple[int, int]:
+    """Drop tools whose stripped schema alone exceeds the catalog budget."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    # Wrapper overhead for a single-element tools array is ``{"tools":[...]}`` (12 bytes).
+    max_tool_bytes = _AGY_MCP_CATALOG_BUDGET_BYTES - _json_size({"tools": []})
+    for idx, tool in enumerate(compacted):
+        if idx in dropped:
+            continue
+        if _description_free_size(tool) > max_tool_bytes:
+            tool_bytes = _json_size(_mcp_tool_schema_from_spec(tool))
+            dropped.add(idx)
+            current_size -= tool_bytes + (1 if remaining > 1 else 0)
+            remaining -= 1
+    return current_size, remaining
+
+
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
-    """Fit the advertisement by shortening the longest descriptions first."""
+    """Fit the advertisement to agy's budget, keeping core tool docs whole."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
 
     size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
@@ -120,31 +440,144 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
         return tools
 
     compacted = copy.deepcopy(tools)
-    nodes: list[_JsonObject] = []
-    for tool in compacted:
-        if isinstance(tool.get("description"), str):
-            nodes.append(tool)
-        nodes.extend(_schema_description_nodes(tool.get("parameters")))
+    ranked = [(idx, *_classify_agy_tool(tool.get("name"))) for idx, tool in enumerate(compacted)]
+    dropped: set[int] = set()
+    remaining = len(compacted)
 
-    descriptions = [(node, _required_condition_first(node["description"])) for node in nodes]
-    fixed_size = size - sum(_json_size(description) for _, description in descriptions)
+    # First drop tools that cannot fit even alone with empty descriptions, so one
+    # irreducible schema never forces eviction of smaller usable tools.
+    size, remaining = _drop_individually_unfit(
+        compacted,
+        current_size=size,
+        dropped=dropped,
+        remaining=remaining,
+    )
 
-    def size_at_limit(limit: int) -> int:
-        return fixed_size + sum(_json_size(description[:limit]) for _, description in descriptions)
-
-    # Find the largest prefix length that fits. Shorter descriptions stay intact.
-    longest = max((len(description) for _, description in descriptions), default=0)
-    limit = bisect_right(range(longest + 1), _AGY_MCP_CATALOG_BUDGET_BYTES, key=size_at_limit) - 1
-    if limit < 0:
-        logger.warning(
-            "agy MCP catalog exceeds the %d-byte budget even with empty descriptions (%d bytes)",
-            _AGY_MCP_CATALOG_BUDGET_BYTES,
-            size_at_limit(0),
+    # Walk non-core tiers lowest-priority first: trim descriptions, then drop
+    # tools from that tier (restoring survivor docs) before touching higher tiers.
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            continue
+        tier_items = [
+            (idx, pat_idx)
+            for idx, t_idx, pat_idx in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if not tier_items:
+            continue
+        size, remaining = _compact_tier(
+            compacted,
+            tier_items,
+            current_size=size,
+            dropped=dropped,
+            remaining=remaining,
         )
-    for node, prefix in descriptions:
-        if len(prefix) > limit:
-            node["description"] = prefix[: max(0, limit)].rstrip()
-    return compacted
+
+    # Fallback only when core tools alone still exceed the budget: try trimming
+    # all core tiers (lowest core tier first, load_skill last) before evicting
+    # any core tool; if eviction is still needed, restore surviving core docs
+    # and refit only the survivors.
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        core_originals = {
+            idx: copy.deepcopy(compacted[idx])
+            for idx, t_idx, _ in ranked
+            if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
+        }
+        for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+            if (
+                not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
+                or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
+            ):
+                continue
+            tier_tools = [
+                compacted[idx]
+                for idx, t_idx, _ in ranked
+                if t_idx == tier_index and idx not in dropped
+            ]
+            if tier_tools:
+                size = _trim_tier_descriptions(tier_tools, size)
+
+        if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+            core_drop_order = sorted(
+                (
+                    (t_idx, pat_idx, idx)
+                    for idx, t_idx, pat_idx in ranked
+                    if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
+                ),
+                reverse=True,
+            )
+            for _, _, idx in core_drop_order:
+                if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+                    break
+                tool_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                dropped.add(idx)
+                size -= tool_bytes + (1 if remaining > 1 else 0)
+                remaining -= 1
+
+            # Restore surviving core tools' original descriptions and refit if needed.
+            for idx, original in core_originals.items():
+                if idx in dropped:
+                    continue
+                old_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                compacted[idx] = original
+                new_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+                size += new_bytes - old_bytes
+            if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+                for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+                    if (
+                        not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
+                        or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
+                    ):
+                        continue
+                    tier_tools = [
+                        compacted[idx]
+                        for idx, t_idx, _ in ranked
+                        if t_idx == tier_index and idx not in dropped
+                    ]
+                    if tier_tools:
+                        size = _trim_tier_descriptions(tier_tools, size)
+
+    kept_indexed = [(idx, tool) for idx, tool in enumerate(compacted) if idx not in dropped]
+    kept = [tool for _, tool in kept_indexed]
+    trimmed_names = [str(tool.get("name", "")) for idx, tool in kept_indexed if tool != tools[idx]]
+    dropped_names = [str(tools[idx].get("name", "")) for idx in sorted(dropped)]
+    if trimmed_names or dropped_names:
+        logger.info(
+            "agy MCP catalog compacted to %d bytes (kept %d/%d; trimmed %d: %s; dropped %d: %s)",
+            size,
+            len(kept),
+            len(tools),
+            len(trimmed_names),
+            ", ".join(trimmed_names) if trimmed_names else "none",
+            len(dropped_names),
+            ", ".join(dropped_names) if dropped_names else "none",
+        )
+    if not kept and tools:
+        logger.warning(
+            "agy MCP catalog dropped all %d tool(s); no single tool fits the %d-byte budget",
+            len(tools),
+            _AGY_MCP_CATALOG_BUDGET_BYTES,
+        )
+    return kept
+
+
+# Bound the per-turn control-socket POST so an unresponsive serve-mcp process
+# cannot stall the turn for bridge.py's full 10-second socket timeout.
+_TOOLS_CHANGED_AWAIT_TIMEOUT_S = 2.0
+
+
+def _prepare_tools(tools: list[_JsonObject], *, compact_for_agy: bool) -> list[_JsonObject]:
+    return _fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools)
+
+
+def _tools_fingerprint(tools: list[_JsonObject]) -> str:
+    from omnigent.harnesses.claude_native.bridge import _normalize_relay_tool_specs
+
+    return json.dumps(
+        _normalize_relay_tool_specs(tools),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def _mcp_enabled() -> bool:
@@ -190,6 +623,14 @@ class OmnigentAcpMcp:
         self._bridge_dir: Path | None = None
         # ``None`` = not yet resolved; a list (possibly empty) = resolved+cached.
         self._acp_servers: list[_JsonObject] | None = None
+        self._published_tools_json: str | None = None
+        self._published_tool_names: frozenset[str] | None = None
+        self._notification_pending: bool = False
+
+    @property
+    def advertised_tool_names(self) -> frozenset[str] | None:
+        """Tool names currently published in the live relay, or ``None`` if inactive."""
+        return self._published_tool_names
 
     def session_new_servers(
         self,
@@ -202,10 +643,12 @@ class OmnigentAcpMcp:
     ) -> list[_JsonObject]:
         """Return the ACP ``mcpServers`` array for ``session/new`` (may be empty).
 
-        Starts the relay once (cached thereafter). Returns ``[]`` — without
-        caching — when the inputs aren't ready yet (no ``tool_executor`` / no
-        ``tools``), so a later turn can retry; caches ``[]`` when disabled or on
-        failure so it isn't retried every turn.
+        Starts the relay once (cached thereafter) — even when the initial tool
+        list is empty, so later turns can populate it — and refreshes its
+        advertised tools whenever called again for a replacement session.
+        Returns ``[]`` without caching when ``tool_executor`` is not wired yet,
+        so a later turn can retry; caches ``[]`` when disabled or on failure so
+        it isn't retried every turn.
 
         :param tools: Omnigent tool schemas to advertise (each ``{"name", …}``).
         :param tool_executor: The adapter-injected ``_tool_executor`` bridge, or
@@ -215,11 +658,26 @@ class OmnigentAcpMcp:
         :param compact_for_agy: Fit tool descriptions to agy's MCP catalog budget.
         """
         if self._acp_servers is not None:
+            if self._relay is not None and tool_executor is not None:
+                try:
+                    self._update_relay_tools(
+                        tools=tools,
+                        tool_executor=tool_executor,
+                        compact_for_agy=compact_for_agy,
+                    )
+                    # A new session/new spawns a fresh serve-mcp that reads tool_relay.json.
+                    self._notification_pending = False
+                except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
+                    logger.warning(
+                        "acp[%s] Omnigent MCP relay refresh before session/new failed: %s",
+                        self._label,
+                        exc,
+                    )
             return self._acp_servers
         if not enabled or not _mcp_enabled():
             self._acp_servers = []
             return []
-        if tool_executor is None or not tools:
+        if tool_executor is None:
             return []  # not ready — retry on a later turn, don't cache
         try:
             from omnigent.harnesses.claude_native.bridge import (
@@ -228,21 +686,27 @@ class OmnigentAcpMcp:
                 start_tool_relay,
             )
 
+            prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
             # Secure per-relay bridge dir under the allow-listed ACP-MCP root,
             # carrying a token-only bridge.json → serve-mcp serves ONLY the relay
             # tools (no raw sys_os_* fs tools; the ACP agent owns those).
             self._bridge_dir = prepare_acp_mcp_bridge_dir()
             self._relay = start_tool_relay(
                 bridge_dir=self._bridge_dir,
-                tools=_fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools),
+                tools=prepared,
                 tool_executor=tool_executor,
                 loop=loop,
             )
+            self._published_tools_json = _tools_fingerprint(prepared)
+            self._published_tool_names = frozenset(
+                name for spec in prepared if isinstance((name := spec.get("name")), str) and name
+            )
+            self._notification_pending = False
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
             logger.info(
                 "acp[%s] Omnigent MCP relay ready (%d builtin tools bridged)",
                 self._label,
-                len(tools),
+                len(prepared),
             )
             return self._acp_servers
         except Exception as exc:  # noqa: BLE001 — MCP is additive; never break a turn
@@ -254,6 +718,94 @@ class OmnigentAcpMcp:
             self._acp_servers = []
             self._cleanup()
             return []
+
+    def _update_relay_tools(
+        self,
+        *,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        compact_for_agy: bool = False,
+    ) -> bool:
+        """Update the live relay if schemas changed; return True if schemas changed."""
+        if self._relay is None:
+            return False
+        prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
+        fingerprint = _tools_fingerprint(prepared)
+        if fingerprint == self._published_tools_json:
+            return False
+        self._relay.update_tools(prepared, tool_executor)
+        self._published_tools_json = fingerprint
+        self._published_tool_names = frozenset(
+            name for spec in prepared if isinstance((name := spec.get("name")), str) and name
+        )
+        return True
+
+    def _notify_tools_changed(self, bridge_dir: Path) -> bool:
+        from omnigent.harnesses.claude_native.bridge import post_tools_changed
+
+        try:
+            post_tools_changed(bridge_dir, timeout_s=0.0)
+        except (RuntimeError, OSError) as exc:
+            logger.debug(
+                "acp[%s] tools-changed notification skipped (bridge server not ready): %s",
+                self._label,
+                exc,
+            )
+            return False
+        return True
+
+    async def sync_tools(
+        self,
+        *,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor | None,
+        compact_for_agy: bool = False,
+    ) -> None:
+        """Sync the running relay to this turn's tool list and notify ``serve-mcp`` on change.
+
+        Retries a previously missed notification on subsequent turns even when
+        the tool list is unchanged. Never raises: refresh failures are logged
+        and leave the turn unaffected.
+        """
+        if self._relay is None or self._bridge_dir is None or tool_executor is None:
+            return
+        try:
+            tools_changed = self._update_relay_tools(
+                tools=tools,
+                tool_executor=tool_executor,
+                compact_for_agy=compact_for_agy,
+            )
+            if tools_changed:
+                self._notification_pending = True
+            if not self._notification_pending:
+                return
+            bridge_dir = self._bridge_dir
+            try:
+                delivered = await asyncio.wait_for(
+                    asyncio.to_thread(self._notify_tools_changed, bridge_dir),
+                    timeout=_TOOLS_CHANGED_AWAIT_TIMEOUT_S,
+                )
+            except TimeoutError:
+                logger.debug(
+                    "acp[%s] tools-changed notification timed out after %.1fs; will retry",
+                    self._label,
+                    _TOOLS_CHANGED_AWAIT_TIMEOUT_S,
+                )
+                delivered = False
+            if delivered:
+                self._notification_pending = False
+            if tools_changed:
+                logger.info(
+                    "acp[%s] Omnigent MCP relay refreshed (%d builtin tools bridged)",
+                    self._label,
+                    len(self._published_tool_names or ()),
+                )
+        except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
+            logger.warning(
+                "acp[%s] Omnigent MCP relay refresh failed: %s",
+                self._label,
+                exc,
+            )
 
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""
@@ -267,3 +819,6 @@ class OmnigentAcpMcp:
         if self._bridge_dir is not None:
             shutil.rmtree(self._bridge_dir, ignore_errors=True)
             self._bridge_dir = None
+        self._published_tools_json = None
+        self._published_tool_names = None
+        self._notification_pending = False

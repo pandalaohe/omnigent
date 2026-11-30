@@ -209,6 +209,7 @@ def test_execute_skill_tool_effective_harness_wins(
     ("harness", "expected"),
     [
         ("antigravity-native", "shared"),
+        ("ag-acp", "shared"),
         ("claude-native", "claude"),
         ("codex-native", "shared"),
         ("pi-native", "claude"),
@@ -249,16 +250,18 @@ def test_skill_tools_select_the_session_harness_entry(
     assert notes == f"{expected} notes"
 
 
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("filter_name", ["example", "example-label"])
+@pytest.mark.parametrize("subdir", ["child", "."])
 def test_antigravity_skill_tools_keep_scope_and_directory_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filter_name: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, filter_name: str, subdir: str
 ) -> None:
-    """Starting below the mount retains ancestor and home skills and their aliases."""
+    """Starting at or below the mount retains ancestor/home skills and directory-name keys."""
     home = tmp_path / "home"
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     _write_skill(home / ".agents" / "skills", "home-skill", "user instructions")
     workspace = tmp_path / "workspace"
-    cwd = workspace / "child"
+    cwd = workspace if subdir == "." else workspace / subdir
     cwd.mkdir(parents=True)
     _write_skill(workspace / ".claude" / "skills", "example", "claude instructions")
     skill_dir = workspace / ".agents" / "skills" / "example"
@@ -267,7 +270,7 @@ def test_antigravity_skill_tools_keep_scope_and_directory_names(
         "---\nname: example-label\ndescription: An example skill.\n---\nshared instructions\n"
     )
     (skill_dir / "NOTES.md").write_text("shared notes")
-    spec = _agent_spec("antigravity-native")
+    spec = _agent_spec(harness)
     spec.skills_filter = [filter_name, "home-skill"]
 
     loaded = _execute_skill_tool(
@@ -289,6 +292,59 @@ def test_antigravity_skill_tools_keep_scope_and_directory_names(
             "load_skill", {"name": "home-skill"}, agent_spec=spec, runner_workspace=cwd
         )
         == "user instructions"
+    )
+
+
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
+def test_antigravity_skill_tools_load_gemini_and_plugin_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """Menu-listed ~/.gemini skills and enabled plugins load via load_skill and read_skill_file."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_skill(home / ".claude" / "skills", "shared-skill", "claude shared body")
+    _write_skill(home / ".gemini" / "skills", "shared-skill", "gemini shared body")
+    (home / ".gemini" / "skills" / "shared-skill" / "NOTES.md").write_text("gemini shared notes")
+    plugin_root = home / ".gemini" / "config" / "plugins" / "superpowers"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "plugin.json").write_text('{"name":"superpowers"}')
+    _write_skill(plugin_root / "skills", "brainstorming", "plugin brainstorm body")
+    (plugin_root / "skills" / "brainstorming" / "GUIDE.md").write_text("plugin guide")
+
+    spec = _agent_spec(harness)
+    registry = session_skill_registry(spec, harness, workspace, None)
+    assert {"shared-skill", "superpowers:brainstorming"} <= {skill.name for skill in registry}
+
+    loaded = _execute_skill_tool(
+        "load_skill", {"name": "shared-skill"}, agent_spec=spec, runner_workspace=workspace
+    )
+    assert loaded.splitlines()[0] == "gemini shared body"
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "shared-skill", "path": "NOTES.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == "gemini shared notes"
+    )
+    plugin_loaded = _execute_skill_tool(
+        "load_skill",
+        {"name": "superpowers:brainstorming"},
+        agent_spec=spec,
+        runner_workspace=workspace,
+    )
+    assert plugin_loaded.splitlines()[0] == "plugin brainstorm body"
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "superpowers:brainstorming", "path": "GUIDE.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == "plugin guide"
     )
 
 
