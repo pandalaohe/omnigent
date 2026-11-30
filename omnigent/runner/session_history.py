@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import urllib.parse
 from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, cast
 
@@ -23,7 +24,8 @@ from omnigent.runner.app_support import (
     _resolve_forwarded_message_content,
     _SpecEntry,
 )
-from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runner.native import _SESSION_METADATA_PARAMS, _unwrap_resolved_spec
+from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -134,6 +136,23 @@ def build_session_history(
     async def _fetch_history_items(session_id: str) -> list[_JsonObject]:
         all_items: list[_JsonObject] = []
         after_cursor: str | None = None
+        try:
+            meta_resp = await server_client.get(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                params=_SESSION_METADATA_PARAMS,
+                timeout=10.0,
+            )
+            if meta_resp.status_code == 200:
+                meta = meta_resp.json()
+                labels = meta.get("labels") if isinstance(meta, dict) else None
+                clear_after = (
+                    labels.get(HISTORY_CLEAR_AFTER_LABEL_KEY) if isinstance(labels, dict) else None
+                )
+                if isinstance(clear_after, str) and clear_after:
+                    after_cursor = clear_after
+                    _last_server_item_id[session_id] = clear_after
+        except (httpx.HTTPError, ValueError):
+            pass
         while True:
             params: dict[str, str] = {
                 "limit": "100",

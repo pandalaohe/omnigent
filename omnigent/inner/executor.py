@@ -1011,10 +1011,6 @@ class Executor:
         """
         return
 
-    async def clear_session(self, session_key: str) -> bool:  # noqa: ARG002
-        """Reset the harness session in place so the next turn starts fresh."""
-        return False
-
 
 # ---------------------------------------------------------------------------
 # Mock executor for testing

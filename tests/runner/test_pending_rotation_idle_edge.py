@@ -756,10 +756,20 @@ async def test_retrigger_and_idle_share_guard_and_skip_superseded(monkeypatch, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "harness",
-    ["claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"],
+    ("harness", "busy_source"),
+    [
+        ("claude-native", "native"),
+        ("claude-native", "turn"),
+        ("codex-native", "native"),
+        ("codex-native", "turn"),
+        ("pi-native", "native"),
+        ("pi-native", "turn"),
+        ("antigravity-native", "native"),
+        ("antigravity-native", "turn"),
+        ("pi", "turn"),
+        ("ag-acp", "turn"),
+    ],
 )
-@pytest.mark.parametrize("busy_source", ["native", "turn"])
 async def test_recovery_rechecks_busy_after_server_validation(monkeypatch, harness, busy_source):
     effects = []
     monkeypatch.setattr(
@@ -991,3 +1001,153 @@ async def test_in_place_clear_resets_session_and_rejects_active_turn(harness: st
             assert not server.created and not server.succession
     finally:
         runner_app._session_histories_ref.pop(CONV_ID, None)
+
+
+@pytest.mark.asyncio
+async def test_in_place_clear_unconfirmed_teardown_preserves_history_and_returns_503() -> None:
+    """Unconfirmed harness teardown returns 503 and preserves runner history."""
+
+    class _FailingClearHarness(_ScriptedHarnessClient):
+        async def post(
+            self, url: str, *, json: dict[str, Any] | None = None, timeout: Any = None
+        ) -> Any:
+            if url.endswith("/clear"):
+                return httpx.Response(503, json={"detail": "stuck"})
+            return await super().post(url, json=json or {}, timeout=timeout)
+
+    class _UnconfirmedReleaseManager(_FakeProcessManager):
+        async def release(self, session_id: str) -> bool:
+            del session_id
+            return False
+
+    server = _RotationServerClient(harness="ag-acp", rotate_label=None)
+    app = _build_app(server, _UnconfirmedReleaseManager(_FailingClearHarness([])))
+    runner_app._session_histories_ref[CONV_ID] = [{"role": "user", "content": "existing"}]
+    try:
+        async with _runner_client(app, permission_harness="ag-acp") as client:
+            await _seed_session(client)
+            resp = await client.post(f"/v1/sessions/{CONV_ID}/events", json={"type": "clear"})
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["error"] == "session_clear_failed"
+            assert runner_app._session_histories_ref[CONV_ID] == [
+                {"role": "user", "content": "existing"}
+            ]
+    finally:
+        runner_app._session_histories_ref.pop(CONV_ID, None)
+
+
+@pytest.mark.asyncio
+async def test_in_place_clear_cold_recovery_honors_persisted_clear_boundary() -> None:
+    """Cold history load after restart starts strictly after HISTORY_CLEAR_AFTER_LABEL_KEY."""
+    from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
+    from tests.runner.conftest import _ordered_user_texts, _sse
+
+    class _ColdClearServerClient(_RotationServerClient):
+        def __init__(self) -> None:
+            super().__init__(harness="ag-acp", rotate_label=None)
+            self.labels[HISTORY_CLEAR_AFTER_LABEL_KEY] = "item_pre_2"
+            self.item_queries: list[dict[str, Any]] = []
+            self._items = [
+                {
+                    "id": "item_pre_1",
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "before clear"}],
+                    },
+                },
+                {
+                    "id": "item_pre_2",
+                    "type": "message",
+                    "data": {
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "old reply"}],
+                    },
+                },
+            ]
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            path = url.split("?")[0]
+            if path.endswith("/items"):
+                params = kwargs.get("params") or {}
+                self.item_queries.append(dict(params))
+                after = params.get("after")
+                items = list(self._items)
+                if after is not None:
+                    idx = next((i for i, it in enumerate(items) if it["id"] == after), -1)
+                    items = items[idx + 1 :] if idx >= 0 else []
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", f"http://test{url}"),
+                    json={"data": items, "has_more": False},
+                )
+            return await super().get(url, **kwargs)
+
+    server = _ColdClearServerClient()
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_cold"}}),
+            _sse({"type": "response.output_text.delta", "delta": "clean"}),
+            _sse({"type": "response.completed", "response": {"id": "resp_cold"}}),
+        ]
+    )
+    app = _build_app(server, _FakeProcessManager(harness_client))
+    runner_app._session_histories_ref.pop(CONV_ID, None)
+    try:
+        async with _runner_client(app, permission_harness="ag-acp") as client:
+            await _seed_session(client)
+            resp = await client.post(
+                f"/v1/sessions/{CONV_ID}/events",
+                json={
+                    "type": "message",
+                    "persisted_item_id": "item_post_3",
+                    "content": [{"type": "input_text", "text": "after restart"}],
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                not harness_client.posted_bodies or CONV_ID in app.state.active_turns
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert server.item_queries and server.item_queries[0].get("after") == "item_pre_2"
+            assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["after restart"]
+    finally:
+        runner_app._session_histories_ref.pop(CONV_ID, None)
+
+
+@pytest.mark.asyncio
+async def test_ag_acp_handover_rotation_recovery_releases_and_reconciles() -> None:
+    """Transient pre-creation or succession failure releases the claim or reconciles superseded."""
+    # 1. Transient failure before successor creation releases claim so retry succeeds.
+    server = _RotationServerClient(harness="ag-acp", fail_binding=True)
+    app = _build_app(server)
+    async with _runner_client(app, permission_harness="ag-acp") as client:
+        await _seed_session(client)
+        first = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
+        assert first.json() == {"status": "not_requested"}
+        assert server.released == ["0"]
+
+        server.fail_binding = False
+        second = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
+        assert second.json() == {"status": "started"}
+        assert len(server.succession) == 1
+
+    # 2. Ambiguous /succession HTTP 503 reconciles to superseded when server already rotated.
+    reconcile_server = _RotationServerClient(harness="ag-acp", succession_http_status=503)
+    original_post = reconcile_server.post
+
+    async def post_with_server_side_commit(url: str, **kwargs: Any) -> httpx.Response:
+        resp = await original_post(url, **kwargs)
+        if url.endswith("/succession"):
+            reconcile_server.archived = True
+            reconcile_server.labels["omnigent.succeeded_by"] = "conv_pi_next"
+        return resp
+
+    reconcile_server.post = post_with_server_side_commit  # type: ignore[method-assign]
+    app2 = _build_app(reconcile_server)
+    async with _runner_client(app2, permission_harness="ag-acp") as client:
+        await _seed_session(client)
+        res = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
+        assert res.json() == {"status": "superseded"}
+        assert reconcile_server.released == []

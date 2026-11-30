@@ -377,6 +377,9 @@ SUCCEEDS_LABEL_KEY = "omnigent.succeeds"
 HANDOVER_ITEM_LABEL_KEY = "omnigent.handover_item"
 ROTATE_REQUESTED_LABEL_KEY = "omnigent.rotate_requested"
 ROTATION_SUCCESSOR_LABEL_KEY = "omnigent.rotation_successor"
+# In-place /clear replay boundary: cold history loads start strictly after this
+# item ID while leaving the full pre-clear transcript visible in the UI.
+HISTORY_CLEAR_AFTER_LABEL_KEY = "omnigent.history_clear_after"
 SUCCESSION_OPERATION_LABEL_KEYS = frozenset(
     {
         SUCCEEDED_BY_LABEL_KEY,

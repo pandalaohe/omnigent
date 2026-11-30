@@ -184,6 +184,7 @@ _STOP_REASON_CODES = frozenset(
         "dismiss_failed",
         "aborted",
         "tool_attempt",
+        "tools_unvetoable",
         "timeout",
         "harness_error",
         "unsupported",

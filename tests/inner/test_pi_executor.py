@@ -10077,10 +10077,60 @@ async def test_pi_clear_session_closes_live_rpc_session(monkeypatch) -> None:
         assert "sess-clear" in executor._session_states
         assert spawn.await_count == 1
 
-        assert await executor.clear_session("sess-clear") is True
+        await executor.close_session("sess-clear")
         assert "sess-clear" not in executor._session_states
 
         await executor._ensure_rpc("sess-clear", "system", None, [])
         assert spawn.await_count == 2
     finally:
         await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_pi_harness_clear_route_auth_session_and_closes_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real pi_harness /clear enforces auth/session checks and calls close_session."""
+    import httpx
+
+    from omnigent.inner import pi_harness
+    from omnigent.inner.executor import Executor, TextChunk, TurnComplete
+
+    closed_keys: list[str] = []
+
+    class _FakePiExecutor(Executor):
+        async def close_session(self, session_key: str) -> None:
+            closed_keys.append(session_key)
+
+        async def run_turn(self, *args: object, **kwargs: object):
+            del args, kwargs
+            yield TextChunk(text="ok")
+            yield TurnComplete()
+
+    fake_ex = _FakePiExecutor()
+    monkeypatch.setattr(pi_harness, "_build_pi_executor", lambda: fake_ex)
+
+    app = pi_harness.create_app()
+    app.state.conversation_id = "conv-pi-1"
+    app.state.harness_auth_token = "pi-secret"
+    headers = {"Authorization": "Bearer pi-secret"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.post("/v1/sessions/conv-pi-1/clear")).status_code == 401
+        assert (
+            await client.post("/v1/sessions/conv-wrong/clear", headers=headers)
+        ).status_code == 404
+
+        init_turn = await client.post(
+            "/v1/sessions/conv-pi-1/events",
+            headers=headers,
+            json={"type": "message", "role": "user", "content": "hi", "model": "m"},
+        )
+        assert init_turn.status_code == 200
+
+        cleared = await client.post("/v1/sessions/conv-pi-1/clear", headers=headers)
+        assert cleared.status_code == 200
+        assert cleared.json() == {"cleared": True}
+        assert len(closed_keys) == 1

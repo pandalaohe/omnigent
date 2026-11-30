@@ -3817,11 +3817,6 @@ class PiExecutor(Executor):
         async with lock:
             await self._close_session_locked(session_key)
 
-    async def clear_session(self, session_key: str) -> bool:
-        """Reset this Pi RPC session so the next turn starts a fresh Pi process."""
-        await self.close_session(session_key)
-        return True
-
     async def _close_session_locked(self, session_key: str) -> None:
         await self.finish_peer_messages(session_key)
         state = self._session_states.get(session_key)

@@ -3277,15 +3277,21 @@ def create_app(
         if child_idle is not None:
             await child_idle.start(app_inst)
 
+        from omnigent.server.routes._sessions.orchestration import (
+            configure_relay_auto_rotation,
+        )
+
         auto_rotation_notices = getattr(app_inst.state, "auto_rotation_notices", None)
         if auto_rotation_notices is not None:
             await auto_rotation_notices.start(app_inst)
+        configure_relay_auto_rotation(conversation_store, app_inst.state)
 
         session_pull_requests.install_refresher(pull_request_refresher)
         try:
             with monitor_event_loop():
                 yield
         finally:
+            configure_relay_auto_rotation(conversation_store, None)
             quota_line_task.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_line_task
@@ -5729,6 +5735,11 @@ def create_app(
         prefix="/v1",
         tags=["sessions"],
     )
+    from omnigent.server.routes._sessions.orchestration import (
+        configure_relay_auto_rotation,
+    )
+
+    configure_relay_auto_rotation(conversation_store, app.state)
     from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
     from omnigent.server.routes.mcp_gateway import create_mcp_gateway_router
 

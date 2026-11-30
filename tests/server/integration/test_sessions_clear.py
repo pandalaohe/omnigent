@@ -162,6 +162,23 @@ async def test_in_place_clear_clears_context_meter_and_maps_busy(
     store = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     sid = await _create_session(client, agent["id"])
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
+
+    store.append(
+        sid,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_pre",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "pre-clear question"}],
+                ),
+            )
+        ],
+    )
+    last_pre_clear_id = store.list_items(sid, order="desc", limit=1).data[0].id
     store.set_labels(sid, {_LAST_CONTEXT_TOKENS_LABEL_KEY: "42000"})
 
     busy_runner, busy_captured = _fake_runner_returning(409)
@@ -177,6 +194,7 @@ async def test_in_place_clear_clears_context_meter_and_maps_busy(
     assert "Stop the current turn" in busy_resp.text
     assert busy_captured == [{"type": "clear"}]
     assert store.get_conversation(sid).labels[_LAST_CONTEXT_TOKENS_LABEL_KEY] == "42000"
+    assert HISTORY_CLEAR_AFTER_LABEL_KEY not in store.get_conversation(sid).labels
 
     ok_runner, ok_captured = _fake_runner_returning(200)
     set_runner_client(ok_runner)
@@ -190,7 +208,11 @@ async def test_in_place_clear_clears_context_meter_and_maps_busy(
     assert ok_resp.status_code == 202, ok_resp.text
     assert ok_resp.json() == {"queued": False}
     assert ok_captured == [{"type": "clear"}]
-    assert _LAST_CONTEXT_TOKENS_LABEL_KEY not in store.get_conversation(sid).labels
+    labels_after = store.get_conversation(sid).labels
+    assert _LAST_CONTEXT_TOKENS_LABEL_KEY not in labels_after
+    assert labels_after[HISTORY_CLEAR_AFTER_LABEL_KEY] == last_pre_clear_id
+    # Visible transcript stays intact in the store.
+    assert [it.id for it in store.list_items(sid).data] == [last_pre_clear_id]
 
 
 async def test_clear_reports_unsupported_session_types(

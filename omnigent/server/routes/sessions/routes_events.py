@@ -4271,19 +4271,25 @@ def register_events_routes(
                     from omnigent.server.routes._sessions.common import (
                         _LAST_CONTEXT_TOKENS_LABEL_KEY,
                     )
-                    from omnigent.stores.conversation_store import LabelGroupChange
+                    from omnigent.stores.conversation_store import (
+                        HISTORY_CLEAR_AFTER_LABEL_KEY,
+                        LabelGroupChange,
+                    )
 
                     def _reset_cleared_context_labels() -> None:
                         compactions = conversation_store.list_items(
                             session_id, type="compaction", order="desc", limit=1
                         ).data
-                        updates = (
-                            {
-                                COMPACTIONS_AFTER_LABEL_KEY: f"{int(time.time())}:{compactions[0].id}"
-                            }
-                            if compactions
-                            else {}
-                        )
+                        latest_items = conversation_store.list_items(
+                            session_id, order="desc", limit=1
+                        ).data
+                        updates: dict[str, str] = {}
+                        if compactions:
+                            updates[COMPACTIONS_AFTER_LABEL_KEY] = (
+                                f"{int(time.time())}:{compactions[0].id}"
+                            )
+                        if latest_items:
+                            updates[HISTORY_CLEAR_AFTER_LABEL_KEY] = latest_items[0].id
                         deletes = {
                             _LAST_CONTEXT_TOKENS_LABEL_KEY,
                             INFERRED_COMPACTIONS_LABEL_KEY,

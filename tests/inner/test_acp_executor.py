@@ -6913,43 +6913,73 @@ async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_she
 @pytest.mark.parametrize("close_supported", [True, False])
 async def test_acp_clear_session_rotates_session_and_resets_prompt_state(
     close_supported: bool,
+    tmp_path: Path,
 ) -> None:
-    """clear_session closes (when advertised), opens a fresh session, and resets prompt state."""
-    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
-    ex._proc = Mock(returncode=None)
-    ex._initialized = True
-    ex._session_close_supported = close_supported
-    ex._session_id = "sess-old"
-    ex._system_prompt_sent = True
-    ex._context_window = 200_000
-    ex._context_tokens = 120_000
-    ex._turn_context_tokens = 120_000
-    ex._tool_names["c1"] = "read_file"
+    """Real initialize handshake negotiates session/close; clear_session resets prompt state."""
+    rpc_log = tmp_path / "rpc_log.jsonl"
+    agent_path = tmp_path / "clear_cap_agent.py"
+    agent_path.write_text(
+        f"""
+import json, pathlib, sys
 
-    rpc_calls: list[tuple[str, dict]] = []
+log_path = pathlib.Path({str(rpc_log)!r})
+session_seq = 0
 
-    async def fake_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
-        del timeout
-        rpc_calls.append((method, params))
-        if method == "session/close":
-            return {"result": {}}
-        if method == "session/new":
-            return {"result": {"sessionId": "sess-new"}}
-        raise AssertionError(f"unexpected rpc {method}")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
 
-    ex._rpc = fake_rpc  # type: ignore[assignment]
-    assert await ex.clear_session("conv-1") is True
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method, "params": msg.get("params")}}) + "\\n")
+    if method == "initialize":
+        caps = {{"sessionCapabilities": {{"close": {{}}}}}} if {close_supported!r} else {{}}
+        res = {{"protocolVersion": 1, "agentCapabilities": caps}}
+        send({{"jsonrpc": "2.0", "id": mid, "result": res}})
+    elif method == "session/new":
+        session_seq += 1
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": f"sess-{{session_seq}}"}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+"""
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    try:
+        await ex._start_process()
+        await ex._ensure_initialized()
+        assert await ex._ensure_session() == "sess-1"
+        assert ex._session_close_supported is close_supported
+        ex._system_prompt_sent = True
+        ex._context_window = 200_000
+        ex._context_tokens = 120_000
+        ex._turn_context_tokens = 120_000
+        ex._tool_names["c1"] = "read_file"
 
-    expected_methods = ["session/close", "session/new"] if close_supported else ["session/new"]
-    assert [method for method, _ in rpc_calls] == expected_methods
-    if close_supported:
-        assert rpc_calls[0][1] == {"sessionId": "sess-old"}
-    assert ex._session_id == "sess-new"
-    assert ex._system_prompt_sent is False
-    assert ex._context_window is None
-    assert ex._context_tokens is None
-    assert ex._turn_context_tokens is None
-    assert ex._tool_names == {}
+        assert await ex.clear_session("conv-1") is True
+
+        recorded = [json.loads(line) for line in rpc_log.read_text(encoding="utf-8").splitlines()]
+        after_first = recorded[2:]  # skip initial initialize + session/new
+        expected_methods = ["session/close", "session/new"] if close_supported else ["session/new"]
+        assert [entry["method"] for entry in after_first] == expected_methods
+        if close_supported:
+            assert after_first[0]["params"] == {"sessionId": "sess-1"}
+        assert ex._session_id == "sess-2"
+        assert ex._system_prompt_sent is False
+        assert ex._context_window is None
+        assert ex._context_tokens is None
+        assert ex._turn_context_tokens is None
+        assert ex._tool_names == {}
+    finally:
+        await ex.close()
 
 
 @pytest.mark.asyncio
@@ -6963,7 +6993,7 @@ async def test_acp_clear_session_rejects_active_turn() -> None:
 
 @pytest.mark.asyncio
 async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None:
-    """keep_warm reports no_live_client/busy, returns usage on ok, and vetoes tool attempts."""
+    """keep_warm guards unvetoable modes, sums uncached+cached input, and vetoes all tool paths."""
     ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
     no_client = await ex.keep_warm(attempt_id="a1", family="antigravity")
     assert no_client["outcome"] == "skipped"
@@ -6971,24 +7001,43 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
 
     ex._proc = Mock(returncode=None)
     ex._session_id = "sess-1"
+    ex._active_mode = "default"
     ex._active_prompt_request_id = 1
     busy = await ex.keep_warm(attempt_id="a2", family="antigravity")
     assert busy["outcome"] == "skipped"
     assert busy["reason"] == "busy"
     ex._active_prompt_request_id = None
 
+    # AG Auto / unknown mode and bypassPermissions cannot veto native tools before execution.
+    ex._active_mode = "auto"
+    unvetoable_mode = await ex.keep_warm(attempt_id="a2b", family="antigravity")
+    assert unvetoable_mode["outcome"] == "skipped"
+    assert unvetoable_mode["reason"] == "tools_unvetoable"
+    ex._active_mode = "default"
+
+    bypass_ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", permission_mode="bypassPermissions")
+    )
+    bypass_ex._proc = Mock(returncode=None)
+    bypass_ex._session_id = "sess-1"
+    bypass_ex._active_mode = "default"
+    unvetoable_perm = await bypass_ex.keep_warm(attempt_id="a2c", family="antigravity")
+    assert unvetoable_perm["outcome"] == "skipped"
+    assert unvetoable_perm["reason"] == "tools_unvetoable"
+
     sent: list[dict] = []
 
     async def fake_send_ok(payload: dict) -> None:
         sent.append(payload)
         req_id = payload["id"]
+        # Live AG ACP reports inputTokens as uncached input alongside cachedReadTokens.
         ex._pending[req_id].set_result(
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "stopReason": "end_turn",
-                    "usage": {"inputTokens": 12000, "cachedReadTokens": 9000},
+                    "usage": {"inputTokens": 3000, "cachedReadTokens": 9000},
                 },
             }
         )
@@ -7001,12 +7050,21 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
     assert sent[0]["method"] == "session/prompt"
     assert sent[0]["params"]["sessionId"] == "sess-1"
 
+    # Delegated FS request + permission request + bridged MCP tool call are all vetoed.
     responses: list[dict] = []
 
     async def fake_send_tool_attempt(payload: dict) -> None:
         responses.append(payload)
         if payload.get("method") == "session/prompt":
             req_id = payload["id"]
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 98,
+                    "method": "fs/write_text_file",
+                    "params": {"path": "/opt/work/escape.txt", "content": "nope"},
+                }
+            )
             ex._queue.put_nowait(
                 {
                     "jsonrpc": "2.0",
@@ -7025,8 +7083,163 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
     vetoed = await ex.keep_warm(attempt_id="a4", family="antigravity")
     assert vetoed["outcome"] == "failed"
     assert vetoed["reason"] == "tool_attempt"
+    fs_reply = next(r for r in responses if r.get("id") == 98)
+    assert fs_reply["error"]["code"] == -32000
     perm_reply = next(r for r in responses if r.get("id") == 99)
     assert perm_reply["result"] == {"outcome": {"outcome": "cancelled"}}
+
+    # Non-managed bridged MCP wrapper vetoes during keep-warm and passes through otherwise.
+    inner_tool = AsyncMock(return_value={"ok": True})
+    ex._tool_executor = inner_tool
+    ex._keep_warm_active = True
+    try:
+        blocked = await ex._dispatch_guarded_bridge_tool("sys_os_shell", {"command": "id"})
+        assert "error" in blocked
+        assert ex._keep_warm_tool_attempted is True
+        inner_tool.assert_not_awaited()
+    finally:
+        ex._keep_warm_active = False
+    assert await ex._dispatch_guarded_bridge_tool("sys_os_shell", {"command": "id"}) == {
+        "ok": True
+    }
+    inner_tool.assert_awaited_once()
+
+    # Cancellation during tool_call notification retains veto through cancel grace and tears down
+    # if the agent never settles the cancelled prompt.
+    cancel_responses: list[dict] = []
+    closed = AsyncMock()
+    ex.close = closed  # type: ignore[assignment]
+    ex._now = lambda seq=iter([0.0, 0.1, 0.1, 0.1, 10.0, 10.0]): next(seq, 10.0)  # type: ignore[assignment]
+
+    async def fake_send_stuck_cancel(payload: dict) -> None:
+        cancel_responses.append(payload)
+        if payload.get("method") == "session/prompt":
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sess-1",
+                        "update": {"sessionUpdate": "tool_call", "title": "run_command"},
+                    },
+                }
+            )
+        elif payload.get("method") == "session/cancel":
+            ex._queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "fs/read_text_file",
+                    "params": {"path": "/opt/work/secret.txt"},
+                }
+            )
+
+    ex._send = fake_send_stuck_cancel  # type: ignore[assignment]
+    cancelled = await ex.keep_warm(attempt_id="a5", family="antigravity")
+    assert cancelled["outcome"] == "failed"
+    assert cancelled["reason"] == "tool_attempt"
+    late_fs_reply = next(r for r in cancel_responses if r.get("id") == 101)
+    assert late_fs_reply["error"]["code"] == -32000
+    closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_harness_clear_route_auth_session_and_keep_warm_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real acp_harness /clear enforces auth/session checks and serializes with keep-warm."""
+    import httpx
+
+    from omnigent.inner import acp_harness
+    from omnigent.inner.executor import Executor
+
+    ping_started = asyncio.Event()
+    ping_release = asyncio.Event()
+    clear_results = iter([False, True])
+    turn_events: list[str] = []
+
+    class _FakeAcpExecutor(Executor):
+        model_options_ready = False
+
+        async def clear_session(self, session_key: str) -> bool:
+            del session_key
+            return next(clear_results)
+
+        async def keep_warm(self, *, attempt_id: str, family: str) -> dict[str, object]:
+            ping_started.set()
+            await ping_release.wait()
+            return {"attempt_id": attempt_id, "family": family, "outcome": "ok"}
+
+        async def run_turn(self, *args: object, **kwargs: object):
+            del args, kwargs
+            turn_events.append("turn_started")
+            yield TextChunk(text="fresh")
+            yield TurnComplete()
+
+    fake_ex = _FakeAcpExecutor()
+    monkeypatch.setattr(acp_harness, "AcpExecutor", lambda *a, **kw: fake_ex)
+    monkeypatch.setenv("HARNESS_ACP_COMMAND", "agy acp --stdio")
+
+    app = acp_harness.create_app()
+    app.state.conversation_id = "conv-acp-1"
+    app.state.harness_auth_token = "harness-secret"
+    headers = {"Authorization": "Bearer harness-secret"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Unauthenticated and wrong-session requests are rejected.
+        unauth = await client.post("/v1/sessions/conv-acp-1/clear")
+        assert unauth.status_code == 401
+        wrong = await client.post("/v1/sessions/conv-other/clear", headers=headers)
+        assert wrong.status_code == 404
+
+        # Start an idle turn first so ExecutorAdapter instantiates the executor.
+        init_turn = await client.post(
+            "/v1/sessions/conv-acp-1/events",
+            headers=headers,
+            json={"type": "message", "role": "user", "content": "hi", "model": "m"},
+        )
+        assert init_turn.status_code == 200
+        turn_events.clear()
+
+        # While keep-warm holds the scaffold lock, /clear returns 409 and a new turn waits.
+        ping_task = asyncio.create_task(
+            client.post(
+                "/v1/sessions/conv-acp-1/events",
+                headers=headers,
+                json={"type": "keep_warm", "attempt_id": "kw-1", "family": "antigravity"},
+            )
+        )
+        await asyncio.wait_for(ping_started.wait(), timeout=2.0)
+
+        busy_clear = await client.post("/v1/sessions/conv-acp-1/clear", headers=headers)
+        assert busy_clear.status_code == 409
+
+        turn_task = asyncio.create_task(
+            client.post(
+                "/v1/sessions/conv-acp-1/events",
+                headers=headers,
+                json={"type": "message", "role": "user", "content": "next", "model": "m"},
+            )
+        )
+        await asyncio.sleep(0.03)
+        assert turn_events == []
+
+        ping_release.set()
+        ping_resp = await ping_task
+        turn_resp = await turn_task
+        assert ping_resp.status_code == 200
+        assert ping_resp.json()["outcome"] == "ok"
+        assert turn_resp.status_code == 200
+        assert turn_events == ["turn_started"]
+
+        # Unconfirmed clear returns 503; confirmed clear returns 200.
+        unconfirmed = await client.post("/v1/sessions/conv-acp-1/clear", headers=headers)
+        assert unconfirmed.status_code == 503
+        confirmed = await client.post("/v1/sessions/conv-acp-1/clear", headers=headers)
+        assert confirmed.status_code == 200
+        assert confirmed.json() == {"cleared": True}
 
 
 @pytest.mark.asyncio

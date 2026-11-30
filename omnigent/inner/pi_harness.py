@@ -370,13 +370,17 @@ def create_app() -> FastAPI:
             return denied
         adapter._check_conversation_id(request, conversation_id)
         async with adapter._lock:
-            if adapter._in_flight:
+            if (
+                adapter._active_turn_ctx is not None
+                or adapter._in_flight
+                or adapter._keep_warm_active
+            ):
                 return JSONResponse({"detail": "Pi is running a turn."}, status_code=409)
             executor = adapter._executor
             if executor is None:
                 return JSONResponse({"cleared": True})
-            cleared = await executor.clear_session(adapter._session_key)
-            return JSONResponse({"cleared": True}) if cleared else Response(status_code=204)
+            await executor.close_session(adapter._session_key)
+            return JSONResponse({"cleared": True})
 
     @app.post("/v1/sessions/{conversation_id}/pi-settings")
     async def apply_live_settings(
@@ -394,7 +398,11 @@ def create_app() -> FastAPI:
         ):
             return JSONResponse({"detail": "Invalid Pi model or effort."}, status_code=400)
         async with adapter._lock:
-            if adapter._in_flight:
+            if (
+                adapter._active_turn_ctx is not None
+                or adapter._in_flight
+                or adapter._keep_warm_active
+            ):
                 return JSONResponse({"detail": "Pi is running a turn."}, status_code=409)
             executor = adapter._executor
             if not isinstance(executor, PiExecutor):

@@ -762,3 +762,83 @@ async def test_overlapping_token_reports_infer_a_drop_only_once(runtime_init, db
     labels = store.get_conversation(conv.id).labels
     assert labels[INFERRED_COMPACTIONS_LABEL_KEY] == "1"
     assert labels[FRESH_ROUND_LABEL_KEY] == "1"
+
+
+@pytest.mark.asyncio
+async def test_ag_acp_stream_relay_completion_schedules_auto_rotation(
+    runtime_init: None,
+    db_uri: str,
+) -> None:
+    """An AG ACP streamed response.completed crossing the threshold triggers mark_due."""
+    import contextlib
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    del runtime_init
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="ag-acp")
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.auto_rotation": "on",
+            "omnigent.auto_rotation.compactions": "1",
+            "omnigent.auto_rotation.remaining_pct": "25",
+            "omnigent.last_auto_compact_token_limit": "200000",
+            INFERRED_COMPACTIONS_LABEL_KEY: "1",
+            FRESH_ROUND_LABEL_KEY: "1",
+        },
+    )
+    marked: list[tuple[str, object]] = []
+    notices = SimpleNamespace(mark_due=lambda sid, marker: marked.append((sid, marker)))
+    app_state = SimpleNamespace(
+        permission_store=None,
+        user_preferences_store=None,
+        auto_rotation_notices=notices,
+    )
+
+    frame = (
+        "data: "
+        + json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_acp_due",
+                    "usage": {
+                        "context_tokens": 160000,
+                        "context_window": 200000,
+                        "input_tokens": 3000,
+                        "cache_read_input_tokens": 157000,
+                        "output_tokens": 200,
+                    },
+                },
+            }
+        )
+        + "\n\n"
+    )
+
+    class _StreamTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            del request
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=frame.encode("utf-8"),
+            )
+
+    async with httpx.AsyncClient(transport=_StreamTransport(), base_url="http://runner") as client:
+        with contextlib.suppress(Exception):
+            await _relay_runner_stream_once(
+                conv.id,
+                client,
+                store,
+                auto_rotation_app_state=app_state,
+            )
+
+    assert marked == [(conv.id, 1)]
+    updated = store.get_conversation(conv.id)
+    assert updated is not None
+    assert updated.labels["omnigent.last_context_tokens"] == "160000"

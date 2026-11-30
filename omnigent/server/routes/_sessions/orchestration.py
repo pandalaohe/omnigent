@@ -14258,6 +14258,21 @@ async def _relay_runner_stream(
             return
 
 
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
+_relay_auto_rotation_app_states: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+
+
+def configure_relay_auto_rotation(conversation_store: Any, app_state: Any) -> None:
+    """Bind or clear the server app state used by stream relays for auto-rotation."""
+    try:
+        if app_state is None:
+            _relay_auto_rotation_app_states.pop(conversation_store, None)
+        else:
+            _relay_auto_rotation_app_states[conversation_store] = app_state
+    except TypeError:
+        pass
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -14266,6 +14281,7 @@ async def _relay_runner_stream_once(
     *,
     runner_id: str | None = None,
     on_stream_ready: Callable[[], None] | None = None,
+    auto_rotation_app_state: Any = None,
 ) -> None:
     """
     Subscribe to the runner's SSE stream and relay events locally.
@@ -15213,12 +15229,49 @@ async def _relay_runner_stream_once(
                         )
                         _context_payload: dict[str, Any] = {}
                         if evt_type == "response.completed":
-                            _context_payload = await asyncio.to_thread(
-                                persist_context_reading,
-                                conversation_store,
-                                session_id,
-                                _resp_usage,
+                            try:
+                                _fallback_app_state = _relay_auto_rotation_app_states.get(
+                                    conversation_store
+                                )
+                            except TypeError:
+                                _fallback_app_state = None
+                            _rotation_app_state = (
+                                auto_rotation_app_state
+                                if auto_rotation_app_state is not None
+                                else _fallback_app_state
                             )
+                            if (
+                                _resp_usage.get("context_tokens") is not None
+                                and _rotation_app_state is not None
+                            ):
+                                from omnigent.server.auto_rotation import (
+                                    record_auto_rotation_usage,
+                                )
+
+                                _context_payload, _rotation_status = await asyncio.to_thread(
+                                    record_auto_rotation_usage,
+                                    session_id,
+                                    _resp_usage,
+                                    conversation_store,
+                                    getattr(_rotation_app_state, "permission_store", None),
+                                    getattr(_rotation_app_state, "user_preferences_store", None),
+                                )
+                                _notices = getattr(
+                                    _rotation_app_state, "auto_rotation_notices", None
+                                )
+                                if (
+                                    _rotation_status is not None
+                                    and _rotation_status.due
+                                    and _notices is not None
+                                ):
+                                    _notices.mark_due(session_id, _rotation_status.round_marker)
+                            else:
+                                _context_payload = await asyncio.to_thread(
+                                    persist_context_reading,
+                                    conversation_store,
+                                    session_id,
+                                    _resp_usage,
+                                )
                         if evt_type == "response.completed" or _resp_usage:
                             # Push the server-computed cost AND token breakdown
                             # to the web client's session indicator, rolled up

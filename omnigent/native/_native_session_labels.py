@@ -20,6 +20,7 @@ def replacement_session_labels(labels: Mapping[str, str]) -> dict[str, str]:
         conversation_store.ARCHIVE_WORKTREE_ADMISSION_FENCE_LABEL_KEY,
         conversation_store.PROJECT_ARCHIVE_LABEL_KEY,
         conversation_store.SIDE_CHAT_SOURCE_LABEL_KEY,
+        conversation_store.HISTORY_CLEAR_AFTER_LABEL_KEY,
         "omnigent.startup.registration",
         "omnigent.startup.create_preparation",
         "omnigent.git.worktree_root_sha256",
