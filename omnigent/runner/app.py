@@ -15857,12 +15857,19 @@ def create_runner_app(
             return False, False, []
         if not isinstance(payload, dict):
             return False, False, []
-        rows = payload.get("commands", [])
-        commands = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-        known = payload.get("known") is True or bool(commands)
+        rows = payload.get("commands")
+        raw_known = payload.get("known")
         raw_ready = payload.get("ready")
-        ready = raw_ready is True if raw_ready is not None else bool(commands)
-        return ready, known, commands
+        if (
+            not isinstance(rows, list)
+            or not isinstance(raw_known, bool)
+            or not isinstance(raw_ready, bool)
+        ):
+            return False, False, []
+        commands = [row for row in rows if isinstance(row, dict)]
+        if len(commands) != len(rows):
+            return False, False, []
+        return raw_ready, raw_known, commands
 
     async def _runtime_available_commands(session_id: str) -> list[_JsonObject]:
         _, _, commands = await _runtime_available_commands_status(session_id)

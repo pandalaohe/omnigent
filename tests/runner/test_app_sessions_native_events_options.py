@@ -4153,7 +4153,7 @@ async def test_events_compact_and_available_commands_on_generic_acp_session(
     async def _get(path: str, **kwargs: object) -> httpx.Response:
         del kwargs
         if path == "/v1/available-commands":
-            return httpx.Response(200, json={"commands": commands})
+            return httpx.Response(200, json={"commands": commands, "known": True, "ready": True})
         return httpx.Response(404)
 
     hc.get = _get  # type: ignore[attr-defined]
@@ -4278,6 +4278,24 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
 
         hc.get = _404_get  # type: ignore[method-assign]
         missing_resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+
+        async def _malformed_commands_get(path: str, **kwargs: object) -> httpx.Response:
+            del path, kwargs
+            return httpx.Response(
+                200, json={"commands": "not-a-list", "known": False, "ready": True}
+            )
+
+        hc.get = _malformed_commands_get  # type: ignore[method-assign]
+        malformed_resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+
+        async def _missing_ready_get(path: str, **kwargs: object) -> httpx.Response:
+            del path, kwargs
+            return httpx.Response(200, json={"commands": [{"name": "compact"}]})
+
+        hc.get = _missing_ready_get  # type: ignore[method-assign]
+        missing_ready_resp = await client.post(
+            f"/v1/sessions/{sid}/events", json={"type": "compact"}
+        )
         assert len(_histories[sid]) == history_len_before_unready
 
         # Cold ACP (no live harness) must return 204 instead of compacting an empty session.
@@ -4290,6 +4308,8 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
 
     assert unready_resp.status_code == 204
     assert missing_resp.status_code == 204
+    assert malformed_resp.status_code == 204
+    assert missing_ready_resp.status_code == 204
     assert cold_resp.status_code == 204
     assert any(e.get("type") == "response.compaction.completed" for e in events)
     assert not any(e.get("type") == "response.compaction.failed" for e in events)

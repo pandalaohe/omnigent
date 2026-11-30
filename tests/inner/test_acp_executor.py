@@ -7857,6 +7857,139 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
     )
     assert [b["type"] for b in blocks_symlink_session] == ["text"]
 
+    # 6. Inline 12 MiB PDF (accepted by server up to MAX_PDF_UPLOAD_BYTES=20 MiB)
+    #    materializes as a resource_link instead of being dropped at 10 MiB.
+    pdf_bytes = b"%PDF-1.7\n" + (b"x" * (12 * 1024 * 1024 - 9))
+    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    blocks_pdf = AcpExecutor._ordered_prompt_blocks(
+        [
+            {
+                "type": "input_file",
+                "filename": "design.pdf",
+                "file_data": f"data:application/pdf;base64,{pdf_b64}",
+            }
+        ],
+        image_supported=True,
+        embedded_context_supported=True,
+        cwd=str(workspace),
+        allow_workspace_mentions=True,
+        session_key=session_id,
+    )
+    assert len(blocks_pdf) == 1
+    assert blocks_pdf[0]["type"] == "resource_link"
+    assert blocks_pdf[0]["name"] == "design.pdf"
+    assert blocks_pdf[0]["mimeType"] == "application/pdf"
+    assert blocks_pdf[0]["size"] == len(pdf_bytes)
+
+    # 7. A failed publish during inline materialization removes its temp file.
+    from omnigent.inner.acp_executor import _materialize_inline_upload
+
+    cleanup_session = "conv-acp-tmp-cleanup"
+
+    def _fail_replace(*_args: object, **_kwargs: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("omnigent.inner.acp_executor.os.replace", _fail_replace)
+    assert _materialize_inline_upload(cleanup_session, "broken.pdf", b"%PDF-broken") is None
+    leftover_tmps = list(session_attachment_dir(cleanup_session).rglob("*.tmp"))
+    assert leftover_tmps == []
+
+
+@pytest.mark.asyncio
+async def test_executor_adapter_forwards_conversation_id_for_by_path_attachments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ExecutorAdapter forwards ctx.session_id so by-path session uploads reach ACP as blocks."""
+    from omnigent.inner.native_attachments import session_attachment_dir
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import CreateResponseRequest, TurnContext
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    authoritative_conv_id = "conv-authoritative-adapter-test"
+    adapter_session_key = "random-adapter-key-different"
+    upload_dir = session_attachment_dir(authoritative_conv_id) / "file-adapter-1"
+    upload_dir.mkdir(parents=True)
+    uploaded = upload_dir / "report.md"
+    uploaded.write_text("# Adapter Report\n", encoding="utf-8")
+
+    seen_prompts_path = tmp_path / "adapter_prompts.json"
+    agent_path = tmp_path / "adapter_attach_agent.py"
+    agent_path.write_text(
+        f"""
+import json, pathlib, sys
+
+out = pathlib.Path({str(seen_prompts_path)!r})
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{"promptCapabilities": {{"embeddedContext": True}}}},
+            }},
+        }})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": "s-adapter"}}}})
+    elif method == "session/prompt":
+        out.write_text(json.dumps(msg["params"]["prompt"]))
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"""
+    )
+    ex = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {agent_path}", omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: ex,
+        session_key=adapter_session_key,
+        harness_label="AG",
+    )
+    ctx = TurnContext(
+        response_id="resp_adapter_attach",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id=authoritative_conv_id,
+    )
+    request = CreateResponseRequest(
+        model="gemini-4-neon",
+        input=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"Check [Attached: {uploaded}]"}],
+            }
+        ],
+    )
+    try:
+        await adapter.run_turn(request, ctx)
+    finally:
+        await ex.close()
+
+    sent_prompt = json.loads(seen_prompts_path.read_text())
+    resource_blocks = [b for b in sent_prompt if b.get("type") == "resource"]
+    assert resource_blocks == [
+        {
+            "type": "resource",
+            "resource": {
+                "uri": uploaded.resolve().as_uri(),
+                "mimeType": "text/markdown",
+                "text": "# Adapter Report\n",
+            },
+        }
+    ]
+
 
 @pytest.mark.asyncio
 async def test_acp_harness_available_commands_endpoint_exposes_executor_commands(

@@ -124,6 +124,7 @@ from omnigent.models.model_catalog_store import (
 )
 from omnigent.onboarding.acp_auth import classify_permission_options
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
 from omnigent.startup_evidence import claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import ContextEvidenceV2
@@ -1181,7 +1182,7 @@ def _extract_agy_read_spec(raw_input: _AcpJsonObject, locations: object) -> _Agy
     )
 
 
-def _open_workspace_regular_file(
+def _open_workspace_regular_file_with_path(
     cwd: str,
     norm_path: str,
     *,
@@ -1189,8 +1190,8 @@ def _open_workspace_regular_file(
     workspace_win_handle: int | None = None,
     workspace_real: str | None = None,
     require_anchor: bool = False,
-) -> int | None:
-    """Open a workspace-contained regular file anchored to the workspace directory."""
+) -> tuple[int, Path] | None:
+    """Open a workspace-contained regular file once and return ``(fd, resolved_path)``."""
     if "\x00" in norm_path or "\x00" in cwd:
         return None
     try:
@@ -1211,6 +1212,7 @@ def _open_workspace_regular_file(
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
 
     if o_nofollow and o_directory and os.open in os.supports_dir_fd:
         if workspace_fd is None and require_anchor:
@@ -1230,7 +1232,9 @@ def _open_workspace_regular_file(
                     os.close(dir_fd)
                 dir_fd = next_fd
             fd = os.open(
-                rel_parts[-1], os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec, dir_fd=dir_fd
+                rel_parts[-1],
+                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary,
+                dir_fd=dir_fd,
             )
         except (OSError, ValueError):
             return None
@@ -1242,7 +1246,7 @@ def _open_workspace_regular_file(
         if IS_WINDOWS and workspace_win_handle is None and require_anchor:
             return None
         try:
-            fd = os.open(target_real, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec)
+            fd = os.open(target_real, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary)
         except (OSError, ValueError):
             return None
         if IS_WINDOWS:
@@ -1270,7 +1274,28 @@ def _open_workspace_regular_file(
         with contextlib.suppress(OSError):
             os.close(fd)
         return None
-    return fd
+    return fd, target_real
+
+
+def _open_workspace_regular_file(
+    cwd: str,
+    norm_path: str,
+    *,
+    workspace_fd: int | None = None,
+    workspace_win_handle: int | None = None,
+    workspace_real: str | None = None,
+    require_anchor: bool = False,
+) -> int | None:
+    """Open a workspace-contained regular file anchored to the workspace directory."""
+    opened = _open_workspace_regular_file_with_path(
+        cwd,
+        norm_path,
+        workspace_fd=workspace_fd,
+        workspace_win_handle=workspace_win_handle,
+        workspace_real=workspace_real,
+        require_anchor=require_anchor,
+    )
+    return opened[0] if opened is not None else None
 
 
 def _read_agy_file_body(
@@ -1506,11 +1531,39 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes | None:
     return b"".join(chunks)
 
 
-_INLINE_LINK_MATERIALIZE_MAX_BYTES = 10 * 1024 * 1024
+_INLINE_LINK_MATERIALIZE_MAX_BYTES = MAX_ATTACHMENT_UPLOAD_BYTES
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True when *path* is a symlink or Windows reparse point (fails closed on errors)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def _require_non_reparse_dir(path: Path) -> bool:
+    """Return True only when *path* is an existing real directory (not a symlink/reparse point)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag):
+        return False
+    return stat.S_ISDIR(st.st_mode)
 
 
 def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int, Path] | None:
-    """Open an already-materialized session attachment through a no-follow dir_fd chain."""
+    """Open an already-materialized session attachment anchored to ``attachments_root()``."""
     if not session_key or not raw_path or "\x00" in raw_path:
         return None
     from omnigent.inner.native_attachments import attachments_root, session_attachment_dir
@@ -1531,6 +1584,7 @@ def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int,
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
 
     if o_nofollow and o_directory and os.open in os.supports_dir_fd:
         root_fd = session_fd = target_fd = -1
@@ -1548,7 +1602,7 @@ def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int,
             )
             fd = os.open(
                 local_name,
-                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec,
+                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary,
                 dir_fd=target_fd,
             )
         except OSError:
@@ -1559,18 +1613,28 @@ def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int,
                     with contextlib.suppress(OSError):
                         os.close(dir_fd)
     else:
+        if (
+            not _require_non_reparse_dir(root)
+            or not _require_non_reparse_dir(session_dir)
+            or not _require_non_reparse_dir(session_dir / file_id)
+            or _is_reparse_or_symlink(validated_path)
+        ):
+            return None
         try:
-            fd = os.open(validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec)
+            fd = os.open(
+                validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec | o_binary
+            )
         except OSError:
             return None
         if IS_WINDOWS:
-            root_norm = _windows_workspace_root_norm(str(session_dir))
+            root_norm = _windows_workspace_root_norm(str(root))
             final_norm = _windows_final_handle_path(fd)
-            if (
-                root_norm is None
-                or final_norm is None
-                or not final_norm.startswith(root_norm.rstrip("\\/") + os.sep)
-            ):
+            expected_norm = (
+                os.path.normcase(os.path.join(root_norm, session_dir.name, file_id, local_name))
+                if root_norm is not None
+                else None
+            )
+            if expected_norm is None or final_norm is None or final_norm != expected_norm:
                 with contextlib.suppress(OSError):
                     os.close(fd)
                 return None
@@ -1588,7 +1652,7 @@ def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int,
 
 
 def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> Path | None:
-    """Write an inline upload into the session attachment dir via no-follow dir_fd opens."""
+    """Write an inline upload into session attachments anchored to ``attachments_root()``."""
     if not session_key or not raw or len(raw) > _INLINE_LINK_MATERIALIZE_MAX_BYTES:
         return None
     from omnigent.inner.native_attachments import (
@@ -1607,6 +1671,7 @@ def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> P
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
 
     try:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1641,17 +1706,26 @@ def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> P
                 if existing.st_size == len(raw):
                     return target_path
             tmp_name = f".{safe_name}.{secrets.token_hex(4)}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec
-            out_fd = os.open(tmp_name, flags, 0o600, dir_fd=target_fd)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec | o_binary
+            created = False
+            published = False
             try:
-                view = memoryview(raw)
-                written = 0
-                while written < len(raw):
-                    written += os.write(out_fd, view[written:])
+                out_fd = os.open(tmp_name, flags, 0o600, dir_fd=target_fd)
+                created = True
+                try:
+                    view = memoryview(raw)
+                    written = 0
+                    while written < len(raw):
+                        written += os.write(out_fd, view[written:])
+                finally:
+                    os.close(out_fd)
+                os.replace(tmp_name, safe_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                published = True
+                return target_path
             finally:
-                os.close(out_fd)
-            os.replace(tmp_name, safe_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
-            return target_path
+                if created and not published:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name, dir_fd=target_fd)
         except OSError:
             return None
         finally:
@@ -1660,17 +1734,69 @@ def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> P
                     with contextlib.suppress(OSError):
                         os.close(dir_fd)
     try:
-        target_dir = session_dir / file_id
-        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target_path.exists():
-            if target_path.is_symlink() or not target_path.is_file():
+        if not _require_non_reparse_dir(root):
+            return None
+        root_norm = _windows_workspace_root_norm(str(root)) if IS_WINDOWS else None
+        if IS_WINDOWS and root_norm is None:
+            return None
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(session_dir, 0o700)
+        if not _require_non_reparse_dir(session_dir):
+            return None
+        if IS_WINDOWS and root_norm is not None:
+            session_norm = _windows_workspace_root_norm(str(session_dir))
+            if session_norm != os.path.normcase(os.path.join(root_norm, session_dir.name)):
                 return None
-            if target_path.stat().st_size == len(raw):
+        target_dir = session_dir / file_id
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(target_dir, 0o700)
+        if not _require_non_reparse_dir(target_dir):
+            return None
+        if IS_WINDOWS and root_norm is not None:
+            target_dir_norm = _windows_workspace_root_norm(str(target_dir))
+            if target_dir_norm != os.path.normcase(
+                os.path.join(root_norm, session_dir.name, file_id)
+            ):
+                return None
+        try:
+            existing = os.lstat(target_path)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if _is_reparse_or_symlink(target_path) or not stat.S_ISREG(existing.st_mode):
+                return None
+            if existing.st_size == len(raw):
                 return target_path
         tmp_path = target_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
-        tmp_path.write_bytes(raw)
-        os.replace(tmp_path, target_path)
-        return target_path
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec | o_binary
+        created = False
+        published = False
+        try:
+            out_fd = os.open(tmp_path, flags, 0o600)
+            created = True
+            try:
+                if IS_WINDOWS and root_norm is not None:
+                    tmp_final = _windows_final_handle_path(out_fd)
+                    expected_tmp = os.path.normcase(
+                        os.path.join(root_norm, session_dir.name, file_id, tmp_path.name)
+                    )
+                    if tmp_final != expected_tmp:
+                        return None
+                view = memoryview(raw)
+                written = 0
+                while written < len(raw):
+                    written += os.write(out_fd, view[written:])
+            finally:
+                os.close(out_fd)
+            if _is_reparse_or_symlink(target_path):
+                return None
+            os.replace(tmp_path, target_path)
+            published = True
+            return target_path
+        finally:
+            if created and not published:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
     except OSError:
         return None
 
@@ -1762,25 +1888,16 @@ def _open_and_build_file_block(
                 candidates.append((path_part, (start_line, end_line)))
 
     for rel_str, line_range in candidates:
-        try:
-            candidate_path = Path(rel_str) if os.path.isabs(rel_str) else root_real / rel_str
-            validated_path = Path(os.path.realpath(candidate_path))
-            if not validated_path.is_relative_to(root_real):
-                continue
-            rel_parts = validated_path.relative_to(root_real).parts
-            if not rel_parts:
-                continue
-        except (OSError, ValueError):
-            continue
-        fd = _open_workspace_regular_file(
+        opened = _open_workspace_regular_file_with_path(
             root_dir,
-            str(validated_path),
+            rel_str,
             workspace_fd=workspace_fd,
             workspace_win_handle=workspace_win_handle,
             workspace_real=str(root_real),
         )
-        if fd is None:
+        if opened is None:
             continue
+        fd, validated_path = opened
         try:
             return _build_resource_or_link_from_fd(
                 fd,
