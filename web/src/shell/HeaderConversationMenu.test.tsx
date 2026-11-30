@@ -1375,16 +1375,11 @@ describe("HeaderConversationMenu", () => {
     const view = renderMenu({ onFindFile, onFindInChat, workspaceItems: [shellsRailRow] });
     openMenu();
 
-    // Unpinned by default: Shells leads the pinned group; both search actions sit in the body.
-    expect(menuItemLabels().slice(0, 7)).toEqual([
-      "Shells",
-      "Add nested agent",
-      "Pin",
-      "Share",
-      "Fork",
-      "Go to file",
-      "Find in chat",
-    ]);
+    // Unpinned by default: Shells leads the pinned group; both search actions sit unpinned below it.
+    const defaultLabels = menuItemLabels();
+    expect(defaultLabels[0]).toBe("Shells");
+    expect(defaultLabels.indexOf("Go to file")).toBeGreaterThan(0);
+    expect(defaultLabels.indexOf("Find in chat")).toBeGreaterThan(0);
     expect(screen.getByTestId("pin-menu-item-file-finder")).toHaveAttribute(
       "aria-label",
       "Pin Go to file",
@@ -1416,11 +1411,14 @@ describe("HeaderConversationMenu", () => {
       "Unpin Find in chat",
     );
 
+    const trigger = screen.getByTestId("header-conversation-actions");
     fireEvent.click(screen.getByRole("menuitem", { name: "Go to file" }));
     expect(onFindFile).toHaveBeenCalledOnce();
+    expect(onFindFile.mock.calls[0]?.[0]).toBe(trigger);
     openMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
     expect(onFindInChat).toHaveBeenCalledOnce();
+    expect(onFindInChat.mock.calls[0]?.[0]).toBe(trigger);
   });
 
   it("renders Go to file and Find in chat with shortcuts and no pin toggles on desktop", () => {

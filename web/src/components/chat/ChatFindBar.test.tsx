@@ -595,6 +595,33 @@ describe("Transcript Find integration", () => {
     expect(input).toHaveFocus();
   });
 
+  it("returns focus to returnFocusTo when Find in chat closes after opening from a menu", () => {
+    renderTranscript();
+    const trigger = document.createElement("button");
+    trigger.textContent = "Conversation actions";
+    const transientItem = document.createElement("div");
+    transientItem.tabIndex = -1;
+    document.body.append(trigger, transientItem);
+    try {
+      transientItem.focus();
+      act(() => {
+        requestChatFind({ returnFocusTo: trigger });
+      });
+      // Simulate the menu item unmounting right after selection.
+      transientItem.remove();
+
+      const input = screen.getByRole("textbox", { name: "Find in conversation" });
+      expect(input).toHaveFocus();
+
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(screen.queryByTestId("chat-find-bar")).toBeNull();
+      expect(trigger).toHaveFocus();
+    } finally {
+      trigger.remove();
+      transientItem.remove();
+    }
+  });
+
   it("does not intercept Cmd+F while a file viewer owns find", () => {
     renderTranscript();
     const viewer = document.createElement("aside");

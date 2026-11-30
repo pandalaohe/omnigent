@@ -1206,7 +1206,7 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     expect(screen.getByTestId("session-actions-menu")).toBeInTheDocument();
   });
 
-  it("keeps the desktop fallback menu limited to Fork", () => {
+  it("keeps the desktop fallback menu limited to Fork and session search actions", () => {
     const onFork = vi.fn();
     renderHeader({
       sidebarOpen: true,
@@ -1224,7 +1224,11 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     fireEvent.pointerDown(trigger, { button: 0 });
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
       "Fork",
+      expect.stringContaining("Go to file"),
+      expect.stringContaining("Find in chat"),
     ]);
+    expect(screen.queryByRole("menuitem", { name: "Agent info" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Files" })).toBeNull();
     fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
 
     expect(onFork).toHaveBeenCalledOnce();
@@ -1655,18 +1659,64 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
       expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
 
-      const openFallback = () =>
-        fireEvent.pointerDown(screen.getByTestId("session-actions-menu"), { button: 0 });
+      const trigger = screen.getByTestId("session-actions-menu");
+      const openFallback = () => fireEvent.pointerDown(trigger, { button: 0 });
       openFallback();
       fireEvent.click(screen.getByRole("menuitem", { name: "Go to file" }));
-      expect(useFileFinderStore.getState().request).toMatchObject({
+      const request = useFileFinderStore.getState().request;
+      expect(request).toMatchObject({
         sessionId: "conv-fallback-search",
         kind: "files",
       });
+      expect(request?.returnFocusTo).toBe(trigger);
 
       openFallback();
       fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
       expect(onFind).toHaveBeenCalledTimes(1);
+      const findEvent = onFind.mock.calls[0]?.[0] as
+        CustomEvent<{ returnFocusTo?: HTMLElement | null }> | undefined;
+      expect(findEvent?.detail.returnFocusTo).toBe(trigger);
+    } finally {
+      window.removeEventListener("omnigent:chat-find", onFind);
+      useFileFinderStore.setState({ availableSessionId: null, request: null });
+    }
+  });
+
+  it("exposes Go to file and Find in chat in the desktop fallback menu even when Fork is unavailable", () => {
+    isMobileMock.mockReturnValue(false);
+    const onFind = vi.fn();
+    window.addEventListener("omnigent:chat-find", onFind);
+    useFileFinderStore.setState({ availableSessionId: "conv-shared-desktop", request: null });
+    try {
+      renderHeader({
+        sidebarOpen: true,
+        conversationId: "conv-shared-desktop",
+        conversationTitle: "Shared desktop session",
+        actionConversation: null,
+        canFork: false,
+        showFilesPanel: true,
+      });
+      expect(screen.queryByRole("button", { name: "Go to file" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
+
+      const trigger = screen.getByTestId("desktop-fork-actions-menu");
+      const openFallback = () => fireEvent.pointerDown(trigger, { button: 0 });
+      openFallback();
+      expect(screen.queryByRole("menuitem", { name: "Fork" })).toBeNull();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Go to file" }));
+      const request = useFileFinderStore.getState().request;
+      expect(request).toMatchObject({
+        sessionId: "conv-shared-desktop",
+        kind: "files",
+      });
+      expect(request?.returnFocusTo).toBe(trigger);
+
+      openFallback();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
+      expect(onFind).toHaveBeenCalledTimes(1);
+      const findEvent = onFind.mock.calls[0]?.[0] as
+        CustomEvent<{ returnFocusTo?: HTMLElement | null }> | undefined;
+      expect(findEvent?.detail.returnFocusTo).toBe(trigger);
     } finally {
       window.removeEventListener("omnigent:chat-find", onFind);
       useFileFinderStore.setState({ availableSessionId: null, request: null });

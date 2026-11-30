@@ -255,4 +255,27 @@ describe("WorkspaceFileFinder", () => {
     });
     expect(await screen.findByText("Failed to load workspace file index.")).toBeInTheDocument();
   });
+
+  it("restores focus to returnFocusTo when dismissed after opening from a menu", async () => {
+    renderFinder();
+    const trigger = document.createElement("button");
+    trigger.textContent = "Conversation actions";
+    document.body.appendChild(trigger);
+    try {
+      act(() => {
+        requestFileFinder("conv_test", { returnFocusTo: trigger });
+      });
+
+      const input = await screen.findByTestId("file-finder-input");
+      expect(input).toHaveFocus();
+
+      fireEvent.keyDown(input, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByTestId("file-finder-input")).not.toBeInTheDocument();
+      });
+      expect(trigger).toHaveFocus();
+    } finally {
+      trigger.remove();
+    }
+  });
 });

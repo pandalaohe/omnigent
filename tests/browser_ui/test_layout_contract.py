@@ -458,6 +458,7 @@ def test_session_chat_layout(
     assert find_box["y"] >= header_box["y"] + header_box["height"] - 2
     page.keyboard.press("Escape")
     expect(find_bar).to_have_count(0)
+    expect(menu_trigger).to_be_focused()
 
 
 _APPROVAL_OFFER = (
@@ -763,6 +764,16 @@ def test_session_file_finder_layout(
     expect(dialog).to_be_visible()
     expect(dialog).to_be_in_viewport(ratio=1)
     finder_input = page.get_by_test_id("file-finder-input")
+    expect(finder_input).to_be_focused()
+    # Dismissing with Escape returns focus to the persistent menu trigger instead of body.
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(menu_trigger).to_be_focused()
+
+    # Reopen from the menu and verify fuzzy jump + line target still work end to end.
+    menu_trigger.click()
+    page.get_by_role("menu").get_by_role("menuitem", name="Go to file").click()
+    expect(dialog).to_be_visible()
     expect(finder_input).to_be_focused()
     expect(dialog.get_by_text("ChatFindBar.tsx")).to_be_visible()
     finder_input.fill("cfbar:123")

@@ -24,6 +24,7 @@ import {
 } from "@/lib/keyboardShortcutPreferences";
 import {
   CHAT_FIND_REQUEST_EVENT,
+  type ChatFindRequestOptions,
   fileViewerOwnsFind,
   hasCommandModifier,
   isFocusInDialogOrMenu,
@@ -1809,9 +1810,11 @@ export function useChatFind({
     triggerLoadMoreHistory,
   ]);
 
-  const openFind = useCallback(() => {
-    if (!openRef.current && document.activeElement instanceof HTMLElement) {
-      previousFocusRef.current = document.activeElement;
+  const openFind = useCallback((returnFocusTo?: HTMLElement | null) => {
+    if (!openRef.current) {
+      previousFocusRef.current =
+        returnFocusTo ??
+        (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     }
     // Mount and focus synchronously inside the gesture so iOS opens the keyboard.
     flushSync(() => setOpen(true));
@@ -1921,7 +1924,7 @@ export function useChatFindShortcut({
   open: boolean;
   showTerminal: boolean;
   findInputRef: React.RefObject<HTMLInputElement | null>;
-  onChatFind: () => void;
+  onChatFind: (returnFocusTo?: HTMLElement | null) => void;
   onCloseFind: () => void;
   onNativeFind: () => void;
 }): void {
@@ -1967,10 +1970,14 @@ export function useChatFindShortcut({
       event.preventDefault();
       onCloseFind();
     };
-    const handleRequest = () => {
+    const handleRequest = (event: Event) => {
       if (!showTerminal) {
         lastPointerOutsideRef.current = false;
-        onChatFind();
+        const detail =
+          event instanceof CustomEvent
+            ? (event.detail as ChatFindRequestOptions | null | undefined)
+            : undefined;
+        onChatFind(detail?.returnFocusTo);
       }
     };
     window.addEventListener("pointerdown", handlePointerDown, true);

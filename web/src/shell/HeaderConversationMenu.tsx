@@ -135,9 +135,9 @@ interface HeaderConversationMenuProps {
   onShare: () => void;
   onFork: () => void;
   /** Open the workspace fuzzy file finder for the active session. */
-  onFindFile?: () => void;
+  onFindFile?: (returnFocusTo?: HTMLElement | null) => void;
   /** Open the in-conversation find bar for the active session. */
-  onFindInChat?: () => void;
+  onFindInChat?: (returnFocusTo?: HTMLElement | null) => void;
   hasAgentInfo?: boolean;
   onAgentInfo?: () => void;
   /**
@@ -195,6 +195,7 @@ export function HeaderConversationMenu({
   const queryClient = useQueryClient();
   const isMobile = useIsMobileViewport();
   const findFileShortcut = useShortcutHint("findFile");
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const pendingCloseActionRef = useRef<"file-finder" | "find-in-chat" | null>(null);
   const openSessionWindow = useOpenSessionWindow();
   const mobileMenuPins = useMobileMenuPins();
@@ -604,7 +605,7 @@ export function HeaderConversationMenu({
               onSelect={() => {
                 pendingCloseActionRef.current = "file-finder";
                 trackClick("chat.header.file_finder", "button");
-                onFindFile();
+                onFindFile(triggerRef.current);
               }}
             >
               <FileSearchIcon className="size-3.5" />
@@ -626,7 +627,7 @@ export function HeaderConversationMenu({
               onSelect={() => {
                 pendingCloseActionRef.current = "find-in-chat";
                 trackClick("chat.header.find", "button");
-                onFindInChat();
+                onFindInChat(triggerRef.current);
               }}
             >
               <SearchIcon className="size-3.5" />
@@ -1010,6 +1011,7 @@ export function HeaderConversationMenu({
         <DropdownMenuTrigger asChild>
           {trigger ?? (
             <MobileHeaderButton
+              ref={triggerRef}
               type="button"
               variant="ghost"
               size={isMobile ? "icon" : "icon-xs"}

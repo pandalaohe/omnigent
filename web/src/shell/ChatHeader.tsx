@@ -34,7 +34,12 @@ import {
   SHOW_CANVAS_LABEL,
 } from "@/canvas/canvasHeaderActions";
 import { useCanvasHeaderPaletteCommands } from "@/canvas/useCanvasHeaderPaletteCommands";
-import { ARIA_MOD_KEY, useShortcutHint } from "@/components/KeyboardShortcut";
+import {
+  ARIA_MOD_KEY,
+  CompactShortcutKeys,
+  MOD_KEY,
+  useShortcutHint,
+} from "@/components/KeyboardShortcut";
 import { requestChatFind } from "@/lib/hotkeys";
 import { requestFileFinder } from "@/store/fileFinder";
 import { Button } from "@/components/ui/button";
@@ -444,8 +449,17 @@ export function ChatHeader({
   );
   const canFindInChat = Boolean(!pending && conversationId && !settingsMode && !showTerminal);
   const handleFindFile =
-    canFindFile && conversationId ? () => requestFileFinder(conversationId) : undefined;
-  const handleFindInChat = canFindInChat ? requestChatFind : undefined;
+    canFindFile && conversationId
+      ? (returnFocusTo?: HTMLElement | null) =>
+          requestFileFinder(conversationId, returnFocusTo ? { returnFocusTo } : undefined)
+      : undefined;
+  const handleFindInChat = canFindInChat
+    ? (returnFocusTo?: HTMLElement | null) =>
+        requestChatFind(returnFocusTo ? { returnFocusTo } : undefined)
+    : undefined;
+  const desktopFallbackTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const desktopFallbackPendingCloseActionRef = useRef<"file-finder" | "find-in-chat" | null>(null);
+  const mobileFallbackTriggerRef = useRef<HTMLButtonElement | null>(null);
   const fallbackPendingCloseActionRef = useRef<"file-finder" | "find-in-chat" | null>(null);
   // Floating panes give the switch to the chat pane's own strip.
   const viewToggleHost = useChatPaneViewToggleHost(conversationId);
@@ -906,32 +920,92 @@ export function ChatHeader({
           ) : (
             <ViewModeToggle />
           ))}
-        {!pending && !actionConversation && canFork && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Conversation actions"
-                data-testid="desktop-fork-actions-menu"
-                className="hidden border-none text-muted-foreground hover:text-foreground md:inline-flex"
+        {!pending &&
+          !actionConversation &&
+          !isMobile &&
+          (canFork || canFindFile || canFindInChat) && (
+            <DropdownMenu
+              onOpenChange={(open) => {
+                if (open) desktopFallbackPendingCloseActionRef.current = null;
+              }}
+            >
+              <DropdownMenuTrigger asChild>
+                <Button
+                  ref={desktopFallbackTriggerRef}
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="Conversation actions"
+                  data-testid="desktop-fork-actions-menu"
+                  className="hidden border-none text-muted-foreground hover:text-foreground md:inline-flex"
+                >
+                  <EllipsisVerticalIcon className="size-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                onCloseAutoFocus={(event) => {
+                  const action = desktopFallbackPendingCloseActionRef.current;
+                  if (!action) return;
+                  desktopFallbackPendingCloseActionRef.current = null;
+                  event.preventDefault();
+                  if (action === "find-in-chat") {
+                    const findInput = document.querySelector<HTMLInputElement>(
+                      '[data-testid="chat-find-bar"] input',
+                    );
+                    findInput?.focus();
+                    findInput?.select();
+                  }
+                }}
+                className="min-w-44"
               >
-                <EllipsisVerticalIcon className="size-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-44">
-              <SessionActionMenuItem
-                className="mobile-touch-target"
-                disabledReason={forkDisabledReason}
-                onSelect={onFork}
-              >
-                <GitForkIcon className="size-3.5" />
-                Fork
-              </SessionActionMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+                {canFork && (
+                  <SessionActionMenuItem
+                    className="mobile-touch-target"
+                    disabledReason={forkDisabledReason}
+                    onSelect={onFork}
+                  >
+                    <GitForkIcon className="size-3.5" />
+                    Fork
+                  </SessionActionMenuItem>
+                )}
+                {handleFindFile && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      desktopFallbackPendingCloseActionRef.current = "file-finder";
+                      trackClick("chat.header.file_finder", "button");
+                      handleFindFile(desktopFallbackTriggerRef.current);
+                    }}
+                    data-testid="desktop-fallback-file-finder"
+                    aria-keyshortcuts={findFileShortcut.aria}
+                    className="mobile-touch-target"
+                  >
+                    <FileSearchIcon className="size-3.5" />
+                    Go to file
+                    {findFileShortcut.keys.length > 0 && (
+                      <CompactShortcutKeys keys={findFileShortcut.keys} className="ml-auto pl-4" />
+                    )}
+                  </DropdownMenuItem>
+                )}
+                {handleFindInChat && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      desktopFallbackPendingCloseActionRef.current = "find-in-chat";
+                      trackClick("chat.header.find", "button");
+                      handleFindInChat(desktopFallbackTriggerRef.current);
+                    }}
+                    data-testid="desktop-fallback-find-in-chat"
+                    aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+                    className="mobile-touch-target"
+                  >
+                    <SearchIcon className="size-3.5" />
+                    Find in chat
+                    <CompactShortcutKeys keys={[MOD_KEY, "F"]} className="ml-auto pl-4" />
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         {/* Fallback mobile kebab for sessions with no owner-managed menu.
             It carries Fork, Go to file, Find in chat, Share, Agent info, and
             the workspace-rail entries so a phone still needs only one trigger. */}
@@ -953,6 +1027,7 @@ export function ChatHeader({
             >
               <DropdownMenuTrigger asChild>
                 <MobileHeaderButton
+                  ref={mobileFallbackTriggerRef}
                   type="button"
                   variant="ghost"
                   size="icon"
@@ -1010,7 +1085,7 @@ export function ChatHeader({
                     onSelect={() => {
                       fallbackPendingCloseActionRef.current = "file-finder";
                       trackClick("chat.header.file_finder", "button");
-                      handleFindFile();
+                      handleFindFile(mobileFallbackTriggerRef.current);
                     }}
                     data-testid="fallback-file-finder"
                     aria-keyshortcuts={findFileShortcut.aria}
@@ -1025,7 +1100,7 @@ export function ChatHeader({
                     onSelect={() => {
                       fallbackPendingCloseActionRef.current = "find-in-chat";
                       trackClick("chat.header.find", "button");
-                      handleFindInChat();
+                      handleFindInChat(mobileFallbackTriggerRef.current);
                     }}
                     data-testid="fallback-find-in-chat"
                     aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
