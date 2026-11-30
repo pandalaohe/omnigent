@@ -33,7 +33,7 @@ import shutil
 from bisect import bisect_right
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay, ToolExecutor
@@ -49,12 +49,135 @@ _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
 _AGY_MCP_CATALOG_BUDGET_BYTES = 52_000
 _MCP_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _REQUIRED_CONDITION = re.compile(r"[.;]\s+(required for [^.\n]+\.)", re.IGNORECASE)
-# Tool descriptions carrying enumerated catalogs (e.g. load_skill's skill list)
-# are trimmed only after all other descriptions have been exhausted.
-_PRIORITY_TOOL_DESCRIPTIONS = frozenset({"load_skill"})
+# Descriptions carrying enumerated catalogs (e.g. load_skill's skill list) cut
+# only at complete comma-separated name boundaries when fallback-trimmed.
+_LIST_BOUNDARY_TOOL_DESCRIPTIONS = frozenset({"load_skill"})
 # Trim verbose non-required parameter prose down to this floor before shortening
-# tool-level descriptions and required-input clauses.
+# tool-level descriptions and required-input clauses within a tier.
 _LOW_PRIORITY_PARAM_FLOOR = 48
+
+
+class _CatalogTier(NamedTuple):
+    patterns: tuple[str, ...]
+    core: bool = False
+
+
+# Ordered highest-to-lowest priority for agy's 52 KB MCP catalog budget.
+# Each entry lists exact tool names or ``prefix*`` globs; ``"*"`` marks the
+# default tier for registry MCP servers and other unlisted tools. Non-core tiers
+# are trimmed and, if still over budget, dropped from the bottom up before any
+# core tier's descriptions or parameter docs are cut.
+_AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
+    _CatalogTier(("load_skill", "read_skill_file"), core=True),
+    _CatalogTier(
+        (
+            "sys_session_send",
+            "sys_session_list",
+            "sys_session_get_info",
+            "sys_session_get_history",
+            "sys_session_create",
+            "sys_session_close",
+            "sys_session_handover",
+            "sys_session_rename",
+            "sys_session_update",
+            "sys_session_archive",
+            "sys_session_unarchive",
+            "sys_session_message",
+            "sys_session_link_pr",
+        ),
+        core=True,
+    ),
+    _CatalogTier(("sys_terminal_*",), core=True),
+    _CatalogTier(
+        (
+            "sys_read_inbox",
+            "sys_call_async",
+            "sys_cancel_async",
+            "sys_cancel_task",
+            "sys_timer_set",
+            "sys_timer_cancel",
+        ),
+        core=True,
+    ),
+    _CatalogTier(
+        (
+            "ask_user_async",
+            "open_in_panel",
+            "ui_open_file",
+            "list_comments",
+            "update_comment",
+        ),
+        core=True,
+    ),
+    _CatalogTier(
+        (
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_screenshot",
+        ),
+        core=True,
+    ),
+    _CatalogTier(("sys_session_open", "sys_session_share")),
+    _CatalogTier(
+        (
+            "sys_agent_list",
+            "sys_list_models",
+            "sys_advise_models",
+            "sys_host_load",
+            "sys_approval_answer",
+            "sys_child_cap",
+            "sys_child_checkin",
+            "sys_agent_get",
+            "sys_agent_download",
+            "sys_agent_*",
+        )
+    ),
+    _CatalogTier(("*",)),
+    _CatalogTier(("sys_flow_*",)),
+    _CatalogTier(("browser_*",)),
+    _CatalogTier(
+        (
+            "sys_project_list",
+            "sys_project_update",
+            "sys_files_*",
+            "web_search",
+            "web_read",
+            "web_fetch",
+            "search_conversations",
+            "export_agent",
+        )
+    ),
+    _CatalogTier(
+        (
+            "sys_add_policy",
+            "sys_policy_registry",
+            "sys_standing_*",
+            "sys_quota_floor",
+            "sys_host_restart",
+            "sys_instruction_layer*",
+            "sys_project_settings_*",
+            "sys_session_choice_*",
+            "sys_session_get_startup_observation_v1",
+        )
+    ),
+    _CatalogTier(("sys_scheduled_task_*", "sys_reminder_set")),
+    _CatalogTier(
+        (
+            "sys_journal_*",
+            "sys_workflow_*",
+            "sys_user_inbox_*",
+            "memory_*",
+            "hindsight_*",
+            "nimble_*",
+        )
+    ),
+    _CatalogTier(("sys_os_*",)),
+)
+_DEFAULT_AGY_TIER_INDEX = next(
+    index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*" in tier.patterns
+)
 
 # ACP and MCP payloads are agent-owned JSON; consumers narrow fields before use.
 _JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -181,23 +304,32 @@ def _trim_descriptions_to_budget(
     return other_size + new_group_size
 
 
-def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
-    """Fit the advertisement by trimming low-value descriptions before priority ones."""
-    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+def _classify_agy_tool(name: object) -> tuple[int, int]:
+    """Return ``(tier_index, pattern_index)`` from :data:`_AGY_TOOL_PRIORITY_TIERS`."""
+    if not isinstance(name, str):
+        return (_DEFAULT_AGY_TIER_INDEX, 0)
+    for tier_index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS):
+        for pattern_index, pattern in enumerate(tier.patterns):
+            if pattern == "*":
+                continue
+            if pattern.endswith("*"):
+                if name.startswith(pattern[:-1]):
+                    return (tier_index, pattern_index)
+            elif name == pattern:
+                return (tier_index, pattern_index)
+    return (_DEFAULT_AGY_TIER_INDEX, 0)
 
-    size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
-    if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
-        return tools
 
-    compacted = copy.deepcopy(tools)
+def _trim_tier_descriptions(tier_tools: list[_JsonObject], current_size: int) -> int:
+    """Trim one priority tier's parameter and tool descriptions down toward the budget."""
     low_params: list[tuple[_JsonObject, str]] = []
     regular: list[tuple[_JsonObject, str]] = []
-    priority: list[tuple[_JsonObject, str]] = []
-    for tool in compacted:
+    list_boundary: list[tuple[_JsonObject, str]] = []
+    for tool in tier_tools:
         if isinstance(tool.get("description"), str):
             entry = (tool, _required_condition_first(tool["description"]))
-            if tool.get("name") in _PRIORITY_TOOL_DESCRIPTIONS:
-                priority.append(entry)
+            if tool.get("name") in _LIST_BOUNDARY_TOOL_DESCRIPTIONS:
+                list_boundary.append(entry)
             else:
                 regular.append(entry)
         for node in _schema_description_nodes(tool.get("parameters")):
@@ -207,18 +339,125 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
             else:
                 low_params.append((node, text))
 
-    # Trim verbose non-required parameter prose first, then all non-priority
-    # descriptions together, and priority tool catalogs (load_skill) only last.
-    size = _trim_descriptions_to_budget(low_params, size, floor=_LOW_PRIORITY_PARAM_FLOOR)
+    size = _trim_descriptions_to_budget(low_params, current_size, floor=_LOW_PRIORITY_PARAM_FLOOR)
     size = _trim_descriptions_to_budget(regular + low_params, size, floor=0)
-    size = _trim_descriptions_to_budget(priority, size, floor=0, list_boundary=True)
+    return _trim_descriptions_to_budget(list_boundary, size, floor=0, list_boundary=True)
+
+
+def _drop_tier_tools(
+    tier_items: list[tuple[int, int, _JsonObject]],
+    *,
+    current_size: int,
+    dropped: set[int],
+    remaining: int,
+    min_remaining: int = 0,
+) -> tuple[int, int]:
+    """Drop tools from one tier (back-to-front) until the catalog fits the budget."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    for idx, _, tool in sorted(tier_items, key=lambda item: (item[1], item[0]), reverse=True):
+        if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES or remaining <= min_remaining:
+            break
+        tool_bytes = _json_size(_mcp_tool_schema_from_spec(tool))
+        dropped.add(idx)
+        current_size -= tool_bytes + (1 if remaining > 1 else 0)
+        remaining -= 1
+    return current_size, remaining
+
+
+def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
+    """Fit the advertisement to agy's budget, keeping core tool docs whole."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+    size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
+    if size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        return tools
+
+    compacted = copy.deepcopy(tools)
+    ranked = [
+        (idx, *_classify_agy_tool(tool.get("name")), tool) for idx, tool in enumerate(compacted)
+    ]
+    dropped: set[int] = set()
+    remaining = len(compacted)
+
+    # Walk non-core tiers lowest-priority first: trim descriptions, then drop
+    # tools from that tier if still over budget before touching higher tiers.
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            continue
+        tier_items = [
+            (idx, pat_idx, tool)
+            for idx, t_idx, pat_idx, tool in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if not tier_items:
+            continue
+        size = _trim_tier_descriptions([tool for _, _, tool in tier_items], size)
+        if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+            size, remaining = _drop_tier_tools(
+                tier_items,
+                current_size=size,
+                dropped=dropped,
+                remaining=remaining,
+            )
+
+    # Fallback only when core tools alone exceed the budget: trim lower core
+    # tiers first (load_skill last at skill-name boundaries), then drop lowest
+    # core tools if empty descriptions still cannot fit.
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+            if (
+                not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
+                or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
+            ):
+                continue
+            tier_tools = [
+                tool
+                for idx, t_idx, _, tool in ranked
+                if t_idx == tier_index and idx not in dropped
+            ]
+            if tier_tools:
+                size = _trim_tier_descriptions(tier_tools, size)
+
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+            if (
+                not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
+                or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
+            ):
+                continue
+            tier_items = [
+                (idx, pat_idx, tool)
+                for idx, t_idx, pat_idx, tool in ranked
+                if t_idx == tier_index and idx not in dropped
+            ]
+            if tier_items:
+                size, remaining = _drop_tier_tools(
+                    tier_items,
+                    current_size=size,
+                    dropped=dropped,
+                    remaining=remaining,
+                    min_remaining=1,
+                )
+
+    kept = [tool for idx, tool in enumerate(compacted) if idx not in dropped]
+    if dropped:
+        dropped_names = [str(tools[idx].get("name", "")) for idx in sorted(dropped)]
+        logger.info(
+            "agy MCP catalog compacted to %d bytes (kept %d/%d tools; dropped %d: %s)",
+            size,
+            len(kept),
+            len(tools),
+            len(dropped),
+            ", ".join(dropped_names),
+        )
     if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
         logger.warning(
             "agy MCP catalog exceeds the %d-byte budget even with empty descriptions (%d bytes)",
             _AGY_MCP_CATALOG_BUDGET_BYTES,
             size,
         )
-    return compacted
+    return kept
 
 
 # Bound the per-turn control-socket POST so an unresponsive serve-mcp process
@@ -366,7 +605,7 @@ class OmnigentAcpMcp:
             logger.info(
                 "acp[%s] Omnigent MCP relay ready (%d builtin tools bridged)",
                 self._label,
-                len(tools),
+                len(prepared),
             )
             return self._acp_servers
         except Exception as exc:  # noqa: BLE001 — MCP is additive; never break a turn
@@ -458,7 +697,7 @@ class OmnigentAcpMcp:
                 logger.info(
                     "acp[%s] Omnigent MCP relay refreshed (%d builtin tools bridged)",
                     self._label,
-                    len(tools),
+                    len(self._published_tool_names or ()),
                 )
         except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
             logger.warning(
