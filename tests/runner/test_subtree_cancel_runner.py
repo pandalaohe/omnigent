@@ -1338,3 +1338,78 @@ async def test_sp1_side_chat_unresolved_superseded_turn_returns_503_unconfirmed(
                 ("turn/interrupt", {"threadId": "thr_child_sup", "turnId": "turn_old_1"}),
                 ("turn/interrupt", {"threadId": "thr_child_sup", "turnId": "turn_mid_2"}),
             ]
+
+
+@pytest.mark.asyncio
+async def test_sp1_side_chat_retains_rejected_turn_id_when_inventory_disappears_on_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SP-1e: retry after 503 cannot falsely confirm if bridge inventory drops the old entry."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    rpc_calls: list[tuple[str, dict[str, Any]]] = []
+    bridge_turns: dict[str, dict[str, str]] = {"thr_child_vanish": {"turn_id": "turn_old_1"}}
+
+    class _FakeSideClient:
+        async def connect(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            rpc_calls.append((method, dict(params)))
+            if method == "turn/interrupt" and params.get("turnId") == "turn_old_1":
+                raise app_server.CodexAppServerResponseError(
+                    {
+                        "code": -32600,
+                        "message": "expected active turn id 'turn_old_1' but found 'turn_live_2'",
+                    }
+                )
+            return {}
+
+    monkeypatch.setattr(app_server, "client_for_transport", lambda *_a, **_kw: _FakeSideClient())
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_active_child_turns",
+        lambda _dir: dict(bridge_turns),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_bridge_state",
+        lambda _dir: SimpleNamespace(
+            session_id="parent", socket_path="ws://127.0.0.1:9999", thread_id="thr_parent"
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id",
+        lambda _bid: tmp_path,
+    )
+
+    payload = {
+        "type": "subtree_cancel",
+        "generation": 1,
+        "codex_side_thread_id": "thr_child_vanish",
+        "codex_side_session_id": "child_vanish",
+    }
+    async with _runner_client(app) as client:
+        first = await client.post("/v1/sessions/parent/events", json=payload)
+        assert first.status_code == 503
+        assert first.json()["error"] == "codex_side_chat_turn_superseded"
+
+        # Old inventory entry disappears before the coordinator's retry arrives.
+        bridge_turns.clear()
+        second = await client.post("/v1/sessions/parent/events", json=payload)
+        assert second.status_code == 503
+        assert second.json()["error"] == "codex_side_chat_turn_superseded"
+
+        # Once inventory publishes the replacement turn id, retry interrupts and confirms.
+        bridge_turns["thr_child_vanish"] = {"turn_id": "turn_live_2"}
+        third = await client.post("/v1/sessions/parent/events", json=payload)
+        assert third.status_code == 200
+        assert rpc_calls == [
+            ("turn/interrupt", {"threadId": "thr_child_vanish", "turnId": "turn_old_1"}),
+            ("turn/interrupt", {"threadId": "thr_child_vanish", "turnId": "turn_old_1"}),
+            ("turn/interrupt", {"threadId": "thr_child_vanish", "turnId": "turn_live_2"}),
+        ]

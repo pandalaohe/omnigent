@@ -1139,3 +1139,59 @@ def test_open_chain_and_adopt_parent_share_depth_id_lock_order_and_serialize_can
         assert chains_after == []
     else:
         assert all(c.retry_closed or c.phase == "finalized" for c in chains_after)
+
+
+def test_ap_conversation_lock_order_rejects_257_row_lineage_before_locking(
+    db_uri, conversation_store, monkeypatch
+):
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.subagent_retry_store import sqlalchemy_store as retry_sql_mod
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    # Build a 257-node lineage (depths 0..256); the 256-hop bound must reject the truncated
+    # walk before acquiring any AP row lock instead of overwriting shallower depths.
+    prev_id: str | None = None
+    nodes: list[str] = []
+    for _ in range(257):
+        conv = conversation_store.create_conversation(parent_conversation_id=prev_id)
+        nodes.append(conv.id)
+        prev_id = conv.id
+    parent_id, child_id = nodes[-2], nodes[-1]
+    assert conversation_store.set_runner_id(parent_id, "runner-deep")
+    store = SqlAlchemySubagentRetryStore(db_uri)
+    owner = store.claim_owner(parent_id, "runner-deep", expected_epoch=0)
+    assert owner is not None
+    input_id = uuid4().hex
+    control = store.record_input(
+        child_id,
+        input_id=input_id,
+        turn_id="deep-turn",
+        expected_generation=0,
+        payload={"text": "deep input"},
+    )
+    assert control is not None
+    terminal = TerminalEnvelope.from_data(
+        child_id,
+        parent_id=parent_id,
+        status="failed",
+        data={
+            "turn_id": "deep-turn",
+            "input_id": input_id,
+            "input_generation": control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+
+    locked_ids: list[str] = []
+    orig_current = retry_sql_mod._current
+
+    def spy_current(db, model, identity):
+        if model is SqlConversation:
+            locked_ids.append(identity[1])
+        return orig_current(db, model, identity)
+
+    monkeypatch.setattr(retry_sql_mod, "_current", spy_current)
+    assert store.open_chain(terminal, owner=owner, limit=3, observed_at=100) is None
+    assert locked_ids == []

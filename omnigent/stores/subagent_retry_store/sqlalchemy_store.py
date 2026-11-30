@@ -133,8 +133,8 @@ def _ap_conversation_lock_order(
     target_ids: Iterable[str],
     *,
     include_ancestors: bool,
-) -> list[tuple[str, str | None]]:
-    """Order AP conversation rows by ``(depth, id)`` to match subtree-cancel and execution."""
+) -> list[tuple[str, str | None]] | None:
+    """Order AP conversation rows by ``(depth, id)``; return ``None`` on cycle or >256 hops."""
     ws = current_workspace_id()
     wanted = set(target_ids)
     depths: dict[str, int] = {}
@@ -143,7 +143,9 @@ def _ap_conversation_lock_order(
         lineage: list[tuple[str, str | None]] = []
         target: str | None = start_id
         walk_seen: set[str] = set()
-        while target is not None and target not in walk_seen and len(walk_seen) < 256:
+        while target is not None:
+            if target in walk_seen or len(walk_seen) >= 256:
+                return None
             walk_seen.add(target)
             conv_row = ap.get(SqlConversation, (ws, target))
             if conv_row is None:
@@ -1275,6 +1277,8 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             lock_plan = _ap_conversation_lock_order(
                 ap, (terminal.child_id, owner.parent_id), include_ancestors=True
             )
+            if lock_plan is None:
+                return None
             for sid, expected_parent in lock_plan:
                 conv_row = _current(ap, SqlConversation, (current_workspace_id(), sid))
                 if conv_row is None:
@@ -2092,7 +2096,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         def lock_succession(ap: Session) -> RetryChain | None:
             targets = {original.parent_id, successor.parent_id, original.child_id}
             lock_plan = _ap_conversation_lock_order(ap, targets, include_ancestors=False)
-            if {sid for sid, _ in lock_plan} != targets:
+            if lock_plan is None or {sid for sid, _ in lock_plan} != targets:
                 return None
             for session_id, expected_parent in lock_plan:
                 locked_row = _current(ap, SqlConversation, (current_workspace_id(), session_id))

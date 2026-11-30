@@ -13457,6 +13457,9 @@ def create_runner_app(
                         if not isinstance(_side_turn_id, str) or not _side_turn_id:
                             _side_turn_id = _active_side_turns.get(_side_turn_key)
                         if isinstance(_side_turn_id, str) and _side_turn_id:
+                            # Retain the turn id across retryable failures so a later retry
+                            # cannot falsely confirm if bridge inventory drops the entry.
+                            _active_side_turns[_side_turn_key] = _side_turn_id
                             _side_client = client_for_transport(
                                 _side_state.socket_path,
                                 client_name="omnigent-codex-native-runner",
@@ -13521,6 +13524,7 @@ def create_runner_app(
                                         ):
                                             _fresh_turn_id = _raw_fresh
                                     if _fresh_turn_id is not None:
+                                        _active_side_turns[_side_turn_key] = _fresh_turn_id
                                         await side_chat.interrupt_side_turn(
                                             _side_client,
                                             str(_side_thread_id),
