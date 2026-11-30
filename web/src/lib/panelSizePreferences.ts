@@ -201,8 +201,15 @@ export function readStoredChatPreferredWidth(): number {
 }
 
 /** Effective chat preferred width, always at least the chat minimum width. */
+export function effectiveChatPreferredWidth(prefs: PanelSizePreferences): number {
+  const minWidth = prefs.inlinePanelChatReserveWidthPx ?? CHAT_RESERVE_DEFAULT_PX;
+  const preferred = prefs.chatPreferredWidthPx ?? CHAT_PREFERRED_DEFAULT_PX;
+  return Math.max(preferred, minWidth);
+}
+
+/** Effective chat preferred width from localStorage, always at least the chat minimum width. */
 export function readChatPreferredWidth(): number {
-  return Math.max(readStoredChatPreferredWidth(), readInlinePanelChatReserveWidth());
+  return effectiveChatPreferredWidth(readPanelSizePreferences());
 }
 
 /** Remembered per-kind widths for the desktop right panel. */

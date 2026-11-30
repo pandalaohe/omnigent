@@ -3229,11 +3229,9 @@ function createWindow(targetUrl, opts = {}) {
   win.on("unmaximize", restoreRightSidebarWindow);
   win.on("resize", restoreRightSidebarWindow);
   // Same-origin reloads keep fit-protocol growth so the restored page can re-request;
-  // leaving the server origin (setup page, SSO, another server) or a crash drops growth.
-  win.webContents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) {
-      rightSidebarWindow.onMainFrameNavigation(win, url, windows.get(win)?.serverUrl ?? null);
-    }
+  // leaving the server origin (setup page, SSO redirect, another server) or a crash drops growth.
+  win.webContents.on("did-navigate", (_event, url) => {
+    rightSidebarWindow.onMainFrameNavigation(win, url, windows.get(win)?.serverUrl ?? null);
   });
   win.webContents.on("render-process-gone", () => rightSidebarWindow.forget(win));
   const explicit =

@@ -1149,6 +1149,24 @@ function WorkspacePanelImpl({
     [conversationId],
   );
   const [fileFitWidths, setFileFitWidths] = useState<Readonly<Record<string, number | null>>>({});
+  useEffect(() => {
+    const prefix = `${conversationId}:file:`;
+    const openFileKeys = new Set<string>();
+    for (const p of openFiles) openFileKeys.add(`${prefix}${p}`);
+    if (activeView.filePath !== null) openFileKeys.add(`${prefix}${activeView.filePath}`);
+    setFileFitWidths((prev) => {
+      let changed = false;
+      const next: Record<string, number | null> = {};
+      for (const [key, val] of Object.entries(prev)) {
+        if (key.startsWith(prefix) && !openFileKeys.has(key)) {
+          changed = true;
+          continue;
+        }
+        next[key] = val;
+      }
+      return changed ? next : prev;
+    });
+  }, [conversationId, openFiles, activeView.filePath]);
   const handleFileContentFitWidth = useCallback(
     (fit: number | null) => {
       if (!activeView.filePath) return;
@@ -1205,11 +1223,11 @@ function WorkspacePanelImpl({
     if (!activeBrowserViewId) return undefined;
     const viewId = activeBrowserViewId;
     return () => {
-      void measureBrowserContentWidth(viewId).then((measured) => {
-        if (!browserViewIdsRef.current.includes(viewId)) return;
+      void measureBrowserContentWidth(viewId).then((result) => {
+        if (!result.ok || !browserViewIdsRef.current.includes(viewId)) return;
         browserFitLockedRef.current.add(viewId);
         setBrowserFitWidths((prev) =>
-          prev[viewId] === measured ? prev : { ...prev, [viewId]: measured },
+          prev[viewId] === result.width ? prev : { ...prev, [viewId]: result.width },
         );
       });
     };
@@ -1285,8 +1303,6 @@ function WorkspacePanelImpl({
       itemId: activeItemId,
       openItemIds,
       fitWidth: activeFitWidth,
-      open,
-      maximized,
       onRefit: activePanelKind === "browser" ? handleBrowserRefit : undefined,
     }),
     [
@@ -1295,8 +1311,6 @@ function WorkspacePanelImpl({
       activeItemId,
       openItemIds,
       activeFitWidth,
-      open,
-      maximized,
       handleBrowserRefit,
     ],
   );

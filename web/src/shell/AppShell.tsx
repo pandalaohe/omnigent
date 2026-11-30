@@ -95,6 +95,7 @@ import {
   releaseWindowFromRightSidebar,
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
+  subscribeWidenWindowForRightSidebarChange,
   supportsBrowser,
   supportsFitWindowToRightSidebar,
   updateBridge,
@@ -1419,8 +1420,6 @@ function AppShellImpl() {
         prev.kind === next.kind &&
         prev.itemId === next.itemId &&
         prev.fitWidth === next.fitWidth &&
-        prev.open === next.open &&
-        prev.maximized === next.maximized &&
         prev.onRefit === next.onRefit &&
         prev.openItemIds.length === next.openItemIds.length &&
         prev.openItemIds.every((id, i) => id === next.openItemIds[i])
@@ -1432,11 +1431,8 @@ function AppShellImpl() {
   }, []);
   const inlinePanelContent = useMemo<InlinePanelContent | null>(() => {
     if (mobileViewport || tabsSidebar || !railContent) return null;
-    return {
-      ...railContent,
-      maximized: rightPanelMaximized,
-    };
-  }, [mobileViewport, tabsSidebar, railContent, rightPanelMaximized]);
+    return railContent;
+  }, [mobileViewport, tabsSidebar, railContent]);
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1452,6 +1448,7 @@ function AppShellImpl() {
     rootSessionResolved,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
     canvasMode,
+    conversationId ?? null,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -3631,6 +3628,13 @@ function AppShellImpl() {
   const lastWindowFitSentRef = useRef<{ kind: "fit"; need: number } | { kind: "release" } | null>(
     null,
   );
+  const [windowFitSettingVersion, setWindowFitSettingVersion] = useState(0);
+  useEffect(() => {
+    return subscribeWidenWindowForRightSidebarChange(() => {
+      lastWindowFitSentRef.current = null;
+      setWindowFitSettingVersion((v) => v + 1);
+    });
+  }, []);
   const windowFitFrameRef = useRef<number | null>(null);
   const canFitWindow = Boolean(
     workspacePanelVisible &&
@@ -3654,9 +3658,9 @@ function AppShellImpl() {
     !archivePanelOpen,
   );
   const windowFitTransitionKey = canFitWindow
-    ? `${conversationId ?? ""}|${inlinePanelContent?.kind ?? ""}|${inlinePanelContent?.itemId ?? ""}|${inlinePanelContent?.fitWidth ?? ""}|${inlinePanelMinWidth ?? ""}`
+    ? `${windowFitSettingVersion}|${conversationId ?? ""}|${inlinePanelContent?.kind ?? ""}|${inlinePanelContent?.itemId ?? ""}|${inlinePanelContent?.fitWidth ?? ""}|${inlinePanelMinWidth ?? ""}`
     : shouldReleaseWindow
-      ? `release|${conversationId ?? ""}`
+      ? `release|${windowFitSettingVersion}|${conversationId ?? ""}`
       : null;
   useEffect(() => {
     if (!supportsFitWindowToRightSidebar()) return;

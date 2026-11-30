@@ -24,6 +24,7 @@ import {
   writePanelKindWidth,
   writePanelSizePreference,
 } from "@/lib/panelSizePreferences";
+import { setWidenWindowForRightSidebar } from "@/lib/nativeBridge";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { resetWidthStoreForTesting } from "@/hooks/useResizableInlinePanel";
 import { resetSidebarWidthStoreForTesting, useResizableSidebar } from "@/hooks/useResizableSidebar";
@@ -323,6 +324,60 @@ describe("Workspace rail content width", () => {
       fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
       await flushFrame();
       expect(release).toHaveBeenCalledTimes(1);
+
+      // Reopen on Agents, toggle setting on -> invalidates dedup and re-sends fit(1928).
+      fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+      await flushFrame();
+      const fitCountBeforeToggle = fit.mock.calls.length;
+      await act(async () => {
+        await setWidenWindowForRightSidebar(true);
+      });
+      await flushFrame();
+      expect(fit).toHaveBeenCalledTimes(fitCountBeforeToggle + 1);
+      expect(fit).toHaveBeenLastCalledWith(1928);
+
+      // F3 session switch follows the new session's content width with a fresh fit().
+      writePanelKindWidth("files", 800);
+      writeSessionWorkspaceState("conv_other", { rightRailTab: "files" });
+      fireEvent.click(screen.getByRole("button", { name: "Other session" }));
+      await flushFrame();
+      // 320 + 8 + 900 + 800 = 2028
+      expect(fit).toHaveBeenLastCalledWith(2028);
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
+
+  it("falls back to legacy opened/closed/reset calls on an older desktop shell without fit/release", async () => {
+    setInnerWidth(1920);
+    const opened = vi.fn();
+    const closed = vi.fn();
+    const reset = vi.fn();
+    const w = window as unknown as Record<string, unknown>;
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened,
+        closed,
+        reset,
+      },
+    };
+    try {
+      writePanelKindWidth("subagents", 700);
+      writeSessionWorkspaceState("conv_ws", { open: true, rightRailTab: "subagents" });
+      renderShell();
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      expect(closed).toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+      // Legacy shells widen by the legacy normal width (widthInWiderWindow).
+      expect(opened).toHaveBeenCalledWith(600);
+      fireEvent.click(screen.getByRole("button", { name: "Other session" }));
+      expect(reset).toHaveBeenCalled();
     } finally {
       w.omnigentDesktop = prevDesktop;
     }

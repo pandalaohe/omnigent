@@ -294,28 +294,32 @@ const BROWSER_CONTENT_WIDTH_SCRIPT = `(() => {
   }
 })()`;
 
+/** First valid completed content-width measurement kept per live WebContents across reloads/switches. */
+const firstContentWidths = new WeakMap();
+
 /**
  * Measure a browser page's natural content width in an isolated world.
- * Returns `undefined` when the view has no real committed URL (`""` / `about:blank`).
+ * Never falls back to main-world execution; returns `{ ok: false, width: null }` when
+ * isolated execution is unavailable, the view has no committed URL, or evaluation fails.
  * @param {Electron.WebContents} webContents
- * @returns {Promise<number | null | undefined>}
+ * @returns {Promise<{ ok: boolean, width: number | null }>}
  */
 async function measureWebContentsContentWidth(webContents) {
   try {
-    if (webContents.isDestroyed?.()) return undefined;
+    if (webContents.isDestroyed?.()) return { ok: false, width: null };
     const url = webContents.getURL?.() ?? "";
-    if (!url || url === "about:blank") return undefined;
-    const raw =
-      typeof webContents.executeJavaScriptInIsolatedWorld === "function"
-        ? await webContents.executeJavaScriptInIsolatedWorld(BROWSER_CONTENT_WIDTH_WORLD_ID, [
-            { code: BROWSER_CONTENT_WIDTH_SCRIPT },
-          ])
-        : typeof webContents.executeJavaScript === "function"
-          ? await webContents.executeJavaScript(BROWSER_CONTENT_WIDTH_SCRIPT, false)
-          : null;
-    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+    if (!url || url === "about:blank") return { ok: false, width: null };
+    if (typeof webContents.executeJavaScriptInIsolatedWorld !== "function") {
+      return { ok: false, width: null };
+    }
+    const raw = await webContents.executeJavaScriptInIsolatedWorld(BROWSER_CONTENT_WIDTH_WORLD_ID, [
+      { code: BROWSER_CONTENT_WIDTH_SCRIPT },
+    ]);
+    const width =
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+    return { ok: true, width };
   } catch {
-    return null;
+    return { ok: false, width: null };
   }
 }
 
@@ -327,8 +331,9 @@ async function measureWebContentsContentWidth(webContents) {
  * @param {string} params.conversationId
  * @param {Electron.WebContents} params.webContents
  * @param {(channel: string, payload: unknown) => void} params.send  window-scoped sender
+ * @param {() => { view?: { webContents?: Electron.WebContents }, agentContext?: { revoked?: boolean } } | null | undefined} [params.getEntry]
  */
-function attachNavListeners({ conversationId, webContents, send }) {
+function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
     send("browser-url-changed", { conversationId, url, title });
   };
@@ -350,9 +355,19 @@ function attachNavListeners({ conversationId, webContents, send }) {
     const url = webContents.getURL();
     emitPageMetadata(url);
     if (!url || url === "about:blank") return;
-    void measureWebContentsContentWidth(webContents).then((width) => {
-      if (width === undefined || webContents.isDestroyed?.()) return;
-      send("browser-content-width", { conversationId, width });
+    const entryBefore = getEntry?.();
+    if (entryBefore?.agentContext?.revoked) return;
+    const contextBefore = entryBefore?.agentContext;
+    void measureWebContentsContentWidth(webContents).then((res) => {
+      if (!res.ok || webContents.isDestroyed?.()) return;
+      if ((webContents.getURL?.() ?? "") !== url) return;
+      const entryAfter = getEntry?.();
+      if (getEntry && (!entryAfter || entryAfter !== entryBefore)) return;
+      if (entryAfter?.agentContext?.revoked || entryAfter?.agentContext !== contextBefore) return;
+      if (!firstContentWidths.has(webContents)) {
+        firstContentWidths.set(webContents, { width: res.width });
+      }
+      send("browser-content-width", { conversationId, width: res.width });
     });
   });
 }
@@ -733,6 +748,7 @@ function registerBrowserIpc({
           conversationId,
           webContents: r.entry.view.webContents,
           send: g.send,
+          getEntry: () => activeRegistry.get(conversationId),
         });
       }
       // Strip the non-serializable `entry` before it crosses the IPC boundary.
@@ -906,9 +922,20 @@ function registerBrowserIpc({
     if (g.error) return { ok: false, error: g.error };
     const conversationId = args?.conversationId ?? null;
     const r = g.registry.setActive(conversationId);
-    // A tab the user returns to gets keyboard focus back in its page.
-    if (r.ok && conversationId !== null && args?.focus === true) {
-      g.registry.get(conversationId)?.view.webContents.focus();
+    if (r.ok && conversationId !== null) {
+      const entry = g.registry.get(conversationId);
+      // A tab the user returns to gets keyboard focus back in its page.
+      if (args?.focus === true) {
+        entry?.view.webContents.focus();
+      }
+      // Replay the first completed content-width measurement so tabs loaded in the
+      // background or surviving an SPA reload restore their fit without waiting for reload.
+      if (entry && !entry.agentContext?.revoked) {
+        const cached = firstContentWidths.get(entry.view.webContents);
+        if (cached) {
+          senderFor(event)("browser-content-width", { conversationId, width: cached.width });
+        }
+      }
     }
     return { ok: r.ok, error: r.error };
   });
@@ -1213,10 +1240,26 @@ function registerBrowserIpc({
   ipcMain.handle("omnigent:browser-measure-content-width", async (event, args) => {
     const g = gateRegistry(event);
     if (g.error) return { ok: false, width: null };
-    const entry = g.registry.get(args?.conversationId);
-    if (!entry) return { ok: false, width: null };
-    const width = await measureWebContentsContentWidth(entry.view.webContents);
-    return { ok: true, width: width ?? null };
+    const conversationId = args?.conversationId;
+    const entry = g.registry.get(conversationId);
+    if (!entry || entry.agentContext?.revoked) return { ok: false, width: null };
+    const wc = entry.view.webContents;
+    const urlBefore = wc.getURL?.() ?? "";
+    const contextBefore = entry.agentContext;
+    const res = await measureWebContentsContentWidth(wc);
+    if (!res.ok) return { ok: false, width: null };
+    const entryAfter = g.registry.get(conversationId);
+    if (
+      entryAfter !== entry ||
+      entryAfter.agentContext?.revoked ||
+      entryAfter.agentContext !== contextBefore ||
+      wc.isDestroyed?.() ||
+      (wc.getURL?.() ?? "") !== urlBefore
+    ) {
+      return { ok: false, width: null };
+    }
+    firstContentWidths.set(wc, { width: res.width });
+    return { ok: true, width: res.width };
   });
 
   registerDesignToolsIpc({ ipcMain, gateRegistry });
@@ -1480,8 +1523,6 @@ module.exports = {
   askToImportChromeCookies,
   // Exported for unit tests (drive nav-state / listener logic without Electron).
   attachNavListeners,
-  BROWSER_CONTENT_WIDTH_SCRIPT,
-  measureWebContentsContentWidth,
   readNavState,
   goBack,
   goForward,

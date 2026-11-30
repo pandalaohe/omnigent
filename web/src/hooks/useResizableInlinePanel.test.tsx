@@ -62,8 +62,6 @@ function makeContent(
     itemId,
     openItemIds,
     fitWidth: overrides.fitWidth ?? null,
-    open: overrides.open ?? true,
-    maximized: overrides.maximized ?? false,
     onRefit: overrides.onRefit,
   };
 }
@@ -486,5 +484,62 @@ describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
     expect(overlaySelector()).not.toBeNull();
     unmount();
     expect(overlaySelector()).toBeNull();
+  });
+
+  it("cancels an active drag on sibling session switch (same rootSessionId, different dragScopeKey)", async () => {
+    const { result, rerender, unmount } = renderHook(
+      ({ dragScopeKey }) =>
+        useResizableInlinePanel(
+          "conv_root",
+          makeContent("subagents", { ownerId: dragScopeKey }),
+          undefined,
+          0,
+          true,
+          undefined,
+          false,
+          dragScopeKey,
+        ),
+      { initialProps: { dragScopeKey: "conv_child_a" } },
+    );
+
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        clientX: 1400,
+      } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1150 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(850));
+    expect(overlaySelector()).not.toBeNull();
+
+    // Switching to a sibling under the same root cancels the drag without persisting.
+    rerender({ dragScopeKey: "conv_child_b" });
+    expect(result.current.isDragging).toBe(false);
+    expect(overlaySelector()).toBeNull();
+    expect(readPanelKindWidth("subagents")).toBeNull();
+    unmount();
+  });
+
+  it("does not clobber a remembered kind width on a zero-movement click when clamped", () => {
+    setInnerWidth(1400);
+    writePanelSizePreference("inlinePanelChatReserveWidthPx", 600);
+    writePanelKindWidth("subagents", 900);
+    resetWidthStoreForTesting();
+
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(SESSION, makeContent("subagents"), undefined, 320),
+    );
+    // A = 1400 - 320 - 8 = 1072; A - Cmin(600) = 472.
+    expect(result.current.panelWidth).toBe(472);
+
+    // Click without dragging must not replace remembered 900 with clamped 472.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        preventDefault: () => {},
+        clientX: 928,
+      } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(readPanelKindWidth("subagents")).toBe(900);
   });
 });

@@ -1377,15 +1377,35 @@ export async function getWidenWindowForRightSidebar(): Promise<boolean | null> {
   }
 }
 
+const WIDEN_WINDOW_SETTING_CHANGED_EVENT = "omnigent:widen-window-for-right-sidebar-changed";
+
 /** Saves the setting; resolves false when the shell is absent or couldn't save it. */
 export async function setWidenWindowForRightSidebar(enabled: boolean): Promise<boolean> {
   if (!supportsWidenWindowForRightSidebar()) return false;
   try {
-    return (await electronApi()?.rightSidebarWindow?.setWidensWindow(enabled)) === true;
+    const saved = (await electronApi()?.rightSidebarWindow?.setWidensWindow(enabled)) === true;
+    if (saved && typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent<boolean>(WIDEN_WINDOW_SETTING_CHANGED_EVENT, { detail: enabled }),
+      );
+    }
+    return saved;
   } catch (err) {
     console.warn("[nativeBridge] electron setWidensWindow failed:", err);
     return false;
   }
+}
+
+/** Subscribe to successful toggles of the desktop "Fit window to right panel" setting. */
+export function subscribeWidenWindowForRightSidebarChange(
+  callback: (enabled: boolean) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (event: Event) => {
+    callback((event as CustomEvent<boolean>).detail === true);
+  };
+  window.addEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
+  return () => window.removeEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
 }
 
 /** A session switch starts fresh window-growth tracking without resizing the window. */
@@ -1462,17 +1482,23 @@ export function onBrowserContentWidth(
 }
 
 /** Re-measure a browser view's natural content width on demand (e.g. handle double-click). */
-export async function measureBrowserContentWidth(viewId: string): Promise<number | null> {
+export async function measureBrowserContentWidth(
+  viewId: string,
+): Promise<{ ok: boolean; width: number | null }> {
   const measure = electronApi()?.measureBrowserContentWidth;
-  if (typeof measure !== "function") return null;
+  if (typeof measure !== "function") return { ok: false, width: null };
   try {
     const result = await measure(viewId);
-    if (!result?.ok) return null;
-    return typeof result.width === "number" && Number.isFinite(result.width) && result.width > 0
-      ? Math.round(result.width)
-      : null;
+    if (!result?.ok) return { ok: false, width: null };
+    return {
+      ok: true,
+      width:
+        typeof result.width === "number" && Number.isFinite(result.width) && result.width > 0
+          ? Math.round(result.width)
+          : null,
+    };
   } catch {
-    return null;
+    return { ok: false, width: null };
   }
 }
 

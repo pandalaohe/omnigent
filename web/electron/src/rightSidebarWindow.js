@@ -71,11 +71,9 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
   const pendingCloses = new WeakMap();
 
   /** Fit protocol: pre-growth user width and accumulated x shift while grown. */
-  const fitStates = new WeakMap();
+  let fitStates = new WeakMap();
   /** Fit protocol: last request received while maximized, full screen, or not resizable. */
-  const pendingFits = new WeakMap();
-  /** Windows currently holding fit-protocol state so turning the setting off can drop them. */
-  const activeFitWindows = new Set();
+  let pendingFits = new WeakMap();
 
   function clearLegacy(win) {
     growths.delete(win);
@@ -85,15 +83,11 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
   function clearFit(win) {
     fitStates.delete(win);
     pendingFits.delete(win);
-    activeFitWindows.delete(win);
   }
 
   function clearAllFitStates() {
-    for (const win of activeFitWindows) {
-      fitStates.delete(win);
-      pendingFits.delete(win);
-    }
-    activeFitWindows.clear();
+    fitStates = new WeakMap();
+    pendingFits = new WeakMap();
   }
 
   function enabled() {
@@ -179,7 +173,6 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
     }
     if (!canResize(win)) {
       pendingFits.set(win, { kind: "fit", need: needCssPx });
-      activeFitWindows.add(win);
       return false;
     }
     pendingFits.delete(win);
@@ -200,7 +193,6 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
       const plan = widenedBounds(bounds, workArea, targetWidth - bounds.width);
       if (!plan) return false;
       fitStates.set(win, { baseWidth: bounds.width, shiftX: plan.growth.shiftX });
-      activeFitWindows.add(win);
       win.setBounds(plan.bounds, animate);
       return true;
     }
@@ -213,7 +205,6 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
         baseWidth: state.baseWidth,
         shiftX: state.shiftX + plan.growth.shiftX,
       });
-      activeFitWindows.add(win);
       win.setBounds(plan.bounds, animate);
       return true;
     }
@@ -256,7 +247,6 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
     if (!canResize(win)) {
       if (state) {
         pendingFits.set(win, { kind: "release" });
-        activeFitWindows.add(win);
       } else {
         clearFit(win);
       }
@@ -264,7 +254,6 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
     }
     pendingFits.delete(win);
     if (!state) {
-      activeFitWindows.delete(win);
       return false;
     }
     const [minWidth = 0] = win.getMinimumSize?.() ?? [0];

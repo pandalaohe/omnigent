@@ -17,8 +17,8 @@ import {
 } from "react";
 import { panelKindFamily, type PanelKind } from "@/lib/panelKind";
 import {
-  CHAT_PREFERRED_DEFAULT_PX,
   CHAT_RESERVE_DEFAULT_PX,
+  effectiveChatPreferredWidth,
   getInlinePanelResetVersion,
   getPanelSizePreferencesSnapshot,
   type PanelSizePreferences,
@@ -206,10 +206,6 @@ export interface InlinePanelContent {
   openItemIds: readonly string[];
   /** Content-measured ideal width before clamping, or null when the content states none. */
   fitWidth?: number | null;
-  /** Whether the rail is currently visible (not collapsed). */
-  open?: boolean;
-  /** Whether the rail is maximized (full screen). */
-  maximized?: boolean;
   /** Triggered on handle double-click so fitted sources (browser tabs) can re-measure. */
   onRefit?: () => void;
 }
@@ -224,6 +220,8 @@ interface DragTarget {
   itemId: string | null;
   ownerId: string | null;
   hasFit: boolean;
+  startClientX: number;
+  moved: boolean;
   lastPx: number;
   previousItemState: ManualItemState | undefined;
 }
@@ -241,6 +239,7 @@ export function useResizableInlinePanel(
   persistEnabled = true,
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
   canvasMode = false,
+  dragScopeKey: string | null = sessionId,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const prefs = useSyncExternalStore(
@@ -286,10 +285,7 @@ export function useResizableInlinePanel(
   const hasFit = fitPx !== null;
 
   const chatMinSetting = prefs.inlinePanelChatReserveWidthPx ?? CHAT_RESERVE_DEFAULT_PX;
-  const chatPreferred = Math.max(
-    prefs.chatPreferredWidthPx ?? CHAT_PREFERRED_DEFAULT_PX,
-    chatMinSetting,
-  );
+  const chatPreferred = effectiveChatPreferredWidth(prefs);
   const chatAutoMin = canvasMode ? chatMinWidthPx : Math.max(chatMinWidthPx, chatMinSetting);
 
   let desired: number;
@@ -380,7 +376,7 @@ export function useResizableInlinePanel(
     loadSession(sessionId);
   }, [sessionId]);
 
-  // A drag cannot cross a session switch or a tentative width key.
+  // A drag cannot cross a session switch (including siblings in the same tree) or a tentative width key.
   useLayoutEffect(() => {
     if (!isDragging) return;
     const target = dragTargetRef.current;
@@ -399,7 +395,7 @@ export function useResizableInlinePanel(
       }
       bumpViewport();
     }
-  }, [sessionId, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sessionId, dragScopeKey, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-clamp the saved no-kind choice and trigger re-render so auto widths recompute
   // and manual widths re-clamp against the new viewport.
@@ -426,6 +422,8 @@ export function useResizableInlinePanel(
         itemId: effectiveItemId,
         ownerId: content?.ownerId ?? null,
         hasFit,
+        startClientX: e.clientX,
+        moved: false,
         lastPx: resolvedWidth,
         previousItemState:
           effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined,
@@ -512,6 +510,7 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
+      target.moved = true;
       target.lastPx = next;
       if (target.kind === null) {
         setStoredWidth(next);
@@ -523,6 +522,9 @@ export function useResizableInlinePanel(
     }
 
     function onMouseMove(e: MouseEvent) {
+      const target = dragTargetRef.current;
+      if (!target) return;
+      if (!target.moved && e.clientX === target.startClientX) return;
       pending = window.innerWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
@@ -534,7 +536,7 @@ export function useResizableInlinePanel(
       dragTargetRef.current = null;
       setIsDragging(false);
       removeDragOverlay();
-      if (persistEnabledRef.current && target) {
+      if (persistEnabledRef.current && target?.moved) {
         if (target.kind === null) {
           persistStoredWidth();
         } else if (!target.hasFit) {

@@ -1670,7 +1670,6 @@ describe("WorkspacePanel content report", () => {
         ownerId: "conv_ws",
         kind: "browser",
         itemId: "browser-tab:conv_ws:browser-one",
-        open,
         openItemIds: expect.arrayContaining([
           "browser-tab:conv_ws:browser-one",
           "browser-tab:conv_ws:browser-two",
@@ -1683,7 +1682,6 @@ describe("WorkspacePanel content report", () => {
         ownerId: "conv_ws",
         kind: "browser",
         itemId: "browser-tab:conv_ws:browser-two",
-        open,
       }),
     );
   });

@@ -723,52 +723,64 @@ def test_right_panel_width_journey_desktop_and_phone(
         chat.contract.base_url + "/v1/artifacts/fit-token/fit.html", serve_artifact
     )
 
-    # Seed per-kind width for Agents (500px), Cmin 600, Cpref 900, and rail open on Agents.
+    # Seed initial prefs ONCE (guarded by sessionStorage so reload proves true persistence).
     ws_state = [{"id": sid, "state": {"open": True, "rightRailTab": "subagents"}}]
     prefs = {
         "sidebarWidthPx": 320,
-        "inlinePanelKindWidthsPx": {"subagents": 500},
+        "inlinePanelKindWidthsPx": {},
         "inlinePanelChatReserveWidthPx": 600,
         "chatPreferredWidthPx": 900,
     }
     ws_state_json = json.dumps(json.dumps(ws_state))
     prefs_json = json.dumps(json.dumps(prefs))
     page.add_init_script(
+        "if (!sessionStorage.getItem('lay001_seeded')) {"
+        "sessionStorage.setItem('lay001_seeded', '1');"
         f"localStorage.setItem('omnigent:session-workspace-state', {ws_state_json});"
         f"localStorage.setItem('omnigent:panel-size-preferences', {prefs_json});"
         "localStorage.setItem('omnigent:default-workspace-panel', 'open');"
+        "}"
     )
 
     shot_dir = Path(output_path)
     shot_dir.mkdir(parents=True, exist_ok=True)
 
-    # Desktop 1600px: rail opens on Agents at 500px; survives reload.
+    # Desktop 1600px: drag the real resize handle on Agents, then reload without reseeding.
     open_live(page, chat, {"width": 1600, "height": 900})
     rail = page.get_by_role("complementary", name="Workspace")
     expect(rail).to_be_visible(timeout=15_000)
-    expect(rail).to_have_css("width", "500px")
+    separator = page.get_by_role("separator", name="Resize panel")
+    separator.focus()
+    for _ in range(3):
+        separator.press("ArrowLeft")
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
     page.screenshot(path=str(shot_dir / "right-panel-desktop-agents-1600.png"))
 
-    # Reload confirms per-kind width persistence.
+    # Reload without reseeding confirms per-kind width persisted to localStorage.
     page.reload()
     expect(rail).to_be_visible(timeout=15_000)
-    expect(rail).to_have_css("width", "500px")
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
 
-    # Open HTML fixture (fit 1032px; 1600 - 320 sidebar - 8 gap = 1272, Cmin 600 -> 672px).
+    # Wide 1960px desktop: HTML fixture reaches its full measured fit (1032px).
+    page.set_viewport_size({"width": 1960, "height": 900})
     page.goto(f"{chat.url}?file={html_path}&preview=1")
     expect(rail).to_be_visible(timeout=15_000)
     expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "1032px", timeout=10_000)
+
+    # Narrow to 1600px: auto fit clamps to 672px so chat keeps Cmin (600px).
+    page.set_viewport_size({"width": 1600, "height": 900})
     expect(rail).to_have_css("width", "672px", timeout=10_000)
     chat_surface = page.locator("[data-chat-surface]")
     chat_box = chat_surface.bounding_box()
     assert chat_box is not None and chat_box["width"] >= 598
     page.screenshot(path=str(shot_dir / "right-panel-desktop-html-1600.png"))
 
-    # Switch back to Agents -> rail returns to 500px and chat recovers space toward Cpref.
+    # Switch back to Agents -> rail returns to 540px and chat recovers space toward Cpref.
     rail.get_by_role("tab", name="Agents").click()
-    expect(rail).to_have_css("width", "500px", timeout=10_000)
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
     recovered_box = chat_surface.bounding_box()
-    assert recovered_box is not None and recovered_box["width"] > chat_box["width"] + 150
+    assert recovered_box is not None and recovered_box["width"] > chat_box["width"] + 100
 
     # Phone 390px: no inline rail and zero horizontal overflow.
     page.set_viewport_size({"width": 390, "height": 844})

@@ -3397,23 +3397,79 @@ describe("browserIpc — extended agent browser actions", () => {
       },
     );
 
-    // On-demand IPC measurement (double-click re-fit).
+    // On-demand IPC measurement (double-click re-fit), replay on setActive, and revocation checks.
     const ipcMain = makeIpcMain();
+    let activeEntry = { view: { webContents: wc }, agentContext: { revoked: false } };
+    const pushedOnActive = [];
     const registry = {
-      get: (id) => (id === "browser-tab:conv_1:b1" ? { view: { webContents: wc } } : null),
+      get: (id) => (id === "browser-tab:conv_1:b1" ? activeEntry : null),
+      setActive: () => ({ ok: true }),
     };
     registerBrowserIpc({
       ipcMain,
       isPinnedOriginSender: () => true,
       getRegistryForEvent: () => registry,
     });
+    const fakeEvent = {
+      sender: { send: (channel, payload) => pushedOnActive.push({ channel, payload }) },
+    };
+    // Re-attaching the surviving native view replays its cached first fit.
+    const activeRes = await ipcMain.invoke("omnigent:browser-set-active", fakeEvent, {
+      conversationId: "browser-tab:conv_1:b1",
+    });
+    assert.equal(activeRes.ok, true);
+    assert.deepEqual(pushedOnActive, [
+      {
+        channel: "browser-content-width",
+        payload: { conversationId: "browser-tab:conv_1:b1", width: 1132 },
+      },
+    ]);
+
     const res = await ipcMain.invoke(
       "omnigent:browser-measure-content-width",
       {},
-      {
-        conversationId: "browser-tab:conv_1:b1",
-      },
+      { conversationId: "browser-tab:conv_1:b1" },
     );
     assert.deepEqual(res, { ok: true, width: 1132 });
+
+    // Revoked view is refused before execution and never invokes script evaluation.
+    const callsBeforeRevoked = measuredCalls;
+    activeEntry.agentContext = { revoked: true };
+    const revokedRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(revokedRes, { ok: false, width: null });
+    assert.equal(measuredCalls, callsBeforeRevoked);
+
+    // Revocation occurring mid-await discards the measurement.
+    activeEntry.agentContext = { revoked: false };
+    wc.executeJavaScriptInIsolatedWorld = async () => {
+      activeEntry.agentContext = { revoked: true };
+      return 999;
+    };
+    const midAwaitRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(midAwaitRes, { ok: false, width: null });
+
+    // No main-world fallback when executeJavaScriptInIsolatedWorld is absent.
+    activeEntry.agentContext = { revoked: false };
+    let mainWorldCalled = false;
+    delete wc.executeJavaScriptInIsolatedWorld;
+    wc.executeJavaScript = async () => {
+      mainWorldCalled = true;
+      return 888;
+    };
+    const noIsolatedRes = await ipcMain.invoke(
+      "omnigent:browser-measure-content-width",
+      {},
+      { conversationId: "browser-tab:conv_1:b1" },
+    );
+    assert.deepEqual(noIsolatedRes, { ok: false, width: null });
+    assert.equal(mainWorldCalled, false);
   });
 });
