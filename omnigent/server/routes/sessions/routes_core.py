@@ -7139,6 +7139,24 @@ def register_core_routes(
                 _live_settings_change(session_id),
                 background_tasks,
             )
+        # Replay only archive requests whose lease conflict precedes
+        # all writes. A new attempt reloads the caller's access and archive policy.
+        if body.archived is not None and body.model_fields_set <= {
+            "archived",
+            "stop_when_idle",
+            "keep_worktree",
+            "delete_worktree",
+            "worktree_archive_mode",
+        }:
+            return await _retry_host_admission_lease(
+                _update_session,
+                request,
+                session_id,
+                body,
+                include_usage,
+                background_tasks=background_tasks,
+                run_in_thread=False,
+            )
         return await _update_session(
             request, session_id, body, include_usage, background_tasks=background_tasks
         )

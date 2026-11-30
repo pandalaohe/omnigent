@@ -19,6 +19,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 import httpx
@@ -17385,13 +17386,14 @@ async def _retry_host_admission_lease(
     before_retry: Callable[[], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Retry a store operation while another writer holds its host admission lease."""
+    """Retry an operation while another writer holds its host admission lease."""
     deadline = time.monotonic() + timeout_s
     while True:
         try:
-            if not run_in_thread:
-                return fn(*args, **kwargs)
-            return await asyncio.to_thread(fn, *args, **kwargs)
+            if run_in_thread:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            result = fn(*args, **kwargs)
+            return await result if isawaitable(result) else result
         except OmnigentError as exc:
             if not _is_host_admission_lease_busy(exc) or time.monotonic() >= deadline:
                 raise
