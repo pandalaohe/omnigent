@@ -76,7 +76,7 @@ const {
   sanitizeServerName,
 } = require("./url");
 const { parseOmnigentDeepLink, chooseDeepLinkStrategy, acceptCliDeepLink } = require("./deepLink");
-const { startDesktopOpenServer } = require("./desktopOpenServer");
+const { isDesktopOpenRequest, startDesktopOpenServer } = require("./desktopOpenServer");
 const {
   parseServerLabels,
   serverLabel,
@@ -4760,6 +4760,14 @@ function extensionsForPartition(partition) {
   return browserExtensions.get(partition);
 }
 
+function ownsAgentWebContents(webContentsId) {
+  if (!Number.isInteger(webContentsId) || webContentsId <= 0) return false;
+  for (const state of windows.values()) {
+    if (state.browserRegistry?.ownsWebContents(webContentsId)) return true;
+  }
+  return false;
+}
+
 function registryForAgentRequest(webContentsId, partition) {
   let partitionOwner;
   for (const state of windows.values()) {
@@ -4793,7 +4801,14 @@ function guardAgentPartitionRequests(partition) {
   if (guardedAgentSessions.has(ses)) return;
   guardedAgentSessions.add(ses);
   const filter = { urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] };
+  // Loaded extension popups and workers share the persistent partition; keep
+  // their own network calls outside the agent-view policy except desktop-open.
+  const isExtensionRequest = (details) =>
+    !isDesktopOpenRequest(details.url) &&
+    !ownsAgentWebContents(details.webContentsId) &&
+    browserExtensions.get(partition)?.isExtensionRequest?.(details) === true;
   const cancelledBy = async (details, method) => {
+    if (isExtensionRequest(details)) return false;
     const owner = registryForAgentRequest(details.webContentsId, partition);
     return owner ? owner[method](details, partition) : true;
   };
@@ -4817,6 +4832,10 @@ function guardAgentPartitionRequests(partition) {
     );
   }
   ses.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+    if (isExtensionRequest(details)) {
+      callback({});
+      return;
+    }
     const guarded = registryForAgentRequest(details.webContentsId, partition)?.agentRequestHeaders(
       details,
       partition,
