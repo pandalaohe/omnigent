@@ -148,7 +148,7 @@ class SysSessionSendTool(Tool):
             "or 'steer' injects into an active running turn only; omit for default. "
             "Reply arrives once via sys_read_inbox; don't resend. "
             "Attach uploaded files via object args 'file_ids' "
-            "on initial (agent, title) send only. "
+            "on the first named (agent, title) send only. "
             f"When a child finishes, the runtime posts `{SUBAGENT_WAKE_NOTICE_SHAPE}`, "
             "waking you if idle; collect via sys_read_inbox. "
             "By-session-id mode addresses an existing child, or — when peer "
@@ -364,7 +364,8 @@ def _build_sys_session_send_schema(
                             "By-session-id mode: post to an existing "
                             "child session, or when peer messaging is "
                             "enabled, any session you own in "
-                            "sys_session_list."
+                            "sys_session_list (labelled from your session, "
+                            "not from its user)."
                         ),
                     },
                     "correlation_id": {
