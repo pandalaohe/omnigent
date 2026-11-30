@@ -83,6 +83,8 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlSessionPermission,
     SqlSessionSuccession,
+    SqlSubtreeCancelOp,
+    SqlSubtreeCancelTarget,
     SqlUser,
     SqlUserDailyCost,
     current_workspace_id,
@@ -185,6 +187,8 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    SUBTREE_CANCEL_CLEAN_STATES,
+    SUBTREE_CANCEL_TERMINAL_STATES,
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
     TOUCHED_LABEL_KEY,
@@ -197,6 +201,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationSearchHit,
     ConversationStore,
+    ConversationSubtreeCancelError,
     ConversationUpdateResult,
     CreatedSession,
     DailyCostState,
@@ -214,6 +219,12 @@ from omnigent.stores.conversation_store import (
     SessionSuccession,
     SessionTodosUpdate,
     SpawnTreeUsage,
+    SubtreeCancelClaimResult,
+    SubtreeCancelInstallResult,
+    SubtreeCancelOp,
+    SubtreeCancelOpState,
+    SubtreeCancelTarget,
+    SubtreeCancelTargetState,
     SuccessionRefusedError,
     family_pinned_label_key,
     pinned_label_key,
@@ -630,6 +641,8 @@ def _to_conversation(
         archive_close_completed_revision=row.archive_close_completed_revision,
         archive_close_claimed=row.archive_close_claim_token is not None,
         archive_close_last_error=row.archive_close_last_error,
+        cancel_generation=row.cancel_generation,
+        cancel_fenced_generation=row.cancel_fenced_generation,
         live_status=(
             decode_session_live_status(meta.live_status)
             if meta and meta.live_status is not None
@@ -681,6 +694,43 @@ def _to_detached_card(row: SqlDetachedCard) -> DetachedCard:
         delivery_text=row.delivery_text,
         created_at=row.created_at,
         expires_at=row.expires_at,
+    )
+
+
+def _to_subtree_cancel_target(row: SqlSubtreeCancelTarget) -> SubtreeCancelTarget:
+    """Convert one persisted subtree-cancel target row into its frozen entity."""
+    return SubtreeCancelTarget(
+        root_id=row.root_id,
+        root_generation=row.root_generation,
+        target_id=row.target_id,
+        parent_id=row.parent_id,
+        depth=row.depth,
+        target_generation=row.target_generation,
+        state=cast(SubtreeCancelTargetState, row.state),
+        attempts=row.attempts,
+        next_attempt_at=row.next_attempt_at,
+        last_status=row.last_status,
+        last_detail=row.last_detail,
+        owner_id=row.owner_id,
+        updated_at=row.updated_at,
+    )
+
+
+def _to_subtree_cancel_op(
+    row: SqlSubtreeCancelOp,
+    targets: Sequence[SqlSubtreeCancelTarget],
+) -> SubtreeCancelOp:
+    """Convert one persisted subtree-cancel operation row and its targets."""
+    return SubtreeCancelOp(
+        root_id=row.root_id,
+        root_generation=row.root_generation,
+        state=cast(SubtreeCancelOpState, row.state),
+        requested_by=row.requested_by,
+        claim_token=row.claim_token,
+        claimed_at=row.claimed_at,
+        created_at=row.created_at,
+        settled_at=row.settled_at,
+        targets=tuple(_to_subtree_cancel_target(target) for target in targets),
     )
 
 
@@ -2108,6 +2158,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             ):
                                 raise ConversationArchiveClosingError(
                                     f"ancestor conversation {locked_ancestor_id!r} is archived"
+                                )
+                            if ancestor.cancel_fenced_generation is not None:
+                                raise ConversationSubtreeCancelError(
+                                    f"ancestor conversation {locked_ancestor_id!r} "
+                                    "is being cancelled"
                                 )
                         root_id = seen_ancestors_order[-1]
                 # Application-level (parent, title) uniqueness — there is no DB
@@ -3615,6 +3670,502 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     .values(archive_close_completed_revision=child_revision)
                 )
+
+    def _load_subtree_cancel_targets(
+        self,
+        session: Session,
+        root_id: str,
+        root_generation: int,
+        *,
+        for_update: bool = False,
+    ) -> list[SqlSubtreeCancelTarget]:
+        stmt = (
+            select(SqlSubtreeCancelTarget)
+            .where(
+                SqlSubtreeCancelTarget.workspace_id == current_workspace_id(),
+                SqlSubtreeCancelTarget.root_id == root_id,
+                SqlSubtreeCancelTarget.root_generation == root_generation,
+            )
+            .order_by(SqlSubtreeCancelTarget.depth, SqlSubtreeCancelTarget.target_id)
+        )
+        if for_update and self._supports_for_update:
+            stmt = stmt.with_for_update()
+        return list(session.scalars(stmt.execution_options(populate_existing=True)))
+
+    def install_subtree_cancel(
+        self,
+        root_id: str,
+        *,
+        requested_by: str | None = None,
+        now: int | None = None,
+    ) -> SubtreeCancelInstallResult:
+        """Atomically fence *root_id*'s subtree and install or join an active cancel op."""
+        ts = now if now is not None else now_epoch()
+        ws = current_workspace_id()
+
+        def write(ap_sess: Session) -> SubtreeCancelInstallResult:
+            ancestors: list[str] = []
+            ancestor_parents: dict[str, str | None] = {}
+            cursor_id: str | None = root_id
+            while cursor_id is not None and cursor_id not in ancestor_parents:
+                row = ap_sess.get(SqlConversation, (ws, cursor_id))
+                if row is None:
+                    if cursor_id == root_id:
+                        raise ConversationNotFoundError(f"conversation {root_id!r} does not exist")
+                    break
+                ancestors.append(cursor_id)
+                ancestor_parents[cursor_id] = row.parent_conversation_id
+                cursor_id = row.parent_conversation_id
+            if cursor_id is not None and cursor_id in ancestor_parents:
+                raise OmnigentError(
+                    "Conversation ancestry contains a cycle",
+                    code=ErrorCode.CONFLICT,
+                )
+
+            # Lock lineage root-first, matching create_conversation and archive transitions.
+            for aid in reversed(ancestors):
+                self._lock_conversation(ap_sess, aid)
+                locked = ap_sess.get(SqlConversation, (ws, aid), populate_existing=True)
+                if locked is None or locked.parent_conversation_id != ancestor_parents[aid]:
+                    raise OmnigentError(
+                        "Conversation ancestry changed; retry subtree cancel",
+                        code=ErrorCode.CONFLICT,
+                    )
+
+            root_row = ap_sess.get(SqlConversation, (ws, root_id), populate_existing=True)
+            if root_row is None:
+                raise ConversationNotFoundError(f"conversation {root_id!r} does not exist")
+
+            # Decide join vs install only after acquiring row locks.
+            if root_row.cancel_fenced_generation is not None:
+                active_op = ap_sess.scalars(
+                    select(SqlSubtreeCancelOp)
+                    .join(
+                        SqlSubtreeCancelTarget,
+                        and_(
+                            SqlSubtreeCancelTarget.workspace_id == SqlSubtreeCancelOp.workspace_id,
+                            SqlSubtreeCancelTarget.root_id == SqlSubtreeCancelOp.root_id,
+                            SqlSubtreeCancelTarget.root_generation
+                            == SqlSubtreeCancelOp.root_generation,
+                        ),
+                    )
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == ws,
+                        SqlSubtreeCancelOp.state == "active",
+                        SqlSubtreeCancelTarget.target_id == root_id,
+                    )
+                    .order_by(
+                        SqlSubtreeCancelTarget.target_generation.desc(),
+                        SqlSubtreeCancelOp.root_generation.desc(),
+                    )
+                    .limit(1)
+                ).first()
+                if active_op is not None:
+                    targets = self._load_subtree_cancel_targets(
+                        ap_sess, active_op.root_id, active_op.root_generation
+                    )
+                    return SubtreeCancelInstallResult(
+                        op=_to_subtree_cancel_op(active_op, targets),
+                        joined=True,
+                    )
+
+            members: list[tuple[SqlConversation, int]] = [(root_row, 0)]
+            seen: set[str] = {root_row.id}
+            frontier: list[str] = [root_row.id]
+            depth = 0
+            while frontier:
+                depth += 1
+                level_query = (
+                    select(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == ws,
+                        SqlConversation.parent_conversation_id.in_(frontier),
+                    )
+                    .order_by(SqlConversation.id)
+                )
+                if self._supports_for_update:
+                    level_query = level_query.with_for_update()
+                children = list(
+                    ap_sess.scalars(level_query.execution_options(populate_existing=True))
+                )
+                next_frontier: list[str] = []
+                for child in children:
+                    if child.id in seen:
+                        continue
+                    seen.add(child.id)
+                    next_frontier.append(child.id)
+                    members.append((child, depth))
+                frontier = next_frontier
+
+            for member, _ in members:
+                member.cancel_generation = (member.cancel_generation or 0) + 1
+                member.cancel_fenced_generation = member.cancel_generation
+
+            op_row = SqlSubtreeCancelOp(
+                workspace_id=ws,
+                root_id=root_row.id,
+                root_generation=root_row.cancel_generation,
+                state="active",
+                requested_by=requested_by[:256] if requested_by else None,
+                claim_token=None,
+                claimed_at=None,
+                created_at=ts,
+                settled_at=None,
+            )
+            ap_sess.add(op_row)
+            target_rows: list[SqlSubtreeCancelTarget] = []
+            for member, member_depth in members:
+                target_row = SqlSubtreeCancelTarget(
+                    workspace_id=ws,
+                    root_id=root_row.id,
+                    root_generation=root_row.cancel_generation,
+                    target_id=member.id,
+                    parent_id=member.parent_conversation_id,
+                    depth=member_depth,
+                    target_generation=member.cancel_generation,
+                    state="pending",
+                    attempts=0,
+                    next_attempt_at=ts,
+                    last_status=None,
+                    last_detail=None,
+                    owner_id=None,
+                    updated_at=ts,
+                )
+                ap_sess.add(target_row)
+                target_rows.append(target_row)
+            ap_sess.flush()
+            return SubtreeCancelInstallResult(
+                op=_to_subtree_cancel_op(op_row, target_rows),
+                joined=False,
+            )
+
+        return run_write_transaction(
+            self._conv_session_immediate,
+            "install_subtree_cancel",
+            write,
+        )
+
+    def get_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+    ) -> SubtreeCancelOp | None:
+        """Return one persisted subtree cancel operation with its targets."""
+        ws = current_workspace_id()
+        with self._conv_session("get_subtree_cancel_op") as session:
+            op_row = session.get(SqlSubtreeCancelOp, (ws, root_id, root_generation))
+            if op_row is None:
+                return None
+            targets = self._load_subtree_cancel_targets(session, root_id, root_generation)
+            return _to_subtree_cancel_op(op_row, targets)
+
+    def list_active_subtree_cancel_ops(self, *, limit: int = 200) -> list[SubtreeCancelOp]:
+        """List active subtree cancel operations in the current workspace."""
+        ws = current_workspace_id()
+        with self._conv_session("list_active_subtree_cancel_ops") as session:
+            op_rows = list(
+                session.scalars(
+                    select(SqlSubtreeCancelOp)
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == ws,
+                        SqlSubtreeCancelOp.state == "active",
+                    )
+                    .order_by(
+                        SqlSubtreeCancelOp.created_at,
+                        SqlSubtreeCancelOp.root_id,
+                        SqlSubtreeCancelOp.root_generation,
+                    )
+                    .limit(limit)
+                )
+            )
+            results: list[SubtreeCancelOp] = []
+            for op_row in op_rows:
+                targets = self._load_subtree_cancel_targets(
+                    session, op_row.root_id, op_row.root_generation
+                )
+                results.append(_to_subtree_cancel_op(op_row, targets))
+            return results
+
+    def active_subtree_cancel_workspaces(self) -> set[int]:
+        """Return workspace ids holding at least one active subtree cancel operation."""
+        with self._conv_session("active_subtree_cancel_workspaces") as session:
+            return set(
+                session.scalars(
+                    select(SqlSubtreeCancelOp.workspace_id)
+                    .where(SqlSubtreeCancelOp.state == "active")
+                    .distinct()
+                )
+            )
+
+    def claim_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+        *,
+        claimed_at: int,
+        stale_before: int,
+    ) -> SubtreeCancelClaimResult:
+        """Acquire or take over the coordinator lease for an active subtree cancel op."""
+        ws = current_workspace_id()
+        claim_available = or_(
+            SqlSubtreeCancelOp.claim_token.is_(None),
+            SqlSubtreeCancelOp.claimed_at.is_(None),
+            SqlSubtreeCancelOp.claimed_at < stale_before,
+        )
+        with self._conv_session("claim_subtree_cancel_op") as session:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlSubtreeCancelOp)
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == ws,
+                        SqlSubtreeCancelOp.root_id == root_id,
+                        SqlSubtreeCancelOp.root_generation == root_generation,
+                        SqlSubtreeCancelOp.state == "active",
+                        claim_available,
+                    )
+                    .values(
+                        claim_token=token,
+                        claimed_at=claimed_at,
+                    )
+                ),
+            )
+            if result.rowcount > 0:
+                return "claimed"
+            row = session.get(SqlSubtreeCancelOp, (ws, root_id, root_generation))
+            if row is None:
+                return "not_found"
+            return "busy" if row.state == "active" else "stale"
+
+    def renew_subtree_cancel_claim(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+        *,
+        claimed_at: int,
+    ) -> bool:
+        """Renew the coordinator lease while *token* still holds it."""
+        with self._conv_session("renew_subtree_cancel_claim") as session:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlSubtreeCancelOp)
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
+                        SqlSubtreeCancelOp.root_id == root_id,
+                        SqlSubtreeCancelOp.root_generation == root_generation,
+                        SqlSubtreeCancelOp.state == "active",
+                        SqlSubtreeCancelOp.claim_token == token,
+                    )
+                    .values(claimed_at=claimed_at)
+                ),
+            )
+            return result.rowcount > 0
+
+    def release_subtree_cancel_claim(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+    ) -> bool:
+        """Release the coordinator lease when *token* still holds it."""
+        with self._conv_session("release_subtree_cancel_claim") as session:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlSubtreeCancelOp)
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
+                        SqlSubtreeCancelOp.root_id == root_id,
+                        SqlSubtreeCancelOp.root_generation == root_generation,
+                        SqlSubtreeCancelOp.claim_token == token,
+                    )
+                    .values(claim_token=None, claimed_at=None)
+                ),
+            )
+            return result.rowcount > 0
+
+    def update_subtree_cancel_target(
+        self,
+        root_id: str,
+        root_generation: int,
+        target_id: str,
+        *,
+        state: SubtreeCancelTargetState,
+        attempts: int | None = None,
+        next_attempt_at: int | None = None,
+        last_status: int | None = None,
+        last_detail: str | None = None,
+        owner_id: str | None = None,
+        updated_at: int | None = None,
+    ) -> SubtreeCancelTarget | None:
+        """Update one target row inside an active subtree cancel operation."""
+        ws = current_workspace_id()
+        ts = updated_at if updated_at is not None else now_epoch()
+
+        def write(ap_sess: Session) -> SubtreeCancelTarget | None:
+            stmt = select(SqlSubtreeCancelTarget).where(
+                SqlSubtreeCancelTarget.workspace_id == ws,
+                SqlSubtreeCancelTarget.root_id == root_id,
+                SqlSubtreeCancelTarget.root_generation == root_generation,
+                SqlSubtreeCancelTarget.target_id == target_id,
+            )
+            if self._supports_for_update:
+                stmt = stmt.with_for_update()
+            row = ap_sess.scalar(stmt.execution_options(populate_existing=True))
+            if row is None:
+                return None
+            row.state = state
+            if attempts is not None:
+                row.attempts = attempts
+            if next_attempt_at is not None:
+                row.next_attempt_at = next_attempt_at
+            if last_status is not None:
+                row.last_status = last_status
+            if last_detail is not None:
+                row.last_detail = last_detail[:512]
+            if owner_id is not None:
+                row.owner_id = owner_id
+            row.updated_at = ts
+            ap_sess.flush()
+            return _to_subtree_cancel_target(row)
+
+        return run_write_transaction(
+            self._conv_session_immediate,
+            "update_subtree_cancel_target",
+            write,
+        )
+
+    def settle_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+        *,
+        claim_token: str | None = None,
+        now: int | None = None,
+    ) -> SubtreeCancelOp | None:
+        """Settle an active operation once all targets are terminal and lift uncovered fences."""
+        ws = current_workspace_id()
+        ts = now if now is not None else now_epoch()
+
+        def write(ap_sess: Session) -> SubtreeCancelOp | None:
+            op_row = ap_sess.get(SqlSubtreeCancelOp, (ws, root_id, root_generation))
+            if op_row is None:
+                return None
+            initial_targets = self._load_subtree_cancel_targets(ap_sess, root_id, root_generation)
+            if op_row.state != "active":
+                return _to_subtree_cancel_op(op_row, initial_targets)
+
+            member_ids = [t.target_id for t in initial_targets]
+            # Lock member conversation rows in tree order (depth, target_id) first,
+            # matching install_subtree_cancel and create_conversation top-down order.
+            for member_id in member_ids:
+                self._lock_conversation(ap_sess, member_id)
+
+            # Collect all active ops covering any of these members plus our own op,
+            # then lock them in deterministic (root_id, root_generation) order.
+            op_keys: set[tuple[str, int]] = {(root_id, root_generation)}
+            if member_ids:
+                covering_rows = ap_sess.execute(
+                    select(
+                        SqlSubtreeCancelOp.root_id,
+                        SqlSubtreeCancelOp.root_generation,
+                    )
+                    .join(
+                        SqlSubtreeCancelTarget,
+                        and_(
+                            SqlSubtreeCancelTarget.workspace_id == SqlSubtreeCancelOp.workspace_id,
+                            SqlSubtreeCancelTarget.root_id == SqlSubtreeCancelOp.root_id,
+                            SqlSubtreeCancelTarget.root_generation
+                            == SqlSubtreeCancelOp.root_generation,
+                        ),
+                    )
+                    .where(
+                        SqlSubtreeCancelOp.workspace_id == ws,
+                        SqlSubtreeCancelOp.state == "active",
+                        SqlSubtreeCancelTarget.target_id.in_(member_ids),
+                    )
+                ).all()
+                for op_r, op_g in covering_rows:
+                    op_keys.add((op_r, op_g))
+
+            for op_r, op_g in sorted(op_keys):
+                op_stmt = select(SqlSubtreeCancelOp).where(
+                    SqlSubtreeCancelOp.workspace_id == ws,
+                    SqlSubtreeCancelOp.root_id == op_r,
+                    SqlSubtreeCancelOp.root_generation == op_g,
+                )
+                if self._supports_for_update:
+                    op_stmt = op_stmt.with_for_update()
+                ap_sess.scalar(op_stmt.execution_options(populate_existing=True))
+
+            op_row = ap_sess.get(
+                SqlSubtreeCancelOp, (ws, root_id, root_generation), populate_existing=True
+            )
+            if op_row is None:
+                return None
+            targets = self._load_subtree_cancel_targets(
+                ap_sess, root_id, root_generation, for_update=True
+            )
+            if op_row.state != "active":
+                return _to_subtree_cancel_op(op_row, targets)
+            if (
+                claim_token is not None
+                and op_row.claim_token is not None
+                and op_row.claim_token != claim_token
+            ):
+                return _to_subtree_cancel_op(op_row, targets)
+            if not all(target.state in SUBTREE_CANCEL_TERMINAL_STATES for target in targets):
+                return _to_subtree_cancel_op(op_row, targets)
+
+            op_row.state = (
+                "completed"
+                if all(target.state in SUBTREE_CANCEL_CLEAN_STATES for target in targets)
+                else "partial"
+            )
+            op_row.settled_at = ts
+            op_row.claim_token = None
+            op_row.claimed_at = None
+            ap_sess.flush()
+
+            still_covered: set[str] = set()
+            if member_ids:
+                still_covered = set(
+                    ap_sess.scalars(
+                        select(SqlSubtreeCancelTarget.target_id)
+                        .join(
+                            SqlSubtreeCancelOp,
+                            and_(
+                                SqlSubtreeCancelOp.workspace_id
+                                == SqlSubtreeCancelTarget.workspace_id,
+                                SqlSubtreeCancelOp.root_id == SqlSubtreeCancelTarget.root_id,
+                                SqlSubtreeCancelOp.root_generation
+                                == SqlSubtreeCancelTarget.root_generation,
+                            ),
+                        )
+                        .where(
+                            SqlSubtreeCancelOp.workspace_id == ws,
+                            SqlSubtreeCancelOp.state == "active",
+                            SqlSubtreeCancelTarget.target_id.in_(member_ids),
+                        )
+                    ).all()
+                )
+            for member_id in member_ids:
+                if member_id in still_covered:
+                    continue
+                member_row = ap_sess.get(SqlConversation, (ws, member_id), populate_existing=True)
+                if member_row is not None:
+                    member_row.cancel_fenced_generation = None
+            ap_sess.flush()
+            return _to_subtree_cancel_op(op_row, targets)
+
+        return run_write_transaction(
+            self._conv_session_immediate,
+            "settle_subtree_cancel_op",
+            write,
+        )
 
     def release_conversation_deletion(self, conversation_id: str, token: str) -> bool:
         """Clear a claim only when the opaque owner token still matches."""
@@ -12733,6 +13284,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ),
                 )
             )
+            settled_ops = ap_sess.execute(
+                select(SqlSubtreeCancelOp.root_id, SqlSubtreeCancelOp.root_generation).where(
+                    SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
+                    SqlSubtreeCancelOp.root_id.in_(subtree_ids),
+                    SqlSubtreeCancelOp.state != "active",
+                )
+            ).all()
+            for settled_root_id, settled_root_gen in settled_ops:
+                ap_sess.execute(
+                    delete(SqlSubtreeCancelTarget).where(
+                        SqlSubtreeCancelTarget.workspace_id == current_workspace_id(),
+                        SqlSubtreeCancelTarget.root_id == settled_root_id,
+                        SqlSubtreeCancelTarget.root_generation == settled_root_gen,
+                    )
+                )
+                ap_sess.execute(
+                    delete(SqlSubtreeCancelOp).where(
+                        SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
+                        SqlSubtreeCancelOp.root_id == settled_root_id,
+                        SqlSubtreeCancelOp.root_generation == settled_root_gen,
+                    )
+                )
             ap_sess.execute(
                 delete(SqlConversation).where(
                     SqlConversation.workspace_id == current_workspace_id(),

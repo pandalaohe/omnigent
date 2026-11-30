@@ -342,6 +342,8 @@ class Conversation:
     archive_close_completed_revision: int | None = None
     archive_close_claimed: bool = False
     archive_close_last_error: str | None = None
+    cancel_generation: int = 0
+    cancel_fenced_generation: int | None = None
     # Live-state fields written by the replica holding the runner tunnel
     # so any replica's session list can serve them. ``live_status`` is the
     # last relay-observed turn status ("idle"/"running"/"waiting"/"failed",
