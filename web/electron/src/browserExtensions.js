@@ -8,6 +8,7 @@ const { requestExtensionPermissions } = require("./browserExtensionPackages");
 
 function createBrowserExtensions({ session, records, BrowserWindow, ElectronChromeExtensions }) {
   const workers = new Set();
+  const activeWorkers = new Map();
   const views = new Map();
   const popups = new Set();
   let extension;
@@ -17,15 +18,25 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
   let generation = 0;
   let loadingGeneration;
   let pendingLoad = Promise.resolve();
-  const frameId = (url) => {
+  const scopeId = (url) => {
     try {
       const parsed = new URL(url);
-      return parsed.protocol === "chrome-extension:" && loadedExtensions.has(parsed.hostname)
-        ? parsed.hostname
-        : null;
+      return parsed.protocol === "chrome-extension:" ? parsed.hostname : null;
     } catch {
       return null;
     }
+  };
+  const frameId = (url) => {
+    const id = scopeId(url);
+    return id && loadedExtensions.has(id) ? id : null;
+  };
+  const hasActiveServiceWorker = (id) => {
+    for (const activeId of activeWorkers.values()) {
+      if (activeId === id) return true;
+    }
+    const running = session.serviceWorkers.getAllRunning?.();
+    if (!running || typeof running !== "object") return false;
+    return Object.values(running).some((info) => frameId(info?.scope) === id);
   };
   const isExtensionFrame = (event) => {
     try {
@@ -36,6 +47,7 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
   };
   const broadcast = (keys, area, id) => {
     if (
+      !id ||
       !["local", "session"].includes(area) ||
       !Array.isArray(keys) ||
       keys.some((key) => typeof key !== "string")
@@ -52,15 +64,35 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
   };
   session.extensions.on("extension-loaded", (_event, loaded) => {
     if (extension?.id === loaded.id) extension = null;
-    if (loadingGeneration === generation && allowedDirectories.has(path.resolve(loaded.path))) {
+    const allowed = allowedDirectories.get(path.resolve(loaded.path));
+    if (allowed && (!allowed.runtimeId || allowed.runtimeId === loaded.id)) {
       loadedExtensions.set(loaded.id, loaded);
-      if (allowedDirectories.get(path.resolve(loaded.path)).agentFillAllowed) extension = loaded;
+      if (loadingGeneration === generation && allowed.agentFillAllowed) extension = loaded;
+    }
+  });
+  session.extensions.on("extension-unloaded", (_event, unloaded) => {
+    if (!unloaded?.id) return;
+    if (extension?.id === unloaded.id) extension = null;
+    loadedExtensions.delete(unloaded.id);
+    for (const [versionId, id] of activeWorkers) {
+      if (id === unloaded.id) activeWorkers.delete(versionId);
+    }
+    for (const worker of workers) {
+      if (scopeId(worker.scope) === unloaded.id) workers.delete(worker);
     }
   });
   session.serviceWorkers.on("running-status-changed", (details) => {
-    if (details.runningStatus !== "starting") return;
+    if (details.runningStatus === "stopped") {
+      activeWorkers.delete(details.versionId);
+      return;
+    }
     const worker = session.serviceWorkers.getWorkerFromVersionID(details.versionId);
-    if (!worker || !frameId(worker.scope)) return;
+    const id = worker && frameId(worker.scope);
+    if (!id) return;
+    if (details.runningStatus === "starting" || details.runningStatus === "running") {
+      activeWorkers.set(details.versionId, id);
+    }
+    if (details.runningStatus !== "starting") return;
     worker.ipc.on("omnigent:extension-storage", (_event, keys, area) =>
       broadcast(keys, area, frameId(worker.scope)),
     );
@@ -124,6 +156,7 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
           loadedExtensions.clear();
           allowedDirectories.clear();
           workers.clear();
+          activeWorkers.clear();
           ready = null;
         }
         throw error;
@@ -148,6 +181,7 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
     extension = null;
     ready = null;
     workers.clear();
+    activeWorkers.clear();
     return pendingLoad.catch(() => {});
   }
   return {
@@ -277,6 +311,32 @@ function createBrowserExtensions({ session, records, BrowserWindow, ElectronChro
     },
     closeExtensionWindows,
     unload,
+    isExtensionRequest(details) {
+      if (!details || typeof details !== "object" || details.resourceType === "mainFrame") {
+        return false;
+      }
+      const webContentsId = details.webContentsId;
+      const hasWebContents = Number.isInteger(webContentsId) && webContentsId > 0;
+      if (
+        hasWebContents &&
+        [...views.keys()].some((wc) => !wc.isDestroyed?.() && wc.id === webContentsId)
+      ) {
+        return false;
+      }
+      const initiatorId = frameId(details.initiatorOrigin);
+      if (!initiatorId) return false;
+      if (hasWebContents) {
+        const popup = [...popups].find(
+          (win) => !win.isDestroyed() && win.webContents?.id === webContentsId,
+        );
+        return !!popup && frameId(popup.webContents.getURL?.()) === initiatorId;
+      }
+      // Electron webRequest exposes no worker-kind field; unattributed requests
+      // use origin-level trust for a user-approved loaded extension whose
+      // background service worker is active (web origins cannot hold this origin).
+      const loaded = loadedExtensions.get(initiatorId);
+      return !!loaded?.manifest?.background?.service_worker && hasActiveServiceWorker(initiatorId);
+    },
     relayWebRequest(name, details) {
       if (![...views.keys()].some((wc) => wc.id === details.webContentsId)) return;
       const types = {

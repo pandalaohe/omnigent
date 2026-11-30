@@ -780,7 +780,10 @@ function loadNavigationHarness({
   localRequires["../package.json"] = { ...require("../package.json"), ...metadata, omnigentBuild };
 
   if (desktopOpenServer) {
-    localRequires["./desktopOpenServer"] = { startDesktopOpenServer: desktopOpenServer };
+    localRequires["./desktopOpenServer"] = {
+      ...require("../src/desktopOpenServer"),
+      startDesktopOpenServer: desktopOpenServer,
+    };
   }
 
   if (sshPreviewVerification) {
@@ -3070,6 +3073,252 @@ describe("browser permission wiring", () => {
       assert.deepEqual(await decide("request", { url: next, webContentsId: 0 }, ses), {
         cancel: true,
       });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("exempts real loaded extension popup and active service worker in a persistent partition while guarding views, web workers, unloaded extensions, and desktop-open", async () => {
+    const h = loadNavigationHarness({
+      registerFallbacks: false,
+      realBrowserRegistry: true,
+    });
+    try {
+      const { createBrowserExtensions } = require("../src/browserExtensions");
+      const { persistentAgentPartition } = require("../src/browserViewRegistry");
+      const serverOrigin = "https://host.example";
+      fs.writeFileSync(h.settingsPath, JSON.stringify({ browser_persistent_login: true }));
+      h.api.windows.get(h.win).origin = serverOrigin;
+      const expectedPartition = persistentAgentPartition(serverOrigin);
+      const extId = "a".repeat(32);
+      const extOrigin = `chrome-extension://${extId}`;
+      const extension = {
+        id: extId,
+        path: "/opt/work/bitwarden",
+        name: "Bitwarden",
+        manifest: {
+          permissions: ["webRequest"],
+          host_permissions: ["<all_urls>"],
+          action: { default_popup: "popup/index.html" },
+          background: { service_worker: "background.js" },
+        },
+      };
+      const worker = {
+        scope: `${extOrigin}/`,
+        ipc: new EventEmitter(),
+        isDestroyed: () => false,
+        startTask: () => ({ end() {} }),
+      };
+      const sessions = new Map();
+      h.electron.session.fromPartition = (partition) => {
+        if (!sessions.has(partition)) {
+          const extensions = new EventEmitter();
+          extensions.loadExtension = async () => {
+            extensions.emit("extension-loaded", {}, extension);
+            return extension;
+          };
+          extensions.removeExtension = () => {};
+          const serviceWorkers = new EventEmitter();
+          serviceWorkers.getWorkerFromVersionID = () => worker;
+          serviceWorkers.startWorkerForScope = async () => worker;
+          const ses = {
+            installs: [],
+            dns: { "vault.example": "127.0.0.1", "example.com": "93.184.215.14" },
+            extensions,
+            serviceWorkers,
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+            registerPreloadScript() {},
+            webRequest: {
+              onBeforeRequest: (filter, fn) => ses.installs.push(["request", filter, fn]),
+              onBeforeSendHeaders: (filter, fn) => ses.installs.push(["sendHeaders", filter, fn]),
+              onHeadersReceived: (filter, fn) => ses.installs.push(["headers", filter, fn]),
+              onCompleted: () => {},
+              onBeforeRedirect: () => {},
+              onErrorOccurred: () => {},
+            },
+            resolveHost: async (host) => ({
+              endpoints: ses.dns[host] ? [{ address: ses.dns[host], family: "ipv4" }] : [],
+            }),
+            resolveProxy: async () => "DIRECT",
+          };
+          sessions.set(partition, ses);
+        }
+        return sessions.get(partition);
+      };
+      let nextId = 1;
+      const partitions = [];
+      h.electron.createWebContentsView = function (opts) {
+        partitions.push(opts.webPreferences.partition);
+        const wc = Object.assign(new EventEmitter(), {
+          id: nextId++,
+          ipc: new EventEmitter(),
+          mainFrame: {},
+          setWindowOpenHandler() {},
+          loadURL() {},
+        });
+        return { webContents: wc, setVisible() {}, setBounds() {}, getBounds: () => ({}) };
+      };
+      class FakePopupWindow extends EventEmitter {
+        constructor() {
+          super();
+          this.webContents = new EventEmitter();
+          this.webContents.id = nextId++;
+          this.webContents.getURL = () => this.url || "";
+          this.webContents.setWindowOpenHandler = () => {};
+        }
+        async loadURL(url) {
+          this.url = url;
+        }
+        isDestroyed() {
+          return !!this.destroyed;
+        }
+        destroy() {
+          this.destroyed = true;
+          this.emit("closed");
+        }
+      }
+      class FakeChromeExtensions {
+        constructor() {
+          this.api = {
+            contextMenus: { menus: new Map() },
+            tabs: { createTabDetails() {}, getTabDetails: () => ({}) },
+          };
+          this.ctx = { router: { sendEvent() {} } };
+        }
+        addTab() {}
+        selectTab() {}
+      }
+      const ses = h.electron.session.fromPartition(expectedPartition);
+      const realHost = createBrowserExtensions({
+        session: ses,
+        records: async () => [
+          { directory: extension.path, agentFillAllowed: true, runtimeId: extId },
+        ],
+        BrowserWindow: FakePopupWindow,
+        ElectronChromeExtensions: FakeChromeExtensions,
+      });
+      h.api.browserExtensions.set(expectedPartition, realHost);
+      const registry = h.api.createBrowserRegistryForWindow(h.win);
+      h.api.windows.get(h.win).browserRegistry = registry;
+      const agent = registry.openOrNavigate("conv", "https://example.com/", undefined, {
+        agent: true,
+      }).entry.view.webContents;
+      const partition = partitions[0];
+      assert.equal(partition, expectedPartition);
+      assert.equal(partition.startsWith("persist:omnigent-agent-shared-"), true);
+      const popup = await realHost.openPopup(h.win);
+      ses.serviceWorkers.emit("running-status-changed", {
+        runningStatus: "running",
+        versionId: 1,
+      });
+      const decide = (kind, details) =>
+        new Promise((resolve) => {
+          const [, , fn] = ses.installs.find(([k]) => k === kind);
+          fn(details, (response) => resolve(JSON.parse(JSON.stringify(response))));
+        });
+      const vaultUrl = "https://vault.example:8443/identity/connect/token";
+      // Real loaded extension service worker and popup reach internal/loopback vaults without Cache-Control injection.
+      for (const webContentsId of [undefined, popup.webContents.id]) {
+        const details = {
+          webContentsId,
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+          requestHeaders: { Accept: "application/json" },
+          ip: "127.0.0.1",
+        };
+        // oxlint-disable-next-line no-await-in-loop -- Keep request/header/response assertions grouped per caller.
+        assert.deepEqual(await decide("request", details), { cancel: false });
+        // oxlint-disable-next-line no-await-in-loop -- Keep request/header/response assertions grouped per caller.
+        assert.deepEqual(await decide("sendHeaders", details), {});
+        // oxlint-disable-next-line no-await-in-loop -- Keep request/header/response assertions grouped per caller.
+        assert.deepEqual(await decide("headers", details), { cancel: false });
+      }
+      // Desktop-open handoff port stays blocked even for the real loaded extension popup.
+      assert.deepEqual(
+        await decide("request", {
+          webContentsId: popup.webContents.id,
+          url: "http://127.0.0.1:28417/open-conversation",
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: true },
+      );
+      // Agent browser views stay blocked on private-IP targets via the real host AND independently via ownsAgentWebContents.
+      assert.deepEqual(
+        await decide("request", {
+          webContentsId: agent.id,
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: true },
+      );
+      h.api.browserExtensions.set(partition, {
+        relayWebRequest() {},
+        isExtensionRequest: () => true,
+      });
+      assert.deepEqual(
+        await decide("request", {
+          webContentsId: agent.id,
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: true },
+        "main.js ownsAgentWebContents blocks Browser pane views even if isExtensionRequest returns true",
+      );
+      h.api.browserExtensions.set(partition, realHost);
+      // Ordinary page service workers remain blocked on private-IP targets and still get Cache-Control: no-cache.
+      assert.deepEqual(
+        await decide("request", {
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: "https://example.com",
+        }),
+        { cancel: true },
+      );
+      assert.deepEqual(
+        await decide("sendHeaders", {
+          url: "https://example.com/api",
+          resourceType: "xhr",
+          initiatorOrigin: "https://example.com",
+          requestHeaders: {},
+        }),
+        { requestHeaders: { "Cache-Control": "no-cache" } },
+      );
+      // Closing all browser views does not break an active extension's own requests.
+      registry.close("conv");
+      assert.deepEqual(
+        await decide("request", {
+          webContentsId: popup.webContents.id,
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: false },
+      );
+      // Native extension-unloaded revokes exemption immediately.
+      ses.extensions.emit("extension-unloaded", {}, { id: extId });
+      assert.deepEqual(
+        await decide("request", {
+          webContentsId: popup.webContents.id,
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: true },
+      );
+      assert.deepEqual(
+        await decide("request", {
+          url: vaultUrl,
+          resourceType: "xhr",
+          initiatorOrigin: extOrigin,
+        }),
+        { cancel: true },
+      );
+      popup.destroy();
     } finally {
       h.cleanup();
     }
