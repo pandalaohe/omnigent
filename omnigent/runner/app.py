@@ -2726,9 +2726,8 @@ def create_runner_app(
     # warned about. Keyed by conversation so a session that switches harnesses
     # warns again for the new pair rather than inheriting the old one's silence.
     _instruction_delivery_warned: dict[str, set[tuple[str, InstructionDelivery]]] = {}
-    _session_builtin_tool_schemas: dict[str, list[_JsonObject]] = {}
-    # session_id → the routing availability its built-in schemas were built under.
-    _session_builtin_tool_schemas_routing: dict[str, bool] = {}
+    # session_id → (spec_entry, routing_available, schemas)
+    _session_builtin_tool_schemas: dict[str, tuple[object | None, bool, list[_JsonObject]]] = {}
     # Monotonic per-session invalidation counter (never popped) so an in-flight
     # turn detects a mid-await init or cache reset and rebuilds its built-ins.
     _session_builtin_tool_schemas_epoch: dict[str, int] = {}
@@ -2737,7 +2736,6 @@ def create_runner_app(
 
     def _invalidate_session_builtin_tool_schemas(session_id: str) -> None:
         _session_builtin_tool_schemas.pop(session_id, None)
-        _session_builtin_tool_schemas_routing.pop(session_id, None)
         _session_builtin_tool_schemas_epoch[session_id] = (
             _session_builtin_tool_schemas_epoch.get(session_id, 0) + 1
         )
@@ -11159,29 +11157,36 @@ def create_runner_app(
         if instructions:
             harness_body["instructions"] = instructions
 
+        def _turn_spec_cache_is_current() -> bool:
+            current_spec_entry = _session_spec_cache.get(conv)
+            spec_matches = current_spec_entry is None or current_spec_entry is cached_spec_entry
+            return spec_matches and _session_cache_generation_is_current(
+                conv, spec_cache_generation
+            )
+
         async def _ensure_session_builtin_tool_schemas(
             *,
             check_routing: bool,
-        ) -> tuple[list[_JsonObject], int]:
-            # Built-in schemas depend on session init flags and this process's
-            # routing answer. Keeping them separate from MCP schemas and fencing
-            # writes by epoch + spec_cache_generation prevents a concurrent init
-            # or cache reset during an await from dropping built-ins or caching
-            # a superseded spec's surface.
-            builtin_tools: list[_JsonObject] = []
+            fallback: list[_JsonObject] | None = None,
+        ) -> tuple[list[_JsonObject], int | None]:
+            # Built-in schemas depend on the effective spec, init flags, and
+            # process routing answer. Fencing writes by epoch, spec identity,
+            # and spec_cache_generation keeps a concurrent init or reset from
+            # dropping built-ins or caching a superseded spec's surface.
+            builtin_tools: list[_JsonObject] = list(fallback) if fallback is not None else []
             for _ in range(3):
                 epoch_before = _session_builtin_tool_schemas_epoch.get(conv, 0)
                 routing_now = routing_stamp()
-                cached_builtins = _session_builtin_tool_schemas.get(conv)
-                routing_stale = (
-                    check_routing
-                    and cached_builtins is not None
-                    and _session_builtin_tool_schemas_routing.get(conv) != routing_now
-                )
-                if cached_builtins is not None and not routing_stale:
-                    return list(cached_builtins), epoch_before
+                cached_entry = _session_builtin_tool_schemas.get(conv)
+                if (
+                    cached_entry is not None
+                    and cached_entry[0] is cached_spec_entry
+                    and (not check_routing or cached_entry[1] == routing_now)
+                ):
+                    return list(cached_entry[2]), epoch_before
 
                 built: list[_JsonObject] = []
+                build_succeeded = True
                 if cached_spec is not None:
                     _tmgr_registry = await _session_skill_registry(conv, cached_spec_entry)
                     try:
@@ -11208,21 +11213,27 @@ def create_runner_app(
                         ValueError,
                         RuntimeError,
                     ):
+                        build_succeeded = False
                         _logger.warning(
                             "ToolManager schema build failed for %s",
                             conv,
                             exc_info=True,
                             extra={"session_id": conv},
                         )
+                if not build_succeeded:
+                    return builtin_tools, None
                 builtin_tools = built
                 if _session_builtin_tool_schemas_epoch.get(conv, 0) == epoch_before:
-                    if _session_cache_generation_is_current(conv, spec_cache_generation):
+                    if _turn_spec_cache_is_current():
                         # Stamped before the MCP await below, so a cross-session routing
                         # flip during discovery is seen on the next turn.
-                        _session_builtin_tool_schemas[conv] = list(builtin_tools)
-                        _session_builtin_tool_schemas_routing[conv] = routing_now
+                        _session_builtin_tool_schemas[conv] = (
+                            cached_spec_entry,
+                            routing_now,
+                            list(builtin_tools),
+                        )
                     return builtin_tools, epoch_before
-            return builtin_tools, _session_builtin_tool_schemas_epoch.get(conv, 0)
+            return builtin_tools, None
 
         builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
             check_routing=True
@@ -11248,7 +11259,7 @@ def create_runner_app(
                         cached_spec,
                     )
                     mcp_tools = list(mcp_result.schemas)
-                    if _session_cache_generation_is_current(conv, spec_cache_generation):
+                    if _turn_spec_cache_is_current():
                         _session_mcp_tool_schemas[conv] = list(mcp_tools)
                         _session_mcp_spec_hash[conv] = _mcp_hash
                 except (
@@ -11262,9 +11273,13 @@ def create_runner_app(
                         exc_info=True,
                         extra={"session_id": conv},
                     )
-                if _session_builtin_tool_schemas_epoch.get(conv, 0) != builtin_epoch:
+                if (
+                    builtin_epoch is None
+                    or _session_builtin_tool_schemas_epoch.get(conv, 0) != builtin_epoch
+                ):
                     builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
-                        check_routing=False
+                        check_routing=False,
+                        fallback=builtin_tools,
                     )
             else:
                 mcp_tools = list(_session_mcp_tool_schemas.get(conv, ()))
