@@ -449,16 +449,29 @@ class ManagedStartupInputs:
             _build_new_item,
             _stable_id_reuse_is_exact_retry,
         )
+        from omnigent.server.subtree_cancel import (
+            parse_cancel_generation_stamp,
+            subtree_cancel_admission,
+        )
         from omnigent.server.turn_recovery import cancel_turn_recovery
 
         try:
             SessionStartupInput.model_validate(event.model_dump())
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        cancel_generation = parse_cancel_generation_stamp(event.data)
+        if current is not None:
+            admitted_gen = subtree_cancel_admission(current)
+            if cancel_generation is not None and cancel_generation < admitted_gen:
+                raise OmnigentError(
+                    "Input predates a subtree cancellation.", code=ErrorCode.CONFLICT
+                )
+            if cancel_generation is None:
+                cancel_generation = admitted_gen
+            if not first and held_runner_id is None:
+                held_runner_id = current.runner_id
         await cancel_turn_recovery(self.conversations, session_id)
-        if not first and held_runner_id is None:
-            current = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-            held_runner_id = current.runner_id if current is not None else None
         raw_id = event.data.get("stable_id")
         input_id = (
             initial_input_id(session_id)
@@ -484,6 +497,7 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     managed_move_attempt=_managed_move_attempt(held_runner_id),
                     scheduled_run=current_scheduled_run(),
+                    cancel_generation=cancel_generation,
                 )
             }
         )
@@ -1095,19 +1109,38 @@ class ManagedStartupInputs:
                 startup=startup,
                 recovery_id=options.recovery_id if options else None,
             )
+            event_data: dict[str, Any] = {
+                **item.data.model_dump(
+                    exclude=set() if options and options.recovery_id else {"startup_options"}
+                ),
+                "stable_id": item.id,
+            }
+            if options is not None and options.cancel_generation is not None:
+                event_data["_cancel_generation"] = options.cancel_generation
             event = SessionEventInput(
                 type=item.type,
-                data={
-                    **item.data.model_dump(
-                        exclude=set() if options and options.recovery_id else {"startup_options"}
-                    ),
-                    "stable_id": item.id,
-                },
+                data=event_data,
                 model_override=options.model_override if options else None,
                 tools=options.tools if options else None,
             )
             live = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-            if live is None or live.archived:
+            if live is None or live.archived or live.cancel_fenced_generation is not None:
+                return "not_dispatched"
+            if (
+                options is not None
+                and options.cancel_generation is not None
+                and options.cancel_generation < live.cancel_generation
+            ):
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status=None,
+                )
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
+                )
                 return "not_dispatched"
             log_delivery(
                 "scheduled_run_prompt_dispatch_started",

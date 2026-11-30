@@ -120,6 +120,7 @@ class StartupAdmission:
             conv is None
             or held_host(conv) is not None
             or conv.archived
+            or conv.cancel_fenced_generation is not None
             or conv.labels.get(STARTUP_REGISTRATION_LABEL_KEY) == STARTUP_REGISTRATION_PENDING
             or conv.labels.get(STARTUP_CREATE_PREPARATION_LABEL_KEY)
             == STARTUP_CREATE_PREPARATION_PENDING

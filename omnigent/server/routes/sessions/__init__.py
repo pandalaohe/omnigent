@@ -1120,4 +1120,17 @@ def create_sessions_router(
         agent_store=agent_store,
     )
 
+    from omnigent.server.routes.sessions.routes_subtree_cancel import (
+        register_subtree_cancel_routes,
+    )
+
+    register_subtree_cancel_routes(
+        router,
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+        runner_tunnel_tokens=runner_tunnel_tokens,
+    )
+
     return router

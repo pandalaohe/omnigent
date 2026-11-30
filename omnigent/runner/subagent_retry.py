@@ -458,6 +458,7 @@ class SubagentRetryRuntime:
                 "data": {
                     "role": "user",
                     "content": [{"type": "input_text", "text": notice}],
+                    "wake_generation": entry.dispatch_generation,
                 },
             },
         )

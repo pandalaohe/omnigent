@@ -151,6 +151,7 @@ _SessionInitKey = tuple[
     str | None,
     tuple[tuple[str, str], ...],
     str | None,
+    int,
 ]
 _BODY_SNIPPET_MAX = 500
 
@@ -507,7 +508,9 @@ class RunnerSessionInitializer:
         if self._model_resolution_resolver is not None:
             async with store_slots or nullcontext():
                 conversation = await self._model_resolution_resolver(conversation)
-        if RECOVERY_INPUT_LABEL in conversation.labels:
+        if RECOVERY_INPUT_LABEL in conversation.labels or (
+            conversation.cancel_fenced_generation is not None
+        ):
             suppress_recovery_turn = True
             resume_interrupted_turn = False
             recovery_id = None
@@ -560,6 +563,7 @@ class RunnerSessionInitializer:
                 )
             ),
             recovery_id,
+            conversation.cancel_generation,
         )
         task = self._tasks.get(key)
         if (

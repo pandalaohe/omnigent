@@ -10794,9 +10794,27 @@ def _build_native_terminal_message_event(
     # harness MessageEvent forwards into ExecutorConfig.model). The
     # claude-native executor applies the ``/model`` switch and the message
     # inject as ONE locked step, so the switch can't race the message.
+    from omnigent.server.subtree_cancel import parse_cancel_generation_stamp
+
+    carried_cancel_gen = parse_cancel_generation_stamp(body.data)
+    event["_cancel_generation"] = (
+        carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
+    )
     if model_override is not None:
         event["model_override"] = model_override
     return event
+
+
+class _NativeSubtreeCancelled(Exception):
+    """Internal signal that a runner rejected a native forward as stale under subtree cancel."""
+
+
+class _RunnerSubtreeCancelled(Exception):
+    """Signal that a runner rejected a non-native forward as stale under subtree cancel."""
+
+    def __init__(self, item_id: str | None) -> None:
+        super().__init__("subtree_cancelled")
+        self.item_id = item_id
 
 
 async def _forward_native_terminal_message(
@@ -10979,6 +10997,10 @@ async def _forward_native_terminal_message(
     if resp.status_code >= 400:
         if (steer_err := _parse_steer_refused_response(resp)) is not None:
             raise steer_err
+        from omnigent.server.subtree_cancel import is_runner_subtree_cancelled_response
+
+        if is_runner_subtree_cancelled_response(resp):
+            raise _NativeSubtreeCancelled()
         if startup_context is not None:
             startup_context.forward_rejected = True
         _logger.warning(
@@ -11703,7 +11725,15 @@ async def _forward_event_to_runner(
     # inline base64 data: URIs before forwarding. The runner and
     # harness don't have access to the server's file store — the
     # LLM endpoint needs the actual content, not an internal ID.
+    from omnigent.server.subtree_cancel import (
+        parse_cancel_generation_stamp,
+        strip_client_cancel_keys,
+    )
+
     forwarded_data = dict(body.data)
+    strip_client_cancel_keys(forwarded_data)
+    carried_cancel_gen = parse_cancel_generation_stamp(body.data)
+    cancel_stamp = carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
     if (
         file_store is not None
         and artifact_store is not None
@@ -11751,8 +11781,9 @@ async def _forward_event_to_runner(
     # session-API wrapper. Include agent_id so the runner can
     # resolve the harness type and spawn environment.
     runner_body: dict[str, Any] = {
-        "type": body.type,
         **forwarded_data,
+        "type": body.type,
+        "_cancel_generation": cancel_stamp,
         "usage_admission": usage_admission,
         "agent_id": conv.agent_id,
         # model tags the ResponseObject for REPL rendering.
@@ -12230,6 +12261,14 @@ async def _forward_event_to_runner(
         if _forward_resp.status_code >= 400:
             if (steer_err := _parse_steer_refused_response(_forward_resp)) is not None:
                 raise steer_err
+            from omnigent.server.subtree_cancel import is_runner_subtree_cancelled_response
+
+            if is_runner_subtree_cancelled_response(_forward_resp):
+                if retry_guard is not None:
+                    from omnigent.server.subagent_retry_admission import RetryDispatchRefused
+
+                    raise RetryDispatchRefused("subtree_cancelled")
+                raise _RunnerSubtreeCancelled(persisted_items[0].id if persisted_items else None)
             if retry_guard is not None:
                 from omnigent.server.subagent_retry_admission import RetryDispatchRefused
 
@@ -12783,6 +12822,15 @@ async def _forward_codex_side_chat_turn(
             "harness_unsupported",
             "Codex side-child turns do not support mid-turn steering; use delivery='queue'.",
         )
+    from omnigent.server.subtree_cancel import (
+        is_runner_subtree_cancelled_response,
+        parse_cancel_generation_stamp,
+    )
+
+    carried_cancel_gen = parse_cancel_generation_stamp(body.data)
+    side_cancel_stamp = (
+        carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
+    )
     if before_forward is not None:
         await before_forward()
     resp = await runner_client.post(
@@ -12792,6 +12840,8 @@ async def _forward_codex_side_chat_turn(
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             **({"delivery_mode": "queue"} if side_delivery_mode == "queue" else {}),
+            "codex_side_session_id": conv.id,
+            "_cancel_generation": side_cancel_stamp,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
             **(
                 {"reasoning_effort": conv.reasoning_effort}
@@ -12801,6 +12851,8 @@ async def _forward_codex_side_chat_turn(
             ),
         },
     )
+    if is_runner_subtree_cancelled_response(resp):
+        return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
     if resp.status_code >= 400:
         if (steer_err := _parse_steer_refused_response(resp)) is not None:
             raise steer_err
@@ -12943,7 +12995,17 @@ async def _dispatch_session_event_to_runner_impl(
     """
     from omnigent.server.host_load_queue import require_start_allowed
     from omnigent.server.session_journal import require_current_workflow_run
+    from omnigent.server.subtree_cancel import (
+        parse_cancel_generation_stamp,
+        subtree_cancel_admission,
+    )
 
+    admitted_gen = subtree_cancel_admission(conv)
+    carried_stamp = parse_cancel_generation_stamp(body.data)
+    if carried_stamp is not None and carried_stamp < admitted_gen:
+        return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+    if carried_stamp is None:
+        body = body.model_copy(update={"data": {**body.data, "_cancel_generation": admitted_gen}})
     require_start_allowed(conv)
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
@@ -13374,6 +13436,8 @@ async def _dispatch_session_event_to_runner_impl(
                 attributes=input_attributes(input_delivery),
                 outcome="forward_accepted",
             )
+        except _NativeSubtreeCancelled:
+            return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
         except BaseException as exc:
             claimed = pending_id is not None and pending_inputs.runner_input_is_claimed(
                 session_id, pending_id
@@ -13473,28 +13537,33 @@ async def _dispatch_session_event_to_runner_impl(
             if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
                 raise HTTPException(409, "Session binding changed; retry the message")
             conv = current
-        item_id = await _forward_event_to_runner(
-            session_id,
-            conv,
-            body,
-            conversation_store,
-            runner_client,
-            agent_name=agent_name,
-            file_store=file_store,
-            artifact_store=artifact_store,
-            has_mcp_servers=has_mcp_servers,
-            created_by=created_by,
-            host_store=host_store,
-            agent_revision=agent_revision,
-            startup_input_id=startup_input.input_id if startup_input is not None else None,
-            startup_attempt=startup_input.startup if startup_input is not None else None,
-            startup_required=host_registry is not None
-            and host_registry.startup_admitter is not None,
-            usage_admission=usage_admission,
-            startup_context=startup_input,
-            before_forward=before_forward,
-            delivery_outcome_out=sdk_delivery_outcomes,
-        )
+        try:
+            item_id = await _forward_event_to_runner(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                runner_client,
+                agent_name=agent_name,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                has_mcp_servers=has_mcp_servers,
+                created_by=created_by,
+                host_store=host_store,
+                agent_revision=agent_revision,
+                startup_input_id=startup_input.input_id if startup_input is not None else None,
+                startup_attempt=startup_input.startup if startup_input is not None else None,
+                startup_required=host_registry is not None
+                and host_registry.startup_admitter is not None,
+                usage_admission=usage_admission,
+                startup_context=startup_input,
+                before_forward=before_forward,
+                delivery_outcome_out=sdk_delivery_outcomes,
+            )
+        except _RunnerSubtreeCancelled as exc:
+            return _SessionEventDispatchResult(
+                item_id=exc.item_id, pending_id=None, forwarded=False
+            )
     return _SessionEventDispatchResult(
         item_id=item_id,
         pending_id=None,
@@ -16127,6 +16196,7 @@ async def _post_system_message(
     confirm_delivery: bool = False,
     image_ids: list[str] | None = None,
     card_answer_wake: _CardAnswerWake | None = None,
+    wake_generation: int | None = None,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -16162,6 +16232,17 @@ async def _post_system_message(
         _logger.debug(
             "system message: session %s missing; dropping message",
             session_id,
+        )
+        return False
+    if conv.cancel_fenced_generation is not None or (
+        wake_generation is not None and wake_generation < conv.cancel_generation
+    ):
+        _logger.info(
+            "system message: session %s suppressed by subtree cancel (wake_gen=%s current=%s)",
+            session_id,
+            wake_generation,
+            conv.cancel_generation,
+            extra={"session_id": session_id},
         )
         return False
     from omnigent.server.session_succession import committed_claude_transfer

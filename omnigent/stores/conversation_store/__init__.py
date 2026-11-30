@@ -116,6 +116,11 @@ ARCHIVE_LOCK_LABEL_KEY = "omnigent.archive_locked"
 DELETION_CLAIM_STALE_AFTER_S = 15 * 60
 DELETION_CLAIM_HEARTBEAT_INTERVAL_S = 60
 ARCHIVE_CLOSE_CLAIM_STALE_AFTER_S = 15 * 60
+SUBTREE_CANCEL_CLAIM_STALE_AFTER_S = 120
+SUBTREE_CANCEL_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"confirmed", "owner_resolved", "not_stoppable", "gone", "unconfirmed"}
+)
+SUBTREE_CANCEL_CLEAN_STATES: frozenset[str] = frozenset({"confirmed", "owner_resolved", "gone"})
 
 
 @dataclass(frozen=True)
@@ -129,7 +134,60 @@ class LabelGroupChange:
 DeletionClaimResult = Literal["claimed", "locked", "busy", "not_found"]
 ArchiveLockWriteResult = Literal["updated", "busy", "not_found"]
 ArchiveCloseClaimResult = Literal["claimed", "stale", "busy", "not_found"]
+SubtreeCancelOpState = Literal["active", "completed", "partial"]
+SubtreeCancelTargetState = Literal[
+    "pending",
+    "rejected",
+    "confirmed",
+    "owner_resolved",
+    "not_stoppable",
+    "gone",
+    "unconfirmed",
+]
+SubtreeCancelClaimResult = Literal["claimed", "stale", "busy", "not_found"]
 NativeSubagentReconcileWriteResult = Literal["corrected", "stale", "unsupported"]
+
+
+@dataclass(frozen=True)
+class SubtreeCancelTarget:
+    """Persisted target row for one member of a subtree cascade-cancel."""
+
+    root_id: str
+    root_generation: int
+    target_id: str
+    parent_id: str | None
+    depth: int
+    target_generation: int
+    state: SubtreeCancelTargetState
+    attempts: int
+    next_attempt_at: int
+    last_status: int | None
+    last_detail: str | None
+    owner_id: str | None
+    updated_at: int
+
+
+@dataclass(frozen=True)
+class SubtreeCancelOp:
+    """Persisted subtree cascade-cancel operation and its targets."""
+
+    root_id: str
+    root_generation: int
+    state: SubtreeCancelOpState
+    requested_by: str | None
+    claim_token: str | None
+    claimed_at: int | None
+    created_at: int
+    settled_at: int | None
+    targets: tuple[SubtreeCancelTarget, ...]
+
+
+@dataclass(frozen=True)
+class SubtreeCancelInstallResult:
+    """Result of installing or joining an active subtree cancel operation."""
+
+    op: SubtreeCancelOp
+    joined: bool
 
 
 @dataclass(frozen=True)
@@ -887,6 +945,10 @@ class ConversationLabelConditionFailed(Exception):
 
 class ConversationArchiveClosingError(Exception):
     """Raised when a child create loses to its root archive-close transition."""
+
+
+class ConversationSubtreeCancelError(Exception):
+    """Raised when a child create loses to an active subtree cascade-cancel fence."""
 
 
 class NameAlreadyExistsError(Exception):
@@ -3871,3 +3933,99 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    def install_subtree_cancel(
+        self,
+        root_id: str,
+        *,
+        requested_by: str | None = None,
+        now: int | None = None,
+    ) -> SubtreeCancelInstallResult:
+        """Atomically fence *root_id*'s subtree and install or join an active cancel op."""
+        del root_id, requested_by, now
+        raise NotImplementedError
+
+    def get_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+    ) -> SubtreeCancelOp | None:
+        """Return one persisted subtree cancel operation with its targets."""
+        del root_id, root_generation
+        return None
+
+    def list_active_subtree_cancel_ops(self, *, limit: int = 200) -> list[SubtreeCancelOp]:
+        """List active subtree cancel operations in the current workspace."""
+        del limit
+        return []
+
+    def active_subtree_cancel_workspaces(self) -> set[int]:
+        """Return workspace ids holding at least one active subtree cancel operation."""
+        return set()
+
+    def claim_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+        *,
+        claimed_at: int,
+        stale_before: int,
+    ) -> SubtreeCancelClaimResult:
+        """Acquire or take over the coordinator lease for an active subtree cancel op."""
+        del root_id, root_generation, token, claimed_at, stale_before
+        raise NotImplementedError
+
+    def renew_subtree_cancel_claim(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+        *,
+        claimed_at: int,
+    ) -> bool:
+        """Renew the coordinator lease while *token* still holds it."""
+        del root_id, root_generation, token, claimed_at
+        return False
+
+    def release_subtree_cancel_claim(
+        self,
+        root_id: str,
+        root_generation: int,
+        token: str,
+    ) -> bool:
+        """Release the coordinator lease when *token* still holds it."""
+        del root_id, root_generation, token
+        return False
+
+    def update_subtree_cancel_target(
+        self,
+        root_id: str,
+        root_generation: int,
+        target_id: str,
+        *,
+        state: SubtreeCancelTargetState,
+        claim_token: str | None = None,
+        attempts: int | None = None,
+        next_attempt_at: int | None = None,
+        last_status: int | None = None,
+        last_detail: str | None = None,
+        owner_id: str | None = None,
+        updated_at: int | None = None,
+    ) -> SubtreeCancelTarget | None:
+        """Update one target row inside an active subtree cancel operation."""
+        del root_id, root_generation, target_id, state, claim_token, attempts
+        del next_attempt_at, last_status, last_detail, owner_id, updated_at
+        raise NotImplementedError
+
+    def settle_subtree_cancel_op(
+        self,
+        root_id: str,
+        root_generation: int,
+        *,
+        claim_token: str | None = None,
+        now: int | None = None,
+    ) -> SubtreeCancelOp | None:
+        """Settle an active operation once all targets are terminal and lift uncovered fences."""
+        del root_id, root_generation, claim_token, now
+        raise NotImplementedError

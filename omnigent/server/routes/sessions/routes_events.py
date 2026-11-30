@@ -1826,6 +1826,8 @@ def register_events_routes(
         reporting_runner = _reporting_runner_id(request)
         if reporting_runner is not None and reporting_runner != conv.runner_id:
             raise OmnigentError("session is not bound to this runner", code=ErrorCode.FORBIDDEN)
+        if conv.cancel_fenced_generation is not None:
+            return {"admitted": False}
         recoverer = getattr(request.app.state, "host_session_recoverer", None)
         admitted = recoverer is not None and await asyncio.to_thread(
             recoverer.admit_turn, session_id, recovery_id
@@ -1863,10 +1865,13 @@ def register_events_routes(
         runner, peer, and sweeper paths reach :func:`_post_event_impl`
         directly and never stamp.
         """
+        from omnigent.server.subtree_cancel import strip_http_cancel_stamp
+
         user_id = _get_user_id(request, auth_provider)
         events = body if isinstance(body, list) else [body]
         for event in events:
             event.data.pop("_input_approval_wait_seconds", None)
+            strip_http_cancel_stamp(event.data)
         if events and (
             request.headers.get("X-Omnigent-Permission-Tiers") != "1"
             or any(
@@ -2174,7 +2179,10 @@ def register_events_routes(
                 if not isinstance(data, dict) or not isinstance(data.get("source_id"), str):
                     return EventAckFrame(batch.id, index, "source_id required for tunnel replay")
             try:
+                from omnigent.server.subtree_cancel import strip_http_cancel_stamp
+
                 body = SessionEventInput.model_validate(payload)
+                strip_http_cancel_stamp(body.data)
                 await _post_event_impl(request, batch.session_id, body)
             except _RunnerNotBoundError:
                 # The session moved to another runner, which mirrors its own
@@ -2428,6 +2436,34 @@ def register_events_routes(
                     }
         answer_id = None
         receipt = None
+        from omnigent.server.subtree_cancel import (
+            SUBTREE_CANCEL_REASON,
+            parse_cancel_generation_stamp,
+            parse_wake_generation,
+            strip_client_cancel_keys,
+            subtree_cancel_admission,
+        )
+
+        # Strip client cancel_*/subtree_* keys on every non-control event so
+        # no client can smuggle runner-only cancel control fields.
+        strip_client_cancel_keys(body.data)
+        raw_wake_gen = body.data.pop("wake_generation", None)
+        wake_generation = parse_wake_generation(raw_wake_gen)
+        if wake_generation is not None and wake_generation < conv.cancel_generation:
+            return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
+        carried_stamp = parse_cancel_generation_stamp(body.data)
+        if carried_stamp is not None and carried_stamp < conv.cancel_generation:
+            return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
+        if body.type in (
+            "message",
+            _SLASH_COMMAND_TYPE,
+            "compact",
+            "workflow_run",
+            "workflow_resume",
+        ):
+            admitted_cancel_gen = subtree_cancel_admission(conv)
+            if parse_cancel_generation_stamp(body.data) is None:
+                body.data["_cancel_generation"] = admitted_cancel_gen
         if body.type in ("message", _SLASH_COMMAND_TYPE):
             from omnigent.server.permission_tiers import (
                 PERMISSION_STATE_LABEL_KEY,
@@ -3133,6 +3169,10 @@ def register_events_routes(
                 "Session is archived. Unarchive it before starting new work.",
                 code=ErrorCode.CONFLICT,
             )
+        if archived_user_work or archived_start_work:
+            admitted_cancel_gen = subtree_cancel_admission(conv)
+            if archived_user_work and parse_cancel_generation_stamp(body.data) is None:
+                body.data["_cancel_generation"] = admitted_cancel_gen
         from omnigent.server.host_load_queue import LABEL, start_allowed
         from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
@@ -4119,12 +4159,27 @@ def register_events_routes(
             # TUI budget, not the 5s default: the claude-native handler
             # drives a delivery-verified slash-command inject, and a timeout
             # here would surface as an error mid-TUI-compact.
+            from omnigent.server.subtree_cancel import (
+                SUBTREE_CANCEL_REASON,
+                is_runner_subtree_cancelled_response,
+                parse_cancel_generation_stamp,
+            )
+
+            compact_cancel_gen = parse_cancel_generation_stamp(body.data)
+            if compact_cancel_gen is None:
+                compact_cancel_gen = conv.cancel_generation
+            compact_payload: dict[str, Any] = {
+                "type": _COMPACT_TYPE,
+                "_cancel_generation": compact_cancel_gen,
+            }
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_payload,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
+            if runner_result is not None and is_runner_subtree_cancelled_response(runner_result):
+                return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
             if runner_result is not None and runner_result.status_code == 200:
                 return {"queued": False}
             if runner_result is not None and runner_result.status_code != 204:
@@ -4154,9 +4209,13 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_payload,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
+                    if runner_result is not None and is_runner_subtree_cancelled_response(
+                        runner_result
+                    ):
+                        return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
                     if runner_result is not None and runner_result.status_code == 200:
                         return {"queued": False}
                     if runner_result is not None and runner_result.status_code != 204:
@@ -6997,7 +7056,16 @@ def register_events_routes(
                 result = await _post_event_impl(
                     request, parent_id, SessionEventInput.model_validate(receipt.payload)
                 )
-            if result.get("denied"):
+            if result.get("reason") == "subtree_cancelled":
+                await asyncio.to_thread(
+                    service.journal.close_input,
+                    receipt.input_id,
+                    owner=body.owner,
+                    expected_version=receipt.version,
+                    reason={"code": "subtree_cancelled"},
+                )
+                reason = {"code": "subtree_cancelled"}
+            elif result.get("denied"):
                 reason = {"code": "admission_denied", "detail": result.get("reason")}
             elif result.get("forwarded") is False or result.get("queued") is False:
                 reason = {"code": "not_forwarded", "detail": result}
@@ -7141,7 +7209,16 @@ def register_events_routes(
                 result = await _post_event_impl(
                     request, session_id, SessionEventInput.model_validate(receipt.payload)
                 )
-            if result.get("denied"):
+            if result.get("reason") == "subtree_cancelled":
+                await asyncio.to_thread(
+                    service.journal.close_input,
+                    receipt.input_id,
+                    owner=body.owner,
+                    expected_version=receipt.version,
+                    reason={"code": "subtree_cancelled"},
+                )
+                reason = {"code": "subtree_cancelled"}
+            elif result.get("denied"):
                 reason = {"code": "admission_denied", "detail": result.get("reason")}
             elif result.get("forwarded") is False or result.get("queued") is False:
                 reason = {"code": "not_forwarded", "detail": result}

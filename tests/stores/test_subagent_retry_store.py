@@ -961,3 +961,237 @@ def test_prepared_wake_captures_current_generation_when_dispatch_is_claimed(jour
         == accepted
     )
     assert journal.store.get_control(journal.parent) == newer
+
+
+def test_open_chain_refuses_when_grandparent_or_lineage_is_cancel_fenced(
+    db_uri, conversation_store
+):
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    root = conversation_store.create_conversation()
+    parent = conversation_store.create_conversation(parent_conversation_id=root.id)
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    assert conversation_store.set_runner_id(parent.id, "runner-original")
+    store = SqlAlchemySubagentRetryStore(db_uri)
+    owner = store.claim_owner(parent.id, "runner-original", expected_epoch=0)
+    assert owner is not None
+    input_id = uuid4().hex
+    control = store.record_input(
+        child.id,
+        input_id=input_id,
+        turn_id="root-turn",
+        expected_generation=0,
+        payload={"text": "original input"},
+    )
+    assert control is not None
+    terminal = TerminalEnvelope.from_data(
+        child.id,
+        parent_id=parent.id,
+        status="failed",
+        data={
+            "turn_id": "root-turn",
+            "input_id": input_id,
+            "input_generation": control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+    # Fence the grandparent subtree: open_chain must lock the lineage and refuse.
+    op = conversation_store.install_subtree_cancel(root.id)
+    assert op is not None
+    assert (
+        store.open_chain(
+            terminal,
+            owner=owner,
+            limit=3,
+            observed_at=100,
+        )
+        is None
+    )
+    assert store.list_chains(owner=owner) == []
+
+
+def test_open_chain_and_adopt_parent_share_depth_id_lock_order_and_serialize_cancel(
+    db_uri, conversation_store, monkeypatch
+):
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.subagent_retry_store import sqlalchemy_store as retry_sql_mod
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    # Ensure child.id < successor.id lexicographically so old sorted-id locking in
+    # adopt_parent would lock child before successor, whereas (depth, id) locks parents first.
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(parent_conversation_id=parent.id)
+    for _ in range(32):
+        cand = conversation_store.create_conversation(runner_id="runner-successor")
+        if cand.id > child.id:
+            successor = cand
+            break
+    else:
+        # Fallback: pick whichever of two generated IDs sorts after child.
+        successor = conversation_store.create_conversation(runner_id="runner-successor")
+    assert conversation_store.set_runner_id(parent.id, "runner-original")
+    store = SqlAlchemySubagentRetryStore(db_uri)
+    owner = store.claim_owner(parent.id, "runner-original", expected_epoch=0)
+    assert owner is not None
+    input_id = uuid4().hex
+    control = store.record_input(
+        child.id,
+        input_id=input_id,
+        turn_id="root-turn",
+        expected_generation=0,
+        payload={"text": "original input"},
+    )
+    assert control is not None
+    terminal = TerminalEnvelope.from_data(
+        child.id,
+        parent_id=parent.id,
+        status="failed",
+        data={
+            "turn_id": "root-turn",
+            "input_id": input_id,
+            "input_generation": control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+
+    recorded_locks: list[str] = []
+    orig_current = retry_sql_mod._current
+
+    def spy_current(db, model, identity):
+        if model is SqlConversation:
+            recorded_locks.append(identity[1])
+        return orig_current(db, model, identity)
+
+    monkeypatch.setattr(retry_sql_mod, "_current", spy_current)
+
+    opened = store.open_chain(terminal, owner=owner, limit=3, observed_at=100)
+    assert opened is not None
+    assert recorded_locks == [parent.id, child.id]
+
+    # Reassign child to successor (child.id < successor.id) and verify adopt_parent locks
+    # parents before child (matching open_chain / install_subtree_cancel).
+    recorded_locks.clear()
+    conversation_store.reassign_live_children(parent.id, successor.id, uuid4().hex)
+    conversation_store.clear_runner_id(parent.id)
+    succ_owner = store.claim_owner(successor.id, "runner-successor", expected_epoch=0)
+    assert succ_owner is not None
+    adopted = store.adopt_parent(
+        opened.chain.chain_id,
+        successor=succ_owner,
+        expected_version=opened.chain.version,
+    )
+    assert adopted is not None
+    # First 3 SqlConversation locks must be parents sorted by id, then child.
+    assert recorded_locks[:3] == [*sorted((parent.id, successor.id)), child.id]
+
+    # Concurrent race between open_chain and install_subtree_cancel + close_for_subtree_cancel:
+    # either open_chain loses to the fence (None) or is closed by close_for_subtree_cancel.
+    monkeypatch.setattr(retry_sql_mod, "_current", orig_current)
+    race_parent = conversation_store.create_conversation()
+    race_child = conversation_store.create_conversation(parent_conversation_id=race_parent.id)
+    assert conversation_store.set_runner_id(race_parent.id, "runner-race")
+    race_owner = store.claim_owner(race_parent.id, "runner-race", expected_epoch=0)
+    assert race_owner is not None
+    race_input_id = uuid4().hex
+    race_control = store.record_input(
+        race_child.id,
+        input_id=race_input_id,
+        turn_id="race-turn",
+        expected_generation=0,
+        payload={"text": "race input"},
+    )
+    assert race_control is not None
+    race_terminal = TerminalEnvelope.from_data(
+        race_child.id,
+        parent_id=race_parent.id,
+        status="failed",
+        data={
+            "turn_id": "race-turn",
+            "input_id": race_input_id,
+            "input_generation": race_control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+    store_b = SqlAlchemySubagentRetryStore(db_uri)
+    conv_b = type(conversation_store)(conversation_store.storage_location)
+
+    def do_open():
+        return store_b.open_chain(race_terminal, owner=race_owner, limit=3, observed_at=200)
+
+    def do_cancel():
+        conv_b.install_subtree_cancel(race_parent.id)
+        store.close_for_subtree_cancel(
+            {race_parent.id, race_child.id}, reason={"code": "subtree_cancelled"}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_open = pool.submit(do_open)
+        f_cancel = pool.submit(do_cancel)
+        opened_res = f_open.result()
+        f_cancel.result()
+
+    chains_after = store.list_chains(owner=race_owner)
+    if opened_res is None:
+        assert chains_after == []
+    else:
+        assert all(c.retry_closed or c.phase == "finalized" for c in chains_after)
+
+
+def test_ap_conversation_lock_order_rejects_257_row_lineage_before_locking(
+    db_uri, conversation_store, monkeypatch
+):
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.stores.subagent_retry_store import sqlalchemy_store as retry_sql_mod
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    # Build a 257-node lineage (depths 0..256); the 256-hop bound must reject the truncated
+    # walk before acquiring any AP row lock instead of overwriting shallower depths.
+    prev_id: str | None = None
+    nodes: list[str] = []
+    for _ in range(257):
+        conv = conversation_store.create_conversation(parent_conversation_id=prev_id)
+        nodes.append(conv.id)
+        prev_id = conv.id
+    parent_id, child_id = nodes[-2], nodes[-1]
+    assert conversation_store.set_runner_id(parent_id, "runner-deep")
+    store = SqlAlchemySubagentRetryStore(db_uri)
+    owner = store.claim_owner(parent_id, "runner-deep", expected_epoch=0)
+    assert owner is not None
+    input_id = uuid4().hex
+    control = store.record_input(
+        child_id,
+        input_id=input_id,
+        turn_id="deep-turn",
+        expected_generation=0,
+        payload={"text": "deep input"},
+    )
+    assert control is not None
+    terminal = TerminalEnvelope.from_data(
+        child_id,
+        parent_id=parent_id,
+        status="failed",
+        data={
+            "turn_id": "deep-turn",
+            "input_id": input_id,
+            "input_generation": control.generation,
+        },
+        error={"code": "capacity", "message": "provider failure"},
+    )
+
+    locked_ids: list[str] = []
+    orig_current = retry_sql_mod._current
+
+    def spy_current(db, model, identity):
+        if model is SqlConversation:
+            locked_ids.append(identity[1])
+        return orig_current(db, model, identity)
+
+    monkeypatch.setattr(retry_sql_mod, "_current", spy_current)
+    assert store.open_chain(terminal, owner=owner, limit=3, observed_at=100) is None
+    assert locked_ids == []

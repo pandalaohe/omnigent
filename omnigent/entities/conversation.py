@@ -342,6 +342,8 @@ class Conversation:
     archive_close_completed_revision: int | None = None
     archive_close_claimed: bool = False
     archive_close_last_error: str | None = None
+    cancel_generation: int = 0
+    cancel_fenced_generation: int | None = None
     # Live-state fields written by the replica holding the runner tunnel
     # so any replica's session list can serve them. ``live_status`` is the
     # last relay-observed turn status ("idle"/"running"/"waiting"/"failed",
@@ -384,6 +386,8 @@ class StartupInputOptions(BaseModel):
     recovery_id: str | None = None
     managed_move_attempt: str | None = None
     scheduled_run: ScheduledRunLogContext | None = None
+    # Server-stamped subtree-cancel generation; persisted in DB, omitted from OpenAPI.
+    cancel_generation: SkipJsonSchema[int | None] = Field(default=None)
     # Set by the store when it claims a native send; never exposed as request options.
     receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
 

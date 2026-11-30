@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, TypeVar
 
 from sqlalchemy import select
@@ -128,6 +128,38 @@ def _control(row: SqlRetryControl) -> RetryControl:
     )
 
 
+def _ap_conversation_lock_order(
+    ap: Session,
+    target_ids: Iterable[str],
+    *,
+    include_ancestors: bool,
+) -> list[tuple[str, str | None]] | None:
+    """Order AP conversation rows by ``(depth, id)``; return ``None`` on cycle or >256 hops."""
+    ws = current_workspace_id()
+    wanted = set(target_ids)
+    depths: dict[str, int] = {}
+    parents: dict[str, str | None] = {}
+    for start_id in sorted(wanted):
+        lineage: list[tuple[str, str | None]] = []
+        target: str | None = start_id
+        walk_seen: set[str] = set()
+        while target is not None:
+            if target in walk_seen or len(walk_seen) >= 256:
+                return None
+            walk_seen.add(target)
+            conv_row = ap.get(SqlConversation, (ws, target))
+            if conv_row is None:
+                break
+            lineage.append((conv_row.id, conv_row.parent_conversation_id))
+            target = conv_row.parent_conversation_id
+        for depth, (sid, parent_id) in enumerate(reversed(lineage)):
+            depths[sid] = depth
+            parents[sid] = parent_id
+    selected = list(depths) if include_ancestors else [sid for sid in wanted if sid in depths]
+    selected.sort(key=lambda sid: (depths[sid], sid))
+    return [(sid, parents[sid]) for sid in selected]
+
+
 class SqlAlchemySubagentRetryStore(SubagentRetryStore):
     """Serialize on persisted session bindings, never a process-local mutex.
 
@@ -200,6 +232,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                     row.archived
                     or row.archive_close_requested_revision is not None
                     or row.archive_close_claim_token is not None
+                    or row.cancel_fenced_generation is not None
                     or is_session_closed({CLOSED_LABEL_KEY: closed} if closed else {}, row.title)
                 ):
                     return InputExecutionReceipt(reason="child_retired")
@@ -1238,7 +1271,28 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             )
             return RetryMutation(chain=_chain(row), duplicate=False)
 
-        return run_write_transaction(self._session, "open_failed_turn_chain", write)
+        def locked(ap: Session) -> RetryMutation | None:
+            # Lock conversation lineage in global (depth, id) order matching install_subtree_cancel
+            # and adopt_parent so concurrent fencing or succession cannot race or deadlock.
+            lock_plan = _ap_conversation_lock_order(
+                ap, (terminal.child_id, owner.parent_id), include_ancestors=True
+            )
+            if lock_plan is None:
+                return None
+            for sid, expected_parent in lock_plan:
+                conv_row = _current(ap, SqlConversation, (current_workspace_id(), sid))
+                if conv_row is None:
+                    continue
+                if (
+                    conv_row.parent_conversation_id != expected_parent
+                    or conv_row.cancel_fenced_generation is not None
+                ):
+                    return None
+            if self._conversation_session.engine is self._session.engine:
+                return write(ap)
+            return run_write_transaction(self._session, "open_failed_turn_chain", write)
+
+        return run_write_transaction(self._conversation_session, "lock_open_chain_lineage", locked)
 
     def get_chain(self, chain_id: str) -> RetryChain | None:
         with self._read("read_retry_chain") as db:
@@ -1385,6 +1439,21 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                 return None
             attempt = row.accepted_attempts + 1
             input_id = retry_identity("subagent-retry-input", chain_id, str(attempt))
+            retry_data: dict[str, Any] = {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "retry"}],
+                "stable_id": input_id,
+                "auto_retry": {
+                    "chain_id": chain_id,
+                    "input_id": input_id,
+                    "attempt": attempt,
+                    "of": row.retry_limit,
+                },
+            }
+            with self._conversation_read("read_retry_child_cancel_generation") as ap:
+                child_row = ap.get(SqlConversation, (current_workspace_id(), row.child_id))
+                if child_row is not None:
+                    retry_data["_cancel_generation"] = child_row.cancel_generation
             receipt = SqlRetryInput(
                 input_id=input_id,
                 chain_id=chain_id,
@@ -1399,17 +1468,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                 reason=None,
                 payload={
                     "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "retry"}],
-                        "stable_id": input_id,
-                        "auto_retry": {
-                            "chain_id": chain_id,
-                            "input_id": input_id,
-                            "attempt": attempt,
-                            "of": row.retry_limit,
-                        },
-                    },
+                    "data": retry_data,
                 },
             )
             db.add(receipt)
@@ -1592,6 +1651,74 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             return _input(receipt)
 
         return run_write_transaction(self._session, "close_uncertain_input", write)
+
+    def close_for_subtree_cancel(
+        self,
+        session_ids: set[str] | frozenset[str],
+        *,
+        reason: dict[str, Any],
+    ) -> tuple[int, int]:
+        """Close open retry chains and non-terminal wake/retry inputs touching *session_ids*."""
+        if not session_ids:
+            return (0, 0)
+        ids = sorted(session_ids)
+        detail = _json(reason)
+
+        def write(db: Session) -> tuple[int, int]:
+            ws = current_workspace_id()
+            # Lock chains BEFORE inputs to match the retry store's chain -> input lock order.
+            chains = list(
+                db.scalars(
+                    select(SqlRetryChain)
+                    .where(
+                        SqlRetryChain.workspace_id == ws,
+                        (SqlRetryChain.child_id.in_(ids) | SqlRetryChain.parent_id.in_(ids)),
+                    )
+                    .order_by(SqlRetryChain.chain_id)
+                    .with_for_update()
+                ).all()
+            )
+            closed_chains = 0
+            chain_ids: list[str] = []
+            for chain in chains:
+                chain_ids.append(chain.chain_id)
+                if not chain.retry_closed or chain.phase != "finalized":
+                    chain.retry_closed = True
+                    chain.phase = "finalized"
+                    chain.due_at = None
+                    chain.version += 1
+                    closed_chains += 1
+
+            # Close wake receipts ONLY when their recipient (target_id) is in S so an
+            # uncancelled parent outside S still receives its child's final wake; close
+            # retry inputs targeting S or belonging to any chain closed above.
+            input_match = SqlRetryInput.target_id.in_(ids)
+            if chain_ids:
+                input_match = input_match | (
+                    (SqlRetryInput.kind == "retry") & SqlRetryInput.chain_id.in_(chain_ids)
+                )
+            inputs = list(
+                db.scalars(
+                    select(SqlRetryInput)
+                    .where(
+                        SqlRetryInput.workspace_id == ws,
+                        input_match,
+                        SqlRetryInput.kind.in_(("wake", "retry")),
+                        SqlRetryInput.state.notin_(("accepted", "closed", "rejected")),
+                    )
+                    .order_by(SqlRetryInput.input_id)
+                    .with_for_update()
+                ).all()
+            )
+            closed_inputs = 0
+            for inp in inputs:
+                inp.state = "closed"
+                inp.reason = detail
+                inp.version += 1
+                closed_inputs += 1
+            return (closed_inputs, closed_chains)
+
+        return run_write_transaction(self._session, "close_subtree_cancel_retries", write)
 
     def record_terminal(
         self,
@@ -1783,6 +1910,11 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         if data.get("stable_id", notice_id) != notice_id:
             raise ValueError("Final wake payload has another input identity")
         data["stable_id"] = notice_id
+        if "wake_generation" not in data:
+            with self._conversation_read("read_retry_parent_cancel_generation") as ap:
+                parent_row = ap.get(SqlConversation, (current_workspace_id(), chain.parent_id))
+                if parent_row is not None:
+                    data["wake_generation"] = parent_row.cancel_generation
         final_outcome = outcome.model_copy(
             update={
                 "error": outcome.error if outcome.error is not None else _json(chain.latest_error)
@@ -1962,8 +2094,13 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             return _chain(chain)
 
         def lock_succession(ap: Session) -> RetryChain | None:
-            for session_id in sorted({original.parent_id, successor.parent_id, original.child_id}):
-                if _current(ap, SqlConversation, (current_workspace_id(), session_id)) is None:
+            targets = {original.parent_id, successor.parent_id, original.child_id}
+            lock_plan = _ap_conversation_lock_order(ap, targets, include_ancestors=False)
+            if lock_plan is None or {sid for sid, _ in lock_plan} != targets:
+                return None
+            for session_id, expected_parent in lock_plan:
+                locked_row = _current(ap, SqlConversation, (current_workspace_id(), session_id))
+                if locked_row is None or locked_row.parent_conversation_id != expected_parent:
                     return None
             child = _current(ap, SqlConversation, (current_workspace_id(), original.child_id))
             current = original.parent_id

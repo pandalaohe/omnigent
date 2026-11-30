@@ -1183,6 +1183,82 @@ class SqlCliReleaseIntent(ConversationBase):
     )
 
 
+class SqlSubtreeCancelOp(ConversationBase):
+    """Durable operation row for one subtree cascade-cancel."""
+
+    __tablename__ = "subtree_cancel_ops"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    root_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    root_generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default="active"
+    )
+    requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    settled_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_subtree_cancel_ops_state",
+            "workspace_id",
+            "state",
+            "created_at",
+            "root_id",
+            "root_generation",
+        ),
+    )
+
+
+class SqlSubtreeCancelTarget(ConversationBase):
+    """Per-member target row belonging to one subtree cascade-cancel operation."""
+
+    __tablename__ = "subtree_cancel_targets"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    root_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    root_generation: Mapped[int] = mapped_column(Integer, primary_key=True)
+    target_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    target_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_attempt_at: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_detail: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    owner_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_subtree_cancel_targets_target",
+            "workspace_id",
+            "target_id",
+            "root_id",
+            "root_generation",
+        ),
+    )
+
+
 class SqlSessionSuccession(ConversationBase):
     """Durable receipt for one session succession (old parent → new parent).
 
@@ -1366,6 +1442,12 @@ class SqlConversation(ConversationBase):
     # and delete claims linearize on the same database record across workers.
     deletion_claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     deletion_claimed_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Monotonic subtree-cancel generation and active member fence. Bumped and
+    # fenced atomically with subtree_cancel_ops/targets on the conversation DB.
+    cancel_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    cancel_fenced_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         # Keep created_at unindexed here: ACL-selective listings may rationally

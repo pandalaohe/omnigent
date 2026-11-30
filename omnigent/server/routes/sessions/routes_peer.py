@@ -2471,6 +2471,7 @@ def register_peer_routes(
         return bool(
             parent is not None
             and not parent.archived
+            and parent.cancel_fenced_generation is None
             and not is_session_closed(parent.labels, parent.title)
             and parent.live_status == "idle"
             and _session_status_from_cache(parent.id, parent.live_status) == "idle"
@@ -2554,6 +2555,9 @@ def register_peer_routes(
             or not batch_claim_valid(parent, claim, int(time.time()))
             or not _owns_idle_parent(parent)
             or fresh.archived
+            or fresh.cancel_fenced_generation is not None
+            or parent.cancel_fenced_generation is not None
+            or fresh.cancel_generation != child.cancel_generation
             or is_session_closed(fresh.labels, fresh.title)
             or fresh.parent_conversation_id != child.parent_conversation_id
             or fresh.runner_id != child.runner_id

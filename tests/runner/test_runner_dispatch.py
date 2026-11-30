@@ -7740,33 +7740,28 @@ async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    ``sys_cancel_task`` hard-stops a running claude-native child cleanly.
+    ``sys_cancel_task`` delegates to ``POST /v1/sessions/{child}/subtree-cancel``.
 
-    The created child carries the ``claude-code-native-ui`` wrapper label, so
-    the cancel routes to ``stop_session`` (the claude-native hard-stop). The
-    mock server marks the child cancelled when it receives the event, matching
-    the synchronous claude-native stop path (``_handle_claude_native_stop``
-    kills the pane and reclaims the work entry). A later completion attempt
-    must not enqueue a second completed inbox item.
+    The runner always forwards ``AGENT_SESSION_HEADER`` and never short-circuits on
+    local status. A later completion attempt on a cancelled entry must not enqueue
+    a second completed inbox item.
     """
     from omnigent.runner import app as runner_app
     from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.server.session_collab import AGENT_SESSION_HEADER
 
     monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    stops: list[dict[str, Any]] = []
+    cancels: list[tuple[str, str | None]] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
-        """Serve the child create/message flow and cancellation event."""
         if (
             request.method == "GET"
             and request.url.path == "/v1/sessions/conv_parent_cancel/child_sessions"
         ):
             return httpx.Response(200, json={"data": []})
         if request.method == "POST" and request.url.path == "/v1/sessions":
-            # claude-native sub-agent: the server stamps the wrapper label so
-            # the cancel routes to stop_session (the hard-stop path).
             return httpx.Response(
                 201,
                 json={
@@ -7778,15 +7773,29 @@ async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
             request.method == "POST"
             and request.url.path == "/v1/sessions/conv_child_cancel/events"
         ):
-            body = json.loads(request.content)
-            if body.get("type") == "stop_session":
-                stops.append(body)
-                subagent_work.mark_subagent_work_terminal(
-                    "conv_child_cancel",
-                    status="cancelled",
-                    output=None,
-                )
             return httpx.Response(202, json={"queued": True})
+        if (
+            request.method == "POST"
+            and request.url.path == "/v1/sessions/conv_child_cancel/subtree-cancel"
+        ):
+            cancels.append((request.url.path, request.headers.get(AGENT_SESSION_HEADER)))
+            subagent_work.mark_subagent_work_terminal(
+                "conv_child_cancel",
+                status="cancelled",
+                output=None,
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "root": "conv_child_cancel",
+                    "generation": 1,
+                    "state": "completed",
+                    "targets": {"confirmed": 1},
+                    "unconfirmed": [],
+                    "not_stoppable": [],
+                    "legacy": False,
+                },
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     async with httpx.AsyncClient(
@@ -7831,13 +7840,14 @@ async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
             subagent_work.unregister_subagent_work("conv_child_cancel")
             subagent_work._session_inboxes_ref.pop("conv_parent_cancel", None)
 
-    # ``data`` rides along because SessionEventInput requires it on older
-    # servers — omitting it 422'd sub-agent cancellation in production.
-    assert stops == [{"type": "stop_session", "data": {}}]
+    assert cancels == [("/v1/sessions/conv_child_cancel/subtree-cancel", "conv_parent_cancel")]
     assert cancel_output == {
         "cancelled": True,
+        "cancel_confirmed": True,
         "task_id": "conv_child_cancel",
         "status": "cancelled",
+        "generation": 1,
+        "targets": {"confirmed": 1},
     }
     assert inbox_output == (
         "[System: sub-agent task conv_child_cancel cancelled — runner:phase-c]"
@@ -7845,714 +7855,363 @@ async def test_sys_cancel_task_stops_subagent_and_dedupes_late_completion(
 
 
 @pytest.mark.asyncio
-async def test_sys_cancel_task_reports_codex_native_cancel_as_best_effort() -> None:
-    """
-    Unconfirmed codex-native cancel must not promise terminal inbox status.
-
-    Codex-native has no runner-side hard-stop path (stop aliases to
-    interrupt), so the cancel routes to ``interrupt`` and the tool result
-    must say cancellation is best-effort instead of telling the parent to
-    wait forever for a terminal inbox item.
-    """
+async def test_sys_cancel_task_maps_active_and_partial_subtree_cancel_outcomes() -> None:
+    """``sys_cancel_task`` maps 202 active and 200 partial outcomes without local short-circuit."""
     from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.server.session_collab import AGENT_SESSION_HEADER
 
     parent_id = "conv_parent_codex_cancel"
     child_id = "conv_child_codex_cancel"
-    subagent_work.register_subagent_work(
+    entry = subagent_work.register_subagent_work(
         parent_session_id=parent_id,
         child_session_id=child_id,
         agent="codex_impl",
         title="native",
         wrapper_label="codex-native-ui",
     )
-    stops: list[dict[str, Any]] = []
-
-    async def _server_handler(request: httpx.Request) -> httpx.Response:
-        """
-        Accept the interrupt without marking the child terminal (codex no-op).
-
-        :param request: Request sent to the child session events route.
-        :returns: Accepted response.
-        """
-        if request.method == "POST" and request.url.path == f"/v1/sessions/{child_id}/events":
-            stops.append(json.loads(request.content))
-            return httpx.Response(204)
-        return httpx.Response(404, json={"error": str(request.url)})
-
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_server_handler),
-            base_url="http://server",
-        ) as server_client:
-            cancel_output = json.loads(
-                await execute_tool(
-                    tool_name="sys_cancel_task",
-                    arguments=json.dumps({"task_id": child_id}),
-                    server_client=server_client,
-                    conversation_id=parent_id,
-                    session_async_tasks={},
-                )
-            )
-    finally:
-        subagent_work.unregister_subagent_work(child_id)
-
-    # Codex-native routes to interrupt; ``data`` rides along for
-    # SessionEventInput compatibility with older servers.
-    assert stops == [{"type": "interrupt", "data": {}}]
-    assert cancel_output == {
-        "cancel_requested": True,
-        "cancel_confirmed": False,
-        "best_effort": True,
-        "task_id": child_id,
-        "status": "launching",
-        "message": (
-            "Interrupt forwarded, but no runner-side hard-stop is wired for "
-            "this harness; the child may keep running and no terminal inbox "
-            "status is guaranteed."
+    # R1-5: even if local entry was already cached as "cancelled", still call server.
+    entry.status = "cancelled"
+    responses = [
+        httpx.Response(
+            202,
+            json={
+                "root": child_id,
+                "generation": 1,
+                "state": "active",
+                "targets": {"pending": 1},
+                "unconfirmed": [],
+                "not_stoppable": [],
+                "legacy": False,
+            },
         ),
-    }
-
-
-@pytest.mark.asyncio
-async def test_sys_cancel_task_interrupts_non_native_subagent() -> None:
-    """
-    A non-native (in-process) sub-agent cancel must post ``interrupt``.
-
-    In-process harnesses (e.g. ``claude-sdk``) have no wrapper label. The
-    runner's ``stop_session`` handler 204 no-ops for them, so posting
-    ``stop_session`` would silently leave the child running and the parent
-    work entry stuck ``running``. ``interrupt`` is the path they honor —
-    ``_interrupted_sessions`` → ``_on_proxy_stream_end`` marks the turn
-    cancelled and wakes the parent. This guards against regressing to an
-    unconditional ``stop_session`` (which dropped in-process cancellation).
-    """
-    from omnigent.runner.tool_dispatch import execute_tool
-
-    parent_id = "conv_parent_inproc_cancel"
-    child_id = "conv_child_inproc_cancel"
-    subagent_work.register_subagent_work(
-        parent_session_id=parent_id,
-        child_session_id=child_id,
-        agent="researcher",
-        title="analysis",
-        wrapper_label=None,  # in-process child has no native wrapper label
-    )
-    posts: list[dict[str, Any]] = []
-
-    async def _server_handler(request: httpx.Request) -> httpx.Response:
-        """
-        Accept the interrupt; the in-process turn is cancelled out-of-band.
-
-        :param request: Request sent to the child session events route.
-        :returns: Accepted response (deferred cancel, child still running).
-        """
-        if request.method == "POST" and request.url.path == f"/v1/sessions/{child_id}/events":
-            posts.append(json.loads(request.content))
-            return httpx.Response(204)
-        return httpx.Response(404, json={"error": str(request.url)})
-
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_server_handler),
-            base_url="http://server",
-        ) as server_client:
-            cancel_output = json.loads(
-                await execute_tool(
-                    tool_name="sys_cancel_task",
-                    arguments=json.dumps({"task_id": child_id}),
-                    server_client=server_client,
-                    conversation_id=parent_id,
-                    session_async_tasks={},
-                )
-            )
-    finally:
-        subagent_work.unregister_subagent_work(child_id)
-
-    # The regression guard: a non-native child must route to interrupt, never
-    # ``stop_session``. ``data`` rides along for SessionEventInput compatibility
-    # with older servers.
-    assert posts == [{"type": "interrupt", "data": {}}]
-    # Not codex → generic (non-best-effort) pending result; the terminal
-    # status will arrive on the inbox once the interrupted turn ends.
-    assert cancel_output == {
-        "cancel_requested": True,
-        "cancel_confirmed": False,
-        "task_id": child_id,
-        "status": "launching",
-        "message": (
-            "Cancel requested; cancellation has not been confirmed yet. "
-            "Use sys_read_inbox to observe terminal status."
+        httpx.Response(
+            200,
+            json={
+                "root": child_id,
+                "generation": 1,
+                "state": "partial",
+                "targets": {"confirmed": 1, "unconfirmed": 1},
+                "unconfirmed": ["conv_grandchild_1"],
+                "not_stoppable": [],
+                "legacy": False,
+            },
         ),
-    }
-
-
-@pytest.mark.asyncio
-async def test_sys_cancel_task_stops_terminal_claude_native_entry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed work status does not block cleanup of a live Claude pane."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
-
-    parent_id = "conv_parent_terminal"
-    child_id = "conv_child_terminal"
-    _install_cancel_pane(
-        monkeypatch,
-        wrapper_label="claude-code-native-ui",
-        task_id=child_id,
-        alive=True,
-    )
-    entry = subagent_work.register_subagent_work(
-        parent_session_id=parent_id,
-        child_session_id=child_id,
-        agent="worker",
-        title="implementation",
-        wrapper_label="claude-code-native-ui",
-    )
-    entry.status = "failed"
-    posts: list[dict[str, Any]] = []
+    ]
+    calls: list[tuple[str, str | None]] = []
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
-        posts.append(json.loads(request.content))
-        entry.status = "cancelled"
-        return httpx.Response(204)
-
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_server_handler),
-            base_url="http://server",
-        ) as server_client:
-            output = json.loads(
-                await _cancel_subagent_task(
-                    {"task_id": child_id},
-                    conversation_id=parent_id,
-                    server_client=server_client,
-                )
-            )
-    finally:
-        subagent_work.unregister_subagent_work(child_id)
-
-    assert posts == [{"type": "stop_session", "data": {}}]
-    assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "cancelled"),
-    [("completed", False), ("cancelled", True)],
-)
-async def test_sys_cancel_task_returns_cached_finished_claude_native_status(
-    status: str,
-    cancelled: bool,
-) -> None:
-    """Finished Claude work does not issue a redundant hard-stop."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
-
-    parent_id = "conv_parent_finished"
-    child_id = f"conv_child_{status}"
-    entry = subagent_work.register_subagent_work(
-        parent_session_id=parent_id,
-        child_session_id=child_id,
-        agent="worker",
-        title="implementation",
-        wrapper_label="claude-code-native-ui",
-    )
-    entry.status = status
-
-    try:
-        output = json.loads(
-            await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=parent_id,
-                server_client=None,
-            )
-        )
-    finally:
-        subagent_work.unregister_subagent_work(child_id)
-
-    assert output == {"cancelled": cancelled, "task_id": child_id, "status": status}
-
-
-@pytest.mark.asyncio
-async def test_sys_cancel_task_stops_evicted_claude_native_entry() -> None:
-    """Server metadata restores the cleanup path after local eviction."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
-
-    parent_id = "conv_parent_evicted"
-    child_id = "conv_child_evicted"
-    posts: list[dict[str, Any]] = []
-
-    async def _server_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(
-                200,
-                json={
-                    "id": child_id,
-                    "parent_session_id": parent_id,
-                    "labels": {"omnigent.wrapper": "claude-code-native-ui"},
-                },
-            )
-        posts.append(json.loads(request.content))
-        return httpx.Response(204)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_server_handler),
-        base_url="http://server",
-    ) as server_client:
-        output = json.loads(
-            await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=parent_id,
-                server_client=server_client,
-            )
-        )
-
-    assert posts == [{"type": "stop_session", "data": {}}]
-    assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
-
-
-@pytest.mark.asyncio
-async def test_sys_cancel_task_rejects_foreign_evicted_entry() -> None:
-    """Eviction recovery cannot stop another parent's child."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
-
-    child_id = "conv_child_foreign"
-    posts: list[dict[str, Any]] = []
-
-    async def _server_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(
-                200,
-                json={
-                    "id": child_id,
-                    "parent_session_id": "conv_other_parent",
-                    "labels": {"omnigent.wrapper": "claude-code-native-ui"},
-                },
-            )
-        posts.append(json.loads(request.content))
-        return httpx.Response(204)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_server_handler),
-        base_url="http://server",
-    ) as server_client:
-        output = await _cancel_subagent_task(
-            {"task_id": child_id},
-            conversation_id="conv_requesting_parent",
-            server_client=server_client,
-        )
-
-    assert posts == []
-    assert output == f"Error: no in-flight task with task_id {child_id}"
-
-
-class _CancelPane:
-    """Stand-in pane whose ``is_alive`` answer is fixed for the cancel matrix."""
-
-    def __init__(self, alive: bool) -> None:
-        self.alive = alive
-        self.probed = 0
-
-    async def is_alive(self) -> bool:
-        self.probed += 1
-        return self.alive
-
-
-class _CancelPaneRegistry:
-    """Registry that returns one pane for the expected native ``main`` slot."""
-
-    def __init__(self, pane: _CancelPane | None, terminal_name: str, task_id: str) -> None:
-        self.pane = pane
-        self.terminal_name = terminal_name
-        self.task_id = task_id
-
-    def get(
-        self, conversation_id: str, terminal_name: str, session_key: str
-    ) -> _CancelPane | None:
         if (
-            conversation_id == self.task_id
-            and terminal_name == self.terminal_name
-            and session_key == "main"
+            request.method == "POST"
+            and request.url.path == f"/v1/sessions/{child_id}/subtree-cancel"
         ):
-            return self.pane
-        return None
-
-
-def _install_cancel_pane(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    wrapper_label: str,
-    task_id: str,
-    alive: bool | None,
-) -> _CancelPane | None:
-    """Install a fake terminal registry for one native child's ``main`` pane."""
-    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-
-    agent = native_coding_agent_for_wrapper_label(wrapper_label)
-    assert agent is not None, f"unknown wrapper {wrapper_label!r}"
-    pane = None if alive is None else _CancelPane(alive)
-    registry = _CancelPaneRegistry(pane, agent.terminal_name, task_id)
-
-    def _get_registry() -> _CancelPaneRegistry:
-        return registry
-
-    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", _get_registry)
-    monkeypatch.setattr(
-        "omnigent.runner.tool_dispatch.get_terminal_registry",
-        _get_registry,
-        raising=False,
-    )
-    return pane
-
-
-async def _drive_cancel_matrix_row(
-    *,
-    parent_id: str,
-    child_id: str,
-    wrapper_label: str | None,
-    status: str,
-    http_status: int,
-    evicted: bool,
-    requesting_parent: str,
-) -> tuple[list[dict[str, Any]], Any]:
-    """Run ``_cancel_subagent_task`` for one matrix row and return posts + output."""
-    from omnigent.runner.tool_dispatch import _cancel_subagent_task
-
-    if not evicted:
-        entry = subagent_work.register_subagent_work(
-            parent_session_id=parent_id,
-            child_session_id=child_id,
-            agent="matrix_impl",
-            title="native",
-            wrapper_label=wrapper_label,
-        )
-        entry.status = status
-    posts: list[dict[str, Any]] = []
-
-    async def _server_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == f"/v1/sessions/{child_id}":
-            return httpx.Response(
-                200,
-                json={
-                    "id": child_id,
-                    "parent_session_id": parent_id,
-                    "labels": {"omnigent.wrapper": wrapper_label},
-                },
-            )
-        body = json.loads(request.content)
-        posts.append(body)
-        if http_status == 503:
-            return httpx.Response(503, json={"error": "native_stop_failed"})
-        if not evicted and body.get("type") == "stop_session":
-            updated = subagent_work.get_subagent_work(child_id)
-            if updated is not None:
-                updated.status = "cancelled"
-        return httpx.Response(http_status)
+            calls.append((request.url.path, request.headers.get(AGENT_SESSION_HEADER)))
+            return responses.pop(0)
+        return httpx.Response(404, json={"error": str(request.url)})
 
     try:
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(_server_handler),
             base_url="http://server",
         ) as server_client:
-            raw = await _cancel_subagent_task(
-                {"task_id": child_id},
-                conversation_id=requesting_parent,
-                server_client=server_client,
+            active_out = json.loads(
+                await execute_tool(
+                    tool_name="sys_cancel_task",
+                    arguments=json.dumps({"task_id": child_id}),
+                    server_client=server_client,
+                    conversation_id=parent_id,
+                    session_async_tasks={},
+                )
+            )
+            partial_out = json.loads(
+                await execute_tool(
+                    tool_name="sys_cancel_task",
+                    arguments=json.dumps({"task_id": child_id}),
+                    server_client=server_client,
+                    conversation_id=parent_id,
+                    session_async_tasks={},
+                )
             )
     finally:
-        if not evicted:
-            subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_subagent_work(child_id)
 
-    try:
-        output: Any = json.loads(raw)
-    except json.JSONDecodeError:
-        output = raw
-    return posts, output
-
-
-def _assert_unconfirmed_hard_stop(output: Any, *, task_id: str) -> None:
-    """A 503 hard-stop must not look like a cached terminal / absent result."""
-    assert isinstance(output, dict), f"expected JSON unconfirmed result, got {output!r}"
-    assert output.get("cancelled") is False
-    assert output.get("cancel_requested") is True
-    assert output.get("cancel_confirmed") is False
-    assert output.get("best_effort") is True
-    assert output.get("task_id") == task_id
-    assert output.get("status") not in {"absent", "cancelled"}
-    # Old masking collapsed 503 into these 3-key terminal shapes.
-    assert output != {"cancelled": False, "task_id": task_id, "status": "failed"}
-    assert output != {"cancelled": False, "task_id": task_id, "status": "absent"}
-    message = str(output.get("message", "")).lower()
-    assert "may still be running" in message
-    assert "not confirmed" in message
+    assert len(calls) == 2
+    assert all(hdr == parent_id for _, hdr in calls)
+    assert active_out["cancelled"] is False
+    assert active_out["in_progress"] is True
+    assert active_out["status"] == "in_progress"
+    assert partial_out["cancelled"] is False
+    assert partial_out["partial"] is True
+    assert partial_out["status"] == "partial"
+    assert partial_out["unconfirmed"] == ["conv_grandchild_1"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    (
-        "row_id",
-        "wrapper_label",
-        "status",
-        "pane_alive",
-        "http_status",
-        "expect_event",
-        "expect_best_effort",
-        "expect_status",
-        "expect_cancelled",
-    ),
-    [
-        (
-            "claude_running_stop_session",
-            "claude-code-native-ui",
-            "running",
-            None,
-            204,
-            "stop_session",
-            False,
-            "running",
-            None,
-        ),
-        (
-            "goose_running_stop_session",
-            "goose-native-ui",
-            "running",
-            None,
-            204,
-            "stop_session",
-            False,
-            "running",
-            None,
-        ),
-        (
-            "opencode_running_stop_session",
-            "opencode-native-ui",
-            "running",
-            None,
-            204,
-            "stop_session",
-            False,
-            "running",
-            None,
-        ),
-        (
-            "antigravity_running_stop_session",
-            "antigravity-native-ui",
-            "running",
-            None,
-            204,
-            "stop_session",
-            False,
-            "running",
-            None,
-        ),
-        (
-            "failed_dead_pane_cached_failure",
-            "claude-code-native-ui",
-            "failed",
-            False,
-            503,
-            None,
-            False,
-            "failed",
-            False,
-        ),
-        (
-            "failed_live_pane_stop",
-            "goose-native-ui",
-            "failed",
-            True,
-            204,
-            "stop_session",
-            False,
-            "cancelled",
-            True,
-        ),
-        (
-            "failed_live_pane_503_unconfirmed",
-            "claude-code-native-ui",
-            "failed",
-            True,
-            503,
-            "stop_session",
-            True,
-            "unconfirmed",
-            False,
-        ),
-        (
-            "running_stop_503_unconfirmed",
-            "goose-native-ui",
-            "running",
-            None,
-            503,
-            "stop_session",
-            True,
-            "unconfirmed",
-            False,
-        ),
-        (
-            "failed_opencode_cached",
-            "opencode-native-ui",
-            "failed",
-            None,
-            204,
-            None,
-            False,
-            "failed",
-            False,
-        ),
-    ],
-    ids=[
-        "claude_running_stop_session",
-        "goose_running_stop_session",
-        "opencode_running_best_effort",
-        "antigravity_running_best_effort",
-        "failed_dead_pane_cached_failure",
-        "failed_live_pane_stop",
-        "failed_live_pane_503_unconfirmed",
-        "running_stop_503_unconfirmed",
-        "failed_opencode_cached",
-    ],
-)
-async def test_sys_cancel_task_native_harness_cancel_matrix(
-    monkeypatch: pytest.MonkeyPatch,
-    row_id: str,
-    wrapper_label: str,
-    status: str,
-    pane_alive: bool | None,
-    http_status: int,
-    expect_event: str | None,
-    expect_best_effort: bool,
-    expect_status: str,
-    expect_cancelled: bool | None,
-) -> None:
-    """Parent cancel must follow the native stop registry, not a Claude label.
-
-    Rows:
-    * ``claude_running_stop_session`` / ``goose_running_stop_session`` — both
-      stop-capable natives must POST ``stop_session``. On main, Goose is
-      routed to ``interrupt``.
-    * ``opencode_running_stop_session`` / ``antigravity_running_stop_session`` —
-      both route to the runner-owned resource stop.
-    * ``failed_dead_pane_cached_failure`` — a failed Claude entry whose pane
-      is gone must return the cached failure. Routing ``stop_session`` at a
-      dead pane answers 503; that must not replace the terminal status.
-    * ``failed_live_pane_stop`` — a failed Goose entry whose pane still
-      answers must POST ``stop_session``. On main, non-Claude failed entries
-      return cached status and never stop.
-    * ``failed_live_pane_503_unconfirmed`` / ``running_stop_503_unconfirmed``
-      — a ``stop_session`` 503 is a failed kill, not a gone pane. Must
-      report explicit unconfirmed/best-effort, never the cached
-      ``failed`` / ``absent`` 3-key terminal shapes.
-    * ``failed_opencode_cached`` — a failed OpenCode entry stays cached;
-      there is no hard-stop to apply.
+async def test_sys_cancel_task_handles_async_session_send_and_session_create() -> None:
     """
-    parent_id = f"conv_parent_{row_id}"
-    child_id = f"conv_child_{row_id}"
-    if pane_alive is not None:
-        _install_cancel_pane(
-            monkeypatch,
-            wrapper_label=wrapper_label,
-            task_id=child_id,
-            alive=pane_alive,
-        )
-    posts, output = await _drive_cancel_matrix_row(
-        parent_id=parent_id,
-        child_id=child_id,
-        wrapper_label=wrapper_label,
-        status=status,
-        http_status=http_status,
-        evicted=False,
-        requesting_parent=parent_id,
-    )
-    if expect_event is None:
-        assert posts == [], f"{row_id}: dead/absent pane must not POST a stop"
-        assert isinstance(output, dict)
-        assert output == {
-            "cancelled": expect_cancelled,
-            "task_id": child_id,
-            "status": expect_status,
-        }
-        assert not str(output).startswith("Error:")
-        return
-    assert posts == [{"type": expect_event, "data": {}}], (
-        f"{row_id}: expected {expect_event} , got {posts}"
-    )
-    if expect_status == "unconfirmed":
-        _assert_unconfirmed_hard_stop(output, task_id=child_id)
-        return
-    assert isinstance(output, dict)
-    assert not str(output).startswith("Error:")
-    if expect_best_effort:
-        assert output.get("best_effort") is True, f"{row_id}: must be explicit best-effort"
-        assert output.get("cancel_confirmed") is False
-        assert output.get("task_id") == child_id
-        assert output.get("status") == expect_status
-        message = str(output.get("message", ""))
-        assert "hard-stop" in message
-        assert "may keep running" in message
-        return
-    if expect_cancelled is not None:
-        assert output == {
-            "cancelled": expect_cancelled,
-            "task_id": child_id,
-            "status": expect_status,
-        }
-        return
-    assert output.get("task_id") == child_id
-    assert output.get("status") in {expect_status, "cancelled"}
+    S6 / F-8.3:
+    * ``handle_*`` wrapping ``sys_session_send`` cancels the handle AND cascades target session.
+    * ``handle_*`` wrapping ``sys_session_create`` sets ``cascade_on_complete`` without
+      cancelling the create task, then cascades the returned child id on completion.
+    """
+    from omnigent.runner import tool_dispatch
+
+    parent_id = "conv_parent_async_cascade"
+    send_target_id = "conv_child_send_target"
+    created_child_id = "conv_child_created_late"
+    cascaded_ids: list[str] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/policies/evaluate"):
+            return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        if request.method == "POST" and request.url.path.endswith("/subtree-cancel"):
+            target_id = request.url.path.split("/")[-2]
+            cascaded_ids.append(target_id)
+            return httpx.Response(
+                200,
+                json={
+                    "root": target_id,
+                    "generation": 1,
+                    "state": "completed",
+                    "targets": {"confirmed": 1},
+                    "unconfirmed": [],
+                    "not_stoppable": [],
+                    "legacy": False,
+                },
+            )
+        return httpx.Response(404)
+
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    session_async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = {}
+    create_gate = asyncio.Event()
+
+    async def _fake_execute_tool(tool_name: str, arguments: str, **_kwargs: Any) -> str:
+        del arguments
+        if tool_name == "sys_session_send":
+            await asyncio.sleep(60)
+            return json.dumps({"session_id": send_target_id})
+        if tool_name == "sys_session_create":
+            await create_gate.wait()
+            return json.dumps({"session_id": created_child_id})
+        return "{}"
+
+    orig_execute = tool_dispatch.execute_tool
+    tool_dispatch.execute_tool = _fake_execute_tool  # type: ignore[assignment]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_server_handler),
+            base_url="http://server",
+        ) as server_client:
+            # 1. Async sys_session_send wrapper -> cancel cascades target immediately.
+            send_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_send",
+                        "args": json.dumps({"session_id": send_target_id, "args": "go"}),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
+                )
+            )
+            send_handle = send_handle_json["handle_id"]
+            send_cancel = json.loads(
+                await tool_dispatch._execute_task_lifecycle_tool(
+                    {"task_id": send_handle},
+                    session_async_tasks=session_async_tasks,
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+            assert send_cancel["cancelled"] is True
+            assert send_cancel["handle_id"] == send_handle
+            assert send_target_id in cascaded_ids
+
+            # 2. Async sys_session_create wrapper -> marks cascade_on_complete without aborting.
+            create_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_create",
+                        "args": json.dumps({"agent": "worker", "title": "late"}),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
+                )
+            )
+            create_handle = create_handle_json["handle_id"]
+            create_task, _cancel_ev = session_async_tasks[create_handle]
+            create_cancel = json.loads(
+                await tool_dispatch._execute_task_lifecycle_tool(
+                    {"task_id": create_handle},
+                    session_async_tasks=session_async_tasks,
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+            assert create_cancel["cascade_on_complete"] is True
+            assert not create_task.cancelled()
+
+            # Let create finish; wrapper cascades created_child_id and reports cancelled.
+            create_gate.set()
+            await asyncio.wait_for(create_task, timeout=5.0)
+            assert created_child_id in cascaded_ids
+            inbox_items: list[dict[str, Any]] = []
+            while not session_inbox.empty():
+                inbox_items.append(session_inbox.get_nowait())
+            create_reports = [i for i in inbox_items if i.get("handle_id") == create_handle]
+            assert create_reports and create_reports[-1]["status"] == "cancelled"
+
+            # 3. Named sys_session_send defers cascade until server resolves target id.
+            named_send_gate = asyncio.Event()
+            named_child_id = "conv_named_child_1"
+
+            async def _fake_execute_tool_named(
+                tool_name: str, arguments: str, **_kwargs: Any
+            ) -> str:
+                del arguments
+                if tool_name == "sys_session_send":
+                    await named_send_gate.wait()
+                    return json.dumps({"session_id": named_child_id})
+                if tool_name == "sys_session_create":
+                    return json.dumps(
+                        {"error": "create post-step failed", "conversation_id": "conv_err_child"}
+                    )
+                return "{}"
+
+            tool_dispatch.execute_tool = _fake_execute_tool_named  # type: ignore[assignment]
+            named_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_send",
+                        "args": json.dumps(
+                            {"agent": "researcher", "title": "named-job", "args": "go"}
+                        ),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
+                )
+            )
+            named_handle = named_handle_json["handle_id"]
+            named_task, _ = session_async_tasks[named_handle]
+            named_cancel = json.loads(
+                await tool_dispatch._execute_task_lifecycle_tool(
+                    {"task_id": named_handle},
+                    session_async_tasks=session_async_tasks,
+                    conversation_id=parent_id,
+                    server_client=server_client,
+                )
+            )
+            assert named_cancel["cascade_on_complete"] is True
+            named_send_gate.set()
+            await asyncio.wait_for(named_task, timeout=5.0)
+            assert named_child_id in cascaded_ids
+
+            # 4. Failed sys_session_create under cascade_on_complete preserves its error.
+            err_handle_json = json.loads(
+                tool_dispatch._spawn_async_tool(
+                    {
+                        "tool": "sys_session_create",
+                        "args": json.dumps({"agent": "worker", "title": "err"}),
+                    },
+                    session_inbox=session_inbox,
+                    session_async_tasks=session_async_tasks,
+                    server_client=server_client,
+                    terminal_registry=None,
+                    resource_registry=None,
+                    agent_spec=None,
+                    conversation_id=parent_id,
+                    task_id=None,
+                    agent_id=None,
+                    agent_name=None,
+                    runner_workspace=None,
+                    mcp_manager=None,
+                )
+            )
+            err_handle = err_handle_json["handle_id"]
+            err_task, _ = session_async_tasks[err_handle]
+            tool_dispatch._async_handle_metadata[err_handle]["cascade_on_complete"] = True
+            await asyncio.wait_for(err_task, timeout=5.0)
+            err_items: list[dict[str, Any]] = []
+            while not session_inbox.empty():
+                err_items.append(session_inbox.get_nowait())
+            err_reports = [i for i in err_items if i.get("handle_id") == err_handle]
+            assert err_reports and err_reports[-1]["status"] == "failed"
+            assert "create post-step failed" in err_reports[-1]["output"]
+            assert "conv_err_child" in cascaded_ids
+    finally:
+        tool_dispatch.execute_tool = orig_execute  # type: ignore[assignment]
+        for task, _ in list(session_async_tasks.values()):
+            if not task.done():
+                task.cancel()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("row_id", "requesting_parent", "expect_stop"),
-    [
-        ("evicted_goose_owned_stop", "conv_owner_evicted_goose", True),
-        ("evicted_goose_foreign_refused", "conv_someone_else", False),
-    ],
-    ids=["evicted_goose_owned_stop", "evicted_goose_foreign_refused"],
-)
-async def test_cancel_evicted_native_subagent_ownership_matrix(
-    row_id: str,
-    requesting_parent: str,
-    expect_stop: bool,
-) -> None:
-    """Evicted-work recovery keeps the parent ownership check for every stop-capable native."""
-    owner = "conv_owner_evicted_goose"
-    child_id = f"conv_child_{row_id}"
-    posts, output = await _drive_cancel_matrix_row(
-        parent_id=owner,
-        child_id=child_id,
-        wrapper_label="goose-native-ui",
-        status="running",
-        http_status=204,
-        evicted=True,
-        requesting_parent=requesting_parent,
-    )
-    if expect_stop:
-        assert posts == [{"type": "stop_session", "data": {}}], (
-            f"{row_id}: owned Goose evicted work must hard-stop"
+async def test_sys_cancel_task_403_404_and_503_mapping() -> None:
+    """403/404 map to not-found error; 503 maps to explicit unconfirmed hard-stop."""
+    from omnigent.runner.tool_dispatch import _cancel_subagent_task
+
+    parent_id = "conv_parent_errors"
+    child_id = "conv_child_errors"
+
+    async def _handler_403(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"detail": "forbidden"})
+
+    async def _handler_503(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "runner_quiesce_timeout"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler_403), base_url="http://server"
+    ) as client_403:
+        out_403 = await _cancel_subagent_task(
+            {"task_id": child_id},
+            conversation_id=parent_id,
+            server_client=client_403,
         )
-        assert output == {"cancelled": True, "task_id": child_id, "status": "cancelled"}
-        return
-    assert posts == [], f"{row_id}: foreign parent must not stop the child"
-    assert isinstance(output, str)
-    assert output.startswith("Error:")
+    assert out_403 == f"Error: no in-flight task with task_id {child_id}"
 
-
-@pytest.mark.asyncio
-async def test_cancel_evicted_native_subagent_503_is_unconfirmed() -> None:
-    """Evicted stop 503 must not report ``absent`` as if the pane were gone."""
-    child_id = "conv_child_evicted_503"
-    posts, output = await _drive_cancel_matrix_row(
-        parent_id="conv_owner_evicted_503",
-        child_id=child_id,
-        wrapper_label="goose-native-ui",
-        status="running",
-        http_status=503,
-        evicted=True,
-        requesting_parent="conv_owner_evicted_503",
-    )
-    assert posts == [{"type": "stop_session", "data": {}}]
-    _assert_unconfirmed_hard_stop(output, task_id=child_id)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler_503), base_url="http://server"
+    ) as client_503:
+        out_503 = json.loads(
+            await _cancel_subagent_task(
+                {"task_id": child_id},
+                conversation_id=parent_id,
+                server_client=client_503,
+            )
+        )
+    assert out_503["cancelled"] is False
+    assert out_503["cancel_requested"] is True
+    assert out_503["cancel_confirmed"] is False
+    assert out_503["best_effort"] is True
+    assert out_503["task_id"] == child_id
 
 
 def test_session_status_to_task_status_maps_known_values() -> None:
@@ -20117,29 +19776,38 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
 
 @pytest.mark.asyncio
 async def test_sys_cancel_task_on_paneless_subagent_mirror_never_reports_cancelled() -> None:
-    """sys_cancel_task on a pane-less *-subagent mirror returns false."""
+    """sys_cancel_task delegates mirror cancel to subtree-cancel and keeps stop_route."""
     from omnigent.runner import subagent_work, tool_dispatch
 
     parent_id = "conv_parent_t17"
     child_id = "conv_child_t17"
     evicted_id = "conv_evicted_t17"
-    stop_posts: list[str] = []
+    subtree_posts: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/stop"):
-            stop_posts.append(request.url.path)
-            return httpx.Response(200, json={"status": "idle"})
-        if request.method == "GET" and request.url.path == f"/v1/sessions/{evicted_id}":
+        if request.method == "POST" and request.url.path.endswith("/subtree-cancel"):
+            target_id = request.url.path.split("/")[-2]
+            subtree_posts.append(target_id)
             return httpx.Response(
                 200,
                 json={
-                    "id": evicted_id,
-                    "parent_session_id": parent_id,
-                    "current_task_status": "in_progress",
-                    "labels": {"omnigent.wrapper": "claude-code-native-ui-subagent"},
+                    "root": target_id,
+                    "generation": 1,
+                    "state": "partial",
+                    "targets": {"not_stoppable": 1},
+                    "unconfirmed": [],
+                    "not_stoppable": [target_id],
+                    "not_stoppable_details": [
+                        {
+                            "session_id": target_id,
+                            "owner_id": parent_id,
+                            "stop_route": "parent_session_interrupt",
+                        }
+                    ],
+                    "legacy": False,
                 },
             )
-        return httpx.Response(200, json={})
+        return httpx.Response(404, json={})
 
     subagent_work.unregister_subagent_work_for_session(parent_id)
     subagent_work.unregister_subagent_work_for_session(child_id)
@@ -20172,7 +19840,7 @@ async def test_sys_cancel_task_on_paneless_subagent_mirror_never_reports_cancell
         tracked = json.loads(tracked_raw)
         assert tracked["cancelled"] is False
         assert tracked["cancel_confirmed"] is False
-        assert tracked["best_effort"] is True
+        assert tracked["partial"] is True
         assert tracked["stop_route"] == "parent_session_interrupt"
         assert entry.status == "running"
 
@@ -20180,8 +19848,9 @@ async def test_sys_cancel_task_on_paneless_subagent_mirror_never_reports_cancell
         evicted = json.loads(evicted_raw)
         assert evicted["cancelled"] is False
         assert evicted["cancel_confirmed"] is False
+        assert evicted["partial"] is True
         assert evicted["stop_route"] == "parent_session_interrupt"
-        assert stop_posts == []
+        assert subtree_posts == [child_id, evicted_id]
     finally:
         subagent_work.unregister_subagent_work_for_session(parent_id)
         subagent_work.unregister_subagent_work_for_session(child_id)

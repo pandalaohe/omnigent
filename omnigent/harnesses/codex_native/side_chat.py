@@ -655,7 +655,11 @@ async def open_side_chat_on_client(
 
 
 async def interrupt_side_turn(
-    codex_client: CodexAppServerClient, child_thread_id: str, turn_id: str
+    codex_client: CodexAppServerClient,
+    child_thread_id: str,
+    turn_id: str,
+    *,
+    raise_on_stale: bool = False,
 ) -> None:
     """Interrupt the observed child turn without cancelling a newer turn or its parent."""
     from omnigent.harnesses.codex_native.app_server import (
@@ -668,7 +672,7 @@ async def interrupt_side_turn(
             "turn/interrupt", {"threadId": child_thread_id, "turnId": turn_id}
         )
     except CodexAppServerResponseError as exc:
-        if not is_stale_active_turn_error(exc):
+        if raise_on_stale or not is_stale_active_turn_error(exc):
             raise
 
 

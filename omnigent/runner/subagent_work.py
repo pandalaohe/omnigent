@@ -258,6 +258,8 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    dispatch_generation: int = 0
+    disposed_reason: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -441,6 +443,43 @@ def _resolve_succeeded_parent(parent_session_id: str) -> str:
     return parent_session_id
 
 
+# Runner-supplied hooks for cancel-generation stamping and disposal.
+_turn_stamp_provider: Callable[[str], int] | None = None
+_cancel_generation_provider: Callable[[str], int] | None = None
+
+
+def set_cancel_generation_providers(
+    *,
+    turn_stamp: Callable[[str], int] | None,
+    known_generation: Callable[[str], int] | None,
+) -> None:
+    """Bind the runner's turn-stamp and known-cancel-generation readers."""
+    global _turn_stamp_provider, _cancel_generation_provider
+    _turn_stamp_provider = turn_stamp
+    _cancel_generation_provider = known_generation
+
+
+def dispose_subagent_work_before_generation(
+    parent_session_id: str, generation: int
+) -> list[_SubagentWorkEntry]:
+    """Mark every work entry for *parent_session_id* older than *generation* disposed."""
+    disposed: list[_SubagentWorkEntry] = []
+    for child_id in list(_subagent_work_by_parent.get(parent_session_id, ())):
+        entry = _subagent_work_by_child.get(child_id)
+        if entry is None or entry.dispatch_generation >= generation:
+            continue
+        entry.delivered = True
+        entry.disposed_reason = "subtree_cancelled"
+        disposed.append(entry)
+    for child_id, provisional in list(_provisional_cancelled_subagent_work.items()):
+        if (
+            provisional.parent_session_id == parent_session_id
+            and provisional.dispatch_generation < generation
+        ):
+            _provisional_cancelled_subagent_work.pop(child_id, None)
+    return disposed
+
+
 def register_subagent_work(
     *,
     parent_session_id: str,
@@ -458,6 +497,7 @@ def register_subagent_work(
     flow_neutral: bool = False,
     recovered: bool = False,
     prior_result_key: str | None = None,
+    dispatch_generation: int | None = None,
 ) -> _SubagentWorkEntry:
     """
     Register one running sub-agent dispatch.
@@ -525,6 +565,17 @@ def register_subagent_work(
         if native_origin not in (None, CODEX_NATIVE_ORIGIN_UNKNOWN)
         else (prior.native_origin if prior is not None else CODEX_NATIVE_ORIGIN_UNKNOWN)
     )
+    resolved_dispatch_generation = (
+        dispatch_generation
+        if dispatch_generation is not None
+        else (_turn_stamp_provider(parent_session_id) if _turn_stamp_provider is not None else 0)
+    )
+    known_parent_gen = (
+        _cancel_generation_provider(parent_session_id)
+        if _cancel_generation_provider is not None
+        else 0
+    )
+    born_disposed = resolved_dispatch_generation < known_parent_gen
     entry = _SubagentWorkEntry(
         parent_session_id=parent_session_id,
         child_session_id=child_session_id,
@@ -541,6 +592,9 @@ def register_subagent_work(
         registered_by=registered_by,
         native_origin=resolved_native_origin,
         recovered=recovered,
+        dispatch_generation=resolved_dispatch_generation,
+        delivered=born_disposed,
+        disposed_reason="subtree_cancelled" if born_disposed else None,
     )
     _drained_delivered_subagent_results.pop(child_session_id, None)
     if registered_by is not None:
@@ -1139,6 +1193,8 @@ def entry_owes_parent_wake(entry: _SubagentWorkEntry, parent_harness: str | None
         ``"codex-native"``, or ``None`` when its spec is not cached yet.
     :returns: ``True`` when the entry owes the parent a wake.
     """
+    if entry.disposed_reason is not None:
+        return False
     codex_internal = is_codex_native_subagent_wrapper(entry.wrapper_label) or (
         parent_harness == _CODEX_NATIVE_HARNESS
     )
@@ -1651,6 +1707,22 @@ def mark_subagent_work_terminal(
             delivered_now=False,
             reason=_SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH,
         )
+    if entry.disposed_reason is not None or (
+        _cancel_generation_provider is not None
+        and entry.dispatch_generation < _cancel_generation_provider(entry.parent_session_id)
+    ):
+        entry.status = status
+        entry.output = output
+        entry.completed_at = time.time()
+        entry.delivered = True
+        if entry.disposed_reason is None:
+            entry.disposed_reason = "subtree_cancelled"
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=True,
+            delivered_now=False,
+            reason=entry.disposed_reason,
+        )
     if (
         entry.launch_timed_out
         and status == "cancelled"
@@ -1831,11 +1903,19 @@ def _deliver_corrected_completion(
         placement_label=cancelled_entry.placement_label,
         registered_by=cancelled_entry.registered_by,
         native_origin=cancelled_entry.native_origin,
+        dispatch_generation=cancelled_entry.dispatch_generation,
     )
     entry.status = "completed"
     entry.output = output
     entry.completed_at = time.time()
     entry.corrected_status = cancelled_entry.status
+    if entry.disposed_reason is not None:
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=True,
+            delivered_now=False,
+            reason=entry.disposed_reason,
+        )
     return _deliver_subagent_completion(entry, result_key)
 
 
@@ -1854,6 +1934,13 @@ def _deliver_subagent_completion(
     :returns: Delivery acknowledgement describing whether the payload is
         confirmed in the parent inbox.
     """
+    if entry.disposed_reason is not None:
+        return _SubagentDeliveryAck(
+            entry=entry,
+            delivered=True,
+            delivered_now=False,
+            reason=entry.disposed_reason,
+        )
     if entry.delivered:
         return _SubagentDeliveryAck(
             entry=entry,
@@ -1899,6 +1986,7 @@ def _deliver_subagent_completion(
         "status": entry.status,
         "output": output,
         "placement_label": entry.placement_label,
+        "dispatch_generation": entry.dispatch_generation,
     }
     if entry.terminal is not None:
         payload["terminal"] = entry.terminal.model_dump(mode="json")
@@ -2149,6 +2237,7 @@ async def _deliver_subagent_wake_post(
     *,
     created_by: str | None = None,
     workflow_answer_id: str | None = None,
+    wake_generation: int | None = None,
 ) -> bool:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
@@ -2171,11 +2260,13 @@ async def _deliver_subagent_wake_post(
         failed (transport error, timeout, or non-2xx response).
     """
     attribution_created_by = created_by
-    message = {
+    message: dict[str, Any] = {
         "role": "user",
         "content": [{"type": "input_text", "text": notice}],
         "runtime_notice": True,
     }
+    if wake_generation is not None:
+        message["wake_generation"] = wake_generation
     if workflow_answer_id is not None:
         from omnigent.entities.workflow_questions import workflow_answer_input_id
 
@@ -2216,6 +2307,8 @@ async def _deliver_subagent_wake_post(
                     receipt = resp.json()
                 except ValueError:
                     return False
+                if isinstance(receipt, dict) and receipt.get("reason") == "subtree_cancelled":
+                    return True
                 return (
                     isinstance(receipt, dict)
                     and receipt.get("denied") is not True
