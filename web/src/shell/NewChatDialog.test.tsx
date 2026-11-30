@@ -2920,8 +2920,9 @@ describe("NewChatLandingScreen cached picker preview", () => {
       expect(body).toMatchObject({
         model_override: "opus",
         reasoning_effort: "max",
-        terminal_launch_args: ["--permission-mode", "plan"],
+        permission_mode: "plan",
       });
+      expect(body.terminal_launch_args).toBeUndefined();
     },
   );
 

@@ -125,6 +125,10 @@ vi.mock("@/hooks/useAgents", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentsModule>()),
   useSessionAgent: () => ({ data: undefined, isError: false }),
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 
 // HostBadge now lives in the status-line tray (left of the worktree branch).
 // It reads the session's host binding via these hooks; stub them so the badge

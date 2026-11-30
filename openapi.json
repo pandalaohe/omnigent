@@ -13220,6 +13220,7 @@
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
+            "session.compaction_count.changed": "#/components/schemas/SessionCompactionCountChangedEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
             "session.heartbeat": "#/components/schemas/SessionHeartbeatEvent",
             "session.input.consumed": "#/components/schemas/SessionInputConsumedEvent",
@@ -13345,6 +13346,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionStandingApprovalEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCompactionCountChangedEvent"
           },
           {
             "$ref": "#/components/schemas/SessionJournalAppendedEvent"
@@ -13797,6 +13801,34 @@
           "mode"
         ],
         "title": "SessionCollaborationModeEvent",
+        "type": "object"
+      },
+      "SessionCompactionCountChangedEvent": {
+        "description": "A persisted compaction or in-place clear changed the current round's count.",
+        "properties": {
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.compaction_count.changed",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "SessionCompactionCountChangedEvent",
         "type": "object"
       },
       "SessionCompactionItem": {
@@ -28755,7 +28787,7 @@
     },
     "/v1/hosts/{host_id}/codex-rate-limits": {
       "get": {
-        "description": "Return the live Host's sanitized Codex subscription quota snapshot.",
+        "description": "Return the Host's Codex quota snapshot, scoped to a session's route pool.",
         "operationId": "get_host_codex_rate_limits_v1_hosts__host_id__codex_rate_limits_get",
         "parameters": [
           {
@@ -28765,6 +28797,38 @@
             "schema": {
               "title": "Host Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Model"
             }
           }
         ],
@@ -46166,6 +46230,95 @@
           }
         },
         "summary": "Search Environment Content",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}/files-index": {
+      "get": {
+        "description": "Return a bounded, .gitignore-aware cached list of workspace files for quick-open.",
+        "operationId": "list_environment_files_index_v1_sessions__session_id__resources_environments__environment_id__files_index_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "title": "Environment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 5000,
+              "maximum": 20000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Environment Files Index",
         "tags": [
           "session_resources"
         ]
