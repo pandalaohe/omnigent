@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
+from typing import TYPE_CHECKING
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
@@ -24,14 +28,19 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
-from omnigent.server.schemas import SkillSummary
+from omnigent.server.schemas import AgentCommandSummary, SkillSummary
 from omnigent.spec.skill_sources import framework_skills
 from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
 
+if TYPE_CHECKING:
+    from omnigent.runner.routing import RunnerRouter
+
+_logger = logging.getLogger(__name__)
 _SKILLS_TIMEOUT_S = 15.0
+_AGENT_COMMANDS_TIMEOUT_S = 3.0
 
 
 class SkillsResponse(BaseModel):
@@ -40,6 +49,11 @@ class SkillsResponse(BaseModel):
     skills: list[SkillSummary]
     # Sources the host could not read; non-empty means ``skills`` is incomplete.
     warnings: list[str] = Field(default_factory=list)
+    # Live slash commands advertised dynamically by the session's running agent (ACP).
+    agent_commands: list[AgentCommandSummary] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
 
 def create_skills_router(
@@ -51,6 +65,7 @@ def create_skills_router(
     agent_cache: AgentCache | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    runner_router: RunnerRouter | None = None,
 ) -> APIRouter:
     """Build the discovery route, mounted under ``/v1``."""
     router = APIRouter()
@@ -82,6 +97,7 @@ def create_skills_router(
         agent_version = sub_agent_name = None
         spec: AgentSpec | None = None
         host = None
+        conv = None
         if session_id is not None:
             if any(value is not None for value in (host_id, harness, path, agent_id)):
                 raise HTTPException(
@@ -205,9 +221,84 @@ def create_skills_router(
                 for skill in framework_skills(framework_spec, workflows_enabled=workflows_enabled)
                 if skill.name not in listed
             ]
-        return SkillsResponse(skills=skills, warnings=result.warnings)
+        agent_commands: list[AgentCommandSummary] = []
+        if session_id is not None and conv is not None and runner_router is not None:
+            agent_commands = await _fetch_acp_agent_commands(
+                session_id=session_id,
+                conv=conv,
+                runner_router=runner_router,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+        return SkillsResponse(
+            skills=skills,
+            warnings=result.warnings,
+            agent_commands=agent_commands or None,
+        )
 
     return router
+
+
+async def _fetch_acp_agent_commands(
+    *,
+    session_id: str,
+    conv: object,
+    runner_router: RunnerRouter,
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+) -> list[AgentCommandSummary]:
+    """Fetch live ACP ``available_commands_update`` entries from the bound runner."""
+    from omnigent.server.routes._sessions.helpers import _get_runner_client, _resolve_harness
+
+    session_harness = canonicalize_harness(
+        await asyncio.to_thread(
+            _resolve_harness,
+            conv,  # type: ignore[arg-type]
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+    )
+    if not is_acp_harness(session_harness):
+        return []
+    try:
+        client = await _get_runner_client(
+            session_id,
+            runner_router,
+            conversation=conv,  # type: ignore[arg-type]
+        )
+        if client is None:
+            return []
+        response = await client.get(
+            f"/v1/sessions/{session_id}/available-commands",
+            timeout=_AGENT_COMMANDS_TIMEOUT_S,
+        )
+        if response.status_code != 200:
+            return []
+        raw_commands = response.json().get("commands", [])
+        if not isinstance(raw_commands, list):
+            return []
+        out: list[AgentCommandSummary] = []
+        for entry in raw_commands:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            description = entry.get("description")
+            out.append(
+                AgentCommandSummary(
+                    name=name.strip(),
+                    description=description if isinstance(description, str) else "",
+                )
+            )
+        return out
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        _logger.debug(
+            "ACP available-commands lookup skipped for session=%s",
+            session_id,
+            exc_info=True,
+        )
+        return []
 
 
 async def request_host_skills(
