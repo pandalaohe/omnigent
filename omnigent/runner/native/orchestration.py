@@ -4408,7 +4408,7 @@ async def _post_agent_control_launch_confirm(
     tier: str,
 ) -> None:
     """Confirm Antigravity native's launched permission tier as ready on the server."""
-    if server_client is None or not callable(getattr(server_client, "post", None)):
+    if server_client is None:
         return
     quoted_id = urllib.parse.quote(session_id, safe="")
     try:

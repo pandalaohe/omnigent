@@ -367,6 +367,9 @@ class _Preferences:
     def get(self, _user_id: str) -> dict[str, object] | None:
         return {"version": 1, "settings": {"session_collab": self.settings}}
 
+    def read_agent_controls(self, _user_id: str) -> tuple[dict[str, object] | None, bool]:
+        return None, False
+
 
 @pytest.mark.parametrize("bundled", [False, True])
 @pytest.mark.parametrize("mode", ["off", "subagents", "all"])

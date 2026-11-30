@@ -721,6 +721,10 @@ class FakePreferencesStore:
     def get(self, user_id: str) -> dict[str, Any]:
         return {"settings": {"calling_defaults": self.master}}
 
+    def read_agent_controls(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
+        del user_id
+        return None, False
+
 
 class FakeCatalogStore:
     """Serves cached ``(host, harness)`` catalog rows from a fixed list."""

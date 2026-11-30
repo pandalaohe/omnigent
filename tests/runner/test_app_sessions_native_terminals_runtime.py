@@ -3918,6 +3918,10 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
                 request=httpx.Request("GET", url),
             )
 
+        async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+            del json
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
     class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None
 
@@ -4122,6 +4126,10 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
             del json
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
+        async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+            del json
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
     class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None
 
@@ -4274,6 +4282,10 @@ async def test_auto_create_antigravity_prepends_gemini_dir_to_generated_flags(
         async def patch(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
             del json
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
+
+        async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+            del json
+            return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     class _FakeResourceRegistry(SessionResourceRegistry):
         terminal_registry = None

@@ -941,8 +941,6 @@ def _parse_steer_refused_response(resp: httpx.Response) -> SteerRefusedError | N
     """Return :class:`SteerRefusedError` if *resp* is a 409 refusal or 502 ambiguous steer."""
     if resp.status_code not in (409, 502):
         return None
-    if not callable(getattr(resp, "json", None)):
-        return None
     try:
         payload = resp.json()
     except ValueError:
@@ -973,8 +971,6 @@ def _parse_steer_refused_response(resp: httpx.Response) -> SteerRefusedError | N
 
 def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
     """Extract optional ``delivery_outcome`` from a 2xx runner response."""
-    if not callable(getattr(resp, "json", None)):
-        return None
     try:
         payload = resp.json()
     except ValueError:
@@ -17961,9 +17957,7 @@ async def _create_session_from_existing_agent_impl(
 
     owner_controls_doc: dict[str, Any] | None = None
     _prefs_store_for_create = getattr(request.app.state, "user_preferences_store", None)
-    if _prefs_store_for_create is not None and callable(
-        getattr(_prefs_store_for_create, "read_agent_controls", None)
-    ):
+    if _prefs_store_for_create is not None:
         owner_controls_doc, _ = await asyncio.to_thread(
             _prefs_store_for_create.read_agent_controls, user_id or RESERVED_USER_LOCAL
         )
