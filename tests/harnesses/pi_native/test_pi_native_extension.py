@@ -5313,6 +5313,64 @@ def test_session_start_posts_model_options_from_registry(tmp_path: Path) -> None
     _run_extension_script(node, _extension_path(), script)
 
 
+def test_session_start_posts_per_model_efforts(tmp_path: Path) -> None:
+    """``external_model_options`` projects each model's reasoning capability into ``efforts``."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the pi-native extension e2e test")
+
+    script = (
+        _MODEL_SWITCH_HARNESS
+        + r"""
+(async () => {
+  const customModels = [
+    {
+      provider: "omnigent",
+      id: "plain-model",
+      name: "Plain",
+      reasoning: false,
+    },
+    {
+      provider: "omnigent",
+      id: "capped-model",
+      name: "Capped",
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: "low",
+        medium: "medium",
+        high: "high",
+        xhigh: "xhigh",
+      },
+    },
+    {
+      provider: "omnigent",
+      id: "unknown-model",
+      name: "Unknown",
+    },
+  ];
+  ctx.modelRegistry.getAvailable = () => customModels;
+  ctx.model = customModels[0];
+  await handlers.session_start({}, ctx);
+
+  const opts = posted.filter((e) => e.type === "external_model_options");
+  assert.equal(opts.length, 1, JSON.stringify(posted));
+  const byId = Object.fromEntries(opts[0].data.models.map((m) => [m.id, m]));
+  assert.deepEqual(byId["omnigent/plain-model"].efforts, ["none"]);
+  assert.deepEqual(byId["omnigent/capped-model"].efforts, ["low", "medium", "high", "xhigh"]);
+  assert.equal("efforts" in byId["omnigent/unknown-model"], false);
+  finish();
+})().catch((error) => {
+  finish();
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    )
+    _run_extension_script(node, _extension_path(), script)
+
+
 def test_session_start_scoped_models_curate_model_options(tmp_path: Path) -> None:
     """
     A session with a resolved model scope posts THAT scope, not the registry.

@@ -7487,6 +7487,30 @@ def test_clean_pi_env_rejects_inherited_session_identity(monkeypatch) -> None:
     assert "PI_SESSION_ID" not in _clean_pi_env()
 
 
+def test_clean_pi_env_synthesizes_tmpdir_from_temp_on_windows(monkeypatch) -> None:
+    from omnigent.inner import pi_executor as pi_mod
+
+    monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setenv("TEMP", r"C:\Temp\omnigent-temp")
+    monkeypatch.setenv("TMP", r"C:\Temp\fallback")
+
+    # On POSIX, TEMP/TMP do not fabricate TMPDIR.
+    monkeypatch.setattr(pi_mod, "IS_WINDOWS", False)
+    assert "TMPDIR" not in pi_mod._clean_pi_env()
+
+    # On Windows, TMPDIR is populated from TEMP, falling back to TMP.
+    monkeypatch.setattr(pi_mod, "IS_WINDOWS", True)
+    env = pi_mod._clean_pi_env()
+    assert env["TMPDIR"] == r"C:\Temp\omnigent-temp"
+
+    monkeypatch.delenv("TEMP", raising=False)
+    assert pi_mod._clean_pi_env()["TMPDIR"] == r"C:\Temp\fallback"
+
+    # An explicit TMPDIR wins over TEMP/TMP.
+    monkeypatch.setenv("TMPDIR", r"C:\CustomTmp")
+    assert pi_mod._clean_pi_env()["TMPDIR"] == r"C:\CustomTmp"
+
+
 def test_redact_argv_for_log_hides_system_prompt() -> None:
     """``_redact_argv_for_log`` replaces the system-prompt value with a
     length-only placeholder while leaving every other flag visible."""

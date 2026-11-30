@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -233,6 +234,20 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
         except ValueError:
             return "unknown"
         return observed.mode if observed.runner_id == session.runner_id else "unknown"
+    from omnigent.acp_cli_harnesses import is_acp_harness
+    from omnigent.sdk_permission_modes import ACP_SESSION_MODE_LABEL_KEY
+    from omnigent.server.permission_tiers import permission_tier_active, read_permission_state
+
+    if is_acp_harness(harness):
+        if permission_tier_active(harness, session.labels):
+            try:
+                state = read_permission_state(session.labels, harness=harness)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+            else:
+                return state.tier if state.status == "ready" else "unknown"
+        mode = session.labels.get(ACP_SESSION_MODE_LABEL_KEY)
+        return mode.strip() if isinstance(mode, str) and mode.strip() else None
     return _inheritable_permission_mode(session, harness)
 
 

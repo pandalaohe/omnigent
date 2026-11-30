@@ -598,13 +598,15 @@ export function SessionHarnessPicker({
   const cycleEffortHarness =
     sessionHarness === "pi"
       ? "pi"
-      : modelPickerKind === "codex"
-        ? "codex-native"
-        : modelPickerKind === "devin"
-          ? "devin-native"
-          : modelPickerKind === "sdk"
-            ? sessionHarness
-            : null;
+      : modelPickerKind === "pi"
+        ? "pi-native"
+        : modelPickerKind === "codex"
+          ? "codex-native"
+          : modelPickerKind === "devin"
+            ? "devin-native"
+            : modelPickerKind === "sdk"
+              ? sessionHarness
+              : null;
   const levelsForCycleModel = (model: string | null) =>
     effortLevelsFor(cycleEffortHarness, codexModelOptions, model) ?? availableEfforts;
   const cycleEffortLevels = levelsForCycleModel(cycleModel);

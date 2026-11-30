@@ -13,6 +13,7 @@ import {
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import { codexEffortLevelsForModel } from "@/lib/codexNativeModels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { effortLevelsFor } from "@/lib/modelEffortOptions";
 import { MODEL_CATALOG_BROWSE_MIN, groupByModelCreator } from "@/lib/modelCreators";
 import type { NativeModelOption } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -185,7 +186,12 @@ export function nativeEffortOptions(
   model: string | null | undefined,
 ): { value: string; label: string }[] | null {
   if (harness === "claude-native") return CLAUDE_NATIVE_EFFORTS;
-  if (harness === "pi-native") return PI_NATIVE_EFFORTS;
+  if (harness === "pi-native") {
+    return (effortLevelsFor("pi-native", modelOptions, model) ?? []).map((value) => ({
+      value,
+      label: normalizeEffortLabel(value),
+    }));
+  }
   if (harness !== "codex-native" && harness !== "devin-native") return null;
   const effortModel = model || modelOptions.find((option) => option.isDefault)?.id;
   return codexEffortLevelsForModel(modelOptions, effortModel).map((value) => ({

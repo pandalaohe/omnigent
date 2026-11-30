@@ -47,7 +47,7 @@ describe("effortLevelsFor", () => {
     ["claude-native", ["low", "medium", "high", "xhigh", "max"]],
     ["codex-native", ["low", "high"]],
     ["devin-native", ["low", "high"]],
-    ["pi-native", ["none", "minimal", "low", "medium", "high", "xhigh", "max"]],
+    ["pi-native", ["low", "high"]],
     ["pi", ["low", "high"]],
     ["claude-sdk", ["low", "medium", "high", "xhigh", "max"]],
     ["codex", ["low", "high"]],
@@ -66,6 +66,39 @@ describe("effortLevelsFor", () => {
     expect(effortLevelsFor("pi", models, "second/available")).toEqual(["high", "max"]);
     expect(startEffortLevelsFor("pi", models, "no-reasoning")).toEqual(["none"]);
     expect(reconcileEffortOnModelChange("pi", models, "no-reasoning", "high")).toBeNull();
+  });
+
+  it("filters pi-native efforts per model and falls back when a model omits metadata", () => {
+    const models = [
+      { id: "prov/reasoning", isDefault: true, efforts: ["low", "high"] },
+      { id: "prov/plain", efforts: ["none"] },
+      { id: "prov/unknown" },
+    ];
+    expect(effortLevelsFor("pi-native", models, "prov/reasoning")).toEqual(["low", "high"]);
+    expect(effortLevelsFor("pi-native", models, "prov/plain")).toEqual(["none"]);
+    expect(effortLevelsFor("pi-native", models, null)).toEqual(["low", "high"]);
+    expect(effortLevelsFor("pi-native", models, "prov/unknown")).toEqual([
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(effortLevelsFor("pi-native", [], null)).toEqual([
+      "none",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(reconcileEffortOnModelChange("pi-native", models, "prov/plain", "high")).toBeNull();
+    expect(reconcileEffortOnModelChange("pi-native", models, "prov/reasoning", "high")).toBe(
+      "high",
+    );
   });
 
   it("uses the selected model's efforts and leaves unknown models empty", () => {
@@ -87,7 +120,8 @@ describe("reconcileEffortOnModelChange", () => {
     ["codex", null, "high", null],
     ["devin-native", "model-b", "high", "high"],
     ["claude-native", "model-b", "high", "high"],
-    ["pi-native", "model-b", "high", "high"],
+    ["pi-native", "model-b", "high", null],
+    ["pi-native", "model-a", "high", "high"],
     ["claude-sdk", "model-b", "high", "high"],
     [null, "model-b", "high", "high"],
   ])("reconciles %s on %s", (harness, model, effort, expected) => {

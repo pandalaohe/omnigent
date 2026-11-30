@@ -103,13 +103,27 @@ def test_native_harnesses_resume_warm() -> None:
 
 def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     # Native executors deliver files as an "[Attached: <path>]" marker their CLI
-    # reads; claude-sdk's CLI reads it from the session workspace cwd.
+    # reads; claude-sdk, pi, and ag-acp read workspace-relative paths via their
+    # file tools in the session cwd, while generic ACP binaries stay opt-in.
+    caps = harness_capabilities()
     declared = {
-        harness
-        for harness, capability in harness_capabilities().items()
-        if capability.workspace_file_mentions
+        harness for harness, capability in caps.items() if capability.workspace_file_mentions
     }
-    assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
+    assert declared == {agent.harness for agent in native_agents()} | {
+        "claude-sdk",
+        "pi",
+        "ag-acp",
+    }
+    for harness in ("acp", "grok", "jcode"):
+        assert caps[harness].workspace_file_mentions is None, harness
+
+
+def test_pi_harnesses_declare_hook_elicitation() -> None:
+    """Both Pi harnesses evaluate TOOL_CALL policies through their extension hook."""
+    caps = harness_capabilities()
+    for harness in ("pi", "pi-native"):
+        assert caps[harness].elicitation is Elicitation.HOOK, harness
+        assert caps[harness].as_dict()["elicitation"] == "hook", harness
 
 
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:

@@ -84,6 +84,7 @@ from omnigent.server.schemas import (
     RetryErrorDetail,
     RetryEvent,
     ServerStreamEvent,
+    SessionModelEvent,
     StartupClaimRequestEvent,
     Usage,
 )
@@ -654,7 +655,7 @@ class TurnContext:
             self._event_queue.put_nowait(event)
             return
         if not isinstance(event, HeartbeatEvent):
-            if not isinstance(event, RetryEvent) and not (
+            if not isinstance(event, (RetryEvent, SessionModelEvent)) and not (
                 isinstance(event, PolicyEvaluationRequestEvent)
                 and event.phase == "PHASE_LLM_REQUEST"
             ):

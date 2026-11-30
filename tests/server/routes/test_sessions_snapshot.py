@@ -2371,7 +2371,11 @@ async def test_session_snapshot_serves_pi_model_options_from_extension_push(
             type="external_model_options",
             data={
                 "models": [
-                    {"id": "databricks-claude-sonnet-4-6", "displayName": "Sonnet 4.6"},
+                    {
+                        "id": "databricks-claude-sonnet-4-6",
+                        "displayName": "Sonnet 4.6",
+                        "efforts": ["low", "medium", "high"],
+                    },
                     {"id": "anthropic-claude-opus-4-1", "displayName": "Opus 4.1"},
                 ]
             },
@@ -2390,6 +2394,8 @@ async def test_session_snapshot_serves_pi_model_options_from_extension_push(
         "anthropic-claude-opus-4-1",
     ]
     assert snapshot.model_options[0].displayName == "Sonnet 4.6"
+    assert snapshot.model_options[0].model_dump()["efforts"] == ["low", "medium", "high"]
+    assert "efforts" not in snapshot.model_options[1].model_dump()
 
 
 @pytest.mark.asyncio

@@ -45,6 +45,7 @@ from omnigent.inner.executor import (
     Message,
     ReasoningChunk,
     SessionModeChanged,
+    SessionModelChanged,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
@@ -89,6 +90,7 @@ from omnigent.server.schemas import (
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
     SDKPeerReceiptEvent,
+    SessionModelEvent,
     SessionPermissionModeEvent,
     StartupProofEvent,
 )
@@ -1721,6 +1723,15 @@ class ExecutorAdapter(HarnessApp):
                     harness="acp",
                     requested_mode=event.requested_mode,
                     selection_id=event.selection_id,
+                )
+            )
+        elif isinstance(event, SessionModelChanged):
+            ctx.emit(
+                SessionModelEvent(
+                    type="session.model",
+                    conversation_id=ctx.session_id or self._session_key,
+                    model=event.model,
+                    reported=True,
                 )
             )
         elif isinstance(event, TextChunk):
