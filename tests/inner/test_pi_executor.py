@@ -4106,7 +4106,9 @@ def test_controlled_rpc_launch_loads_guard_through_regular_cli(
     tmp_path, monkeypatch, permission_tier
 ):
     monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
-    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda _: (1, 3, 0))
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (1, 3, 0)
+    )
     bridge = tmp_path / "bridge"
     bridge.mkdir()
     write_host_permission_state(
