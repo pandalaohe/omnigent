@@ -10097,6 +10097,9 @@ async def test_pi_harness_clear_route_auth_session_and_closes_executor(
     from omnigent.inner.executor import Executor, TextChunk, TurnComplete
 
     closed_keys: list[str] = []
+    turn_started = asyncio.Event()
+    turn_release = asyncio.Event()
+    block_turn = False
 
     class _FakePiExecutor(Executor):
         async def close_session(self, session_key: str) -> None:
@@ -10104,6 +10107,9 @@ async def test_pi_harness_clear_route_auth_session_and_closes_executor(
 
         async def run_turn(self, *args: object, **kwargs: object):
             del args, kwargs
+            if block_turn:
+                turn_started.set()
+                await turn_release.wait()
             yield TextChunk(text="ok")
             yield TurnComplete()
 
@@ -10129,6 +10135,22 @@ async def test_pi_harness_clear_route_auth_session_and_closes_executor(
             json={"type": "message", "role": "user", "content": "hi", "model": "m"},
         )
         assert init_turn.status_code == 200
+
+        # Active turn refuses /clear with 409.
+        block_turn = True
+        busy_turn = asyncio.create_task(
+            client.post(
+                "/v1/sessions/conv-pi-1/events",
+                headers=headers,
+                json={"type": "message", "role": "user", "content": "busy", "model": "m"},
+            )
+        )
+        await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+        busy_clear = await client.post("/v1/sessions/conv-pi-1/clear", headers=headers)
+        assert busy_clear.status_code == 409
+        turn_release.set()
+        assert (await busy_turn).status_code == 200
+        block_turn = False
 
         cleared = await client.post("/v1/sessions/conv-pi-1/clear", headers=headers)
         assert cleared.status_code == 200

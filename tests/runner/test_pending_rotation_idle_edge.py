@@ -1151,3 +1151,99 @@ async def test_ag_acp_handover_rotation_recovery_releases_and_reconciles() -> No
         res = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
         assert res.json() == {"status": "superseded"}
         assert reconcile_server.released == []
+
+    # 3. Malformed JSON on HTTP 200 /succession reconciles and releases claim when not archived.
+    bad_json_server = _RotationServerClient(harness="ag-acp")
+    orig_bad_post = bad_json_server.post
+
+    async def post_malformed_200(url: str, **kwargs: Any) -> httpx.Response:
+        if url.endswith("/succession"):
+            bad_json_server.succession.append(kwargs["json"])
+            return httpx.Response(
+                200,
+                content=b"{not-json",
+                request=httpx.Request("POST", f"http://test{url}"),
+            )
+        return await orig_bad_post(url, **kwargs)
+
+    bad_json_server.post = post_malformed_200  # type: ignore[method-assign]
+    app3 = _build_app(bad_json_server)
+    async with _runner_client(app3, permission_harness="ag-acp") as client:
+        await _seed_session(client)
+        res3 = await client.post(f"/v1/sessions/{CONV_ID}/pending-rotation")
+        assert res3.json() == {"status": "not_requested"}
+        assert bad_json_server.released == ["0"]
+
+
+@pytest.mark.asyncio
+async def test_cold_history_load_fails_closed_when_clear_metadata_unavailable() -> None:
+    """When session metadata returns 503, cold history loader does not replay pre-clear items."""
+    from tests.runner.conftest import _ordered_user_texts, _sse
+
+    class _UnavailableMetaServerClient(_RotationServerClient):
+        def __init__(self) -> None:
+            super().__init__(harness="ag-acp", rotate_label=None)
+            self.items_requested = 0
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            path = url.split("?")[0]
+            if path.endswith("/items"):
+                self.items_requested += 1
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", f"http://test{url}"),
+                    json={
+                        "data": [
+                            {
+                                "id": "item_pre_1",
+                                "type": "message",
+                                "data": {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "input_text", "text": "secret pre-clear"}
+                                    ],
+                                },
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                )
+            if path == f"/v1/sessions/{CONV_ID}":
+                return httpx.Response(
+                    503,
+                    request=httpx.Request("GET", f"http://test{url}"),
+                    json={"error": "unavailable"},
+                )
+            return await super().get(url, **kwargs)
+
+    server = _UnavailableMetaServerClient()
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_failclosed"}}),
+            _sse({"type": "response.output_text.delta", "delta": "ok"}),
+            _sse({"type": "response.completed", "response": {"id": "resp_failclosed"}}),
+        ]
+    )
+    app = _build_app(server, _FakeProcessManager(harness_client))
+    runner_app._session_histories_ref.pop(CONV_ID, None)
+    try:
+        async with _runner_client(app, permission_harness="ag-acp") as client:
+            await _seed_session(client)
+            assert server.items_requested == 0
+            resp = await client.post(
+                f"/v1/sessions/{CONV_ID}/events",
+                json={
+                    "type": "message",
+                    "content": [{"type": "input_text", "text": "only new turn"}],
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                not harness_client.posted_bodies or CONV_ID in app.state.active_turns
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert server.items_requested == 0
+            assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["only new turn"]
+    finally:
+        runner_app._session_histories_ref.pop(CONV_ID, None)

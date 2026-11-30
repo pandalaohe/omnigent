@@ -7050,6 +7050,31 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
     assert sent[0]["method"] == "session/prompt"
     assert sent[0]["params"]["sessionId"] == "sess-1"
 
+    # Also prove uncached >= cached_read plus nonzero cache_write sums all three buckets.
+    async def fake_send_ok_with_write(payload: dict) -> None:
+        req_id = payload["id"]
+        ex._pending[req_id].set_result(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 12000,
+                        "cachedReadTokens": 4000,
+                        "cachedWriteTokens": 1000,
+                    },
+                },
+            }
+        )
+
+    ex._send = fake_send_ok_with_write  # type: ignore[assignment]
+    ok2 = await ex.keep_warm(attempt_id="a3b", family="antigravity")
+    assert ok2["outcome"] == "ok"
+    assert ok2["input_total"] == 17000
+    assert ok2["cache_read"] == 4000
+    assert ok2["cache_write"] == 1000
+
     # Delegated FS request + permission request + bridged MCP tool call are all vetoed.
     responses: list[dict] = []
 
@@ -7240,6 +7265,70 @@ async def test_acp_harness_clear_route_auth_session_and_keep_warm_admission(
         confirmed = await client.post("/v1/sessions/conv-acp-1/clear", headers=headers)
         assert confirmed.status_code == 200
         assert confirmed.json() == {"cleared": True}
+
+
+@pytest.mark.asyncio
+async def test_acp_clear_fallback_returns_false_when_subprocess_reap_unconfirmed() -> None:
+    """clear_session returns False if session/new fails and close() leaves old_proc unreaped."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    unreaped_proc = Mock(returncode=None)
+    ex._proc = unreaped_proc
+    ex._session_id = "sess-stuck"
+
+    async def fail_session_new() -> str:
+        raise RuntimeError("session/new failed")
+
+    async def close_without_reaping() -> None:
+        # Mirrors POSIX close() clearing self._proc after an unconfirmed kill.
+        ex._proc = None
+
+    ex._ensure_session = fail_session_new  # type: ignore[assignment]
+    ex.close = close_without_reaping  # type: ignore[assignment]
+    assert await ex.clear_session("conv-1") is False
+
+
+@pytest.mark.asyncio
+async def test_acp_keep_warm_cancelled_settles_before_release_and_mcp_close() -> None:
+    """Task cancellation settles/closes keep-warm before releasing veto; close clears MCP cache."""
+    from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"))
+    ex._proc = Mock(returncode=None)
+    ex._session_id = "sess-cancel"
+    ex._active_mode = "default"
+    prompt_sent = asyncio.Event()
+    cancel_veto_observed: list[bool] = []
+    sent_methods: list[str] = []
+
+    async def fake_send(payload: dict) -> None:
+        method = str(payload.get("method", ""))
+        sent_methods.append(method)
+        if method == "session/prompt":
+            prompt_sent.set()
+        elif method == "session/cancel":
+            cancel_veto_observed.append(ex._keep_warm_active)
+            # Settle the pending prompt after receiving session/cancel.
+            for fut in list(ex._pending.values()):
+                if not fut.done():
+                    fut.set_result(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "cancelled"}}
+                    )
+
+    ex._send = fake_send  # type: ignore[assignment]
+    task = asyncio.create_task(ex.keep_warm(attempt_id="a-cancel", family="antigravity"))
+    await asyncio.wait_for(prompt_sent.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "session/cancel" in sent_methods
+    assert cancel_veto_observed == [True]
+    assert ex._keep_warm_active is False
+
+    # OmnigentAcpMcp.close() invalidates cached _acp_servers so a reused executor rebuilds.
+    mcp = OmnigentAcpMcp("test-acp")
+    mcp._acp_servers = [{"name": "omnigent", "command": "/opt/work/bin/python"}]
+    mcp.close()
+    assert mcp._acp_servers is None
 
 
 @pytest.mark.asyncio

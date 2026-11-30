@@ -214,6 +214,18 @@ async def test_in_place_clear_clears_context_meter_and_maps_busy(
     # Visible transcript stays intact in the store.
     assert [it.id for it in store.list_items(sid).data] == [last_pre_clear_id]
 
+    # Client label writes cannot forge or clear omnigent.history_clear_after.
+    patch_forged = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"labels": {HISTORY_CLEAR_AFTER_LABEL_KEY: "forged_item"}},
+    )
+    assert patch_forged.status_code == 400, patch_forged.text
+    create_forged = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {HISTORY_CLEAR_AFTER_LABEL_KEY: "forged_item"}},
+    )
+    assert create_forged.status_code == 400, create_forged.text
+
 
 async def test_clear_reports_unsupported_session_types(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch

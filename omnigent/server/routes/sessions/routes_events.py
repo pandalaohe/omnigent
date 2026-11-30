@@ -4276,20 +4276,36 @@ def register_events_routes(
                         LabelGroupChange,
                     )
 
+                    runner_has_cutoff = False
+                    runner_clear_after: str | None = None
+                    try:
+                        clear_body = json.loads(clear_result.body) if clear_result.body else None
+                    except ValueError:
+                        clear_body = None
+                    if isinstance(clear_body, dict) and "clear_after_item_id" in clear_body:
+                        runner_has_cutoff = True
+                        raw_cutoff = clear_body.get("clear_after_item_id")
+                        if isinstance(raw_cutoff, str) and raw_cutoff:
+                            runner_clear_after = raw_cutoff
+
                     def _reset_cleared_context_labels() -> None:
                         compactions = conversation_store.list_items(
                             session_id, type="compaction", order="desc", limit=1
-                        ).data
-                        latest_items = conversation_store.list_items(
-                            session_id, order="desc", limit=1
                         ).data
                         updates: dict[str, str] = {}
                         if compactions:
                             updates[COMPACTIONS_AFTER_LABEL_KEY] = (
                                 f"{int(time.time())}:{compactions[0].id}"
                             )
-                        if latest_items:
-                            updates[HISTORY_CLEAR_AFTER_LABEL_KEY] = latest_items[0].id
+                        if runner_has_cutoff:
+                            if runner_clear_after is not None:
+                                updates[HISTORY_CLEAR_AFTER_LABEL_KEY] = runner_clear_after
+                        else:
+                            latest_items = conversation_store.list_items(
+                                session_id, order="desc", limit=1
+                            ).data
+                            if latest_items:
+                                updates[HISTORY_CLEAR_AFTER_LABEL_KEY] = latest_items[0].id
                         deletes = {
                             _LAST_CONTEXT_TOKENS_LABEL_KEY,
                             INFERRED_COMPACTIONS_LABEL_KEY,

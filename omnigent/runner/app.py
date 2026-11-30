@@ -7536,6 +7536,9 @@ def create_runner_app(
                         timeout=30.0,
                     )
                     succession.raise_for_status()
+                    succession_body = succession.json()
+                    if not isinstance(succession_body, dict):
+                        raise ValueError("Invalid succession response payload")
                 except Exception:
                     if require_label:
                         try:
@@ -7572,7 +7575,6 @@ def create_runner_app(
                                 exc_info=True,
                             )
                     raise
-                succession_body = succession.json()
                 if succession_body.get("status") == "retired":
                     if require_label:
                         _logger.warning("%s succession retired for session %s", harness, conv_id)
@@ -16621,10 +16623,18 @@ def create_runner_app(
                         "detail": "Could not confirm harness reset or teardown.",
                     },
                 )
+            # Advance the reconnect catch-up cursor under the clear gate so a
+            # reconnect scan never re-adds pre-clear items and the server records
+            # the exact same cutoff before any new message is admitted.
+            await _seed_last_server_item_id(conv_id)
+            clear_after_item_id = _last_server_item_id.get(conv_id)
             # Keep an explicit empty list so the next turn sends only the new
             # prompt rather than replaying pre-clear items from the server.
             _session_histories[conv_id] = []
-            return Response(status_code=200)
+            return JSONResponse(
+                status_code=200,
+                content={"clear_after_item_id": clear_after_item_id},
+            )
 
         return await _native_controls.run_idle_clear(
             conv_id,
@@ -17164,6 +17174,15 @@ def create_runner_app(
                 continue
             try:
                 after_id = _last_server_item_id.get(session_id)
+                if after_id is None:
+                    meta_ok, clear_after = await _session_history.fetch_clear_after_cursor(
+                        session_id
+                    )
+                    if not meta_ok:
+                        continue
+                    if clear_after is not None:
+                        after_id = clear_after
+                        _last_server_item_id[session_id] = clear_after
                 last_fetched_id: str | None = None
                 all_new: list[_JsonObject] = []
                 while True:

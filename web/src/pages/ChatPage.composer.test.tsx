@@ -1315,9 +1315,15 @@ describe("Composer send shortcut", () => {
         fireEvent.change(textarea(), { target: { value: "after this turn" } });
         fireEvent.keyDown(textarea(), { key: "Enter", [modifier]: true, shiftKey: alternate });
 
-        expect(onSend).toHaveBeenCalledExactlyOnceWith("after this turn", undefined, undefined, {
-          queue: true,
-        });
+        expect(onSend).toHaveBeenCalledExactlyOnceWith(
+          "after this turn",
+          undefined,
+          undefined,
+          undefined,
+          {
+            queue: true,
+          },
+        );
         expect(textarea()).toHaveValue("");
         // The existing backlog stays queued; nothing is steered into the turn.
         expect(sendNow).not.toHaveBeenCalled();

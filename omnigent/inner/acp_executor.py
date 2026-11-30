@@ -7294,8 +7294,9 @@ class AcpExecutor(Executor):
                     self._config.name,
                     exc,
                 )
+                old_proc = self._proc
                 await self.close()
-                return self._proc is None or self._proc.returncode is not None
+                return old_proc is None or old_proc.returncode is not None
             return True
         finally:
             self._clear_active = False
@@ -7456,6 +7457,14 @@ class AcpExecutor(Executor):
                 cache_read=cache_read,
                 cache_write=cache_write,
             )
+        except asyncio.CancelledError:
+            if fut is not None and not fut.done():
+                try:
+                    await _cancel_and_settle_ping()
+                except BaseException:  # noqa: BLE001 — close subprocess if cancel cleanup fails
+                    with contextlib.suppress(BaseException):
+                        await self.close()
+            raise
         except Exception:
             logger.debug("acp[%s] keep-warm ping failed", self._config.name, exc_info=True)
             if fut is not None and not fut.done():
