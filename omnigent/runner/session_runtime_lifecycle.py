@@ -118,6 +118,8 @@ class SessionRuntimeLock:
 class _SessionRuntimeState:
     generation: int = 0
     turn_generation: int = 0
+    cancel_generation: int = 0
+    cancel_turn_generation: int = 0
     phase: RuntimePhase = "absent"
     policy_host_id: str | None = None
     policy_revision: int | None = None
@@ -162,6 +164,36 @@ class SessionRuntimeLifecycle:
         if token != self.turn_token(session_id):
             return "turn superseded by runtime lifecycle change"
         return None
+
+    def observe_cancel_generation(self, session_id: str, generation: int) -> bool:
+        """Advance the cancel generation and bump turn_generation without moving runtime_token."""
+        if generation < 0:
+            return False
+        state = self._state(session_id)
+        if generation <= state.cancel_generation:
+            return False
+        state.cancel_generation = generation
+        state.turn_generation += 1
+        state.cancel_turn_generation = state.turn_generation
+        return True
+
+    def cancel_generation(self, session_id: str) -> int:
+        """Return the highest subtree-cancel generation observed for *session_id*."""
+        return self._state(session_id).cancel_generation
+
+    def turn_superseded_by_cancel(self, session_id: str, token: str) -> bool:
+        """Return whether *token* predates the most recent subtree-cancel generation bump."""
+        state = self._state(session_id)
+        if state.cancel_turn_generation <= 0:
+            return False
+        prefix = f"{self._boot_id}:"
+        if not token.startswith(prefix):
+            return False
+        try:
+            token_gen = int(token[len(prefix) :])
+        except ValueError:
+            return False
+        return token_gen < state.cancel_turn_generation
 
     def observe_archive_state(
         self,

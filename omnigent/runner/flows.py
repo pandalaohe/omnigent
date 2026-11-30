@@ -133,6 +133,7 @@ class _FlowRun:
     # land in the inbox without a wake and are counted for the end summary.
     children: set[str] = field(default_factory=set)
     held_child_results: int = 0
+    dispatch_generation: int = 0
 
 
 # session_id → flow_id → run. Entries leave when the flow task finishes.
@@ -411,6 +412,7 @@ async def start_flow(plan: FlowPlan, ctx: FlowContext) -> str:
         ctx=ctx,
         created_mono=loop.time(),
         started_at=time.time(),
+        dispatch_generation=_app.get_current_turn_stamp(ctx.conversation_id),
     )
     run.next_tick_mono = run.created_mono + plan.start_after_s
     _session_flows.setdefault(ctx.conversation_id, {})[flow_id] = run
@@ -480,6 +482,21 @@ async def cancel_flow(session_id: str, flow_id: str) -> str:
     summary = await _summary(run)
     summary["status"] = "cancelled"
     return json.dumps(summary)
+
+
+def cancel_session_flows(session_id: str, *, before_generation: int | None = None) -> int:
+    """Cancel running flows for *session_id* dispatched before *before_generation*."""
+    cancelled = 0
+    for run in list(_session_flows.get(session_id, {}).values()):
+        if run.reason is not None or run.task is None or run.task.done():
+            continue
+        if before_generation is not None and run.dispatch_generation >= before_generation:
+            continue
+        run.reason = "cancelled"
+        run.detail = "cancelled by subtree_cancel"
+        run.task.cancel()
+        cancelled += 1
+    return cancelled
 
 
 # ── Run loop ──────────────────────────────────────────────────
@@ -794,6 +811,11 @@ async def _post_wake(run: _FlowRun) -> None:
     Posted once, never retried: a retry after a lost response could inject the
     summary twice, and the receiver has nothing to deduplicate on.
     """
+    from omnigent.runner import app as _app
+
+    ctx = run.ctx
+    if run.dispatch_generation < _app.get_known_cancel_generation(ctx.conversation_id):
+        return
     summary = await _summary(run)
     text = f"[System: flow {run.flow_id} ended: {run.reason}]"
     if run.plan.note:
@@ -804,7 +826,6 @@ async def _post_wake(run: _FlowRun) -> None:
             " inbox; call sys_read_inbox to collect them."
         )
     text += "\n" + json.dumps(summary, ensure_ascii=False)
-    ctx = run.ctx
     try:
         resp = await ctx.server_client.post(
             f"/v1/sessions/{ctx.conversation_id}/events",
@@ -814,6 +835,7 @@ async def _post_wake(run: _FlowRun) -> None:
                     "role": "user",
                     "is_meta": True,
                     "content": [{"type": "input_text", "text": text}],
+                    "wake_generation": run.dispatch_generation,
                 },
             },
             timeout=30.0,

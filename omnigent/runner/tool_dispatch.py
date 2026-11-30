@@ -15621,6 +15621,93 @@ async def _evaluate_async_tool_call_policy(
     return False
 
 
+# Async handle metadata keyed by handle_id: dispatch_generation, tool name,
+# parsed target session (if any), and cascade-on-complete flag for create handles.
+_async_handle_metadata: dict[str, dict[str, object]] = {}
+
+
+def async_handle_dispatch_generation(handle_id: str) -> int | None:
+    """Return the cancel generation recorded when *handle_id* was spawned, if known."""
+    meta = _async_handle_metadata.get(handle_id)
+    if meta is None:
+        return None
+    raw = meta.get("dispatch_generation")
+    return raw if type(raw) is int else None
+
+
+def cancel_session_async_tasks(
+    session_async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]],
+    *,
+    before_generation: int | None = None,
+) -> int:
+    """Cancel in-flight local async tasks dispatched before *before_generation*."""
+    cancelled = 0
+    for handle_id, (bg_task, cancel_event) in list(session_async_tasks.items()):
+        if before_generation is not None:
+            meta = _async_handle_metadata.get(handle_id)
+            dispatch_gen = meta.get("dispatch_generation", 0) if meta is not None else 0
+            if isinstance(dispatch_gen, int) and dispatch_gen >= before_generation:
+                continue
+        cancel_event.set()
+        if not bg_task.done():
+            bg_task.cancel()
+        cancelled += 1
+    return cancelled
+
+
+_SESSION_TARGET_ASYNC_TOOLS = frozenset({"sys_session_send", "sys_session_message"})
+_SESSION_CREATE_ASYNC_TOOLS = frozenset({"sys_session_create"})
+
+
+def _extract_async_target_session_id(target_tool: str, target_args: str) -> str | None:
+    """Extract a target session id from async tool arguments when targeting a session."""
+    if target_tool not in _SESSION_TARGET_ASYNC_TOOLS:
+        return None
+    try:
+        parsed = json.loads(target_args)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("session_id", "conversation_id"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _extract_created_session_id(result: str) -> str | None:
+    """Extract a newly created session id from a ``sys_session_create`` JSON output."""
+    try:
+        parsed = json.loads(result)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("session_id", "conversation_id", "id"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+async def _post_subtree_cancel(
+    server_client: httpx.AsyncClient,
+    target_session_id: str,
+    *,
+    caller_session_id: str,
+) -> httpx.Response:
+    """POST ``/v1/sessions/{target}/subtree-cancel`` carrying the calling session header."""
+    from omnigent.server.session_collab import AGENT_SESSION_HEADER
+
+    return await server_client.post(
+        f"{_session_url(target_session_id)}/subtree-cancel",
+        json={},
+        headers={AGENT_SESSION_HEADER: caller_session_id},
+        timeout=30.0,
+    )
+
+
 def _notify_async_result(
     conversation_id: str | None,
     handle_id: str,
@@ -15717,12 +15804,36 @@ def _spawn_async_tool(
         if refusal is not None:
             return f"Error: sys_call_async refused: {refusal}"
 
+    from omnigent.runner import app as _runner_app
+
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
+    dispatch_generation = (
+        _runner_app.get_current_turn_stamp(conversation_id) if conversation_id is not None else 0
+    )
+    _async_handle_metadata[handle_id] = {
+        "conversation_id": conversation_id,
+        "dispatch_generation": dispatch_generation,
+        "target_tool": target_tool,
+        "target_args": target_args,
+        "target_session_id": _extract_async_target_session_id(target_tool, target_args),
+        "cascade_on_complete": False,
+    }
 
     def _report(status: str, output: str) -> None:
+        if (
+            conversation_id is not None
+            and dispatch_generation < _runner_app.get_known_cancel_generation(conversation_id)
+        ):
+            return
         session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+            {
+                "handle_id": handle_id,
+                "tool_name": target_tool,
+                "status": status,
+                "output": output,
+                "dispatch_generation": dispatch_generation,
+            }
         )
         if status == "cancelled" or conversation_id is None:
             return
@@ -15802,6 +15913,22 @@ def _spawn_async_tool(
             for fut in pending:
                 fut.cancel()
             result = execution_task.result()
+            meta = _async_handle_metadata.get(handle_id)
+            if meta is not None and meta.get("cascade_on_complete") is True:
+                created_sid = _extract_created_session_id(result)
+                if (
+                    created_sid is not None
+                    and server_client is not None
+                    and conversation_id is not None
+                ):
+                    with contextlib.suppress(Exception):
+                        await _post_subtree_cancel(
+                            server_client,
+                            created_sid,
+                            caller_session_id=conversation_id,
+                        )
+                _report("cancelled", "")
+                return ""
             status = "failed" if flows._step_error(result) is not None else "completed"
             _report(status, result)
             return result
@@ -15814,6 +15941,7 @@ def _spawn_async_tool(
             return f"Error: {exc}"
         finally:
             session_async_tasks.pop(handle_id, None)
+            _async_handle_metadata.pop(handle_id, None)
 
     bg_task = asyncio.create_task(_bg(), name=f"async-{handle_id}")
     session_async_tasks[handle_id] = (bg_task, cancel_event)
@@ -15905,19 +16033,57 @@ async def _execute_task_lifecycle_tool(
     """
     Runner-local handler for ``sys_cancel_task``.
 
-    The generic cancel path first tries the in-memory async dispatches
-    tracked in ``session_async_tasks``. If no async tool handle matches,
-    it falls through to the sub-agent work registry so handles returned
-    by ``sys_session_send`` can be cancelled by task id.
-
-    :param args: Parsed JSON arguments from the LLM.
-    :param session_async_tasks: Per-session async task map
-        from ``create_runner_app``.
-    :param conversation_id: Parent session id, e.g.
-        ``"conv_parent123"``.
-    :param server_client: HTTP client pointed at the Omnigent server.
-    :returns: JSON-encoded result string.
+    Cancels an in-flight local async handle or a descendant session subtree.
+    Handles wrapping session sends also cascade their target session; handles
+    wrapping ``sys_session_create`` wait for completion to cascade the created
+    child rather than dropping its session id.
     """
+    raw_id = args.get("handle_id") or args.get("task_id")
+    if (
+        isinstance(raw_id, str)
+        and raw_id
+        and session_async_tasks is not None
+        and raw_id in session_async_tasks
+    ):
+        meta = _async_handle_metadata.get(raw_id)
+        target_tool = meta.get("target_tool") if meta is not None else None
+        if target_tool in _SESSION_CREATE_ASYNC_TOOLS and meta is not None:
+            meta["cascade_on_complete"] = True
+            return json.dumps(
+                {
+                    "cancelled": True,
+                    "cancel_requested": True,
+                    "cancel_confirmed": False,
+                    "cascade_on_complete": True,
+                    "handle_id": raw_id,
+                }
+            )
+        async_result = _cancel_async_tool_result(
+            args,
+            session_async_tasks=session_async_tasks,
+        )
+        target_sid = meta.get("target_session_id") if meta is not None else None
+        if (
+            isinstance(target_sid, str)
+            and target_sid
+            and server_client is not None
+            and conversation_id is not None
+        ):
+            cascade_out = await _cancel_subagent_task(
+                {"task_id": target_sid},
+                conversation_id=conversation_id,
+                server_client=server_client,
+            )
+            try:
+                parsed = json.loads(cascade_out)
+                if isinstance(parsed, dict):
+                    parsed["handle_id"] = raw_id
+                    return json.dumps(parsed)
+            except ValueError:
+                pass
+            return cascade_out
+        return async_result.output
+
     async_result = _cancel_async_tool_result(
         args,
         session_async_tasks=session_async_tasks,
@@ -16111,125 +16277,119 @@ async def _cancel_subagent_task(
     server_client: httpx.AsyncClient | None,
 ) -> str:
     """
-    Cancel a running sub-agent worker, routing by the child's harness.
+    Cancel a descendant session subtree through the server's subtree-cancel route.
 
-    The cancel event is chosen from ``native_cancel_capability``, which
-    mirrors the child runner's ``NativeInterruptRunner.stop`` dispatch
-    (Claude plus the ``_UNIFORM_STOP`` natives):
-
-    * stop-capable natives — POST ``stop_session``: the child runner
-      hard-stops the worker, marks the work entry cancelled, delivers a
-      terminal payload to the parent inbox and auto-wakes it. A bare
-      interrupt only cancelled the current turn and left the worker
-      process alive; a stop frees it. A ``failed`` stop-capable entry
-      still routes when its pane answers the liveness probe — failed
-      does not mean exited. A dead pane returns the cached terminal
-      failure without a stop attempt (already gone). A live pane whose
-      ``stop_session`` returns 503 is reported as an unconfirmed /
-      best-effort cancel: the kill failed and the worker may still be
-      running.
-    * best-effort natives (Codex, Pi, Antigravity, OpenCode) and
-      in-process harnesses — POST ``interrupt``. No runner-side
-      hard-stop is wired for them, so the result is reported
-      best-effort rather than implying process termination.
-
-    :param args: Tool arguments containing ``task_id`` or
-        ``handle_id``, e.g. ``{"task_id": "conv_child456"}``.
-    :param conversation_id: Parent session id, e.g.
-        ``"conv_parent123"``.
-    :param server_client: HTTP client pointed at the Omnigent server.
-    :returns: JSON cancellation result.
+    Always delegates to ``POST /v1/sessions/{task_id}/subtree-cancel`` carrying
+    ``AGENT_SESSION_HEADER`` so server-side authorization and durable operation
+    state are authoritative — never short-circuiting on runner-local cached status
+    or pane-less mirror checks.
     """
     from omnigent.runner import subagent_work as _subagent_work
-    from omnigent.runner.native.interrupt import (
-        is_native_subagent_wrapper_label,
-        native_cancel_capability,
-        subagent_mirror_not_stopped_payload,
-    )
 
     task_id = args.get("task_id") or args.get("handle_id")
     if not task_id:
         return 'Error: sys_cancel_task requires "task_id"'
     if conversation_id is None:
         return "Error: sys_cancel_task requires conversation_id"
-    entry = _subagent_work.get_subagent_work(str(task_id))
-    if entry is None:
-        return await _cancel_evicted_native_subagent(
-            str(task_id),
-            conversation_id=conversation_id,
-            server_client=server_client,
-        )
-    if entry.parent_session_id != conversation_id:
-        return f"Error: no in-flight task with task_id {task_id}"
-    # A dispatched child sits in ``launching`` until its runtime emits a real
-    # busy edge (see ``mark_subagent_work_started``). Cancellation must still
-    # route to the child during that window — otherwise cancelling a slow-to-
-    # start sub-agent would silently no-op and leave it running. A failed
-    # stop-capable native entry still falls through when its pane is alive.
-    capability = native_cancel_capability(entry.wrapper_label)
-    can_stop_failed = (
-        capability == "stop"
-        and entry.status == "failed"
-        and await _native_child_pane_alive(str(task_id), entry.wrapper_label)
-    )
-    if (
-        entry.status not in ("launching", "launch_unconfirmed", "running", "waiting")
-        and not can_stop_failed
-    ):
-        return _cached_subagent_cancel_result(str(task_id), entry.status)
-    if is_native_subagent_wrapper_label(
-        entry.wrapper_label
-    ) and not await _native_child_pane_alive(str(task_id), entry.wrapper_label):
-        return json.dumps(
-            subagent_mirror_not_stopped_payload(
-                str(task_id),
-                status=entry.status,
-                wrapper_label=entry.wrapper_label,
-            )
-        )
     if server_client is None:
         return "Error: sys_cancel_task requires server access for sub-agent tasks"
 
-    event_type = "stop_session" if capability == "stop" else "interrupt"
-
+    target_id = str(task_id)
     try:
-        resp = await server_client.post(
-            f"{_session_url(task_id)}/events",
-            # Bare control events 422 on servers that require body.data.
-            json={"type": event_type, "data": {}},
-            timeout=30.0,
+        resp = await _post_subtree_cancel(
+            server_client,
+            target_id,
+            caller_session_id=conversation_id,
         )
     except (httpx.HTTPError, ValueError) as exc:
-        return f"Error: sys_cancel_task {event_type} failed: {type(exc).__name__}: {exc}"
-    if resp.status_code >= 400:
-        if capability == "stop" and resp.status_code == 503:
-            return _unconfirmed_hard_stop_result(str(task_id), status=entry.status)
-        return (
-            f"Error: sys_cancel_task {event_type} returned {resp.status_code}: {resp.text[:200]}"
-        )
-    if resp.status_code == 200 and resp.content:
-        with contextlib.suppress(ValueError):
-            resp_payload = resp.json()
-            if isinstance(resp_payload, dict) and resp_payload.get("cancelled") is False:
-                return json.dumps(resp_payload)
+        return f"Error: sys_cancel_task subtree-cancel failed: {type(exc).__name__}: {exc}"
 
-    updated = _subagent_work.get_subagent_work(str(task_id)) or entry
-    if updated.status == "cancelled":
-        return json.dumps({"cancelled": True, "task_id": task_id, "status": "cancelled"})
-    if capability == "best_effort":
-        return _best_effort_cancel_result(str(task_id), updated.status)
-    return json.dumps(
-        {
+    if resp.status_code in (403, 404):
+        return f"Error: no in-flight task with task_id {target_id}"
+    if resp.status_code >= 400:
+        if resp.status_code == 503:
+            return _unconfirmed_hard_stop_result(target_id, status="unknown")
+        return (
+            f"Error: sys_cancel_task subtree-cancel returned {resp.status_code}: {resp.text[:200]}"
+        )
+
+    payload: _JsonObject = {}
+    with contextlib.suppress(ValueError):
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            payload = parsed
+
+    op_state = payload.get("state")
+    unconfirmed = payload.get("unconfirmed")
+    not_stoppable = payload.get("not_stoppable")
+    not_stoppable_details = payload.get("not_stoppable_details")
+    targets = payload.get("targets")
+    generation = payload.get("generation")
+    legacy = bool(payload.get("legacy"))
+
+    entry = _subagent_work.get_subagent_work(target_id)
+    if op_state == "completed":
+        if entry is not None:
+            entry.cancellation_confirmed = True
+            if entry.status in ("launching", "launch_unconfirmed", "running", "waiting"):
+                entry.status = "cancelled"
+        result: _JsonObject = {
+            "cancelled": True,
+            "cancel_confirmed": True,
+            "task_id": target_id,
+            "status": "cancelled",
+        }
+        if generation is not None:
+            result["generation"] = generation
+        if isinstance(targets, dict):
+            result["targets"] = targets
+        if legacy:
+            result["legacy"] = True
+        return json.dumps(result)
+
+    if op_state == "active":
+        result = {
+            "cancelled": False,
             "cancel_requested": True,
             "cancel_confirmed": False,
-            "task_id": task_id,
-            "status": updated.status,
+            "in_progress": True,
+            "task_id": target_id,
+            "status": "in_progress",
             "message": (
-                "Cancel requested; cancellation has not been confirmed yet. "
-                "Use sys_read_inbox to observe terminal status."
+                "Subtree cancellation is in progress; remaining targets will be retried "
+                "until confirmed."
             ),
         }
-    )
+        if generation is not None:
+            result["generation"] = generation
+        if isinstance(targets, dict):
+            result["targets"] = targets
+        return json.dumps(result)
+
+    # Partial outcome (some targets unconfirmed or not_stoppable).
+    result = {
+        "cancelled": False,
+        "cancel_requested": True,
+        "cancel_confirmed": False,
+        "partial": True,
+        "task_id": target_id,
+        "status": "partial",
+        "unconfirmed": unconfirmed if isinstance(unconfirmed, list) else [],
+        "not_stoppable": not_stoppable if isinstance(not_stoppable, list) else [],
+    }
+    if isinstance(not_stoppable_details, list) and not_stoppable_details:
+        result["not_stoppable_details"] = not_stoppable_details
+        if any(
+            isinstance(d, dict) and d.get("session_id") == target_id for d in not_stoppable_details
+        ):
+            result["stop_route"] = "parent_session_interrupt"
+    if generation is not None:
+        result["generation"] = generation
+    if isinstance(targets, dict):
+        result["targets"] = targets
+    if legacy:
+        result["legacy"] = True
+    return json.dumps(result)
 
 
 def _inject_orchestrator_skills(

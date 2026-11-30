@@ -452,7 +452,13 @@ class NativeInterruptRunner:
             return None
         return await self._uniform_interrupt(spec, conv_id, terminal_role=agent.harness)
 
-    async def stop(self, harness_name: str | None, conv_id: str) -> Response | None:
+    async def stop(
+        self,
+        harness_name: str | None,
+        conv_id: str,
+        *,
+        reject_placeholder_if_active: bool = False,
+    ) -> Response | None:
         """Dispatch a stop_session to the harness's bridge.
 
         codex/pi/opencode have no distinct stop — they route to their interrupt
@@ -471,7 +477,11 @@ class NativeInterruptRunner:
             # Turns hold the runtime shared; cancel before waiting for exclusive ownership.
             await self._cancel_session_turn(conv_id)
             async with self._runtime_lock_for_session(conv_id).exclusive():
-                return await self._owned_native_stop(agent, conv_id)
+                return await self._owned_native_stop(
+                    agent,
+                    conv_id,
+                    reject_placeholder_if_active=reject_placeholder_if_active,
+                )
         if key in ("codex", "pi"):
             return await self.interrupt(harness_name, conv_id)
         spec = _UNIFORM_STOP.get(key)
@@ -516,7 +526,13 @@ class NativeInterruptRunner:
             conv_id,
         )
 
-    async def _owned_native_stop(self, agent: NativeCodingAgent, conv_id: str) -> Response:
+    async def _owned_native_stop(
+        self,
+        agent: NativeCodingAgent,
+        conv_id: str,
+        *,
+        reject_placeholder_if_active: bool = False,
+    ) -> Response:
         """Close only resources owned by this session, confirming cleanup before idle."""
         from omnigent.entities.session_resources import terminal_resource_id
         from omnigent.runner.native import orchestration
@@ -536,7 +552,9 @@ class NativeInterruptRunner:
             if terminal_registry is None:
                 raise RuntimeError("Terminal ownership registry is unavailable")
             if agent.key == "antigravity":
-                stopped = await self._antigravity_interrupt(conv_id)
+                stopped = await self._antigravity_interrupt(
+                    conv_id, reject_placeholder_if_active=reject_placeholder_if_active
+                )
                 if stopped is not None and stopped.status_code >= 400:
                     return stopped
             # Capture instance identity before yielding; never close a replacement pane.
@@ -1123,7 +1141,9 @@ class NativeInterruptRunner:
         self._defer_parent_wake_after_native_interrupt(conv_id)
         return Response(status_code=204)
 
-    async def _antigravity_interrupt(self, conv_id: str) -> Response | None:
+    async def _antigravity_interrupt(
+        self, conv_id: str, *, reject_placeholder_if_active: bool = False
+    ) -> Response | None:
         """Stop the vendor tree and revoke its parked approvals before reporting it."""
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -1148,6 +1168,18 @@ class NativeInterruptRunner:
             bridge_dir = bridge_dir_for_bridge_id(bridge_id)
             state = await asyncio.to_thread(read_bridge_state, bridge_dir)
             if state is None or is_placeholder_conversation_id(state.conversation_id):
+                if reject_placeholder_if_active or self._session_has_active_work(conv_id):
+                    if reject_placeholder_if_active:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "error": "ag_conversation_pending",
+                                "detail": (
+                                    "Antigravity conversation id is still a placeholder "
+                                    "while a turn is active."
+                                ),
+                            },
+                        )
                 return None
             if state.session_id != conv_id:
                 raise ValueError("Antigravity conversation ownership changed")

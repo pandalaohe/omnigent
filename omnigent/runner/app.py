@@ -2297,6 +2297,22 @@ _session_event_queues_ref: dict[str, asyncio.Queue[_JsonObject | None]] = {}
 # session wakes when a background result lands in its inbox.
 _async_result_waker: Callable[[str, str, str, str], None] | None = None
 
+# Module-level refs to the active runner app's cancel-generation tables so
+# flows.py and tool_dispatch.py can read turn stamps and cancel generations.
+_known_cancel_generation_ref: dict[str, int] = {}
+_turn_stamp_ref: dict[str, int] = {}
+
+
+def get_known_cancel_generation(session_id: str) -> int:
+    """Return the highest cancel generation known for *session_id*."""
+    return _known_cancel_generation_ref.get(session_id, 0)
+
+
+def get_current_turn_stamp(session_id: str) -> int:
+    """Return the cancel-generation stamp of *session_id*'s current turn."""
+    return _turn_stamp_ref.get(session_id, _known_cancel_generation_ref.get(session_id, 0))
+
+
 # Module-level refs to the per-session release flags from the init snapshot.
 # Populated inside create_runner_app; read by tool_dispatch dispatch paths
 # (e.g. the sys_session_send peer branch) that have the conversation id but
@@ -2770,6 +2786,7 @@ def create_runner_app(
     _usage_admission_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     app.state.cli_runtime_lifecycle = _cli_runtime_lifecycle
+    app.state.cli_runtime_lock = _cli_runtime_lock
 
     def _apply_archive_states(session_id: str, raw_states: object) -> set[str]:
         """Apply well-formed Server archive scopes; return the accepted scope ids."""
@@ -2827,6 +2844,137 @@ def create_runner_app(
     _model_dialog_watchers: set[asyncio.Task[None]] = set()
     _session_message_buffers: dict[str, list[dict[str, Any]]] = {}
     app.state.session_message_buffers = _session_message_buffers
+    _known_cancel_generation: dict[str, int] = {}
+    _cancel_confirmed: dict[str, int] = {}
+    _cancel_hold: dict[str, tuple[int, list[_JsonObject]]] = {}
+    _turn_stamp: dict[str, int] = {}
+    _commits_in_flight: dict[str, int] = {}
+    _commits_idle_events: dict[str, asyncio.Event] = {}
+    _cancel_control_locks: dict[str, asyncio.Lock] = {}
+    _setup_phase_turns: dict[str, asyncio.Task[None]] = {}
+    global _known_cancel_generation_ref, _turn_stamp_ref
+    _known_cancel_generation_ref = _known_cancel_generation
+    _turn_stamp_ref = _turn_stamp
+    app.state.known_cancel_generation = _known_cancel_generation
+    app.state.cancel_confirmed = _cancel_confirmed
+    app.state.cancel_hold = _cancel_hold
+    app.state.turn_stamp = _turn_stamp
+    app.state.commits_in_flight = _commits_in_flight
+    app.state.cancel_control_locks = _cancel_control_locks
+    app.state.subtree_cancel_quiesce_timeout_s = 10.0
+
+    def _parse_cancel_generation(raw: object) -> int | None:
+        return raw if type(raw) is int and raw >= 0 else None
+
+    def _body_cancel_stamp(body: Mapping[str, object] | None) -> int | None:
+        if body is None:
+            return None
+        return _parse_cancel_generation(body.get("_cancel_generation"))
+
+    def _observe_cancel_generation(session_id: str, generation: int) -> int:
+        known = max(_known_cancel_generation.get(session_id, 0), generation)
+        _known_cancel_generation[session_id] = known
+        return known
+
+    def _is_stale_for_cancel(session_id: str, body: Mapping[str, object] | None) -> bool:
+        stamp = _body_cancel_stamp(body)
+        if stamp is None:
+            return False
+        known = _known_cancel_generation.get(session_id, 0)
+        if stamp < known:
+            return True
+        if stamp > known:
+            _known_cancel_generation[session_id] = stamp
+        return False
+
+    def _record_input_stamp(session_id: str, body: Mapping[str, object] | None) -> int:
+        stamp = _body_cancel_stamp(body)
+        if stamp is not None:
+            return _observe_cancel_generation(session_id, stamp)
+        return _known_cancel_generation.get(session_id, 0)
+
+    def _stale_cancel_response() -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "subtree_cancelled",
+                "detail": "Input predates a subtree cancellation.",
+            },
+        )
+
+    def _begin_commit_in_flight(session_id: str) -> None:
+        _commits_in_flight[session_id] = _commits_in_flight.get(session_id, 0) + 1
+        idle_event = _commits_idle_events.get(session_id)
+        if idle_event is not None:
+            idle_event.clear()
+
+    def _end_commit_in_flight(session_id: str) -> None:
+        remaining = _commits_in_flight.get(session_id, 0) - 1
+        if remaining <= 0:
+            _commits_in_flight.pop(session_id, None)
+            idle_event = _commits_idle_events.get(session_id)
+            if idle_event is not None:
+                idle_event.set()
+        else:
+            _commits_in_flight[session_id] = remaining
+
+    @contextlib.contextmanager
+    def _track_commit_in_flight(session_id: str) -> Iterator[None]:
+        _begin_commit_in_flight(session_id)
+        try:
+            yield
+        finally:
+            _end_commit_in_flight(session_id)
+
+    async def _wait_commits_quiesce(session_id: str, *, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while _commits_in_flight.get(session_id, 0) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            idle_event = _commits_idle_events.get(session_id)
+            if idle_event is None:
+                idle_event = asyncio.Event()
+                _commits_idle_events[session_id] = idle_event
+            idle_event.clear()
+            if _commits_in_flight.get(session_id, 0) <= 0:
+                return True
+            try:
+                await asyncio.wait_for(idle_event.wait(), timeout=remaining)
+            except TimeoutError:
+                return _commits_in_flight.get(session_id, 0) <= 0
+        return True
+
+    def _merge_cancel_hold(session_id: str, generation: int) -> None:
+        buffered = _session_message_buffers.pop(session_id, None) or []
+        existing = _cancel_hold.get(session_id)
+        if existing is None:
+            _cancel_hold[session_id] = (generation, list(buffered))
+        else:
+            existing_gen, existing_items = existing
+            existing_items.extend(buffered)
+            _cancel_hold[session_id] = (max(existing_gen, generation), existing_items)
+
+    def _collect_held_pending_ids(held_items: Sequence[Mapping[str, object]]) -> list[str]:
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in held_items:
+            pending_id = item.get("pending_id")
+            if isinstance(pending_id, str) and pending_id and pending_id not in seen:
+                seen.add(pending_id)
+                result.append(pending_id)
+        return result
+
+    def _effective_turn_stamp(session_id: str) -> int:
+        return _turn_stamp.get(session_id, _known_cancel_generation.get(session_id, 0))
+
+    def _known_cancel_gen(session_id: str) -> int:
+        return _known_cancel_generation.get(session_id, 0)
+
+    _subagent_work.set_cancel_generation_providers(
+        turn_stamp=_effective_turn_stamp,
+        known_generation=_known_cancel_gen,
+    )
     # Keep only identities and terminal states; executable peer text is never queued here.
     _sdk_peer_attempts: OrderedDict[tuple[str, str], tuple[str, SDKPeerOutcome | None]] = (
         OrderedDict()
@@ -3287,8 +3435,8 @@ def create_runner_app(
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
     # Latest finished sys_call_async result per session:
-    # (finished_at, handle_id, tool_name, status).
-    _latest_async_results: dict[str, tuple[float, str, str, str]] = {}
+    # (finished_at, handle_id, tool_name, status, dispatch_generation).
+    _latest_async_results: dict[str, tuple[float, str, str, str, int]] = {}
     # Sessions whose background result landed mid-turn; turn end decides on the wake.
     _deferred_async_result_wakes: set[str] = set()
 
@@ -3301,8 +3449,10 @@ def create_runner_app(
     _attachment_restore_pending: set[str] = set()
     _session_event_queues = _session_event_queues_ref
     app.state.session_event_queues = _session_event_queues
+    app.state.session_histories = _session_histories
     app.state.attachment_restore_pending = _attachment_restore_pending
     _session_inboxes = _session_inboxes_ref
+    app.state.session_inboxes = _session_inboxes
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
     _session_background_task_counts: dict[str, int] = {}
 
@@ -4925,6 +5075,10 @@ def create_runner_app(
         raw_snapshot = raw_envelope.get("snapshot") if isinstance(raw_envelope, dict) else None
         if isinstance(raw_snapshot, dict):
             _apply_archive_states(session_id, raw_snapshot.get("archive_states"))
+            if (
+                snap_gen := _parse_cancel_generation(raw_snapshot.get("cancel_generation"))
+            ) is not None:
+                _observe_cancel_generation(session_id, snap_gen)
         expected_runtime_token = _cli_runtime_lifecycle.runtime_token(session_id)
         init_lock = _session_init_locks.setdefault(session_id, asyncio.Lock())
         # Shared: a handshake USES the runtime, so it must not queue behind a
@@ -5073,6 +5227,10 @@ def create_runner_app(
         resource_registry.set_client_surface(
             session_id, surface_labels.get(CLIENT_SURFACE_LABEL_KEY)
         )
+        if init_context.envelope is not None:
+            _observe_cancel_generation(
+                session_id, init_context.envelope.snapshot.cancel_generation
+            )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
         ):
@@ -5736,9 +5894,22 @@ def create_runner_app(
         needs_recovery_admission = bool(
             init_context.envelope is not None and init_context.envelope.require_recovery_admission
         )
+        # Capture cancel generation and turn token before any recovery await
+        # so a cancel arriving during admission or history fetch invalidates it.
+        recovery_cancel_gen = _known_cancel_generation.get(session_id, 0)
+        if init_context.envelope is not None:
+            recovery_cancel_gen = max(
+                recovery_cancel_gen, init_context.envelope.snapshot.cancel_generation
+            )
+        recovery_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
 
         async def admit_recovery_turn() -> bool:
             nonlocal recovery_usage_admission
+            if (
+                _known_cancel_generation.get(session_id, 0) > recovery_cancel_gen
+                or session_id in _cancel_hold
+            ):
+                return False
             if harness_name not in {
                 "codex",
                 "codex-sdk",
@@ -5765,6 +5936,8 @@ def create_runner_app(
             current = (
                 not initially_active
                 and (not needs_recovery_admission or session_id not in _recovery_blocked_sessions)
+                and _known_cancel_generation.get(session_id, 0) <= recovery_cancel_gen
+                and session_id not in _cancel_hold
                 and session_id not in _active_turns
                 and _turn_bind_epoch.get(session_id) == initial_turn_epoch
                 and _ingest_next_seq.get(session_id, 0) == _ingest_now_serving.get(session_id, 0)
@@ -5843,6 +6016,8 @@ def create_runner_app(
                 and not _suppress_recovery
                 and session_id not in _active_turns
                 and await admit_recovery_turn()
+                and _known_cancel_generation.get(session_id, 0) <= recovery_cancel_gen
+                and session_id not in _cancel_hold
             ):
                 recovery_turn = "history_resume"
                 _publish_turn_status(session_id, "running")
@@ -5858,13 +6033,14 @@ def create_runner_app(
                     "model": body.get("model", agent_id),
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
+                    "_cancel_generation": recovery_cancel_gen,
                 }
                 _begin_turn_slot(session_id, msg_body)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(
                         msg_body,
                         session_id,
-                        _cli_runtime_lifecycle.turn_token(session_id),
+                        recovery_turn_token,
                     ),
                     name=f"turn-recover-{session_id}",
                 )
@@ -5907,6 +6083,8 @@ def create_runner_app(
                 and not resource_registry.session_turn_is_active(session_id)
                 and not _trailing_nonreplayable_item(raw_history, harness_name)
                 and await admit_recovery_turn()
+                and _known_cancel_generation.get(session_id, 0) <= recovery_cancel_gen
+                and session_id not in _cancel_hold
             ):
                 recovery_turn = "recovery_prompt"
                 if is_native_harness(harness_name):
@@ -5920,6 +6098,7 @@ def create_runner_app(
                     "agent_id": agent_id,
                     "model": body.get("model", agent_id),
                     "browser_renderer_available": False,
+                    "_cancel_generation": recovery_cancel_gen,
                     "content": [
                         {
                             "type": "input_text",
@@ -5948,7 +6127,7 @@ def create_runner_app(
                     _run_turn_bg(
                         recovery_body,
                         session_id,
-                        _cli_runtime_lifecycle.turn_token(session_id),
+                        recovery_turn_token,
                     ),
                     name=f"turn-recover-{session_id}",
                 )
@@ -8357,6 +8536,7 @@ def create_runner_app(
                 children = _subagent_work_by_parent.get(conv_id, set())
                 has_running_children = any(
                     (entry := _subagent_work_by_child.get(child_id)) is not None
+                    and entry.disposed_reason is None
                     and entry.status in ("launching", "launch_unconfirmed", "running", "waiting")
                     for child_id in children
                 )
@@ -8969,19 +9149,27 @@ def create_runner_app(
             and conv_id not in _interrupted_sessions
         )
 
-    def _requeue_message_for_busy_pane(conv_id: str) -> None:
+    def _requeue_message_for_busy_pane(conv_id: str) -> bool:
         """Queue a message the busy pane refused first again, for the prompt waiter."""
         body = _turn_message_bodies[conv_id]
         history = _session_histories.get(conv_id)
         if history and history[-1].get("content") == body.get("content"):
             # The queue records the message again when it sends it.
             history.pop()
+        if conv_id in _cancel_hold or _is_stale_for_cancel(conv_id, body):
+            _logger.info(
+                "Dropping busy-pane requeue for %s because a subtree cancel is active",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return False
         _session_message_buffers.setdefault(conv_id, []).insert(0, body)
         _logger.info(
             "Queueing a message for %s again until Claude's input box is usable",
             conv_id,
             extra={"session_id": conv_id, "event_name": "native_input_held_for_busy_pane"},
         )
+        return True
 
     def _is_sub_agent_session(conv_id: str) -> bool:
         """Return whether *conv_id* runs a sub-agent dispatch rather than a main session."""
@@ -8992,7 +9180,7 @@ def create_runner_app(
             or (snapshot is not None and snapshot.parent_session_id is not None)
         )
 
-    def _hold_message_for_sign_in(conv_id: str, error: Mapping[str, Any]) -> None:
+    def _hold_message_for_sign_in(conv_id: str, error: Mapping[str, Any]) -> bool:
         """
         Queue a sign-in-refused message first again and pause the queue for the sign-in.
 
@@ -9007,6 +9195,13 @@ def create_runner_app(
         if history and history[-1].get("content") == body.get("content"):
             # The queue records the message again when it sends it.
             history.pop()
+        if conv_id in _cancel_hold or _is_stale_for_cancel(conv_id, body):
+            _logger.info(
+                "Dropping sign-in requeue for %s because a subtree cancel is active",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            return False
         _session_message_buffers.setdefault(conv_id, []).insert(0, body)
         hold = _sign_in_holds.get(conv_id)
         if hold is None:
@@ -9026,6 +9221,7 @@ def create_runner_app(
             _background_tasks.add(notice)
             notice.add_done_callback(_background_tasks.discard)
         _start_sign_in_watch(conv_id)
+        return True
 
     def _message_held_for_sign_in(conv_id: str) -> bool:
         """Return whether a queued message waits on the session's sign-in, without resuming it."""
@@ -9086,7 +9282,7 @@ def create_runner_app(
             while _ingest_now_serving.get(session_id, 0) != _seq:
                 await _cond.wait()
         try:
-            if session_id in _active_turns:
+            if session_id in _active_turns or session_id in _cancel_hold:
                 return
 
             buf = _session_message_buffers.get(session_id)
@@ -9111,7 +9307,9 @@ def create_runner_app(
                 )
                 _start_claude_prompt_waiter(session_id)
                 return
-            # Stop/delete can clear the queue while the pane inspection is in flight.
+            # Stop/delete/subtree_cancel can clear or hold the queue mid-check.
+            if session_id in _cancel_hold:
+                return
             buf = _session_message_buffers.get(session_id)
             if not buf:
                 return
@@ -9132,14 +9330,28 @@ def create_runner_app(
                 or any(b.get("input_admission_required") is True for b in buf)
                 or any(b.get("workflow_run_id") is not None for b in buf)
             ):
-                drained = [buf.pop(0)]
+                drained: list[dict[str, Any]] = []
+                while buf:
+                    candidate = buf.pop(0)
+                    if not _is_stale_for_cancel(session_id, candidate):
+                        drained = [candidate]
+                        break
                 if not buf:
                     _session_message_buffers.pop(session_id, None)
+                if not drained:
+                    return
             else:
-                drained = list(buf)
+                drained = [
+                    candidate
+                    for candidate in buf
+                    if not _is_stale_for_cancel(session_id, candidate)
+                ]
                 buf.clear()
                 _session_message_buffers.pop(session_id, None)
+                if not drained:
+                    return
             next_body = drained[-1]
+            _turn_stamp[session_id] = _record_input_stamp(session_id, next_body)
             _refresh_buffered_input_admission(session_id, next_body)
 
             # Route the drained bodies as this turn starts: every user body's
@@ -9204,9 +9416,14 @@ def create_runner_app(
         created_by: str | None,
         *,
         is_rewake: bool = False,
+        wake_generation: int | None = None,
     ) -> None:
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by
+            server_client,
+            parent_id,
+            notice,
+            created_by=created_by,
+            wake_generation=wake_generation,
         )
         if delivered:
             _stranded_wake_parents.discard(parent_id)
@@ -9229,6 +9446,19 @@ def create_runner_app(
         """Whether this child's terminal result owes its parent an inbox wake."""
         return entry_owes_parent_wake(entry, _session_harness_name(entry.parent_session_id))
 
+    def _max_unread_inbox_dispatch_generation(session_id: str, fallback: int) -> int:
+        inbox = _session_inboxes.get(session_id)
+        if inbox is None:
+            return fallback
+        items = [inbox.get_nowait() for _ in range(inbox.qsize())]
+        highest = fallback
+        for item in items:
+            inbox.put_nowait(item)
+            raw_gen = item.get("dispatch_generation")
+            if type(raw_gen) is int and raw_gen > highest:
+                highest = raw_gen
+        return highest
+
     def _schedule_inbox_wake(
         session_id: str,
         notice_for_pending: Callable[[int], str],
@@ -9236,9 +9466,14 @@ def create_runner_app(
         source_id: str,
         created_by: str | None,
         is_rewake: bool = False,
+        wake_generation: int | None = None,
     ) -> None:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
+            return
+        if wake_generation is not None and wake_generation < _known_cancel_generation.get(
+            session_id, 0
+        ):
             return
         if session_id in _subagent_wake_pending:
             return
@@ -9257,6 +9492,7 @@ def create_runner_app(
                 source_id,
                 created_by,
                 is_rewake=is_rewake,
+                wake_generation=wake_generation,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)
@@ -9264,6 +9500,8 @@ def create_runner_app(
 
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
+            return
+        if entry.disposed_reason is not None:
             return
         # A codex-native internal thread (a /side side chat) is consumed inside
         # the parent's own app-server, so waking the parent would inject a
@@ -9284,6 +9522,9 @@ def create_runner_app(
                 extra={"session_id": runner_primary_session_id()},
             )
             return
+        wake_gen = _max_unread_inbox_dispatch_generation(
+            entry.parent_session_id, entry.dispatch_generation
+        )
         _schedule_inbox_wake(
             entry.parent_session_id,
             lambda pending: _format_subagent_wake_notice(
@@ -9297,13 +9538,17 @@ def create_runner_app(
             source_id=entry.child_session_id,
             created_by=entry.created_by,
             is_rewake=is_rewake,
+            wake_generation=wake_gen,
         )
 
     def _schedule_async_result_wake(session_id: str, *, is_rewake: bool = False) -> None:
         latest = _latest_async_results.get(session_id)
         if latest is None:
             return
-        _finished_at, handle_id, tool_name, status = latest
+        _finished_at, handle_id, tool_name, status, dispatch_gen = latest
+        wake_gen = _max_unread_inbox_dispatch_generation(session_id, dispatch_gen)
+        if wake_gen < _known_cancel_generation.get(session_id, 0):
+            return
         _schedule_inbox_wake(
             session_id,
             lambda pending: _format_async_result_wake_notice(
@@ -9312,6 +9557,7 @@ def create_runner_app(
             source_id=handle_id,
             created_by=None,
             is_rewake=is_rewake,
+            wake_generation=wake_gen,
         )
 
     def _unread_inbox_handle_ids(session_id: str) -> set[str]:
@@ -9328,14 +9574,18 @@ def create_runner_app(
         # Only a completion still waiting in the inbox is worth announcing.
         unread = _unread_inbox_handle_ids(session_id)
         latest_async = _latest_async_results.get(session_id)
-        if latest_async is not None and latest_async[1] not in unread:
+        if latest_async is not None and (
+            latest_async[1] not in unread
+            or latest_async[4] < _known_cancel_generation.get(session_id, 0)
+        ):
             _latest_async_results.pop(session_id, None)
             latest_async = None
         latest_work = latest_wake_eligible_subagent_work(
             [
                 entry
                 for entry in list_subagent_work(session_id)
-                if (entry.delivered or entry.status == "launch_unconfirmed")
+                if entry.disposed_reason is None
+                and (entry.delivered or entry.status == "launch_unconfirmed")
                 and entry.child_session_id in unread
             ],
             _session_harness_name(session_id),
@@ -9350,12 +9600,53 @@ def create_runner_app(
     def _wake_on_async_result(
         session_id: str, handle_id: str, tool_name: str, status: str
     ) -> None:
-        _latest_async_results[session_id] = (time.time(), handle_id, tool_name, status)
+        from omnigent.runner.tool_dispatch import async_handle_dispatch_generation
+
+        dispatch_gen = async_handle_dispatch_generation(handle_id)
+        if dispatch_gen is None:
+            dispatch_gen = _effective_turn_stamp(session_id)
+        if dispatch_gen < _known_cancel_generation.get(session_id, 0):
+            return
+        _latest_async_results[session_id] = (
+            time.time(),
+            handle_id,
+            tool_name,
+            status,
+            dispatch_gen,
+        )
         if session_id in _active_turns:
             # The running turn may drain the result itself; its end decides.
             _deferred_async_result_wakes.add(session_id)
             return
         _schedule_async_result_wake(session_id)
+
+    def _dispose_session_pending_work(session_id: str, generation: int) -> None:
+        """Cancel local async handles/flows and dispose stale inbox/wake state."""
+        from omnigent.runner.flows import cancel_session_flows
+        from omnigent.runner.tool_dispatch import cancel_session_async_tasks
+
+        if (async_tasks := _session_async_tasks.get(session_id)) is not None:
+            cancel_session_async_tasks(async_tasks, before_generation=generation)
+        cancel_session_flows(session_id, before_generation=generation)
+        _subagent_work.dispose_subagent_work_before_generation(session_id, generation)
+        inbox = _session_inboxes.get(session_id)
+        if inbox is not None:
+            kept: list[_JsonObject] = []
+            for _ in range(inbox.qsize()):
+                item = inbox.get_nowait()
+                raw_gen = item.get("dispatch_generation")
+                item_gen = raw_gen if type(raw_gen) is int else 0
+                if item_gen >= generation:
+                    kept.append(item)
+            for item in kept:
+                inbox.put_nowait(item)
+        _deferred_async_result_wakes.discard(session_id)
+        _stranded_wake_parents.discard(session_id)
+        _subagent_wake_pending.discard(session_id)
+        _last_rewake_notice.pop(session_id, None)
+        latest_async = _latest_async_results.get(session_id)
+        if latest_async is not None and latest_async[4] < generation:
+            _latest_async_results.pop(session_id, None)
 
     global _async_result_waker
     _async_result_waker = _wake_on_async_result
@@ -10017,6 +10308,7 @@ def create_runner_app(
         runtime_lock_for_session=_cli_runtime_lock,
         cancel_session_turn=_cancel_inprocess_turn,
     )
+    app.state.native_interrupt_runner = _native_interrupt_runner
 
     def _discard_comment_relay(session_id: str, relay: ClaudeNativeToolRelay) -> None:
         """Unbind and close *relay*, unless another path already replaced it.
@@ -10607,12 +10899,21 @@ def create_runner_app(
                 # cancels first, which is what makes the wait short), while a
                 # handshake arriving mid-turn is answered rather than queued.
                 async with _cli_runtime_lock(conv).shared():
+                    stale_cancel = _is_stale_for_cancel(conv, msg_body)
                     start_error = _cli_runtime_lifecycle.turn_start_error(
                         conv, expected_turn_token
                     )
-                    if start_error is not None:
-                        _on_proxy_stream_end(conv, error={"message": start_error})
+                    if stale_cancel or start_error is not None:
+                        if stale_cancel or _cli_runtime_lifecycle.turn_superseded_by_cancel(
+                            conv, expected_turn_token
+                        ):
+                            _on_proxy_stream_end(conv, cancelled=True, admission_refused=True)
+                        else:
+                            _on_proxy_stream_end(conv, error={"message": start_error})
                         return
+                    _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
+                    if _own_task is not None:
+                        _setup_phase_turns[conv] = _own_task
                     _cli_runtime_lifecycle.mark_starting(conv)
                     _cli_runtime_lifecycle.mark_live(conv)
                     await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
@@ -10644,7 +10945,12 @@ def create_runner_app(
                     ),
                 )
                 if owns_active_turn:
-                    _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+                    if conv in _interrupted_sessions or _is_stale_for_cancel(conv, msg_body):
+                        _on_proxy_stream_end(
+                            conv, cancelled=True, admission_refused=not handed_off[0]
+                        )
+                    else:
+                        _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
                 raise
             except Exception as exc:
                 owns_active_turn = owns_turn()
@@ -10673,6 +10979,8 @@ def create_runner_app(
                         )
                 _on_proxy_stream_end(conv, error=error, input_identity=identity)
             finally:
+                if _own_task is not None and _setup_phase_turns.get(conv) is _own_task:
+                    _setup_phase_turns.pop(conv, None)
                 # Permanent-wedge floor: guarantee _active_turns is never left stale,
                 # however the body exits — including a BaseException that escapes
                 # ``except Exception``. A setup-phase abnormal exit otherwise leaves
@@ -11972,10 +12280,12 @@ def create_runner_app(
                 holding = _held_refusal is not None and _stream_failed_error is not None
                 if holding:
                     if _stream_failed_error.get("code") == "databricks_sign_in_pending":
-                        _hold_message_for_sign_in(conv_id, _stream_failed_error)
+                        holding = _hold_message_for_sign_in(conv_id, _stream_failed_error)
                     else:
-                        _requeue_message_for_busy_pane(conv_id)
+                        holding = _requeue_message_for_busy_pane(conv_id)
                     _held_refusal = None
+                    if not holding:
+                        cancelled = True
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
                 # Only this turn's opening input counts, never another turn's or a steer's.
@@ -11999,6 +12309,7 @@ def create_runner_app(
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
+            native_commit_tracked = False
             try:
                 if not _owns_live_turn():
                     return
@@ -12054,7 +12365,15 @@ def create_runner_app(
                         "ordinary",
                         execution[3],
                     )
+                if _is_stale_for_cancel(conv_id, body):
+                    _on_proxy_stream_end(conv_id, cancelled=True, admission_refused=True)
+                    return
+                if _setup_phase_turns.get(conv_id) is asyncio.current_task():
+                    _setup_phase_turns.pop(conv_id, None)
                 dispatched = True
+                if is_native_harness(harness_name):
+                    _begin_commit_in_flight(conv_id)
+                    native_commit_tracked = True
                 async with client.stream(
                     "POST",
                     f"/v1/sessions/{conv_id}/events",
@@ -12846,6 +13165,8 @@ def create_runner_app(
                 raise
 
             finally:
+                if native_commit_tracked:
+                    _end_commit_in_flight(conv_id)
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
                 if _response_id is not None:
@@ -13058,6 +13379,112 @@ def create_runner_app(
                 client_for_transport,
             )
 
+            _side_session_id = (
+                raw_side_sid
+                if isinstance(body, dict)
+                and isinstance(raw_side_sid := body.get("codex_side_session_id"), str)
+                and raw_side_sid
+                else conversation_id
+            )
+            if body_type == "subtree_cancel":
+                raw_gen = body.get("generation") if isinstance(body, dict) else None
+                parsed_gen = _parse_cancel_generation(raw_gen)
+                if parsed_gen is None:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_request",
+                            "detail": "subtree_cancel requires a non-negative integer generation.",
+                        },
+                    )
+                side_lock = _cancel_control_locks.setdefault(_side_session_id, asyncio.Lock())
+                async with side_lock:
+                    g = _observe_cancel_generation(_side_session_id, parsed_gen)
+                    _cli_runtime_lifecycle.observe_cancel_generation(_side_session_id, g)
+                    quiesced = await _wait_commits_quiesce(
+                        _side_session_id,
+                        timeout_s=float(
+                            getattr(app.state, "subtree_cancel_quiesce_timeout_s", 10.0)
+                        ),
+                    )
+                    if not quiesced:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "quiesce_timeout",
+                                "detail": "Side-chat delivery did not quiesce before timeout.",
+                            },
+                        )
+                    _side_turn_id = body.get("codex_side_turn_id")
+                    _side_state = await _codex_native_bridge_state_for_session(
+                        conversation_id, action="side chat subtree_cancel"
+                    )
+                    if _side_state is not None:
+                        if not isinstance(_side_turn_id, str) or not _side_turn_id:
+                            from omnigent.harnesses.codex_native.bridge import (
+                                read_active_child_turns,
+                            )
+
+                            (
+                                _,
+                                _side_bridge_dir,
+                            ) = await _codex_native_bridge_state_and_dir_for_session(
+                                conversation_id, action="side chat subtree_cancel"
+                            )
+                            _side_turn_id = (
+                                read_active_child_turns(_side_bridge_dir)
+                                .get(str(_side_thread_id), {})
+                                .get("turn_id")
+                            )
+                        if isinstance(_side_turn_id, str) and _side_turn_id:
+                            _side_client = client_for_transport(
+                                _side_state.socket_path,
+                                client_name="omnigent-codex-native-runner",
+                            )
+                            try:
+                                await _side_client.connect()
+                                await side_chat.interrupt_side_turn(
+                                    _side_client, str(_side_thread_id), _side_turn_id
+                                )
+                            except CodexAppServerResponseError as exc:
+                                _rpc_message = exc.message or str(exc)
+                                _rpc_fold = _rpc_message.casefold()
+                                if (
+                                    "thread not found" not in _rpc_fold
+                                    and "no active turn" not in _rpc_fold
+                                    and "not active" not in _rpc_fold
+                                ):
+                                    return JSONResponse(
+                                        status_code=409,
+                                        content={
+                                            "error": "codex_side_chat_rejected",
+                                            "detail": _rpc_message,
+                                        },
+                                    )
+                            except (ConnectionError, OSError, TimeoutError, WebSocketException):
+                                return JSONResponse(
+                                    status_code=503,
+                                    content={
+                                        "error": "codex_side_chat_unavailable",
+                                        "detail": (
+                                            "The Codex app-server connection was lost; try again."
+                                        ),
+                                    },
+                                )
+                            finally:
+                                await _side_client.close()
+                    _cancel_confirmed[_side_session_id] = max(
+                        _cancel_confirmed.get(_side_session_id, 0), g
+                    )
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "confirmed": True,
+                            "confirmed_generation": _cancel_confirmed[_side_session_id],
+                            "discarded": [],
+                        },
+                    )
+
             _side_turn_id = body.get("codex_side_turn_id")
             _side_text = ""
             if body_type == "interrupt":
@@ -13081,6 +13508,8 @@ def create_runner_app(
                         },
                     )
             else:
+                if _is_stale_for_cancel(_side_session_id, body):
+                    return _stale_cancel_response()
                 _side_text = side_chat.side_chat_text_from_content(
                     body.get("content") if isinstance(body, dict) else None
                 )
@@ -13161,16 +13590,20 @@ def create_runner_app(
                         _side_client, str(_side_thread_id), _side_turn_id
                     )
                 else:
-                    await side_chat.submit_side_turn(
-                        _side_client,
-                        str(_side_thread_id),
-                        _side_text,
-                        transport=_side_state.socket_path,
-                        model=body.get("model_override"),
-                        effort=body.get("reasoning_effort"),
-                        reset_effort="reasoning_effort" in body
-                        and body["reasoning_effort"] is None,
-                    )
+                    if _is_stale_for_cancel(_side_session_id, body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(_side_session_id, body)
+                    with _track_commit_in_flight(_side_session_id):
+                        await side_chat.submit_side_turn(
+                            _side_client,
+                            str(_side_thread_id),
+                            _side_text,
+                            transport=_side_state.socket_path,
+                            model=body.get("model_override"),
+                            effort=body.get("reasoning_effort"),
+                            reset_effort="reasoning_effort" in body
+                            and body["reasoning_effort"] is None,
+                        )
             except CodexAppServerResponseError as exc:
                 # Codex refused the turn (e.g. typing into a multi-agent-v2
                 # sub-agent, or a thread that no longer exists).
@@ -13237,10 +13670,11 @@ def create_runner_app(
                 else None
             )
             if _side_question is not None:
-                _side_chat.request_side_chat(
-                    await _codex_native_bridge_dir_for_session(conversation_id),
-                    _side_question,
-                )
+                _side_bridge_dir = await _codex_native_bridge_dir_for_session(conversation_id)
+                if _is_stale_for_cancel(conversation_id, body):
+                    return _stale_cancel_response()
+                _record_input_stamp(conversation_id, body)
+                _side_chat.request_side_chat(_side_bridge_dir, _side_question)
                 _logger.info(
                     "Codex /side recorded without starting a turn: conv=%s",
                     conversation_id,
@@ -13256,8 +13690,14 @@ def create_runner_app(
                     pi_harness == "antigravity-native"
                     and side_chat_text_from_content(body.get("content")).strip() == "/clear"
                 ):
+                    if _is_stale_for_cancel(conversation_id, body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(conversation_id, body)
                     return await _handle_antigravity_native_clear(conversation_id)
                 if pi_harness == "pi-native":
+                    if _is_stale_for_cancel(conversation_id, body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(conversation_id, body)
                     return await _handle_codex_native_slash_command(
                         conversation_id,
                         "/new",
@@ -13266,6 +13706,9 @@ def create_runner_app(
                         terminal_name="pi",
                     )
                 if pi_harness == "pi":
+                    if _is_stale_for_cancel(conversation_id, body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(conversation_id, body)
                     rotated = await _run_pending_rotation(conversation_id, require_label=False)
                     if rotated:
                         return Response(status_code=202)
@@ -13434,6 +13877,14 @@ def create_runner_app(
                         _peer_turn_epoch = _turn_bind_epoch.get(conversation_id)
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
+                            if _is_stale_for_cancel(conversation_id, message_body):
+                                _settle_sdk_peer(
+                                    conversation_id,
+                                    SDKPeerOutcome.for_input(
+                                        _peer_delivery, "refused", "subtree_cancelled"
+                                    ),
+                                )
+                                return _stale_cancel_response()
                             if (
                                 _live_response_id.get(conversation_id) != _peer_response_id
                                 or _turn_bind_epoch.get(conversation_id) != _peer_turn_epoch
@@ -13445,11 +13896,16 @@ def create_runner_app(
                                     ),
                                 )
                                 return JSONResponse(status_code=202, content={"status": "unknown"})
-                            _injection_resp = await _hc.post(
-                                f"/v1/sessions/{conversation_id}/events",
-                                json={**message_body, "previous_response_id": _peer_response_id},
-                                timeout=5.0,
-                            )
+                            _record_input_stamp(conversation_id, message_body)
+                            with _track_commit_in_flight(conversation_id):
+                                _injection_resp = await _hc.post(
+                                    f"/v1/sessions/{conversation_id}/events",
+                                    json={
+                                        **message_body,
+                                        "previous_response_id": _peer_response_id,
+                                    },
+                                    timeout=5.0,
+                                )
                         except (TimeoutError, httpx.HTTPError, RuntimeError):
                             _settle_sdk_peer(
                                 conversation_id,
@@ -13485,6 +13941,9 @@ def create_runner_app(
                     return _replayed_forward
 
                 if conversation_id in _active_turns:
+                    if _is_stale_for_cancel(conversation_id, message_body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(conversation_id, message_body)
                     _native = _is_native_harness(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
                     _can_forward = (
@@ -13510,11 +13969,14 @@ def create_runner_app(
                     if _can_forward and process_manager is not None:
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
-                            _injection_resp = await _hc.post(
-                                f"/v1/sessions/{conversation_id}/events",
-                                json=message_body,
-                                timeout=5.0,
-                            )
+                            if _is_stale_for_cancel(conversation_id, message_body):
+                                return _stale_cancel_response()
+                            with _track_commit_in_flight(conversation_id):
+                                _injection_resp = await _hc.post(
+                                    f"/v1/sessions/{conversation_id}/events",
+                                    json=message_body,
+                                    timeout=5.0,
+                                )
                             if _injection_resp.status_code >= 400:
                                 _logger.warning(
                                     "post_session_events: mid-turn injection forward rejected "
@@ -13556,11 +14018,17 @@ def create_runner_app(
                             conversation_id, message_body
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
+                        loaded_claude_history: list[_JsonObject] | None = None
                         if conversation_id not in _session_histories:
-                            _session_histories[conversation_id] = await _load_history_as_input(
+                            loaded_claude_history = await _load_history_as_input(
                                 conversation_id,
                                 drop_item_id=message_body.get("persisted_item_id"),
                             )
+                        if _is_stale_for_cancel(conversation_id, message_body):
+                            return _stale_cancel_response()
+                        _record_input_stamp(conversation_id, message_body)
+                        if loaded_claude_history is not None:
+                            _session_histories[conversation_id] = loaded_claude_history
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
@@ -13586,6 +14054,9 @@ def create_runner_app(
                 if _peer_delivery is None and (
                     queued := _session_message_buffers.get(conversation_id)
                 ):
+                    if _is_stale_for_cancel(conversation_id, message_body):
+                        return _stale_cancel_response()
+                    _record_input_stamp(conversation_id, message_body)
                     # This POST can hold the ingest slot while a finished turn's
                     # drain waits for it. Leave the queue head to that drain.
                     queued.append(message_body)
@@ -13638,6 +14109,16 @@ def create_runner_app(
                     # Reserve the turn before releasing the lock that permission switches own.
                     if refusal := await _permission_turn_refusal(conversation_id):
                         return refusal
+                    if _is_stale_for_cancel(conversation_id, message_body):
+                        if _peer_delivery is not None:
+                            _track_sdk_peer(conversation_id, _peer_delivery)
+                            _settle_sdk_peer(
+                                conversation_id,
+                                SDKPeerOutcome.for_input(
+                                    _peer_delivery, "refused", "subtree_cancelled"
+                                ),
+                            )
+                        return _stale_cancel_response()
                     if _peer_delivery is not None and conversation_id in _active_turns:
                         _track_sdk_peer(conversation_id, _peer_delivery)
                         _settle_sdk_peer(
@@ -13647,6 +14128,9 @@ def create_runner_app(
                             ),
                         )
                         return JSONResponse(status_code=202, content={"status": "refused"})
+                    _turn_stamp[conversation_id] = _record_input_stamp(
+                        conversation_id, message_body
+                    )
                     history.append(new_item)
                     _session_histories[conversation_id] = history
                     _begin_turn_slot(conversation_id, message_body, history_entries=[new_item])
@@ -13668,10 +14152,21 @@ def create_runner_app(
                     # Shared for the same reason as the background turn above.
                     try:
                         async with _cli_runtime_lock(conversation_id).shared():
+                            stale_cancel = _is_stale_for_cancel(conversation_id, message_body)
                             start_error = _cli_runtime_lifecycle.turn_start_error(
                                 conversation_id, expected_turn_token
                             )
-                            if start_error is not None:
+                            if stale_cancel or start_error is not None:
+                                if (
+                                    stale_cancel
+                                    or _cli_runtime_lifecycle.turn_superseded_by_cancel(
+                                        conversation_id, expected_turn_token
+                                    )
+                                ):
+                                    _on_proxy_stream_end(
+                                        conversation_id, cancelled=True, admission_refused=True
+                                    )
+                                    return _stale_cancel_response()
                                 _on_proxy_stream_end(
                                     conversation_id, error={"message": start_error}
                                 )
@@ -13766,6 +14261,8 @@ def create_runner_app(
             )
             if status == "running" and isinstance(data, dict):
                 _turn_identities[conversation_id] = TurnIdentity.from_data(data).model_dump()
+                if conversation_id not in _active_turns:
+                    _turn_stamp[conversation_id] = _known_cancel_generation.get(conversation_id, 0)
             forwarded_output = data.get("output") if isinstance(data, dict) else None
             output = forwarded_output if isinstance(forwarded_output, str) else None
             peer_turn = data.get("peer_turn") if isinstance(data, dict) else None
@@ -14192,6 +14689,213 @@ def create_runner_app(
             control_response = Response(status_code=204)
             await _settle_control_input(body, control_response)
             return control_response
+
+        if body_type == "subtree_cancel":
+            raw_gen = body.get("generation") if isinstance(body, dict) else None
+            parsed_gen = _parse_cancel_generation(raw_gen)
+            if parsed_gen is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request",
+                        "detail": "subtree_cancel requires a non-negative integer generation.",
+                    },
+                )
+            mode = body.get("mode", "interrupt") if isinstance(body, dict) else "interrupt"
+            if mode not in ("stop", "interrupt"):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request",
+                        "detail": "subtree_cancel mode must be 'stop' or 'interrupt'.",
+                    },
+                )
+            cancel_lock = _cancel_control_locks.setdefault(conversation_id, asyncio.Lock())
+            async with cancel_lock:
+                # Step 0: normalise generation and short-circuit if already confirmed & idle.
+                g = max(parsed_gen, _known_cancel_generation.get(conversation_id, 0))
+                active_turn_obj = _active_turns.get(conversation_id)
+                has_live_turn_task = conversation_id in _active_turns and not (
+                    isinstance(active_turn_obj, asyncio.Task) and active_turn_obj.done()
+                )
+                turn_active = (
+                    has_live_turn_task
+                    or (
+                        process_manager is not None
+                        and process_manager.has_active_turn(conversation_id)
+                    )
+                    or _native_pane_status.get(conversation_id) in ("running", "waiting")
+                    or resource_registry.session_turn_is_active(conversation_id)
+                )
+                if (
+                    _cancel_confirmed.get(conversation_id, 0) >= g
+                    and not turn_active
+                    and conversation_id not in _cancel_hold
+                ):
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "confirmed": True,
+                            "confirmed_generation": _cancel_confirmed[conversation_id],
+                            "discarded": [],
+                        },
+                    )
+                # Step 1: publish generation synchronously (bumps turn_generation only).
+                _observe_cancel_generation(conversation_id, g)
+                _cli_runtime_lifecycle.observe_cancel_generation(conversation_id, g)
+                _recovery_blocked_sessions.add(conversation_id)
+                if startup_admission.required(conversation_id):
+                    startup_admission.register(conversation_id, None)
+                # Step 2: move queued buffer into the merged hold synchronously.
+                _merge_cancel_hold(conversation_id, g)
+                # Step 3: cancel setup-phase turn first, then quiesce non-cancellable deliveries.
+                setup_task = _setup_phase_turns.get(conversation_id)
+                if isinstance(setup_task, asyncio.Task) and not setup_task.done():
+                    _interrupted_sessions.add(conversation_id)
+                    setup_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await setup_task
+                    if _active_turns.get(conversation_id) is setup_task:
+                        _on_proxy_stream_end(
+                            conversation_id, cancelled=True, admission_refused=True
+                        )
+                quiesced = await _wait_commits_quiesce(
+                    conversation_id,
+                    timeout_s=float(getattr(app.state, "subtree_cancel_quiesce_timeout_s", 10.0)),
+                )
+                if not quiesced:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "quiesce_timeout",
+                            "detail": "In-flight native delivery did not quiesce before timeout.",
+                        },
+                    )
+                # Step 4: dispose this session's own pending work older than g.
+                _dispose_session_pending_work(conversation_id, g)
+                # Step 5: stop natively (holding only cancel_control_lock).
+                _harness = _session_harness_name(conversation_id)
+                resource_registry.note_terminal_control_request(
+                    conversation_id, "stop_session" if mode == "stop" else "interrupt"
+                )
+                active_after_quiesce = _active_turns.get(conversation_id)
+                turn_was_active = (
+                    (
+                        conversation_id in _active_turns
+                        and not (
+                            isinstance(active_after_quiesce, asyncio.Task)
+                            and active_after_quiesce.done()
+                        )
+                    )
+                    or (
+                        process_manager is not None
+                        and process_manager.has_active_turn(conversation_id)
+                    )
+                    or _native_pane_status.get(conversation_id) in ("running", "waiting")
+                    or resource_registry.session_turn_is_active(conversation_id)
+                )
+                if mode == "stop":
+                    _cancels_turn = _harness == "claude-native" and isinstance(
+                        _active_turns.get(conversation_id), asyncio.Task
+                    )
+                    if _cancels_turn:
+                        _interrupted_sessions.add(conversation_id)
+                    _stop_resp = await _native_interrupt_runner.stop(
+                        _harness,
+                        conversation_id,
+                        reject_placeholder_if_active=turn_was_active,
+                    )
+                    if _stop_resp is not None:
+                        if _stop_resp.status_code >= 400:
+                            if _cancels_turn:
+                                _interrupted_sessions.discard(conversation_id)
+                            return _stop_resp
+                        if _cancels_turn:
+                            await _cancel_inprocess_turn(conversation_id)
+                    else:
+                        if await _cancel_inprocess_turn(
+                            conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+                        ):
+                            await _settle_codex_native_stop(conversation_id)
+                else:
+                    _int_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
+                    if _int_resp is not None:
+                        if _int_resp.status_code >= 400:
+                            return _int_resp
+                        if _int_resp.status_code == 204:
+                            await _settle_codex_native_stop(conversation_id)
+                    else:
+                        if await _cancel_inprocess_turn(
+                            conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+                        ):
+                            await _settle_codex_native_stop(conversation_id)
+                # Step 6: settle hold, waiter, confirmed generation, and publish idle.
+                _, held_items = _cancel_hold.pop(conversation_id, (g, []))
+                discarded = _collect_held_pending_ids(held_items)
+                _cancel_claude_prompt_waiter(conversation_id)
+                _sign_in_holds.pop(conversation_id, None)
+                if (watcher := _sign_in_watchers.pop(conversation_id, None)) is not None:
+                    watcher.cancel()
+                _cancel_confirmed[conversation_id] = max(
+                    _cancel_confirmed.get(conversation_id, 0), g
+                )
+                has_non_disposed_children = any(
+                    (entry := _subagent_work_by_child.get(child_id)) is not None
+                    and entry.disposed_reason is None
+                    and entry.status in ("launching", "launch_unconfirmed", "running", "waiting")
+                    for child_id in _subagent_work_by_parent.get(conversation_id, set())
+                )
+                native_interrupt_still_running = (
+                    mode == "interrupt"
+                    and _is_native_harness(conversation_id)
+                    and _native_pane_status.get(conversation_id) == "running"
+                )
+                if (
+                    conversation_id not in _active_turns
+                    and not has_non_disposed_children
+                    and not native_interrupt_still_running
+                ):
+                    _publish_turn_status(conversation_id, "idle")
+                    _record_native_pane_status(conversation_id, "idle")
+                    resource_registry.note_external_session_status(conversation_id, "idle")
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "confirmed": True,
+                        "confirmed_generation": _cancel_confirmed[conversation_id],
+                        "discarded": discarded,
+                    },
+                )
+
+        if body_type == "subtree_cancel_release":
+            raw_gen = body.get("generation") if isinstance(body, dict) else None
+            parsed_gen = _parse_cancel_generation(raw_gen)
+            if parsed_gen is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_request",
+                        "detail": (
+                            "subtree_cancel_release requires a non-negative integer generation."
+                        ),
+                    },
+                )
+            cancel_lock = _cancel_control_locks.setdefault(conversation_id, asyncio.Lock())
+            async with cancel_lock:
+                _observe_cancel_generation(conversation_id, parsed_gen)
+                discarded_release: list[str] = []
+                held = _cancel_hold.get(conversation_id)
+                if held is not None and held[0] <= parsed_gen:
+                    _cancel_hold.pop(conversation_id, None)
+                    discarded_release = _collect_held_pending_ids(held[1])
+                    _cancel_claude_prompt_waiter(conversation_id)
+                    _sign_in_holds.pop(conversation_id, None)
+                    if (watcher := _sign_in_watchers.pop(conversation_id, None)) is not None:
+                        watcher.cancel()
+                return JSONResponse(
+                    status_code=200,
+                    content={"released": True, "discarded": discarded_release},
+                )
 
         if body_type in {"acp_settings_change", "pi_settings_change"}:
             harness = _session_harness_name(conversation_id)
@@ -16170,6 +16874,8 @@ def create_runner_app(
         for session_id in list(_session_histories):
             if _is_native_harness(session_id):
                 continue
+            catchup_cancel_gen = _known_cancel_generation.get(session_id, 0)
+            catchup_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
             try:
                 after_id = _last_server_item_id.get(session_id)
                 all_new: list[_JsonObject] = []
@@ -16220,6 +16926,8 @@ def create_runner_app(
                 )
                 if (
                     session_id not in _active_turns
+                    and _known_cancel_generation.get(session_id, 0) <= catchup_cancel_gen
+                    and session_id not in _cancel_hold
                     and replay_item.get("role") == "user"
                     and (
                         not isinstance(replay_item_id, str)
@@ -16237,12 +16945,13 @@ def create_runner_app(
                         "model": agent_id or "",
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
+                        "_cancel_generation": catchup_cancel_gen,
                     }
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(
                             msg_body,
                             session_id,
-                            _cli_runtime_lifecycle.turn_token(session_id),
+                            catchup_turn_token,
                         ),
                         name=f"turn-catchup-{session_id}",
                     )
