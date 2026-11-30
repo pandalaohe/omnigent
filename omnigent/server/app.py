@@ -2616,6 +2616,15 @@ def create_app(
         archive_close_coordinator.set_host_lock_provider(cli_retention_coordinator.lease_for_host)
     archive_close_coordinator.set_project_host_binding_store(project_host_binding_store)
     archive_close_coordinator.set_archive_preferences(user_preferences_store, permission_store)
+    from omnigent.server.subtree_cancel import SubtreeCancelCoordinator
+
+    subtree_cancel_coordinator = SubtreeCancelCoordinator(
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        host_registry=host_registry,
+        peer_message_store=peer_message_store,
+        tunnel_registry=tunnel_registry,
+    )
     from omnigent.server.admin_list import resolve_data_dir
     from omnigent.server.agent_quota import AgentQuotaService
     from omnigent.server.routes.agent_quota import create_agent_quota_router
@@ -2859,6 +2868,14 @@ def create_app(
 
         set_runner_router(runner_router)
         await archive_close_coordinator.start()
+        subtree_cancel_coordinator.bind_runtime(
+            scheduled_task_store=getattr(app_inst.state, "scheduled_task_store", None),
+            subagent_retry_admission=getattr(app_inst.state, "subagent_retry_admission", None),
+            startup_inputs=getattr(app_inst.state, "startup_inputs", None),
+            host_load_inputs=getattr(app_inst.state, "host_load_inputs", None),
+            host_session_recoverer=getattr(app_inst.state, "host_session_recoverer", None),
+        )
+        await subtree_cancel_coordinator.start()
 
         # Best-effort succession resume: a crash between phases leaves a
         # receipt the startup pass advances. Never awaited, so a slow runner
@@ -3377,6 +3394,7 @@ def create_app(
             if cli_retention_coordinator is not None:
                 await cli_retention_coordinator.shutdown()
             await archive_close_coordinator.shutdown()
+            await subtree_cancel_coordinator.shutdown()
             _uninstall_subagent_block_notifier()
             set_resource_registry(None)
             set_runner_ws_factory(None)
@@ -3424,6 +3442,7 @@ def create_app(
     app.state.runner_router = runner_router
     app.state.cli_retention_coordinator = cli_retention_coordinator
     app.state.archive_close_coordinator = archive_close_coordinator
+    app.state.subtree_cancel_coordinator = subtree_cancel_coordinator
     app.state.cli_release_intent_store = cli_release_intent_store
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
@@ -4349,6 +4368,41 @@ def create_app(
         return JSONResponse(
             status_code=404,
             content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
+        )
+
+    from omnigent.stores.conversation_store import ConversationSubtreeCancelError
+
+    @app.exception_handler(ConversationSubtreeCancelError)
+    async def _handle_conversation_subtree_cancel(
+        request: Request,
+        exc: ConversationSubtreeCancelError,
+    ) -> JSONResponse:
+        add_audit_attrs(
+            code=str(ErrorCode.CONFLICT),
+            http_status="409",
+            error_category=ErrorCategory.USER.value,
+            error_impact=ErrorImpact.BENIGN.value,
+            error_phase=ErrorPhase.REQUEST.value,
+        )
+        _logger.info(
+            "Conversation create blocked by active subtree cancel: %s",
+            exc,
+            extra=_error_audit_extra(
+                request,
+                phase="subtree_cancel",
+                code=str(ErrorCode.CONFLICT),
+                http_status="409",
+            ),
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": ErrorCode.CONFLICT,
+                    "message": str(exc),
+                    "details": {"error": "subtree_cancel_in_progress"},
+                }
+            },
         )
 
     @app.exception_handler(StatementError)
@@ -7231,6 +7285,7 @@ def create_app(
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
 
         archive_close_coordinator.trigger_pending(runner_id=runner_id)
+        subtree_cancel_coordinator.trigger_pending(runner_id=runner_id)
         if cli_retention_coordinator is not None and host_store is not None:
             for host_id in {conv.host_id for conv in convs if conv.host_id is not None}:
                 host = await asyncio.to_thread(host_store.get_host, host_id)
@@ -7452,6 +7507,7 @@ def create_app(
             if cli_retention_coordinator is not None:
                 cli_retention_coordinator.trigger(host_id)
             archive_close_coordinator.trigger_pending(host_id=host_id)
+            subtree_cancel_coordinator.trigger_pending(host_id=host_id)
             pending = getattr(app.state, "pending_session_opens", None)
             if pending is not None and host_registry.get(host_id) is not None:
                 pending.trigger(host_id)

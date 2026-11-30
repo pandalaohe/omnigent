@@ -137,6 +137,13 @@ class SubagentRetryStore(Protocol):
         reason: dict[str, Any],
     ) -> RetryInput | None: ...
 
+    def close_for_subtree_cancel(
+        self,
+        session_ids: set[str] | frozenset[str],
+        *,
+        reason: dict[str, Any],
+    ) -> tuple[int, int]: ...
+
     def record_terminal(
         self,
         chain_id: str,

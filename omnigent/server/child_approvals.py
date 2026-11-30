@@ -2041,6 +2041,7 @@ class OfferTicket:
     offer_id: str
     text: str
     store: ConversationStore
+    root_cancel_generation: int = 0
 
     def deliver(self) -> None:
         task = asyncio.create_task(self._deliver())
@@ -2057,6 +2058,7 @@ class OfferTicket:
                 self.text,
                 conversation_store=self.store,
                 runner_router=get_server_runner_router(),
+                wake_generation=self.root_cancel_generation,
             )
             if delivered:
                 return
@@ -2146,6 +2148,7 @@ async def prepare_offer(
         offer_id,
         offer_text(session_id, child.title or child.id, elicitation_id, params),
         store,
+        root_cancel_generation=root.cancel_generation,
     )
 
 

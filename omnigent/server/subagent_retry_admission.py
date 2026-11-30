@@ -391,6 +391,7 @@ class SubagentRetryAdmission:
                 conv.archived
                 or conv.archive_close_requested_revision is not None
                 or conv.archive_close_claimed
+                or conv.cancel_fenced_generation is not None
             ):
                 return RetryCheck(reason="child_retired")
             if effective_host_id is None and conv.host_id is not None:

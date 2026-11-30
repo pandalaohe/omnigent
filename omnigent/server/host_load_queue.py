@@ -270,7 +270,11 @@ class HostLoadQueue:
         queue_label = LABEL if LABEL in conv.labels else SLOT_LABEL
         marker = conv.labels[queue_label]
         inputs = app.state.host_load_inputs
-        if conv.archived or is_session_closed(conv.labels, conv.title):
+        if (
+            conv.archived
+            or conv.cancel_fenced_generation is not None
+            or is_session_closed(conv.labels, conv.title)
+        ):
             await inputs.cancel(session_id)
             await asyncio.to_thread(
                 self.conversations.compare_and_set_label, session_id, queue_label, marker, None

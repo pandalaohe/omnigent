@@ -200,6 +200,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                     row.archived
                     or row.archive_close_requested_revision is not None
                     or row.archive_close_claim_token is not None
+                    or row.cancel_fenced_generation is not None
                     or is_session_closed({CLOSED_LABEL_KEY: closed} if closed else {}, row.title)
                 ):
                     return InputExecutionReceipt(reason="child_retired")
@@ -1592,6 +1593,63 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
             return _input(receipt)
 
         return run_write_transaction(self._session, "close_uncertain_input", write)
+
+    def close_for_subtree_cancel(
+        self,
+        session_ids: set[str] | frozenset[str],
+        *,
+        reason: dict[str, Any],
+    ) -> tuple[int, int]:
+        """Close non-terminal wake/retry inputs and open retry chains touching *session_ids*."""
+        if not session_ids:
+            return (0, 0)
+        ids = sorted(session_ids)
+        detail = _json(reason)
+
+        def write(db: Session) -> tuple[int, int]:
+            ws = current_workspace_id()
+            inputs = list(
+                db.scalars(
+                    select(SqlRetryInput)
+                    .where(
+                        SqlRetryInput.workspace_id == ws,
+                        SqlRetryInput.target_id.in_(ids),
+                        SqlRetryInput.kind.in_(("wake", "retry")),
+                        SqlRetryInput.state.in_(("prepared", "claimed")),
+                    )
+                    .order_by(SqlRetryInput.input_id)
+                    .with_for_update()
+                ).all()
+            )
+            closed_inputs = 0
+            for inp in inputs:
+                inp.state = "closed"
+                inp.reason = detail
+                inp.version += 1
+                closed_inputs += 1
+
+            chains = list(
+                db.scalars(
+                    select(SqlRetryChain)
+                    .where(
+                        SqlRetryChain.workspace_id == ws,
+                        (SqlRetryChain.child_id.in_(ids) | SqlRetryChain.parent_id.in_(ids)),
+                    )
+                    .order_by(SqlRetryChain.chain_id)
+                    .with_for_update()
+                ).all()
+            )
+            closed_chains = 0
+            for chain in chains:
+                if not chain.retry_closed or chain.phase != "finalized":
+                    chain.retry_closed = True
+                    chain.phase = "finalized"
+                    chain.due_at = None
+                    chain.version += 1
+                    closed_chains += 1
+            return (closed_inputs, closed_chains)
+
+        return run_write_transaction(self._session, "close_subtree_cancel_retries", write)
 
     def record_terminal(
         self,

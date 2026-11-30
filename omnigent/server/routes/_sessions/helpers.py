@@ -10926,12 +10926,25 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
+    from omnigent.server.subtree_cancel import (
+        parse_cancel_generation_stamp,
+        subtree_cancel_admission,
+    )
     from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+
+    admitted_cancel_gen = subtree_cancel_admission(conv)
+    carried_cancel_gen = parse_cancel_generation_stamp(body.data)
+    if carried_cancel_gen is not None and carried_cancel_gen < admitted_cancel_gen:
+        return _SessionEventDispatchResult(item_id=visible.id, pending_id=None, forwarded=False)
+    skill_cancel_stamp = (
+        carried_cancel_gen if carried_cancel_gen is not None else admitted_cancel_gen
+    )
 
     runner_body: dict[str, Any] = {
         "type": "message",
         "role": "user",
         "content": meta_content,
+        "_cancel_generation": skill_cancel_stamp,
         "agent_id": conv.agent_id,
         "agent_revision": mcp_selection_revision(agent.bundle_location, conv.labels),
         "model": agent.name,
