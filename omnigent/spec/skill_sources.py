@@ -413,13 +413,18 @@ def _session_skills(
     elif _harness_family(harness) in ("claude", "codex"):
         host_skills = _harness_skills(ctx, harness)
     elif _harness_family(harness) == "antigravity":
-        # Merge agy's own skill roots ahead of the generic portable-first walk
-        # so menu skills (~/.gemini/skills, enabled plugins, builtins) load via
-        # load_skill/read_skill_file while retaining ancestor and ~/.agents fallback.
-        host_skills = [
-            *_harness_skills(ctx, harness),
-            *discover_host_skills(roots[0], spec.skills_filter, prefer_agents=True),
+        # Keep .agents/skills entries first so workspace skills preserve their
+        # directory-name key alongside frontmatter aliases, then merge agy's
+        # ~/.gemini roots ahead of any .claude/skills fallback.
+        generic = discover_host_skills(roots[0], spec.skills_filter, prefer_agents=True)
+        agents_skills = [
+            skill
+            for skill in generic
+            if skill.skill_dir is not None
+            and skill.skill_dir.parent.name == "skills"
+            and skill.skill_dir.parent.parent.name == ".agents"
         ]
+        host_skills = [*agents_skills, *_harness_skills(ctx, harness), *generic]
     else:
         host_skills = discover_host_skills(roots[0], spec.skills_filter)
     for skill in host_skills:

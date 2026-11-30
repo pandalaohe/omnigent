@@ -252,15 +252,16 @@ def test_skill_tools_select_the_session_harness_entry(
 
 @pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
 @pytest.mark.parametrize("filter_name", ["example", "example-label"])
+@pytest.mark.parametrize("subdir", ["child", "."])
 def test_antigravity_skill_tools_keep_scope_and_directory_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, filter_name: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, filter_name: str, subdir: str
 ) -> None:
-    """Starting below the mount retains ancestor and home skills and their aliases."""
+    """Starting at or below the mount retains ancestor/home skills and directory-name keys."""
     home = tmp_path / "home"
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     _write_skill(home / ".agents" / "skills", "home-skill", "user instructions")
     workspace = tmp_path / "workspace"
-    cwd = workspace / "child"
+    cwd = workspace if subdir == "." else workspace / subdir
     cwd.mkdir(parents=True)
     _write_skill(workspace / ".claude" / "skills", "example", "claude instructions")
     skill_dir = workspace / ".agents" / "skills" / "example"
