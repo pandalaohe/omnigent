@@ -376,7 +376,8 @@ def build_session_history(
         conv: str,
         event: _JsonObject,
     ) -> bool:
-        summary = cast(str, event.get("summary", ""))
+        raw_summary = event.get("summary")
+        summary = raw_summary if isinstance(raw_summary, str) else ""
         token_count = cast(int, event.get("total_tokens") or 0)
         model = cast(str | None, event.get("summary_model"))
         last_item_id = _last_server_item_id.get(conv)

@@ -22,6 +22,7 @@ import {
   buildPendingBubbles,
   buildSlashCommandMap,
   mergeSlashCommandCatalog,
+  matchesAdvertisedAgentCommand,
   composerOffersClear,
   composerOffersRewind,
   buildSlashCommandWithArgsSet,
@@ -2379,6 +2380,18 @@ describe("mergeSlashCommandCatalog", () => {
     expect(withArgs.has("/audit")).toBe(true);
     expect(withArgs.has("/review-doc")).toBe(true);
     expect(withArgs.has("/compact")).toBe(false);
+  });
+
+  it("gives leading advertised agent commands submit-time precedence over multi-word host skills", () => {
+    const builtins = buildSlashCommandMap([], true, true, true, false, false, "/", false, true);
+    const skills = [{ name: "audit design", description: "Multi-word host skill" }];
+    const agentCommands = [{ name: "audit", description: "Agent audit command" }];
+    const merged = mergeSlashCommandCatalog(builtins, skills, agentCommands, "/");
+    expect(matchesAdvertisedAgentCommand("/audit design notes", merged.agentCommandNames)).toBe(
+      true,
+    );
+    expect(matchesAdvertisedAgentCommand("/AUDIT design", merged.agentCommandNames)).toBe(true);
+    expect(matchesAdvertisedAgentCommand("/review-doc foo", merged.agentCommandNames)).toBe(false);
   });
 
   it("treats /compact as a compact control for ag-acp but leaves generic acp:<slug> untouched", () => {

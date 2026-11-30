@@ -4050,6 +4050,22 @@ async def test_events_compact_on_claude_sdk_session_dispatches_compact_turn(harn
         _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
     ]
     hc = _ScriptedHarnessClient(sse_frames)
+    if harness == "ag-acp":
+
+        async def _ag_get(path: str, **kwargs: object) -> httpx.Response:
+            del kwargs
+            if path == "/v1/available-commands":
+                return httpx.Response(
+                    200,
+                    json={
+                        "commands": [{"name": "compact", "description": "Compact"}],
+                        "known": True,
+                        "ready": True,
+                    },
+                )
+            return httpx.Response(404)
+
+        hc.get = _ag_get  # type: ignore[method-assign]
     pm = _FakeProcessManager(hc)
 
     sdk_spec = _harness_spec(harness)
@@ -4199,11 +4215,15 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
         if path == "/v1/available-commands":
             return httpx.Response(
                 200,
-                json={"commands": [{"name": "compact", "description": "Compact"}], "known": True},
+                json={
+                    "commands": [{"name": "compact", "description": "Compact"}],
+                    "known": True,
+                    "ready": True,
+                },
             )
         return httpx.Response(404)
 
-    hc.get = _get  # type: ignore[attr-defined]
+    hc.get = _get  # type: ignore[method-assign]
     pm = _FakeProcessManager(hc)
     spec = _harness_spec("ag-acp")
 
@@ -4242,6 +4262,24 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
         assert resp.status_code == 200, resp.text
         events = await _accumulate_session_events(sid, until_types={"response.completed"})
 
+        # Unready ACP (ready=False) and 404 lookup both return 204 without mutating history.
+        history_len_before_unready = len(_histories[sid])
+
+        async def _unready_get(path: str, **kwargs: object) -> httpx.Response:
+            del path, kwargs
+            return httpx.Response(200, json={"commands": [], "known": False, "ready": False})
+
+        hc.get = _unready_get  # type: ignore[method-assign]
+        unready_resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+
+        async def _404_get(path: str, **kwargs: object) -> httpx.Response:
+            del path, kwargs
+            return httpx.Response(404)
+
+        hc.get = _404_get  # type: ignore[method-assign]
+        missing_resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+        assert len(_histories[sid]) == history_len_before_unready
+
         # Cold ACP (no live harness) must return 204 instead of compacting an empty session.
         async def _no_live(conversation_id: str, harness: str, env: Any = None) -> Any:
             del conversation_id, harness, env
@@ -4250,6 +4288,8 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
         pm.get_client = _no_live  # type: ignore[method-assign]
         cold_resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
 
+    assert unready_resp.status_code == 204
+    assert missing_resp.status_code == 204
     assert cold_resp.status_code == 204
     assert any(e.get("type") == "response.compaction.completed" for e in events)
     assert not any(e.get("type") == "response.compaction.failed" for e in events)
@@ -4258,6 +4298,86 @@ async def test_events_compact_on_ag_acp_silent_completion_preserves_recovery_his
         for call in posted_server_events
     )
     assert prior_turn in _histories[sid]
+
+
+@pytest.mark.asyncio
+async def test_events_compact_snapshot_only_persists_empty_string_summary() -> None:
+    """A completion with compacted_messages and summary=None persists summary as a string."""
+    from omnigent.runner.app import _session_event_queues_ref as _queues
+
+    compacted_msgs = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "kept"}]}
+    ]
+    frames = [
+        _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+        _sse(
+            {
+                "type": "response.compaction.completed",
+                "summary": None,
+                "total_tokens": 100,
+                "compacted_messages": compacted_msgs,
+            }
+        ),
+        _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+    ]
+    hc = _ScriptedHarnessClient(frames)
+    pm = _FakeProcessManager(hc)
+    spec = _harness_spec("claude-sdk")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    posted: list[dict[str, Any]] = []
+
+    class _RecordingServerClient(NullServerClient):
+        async def get(self, path: str, **kwargs: Any) -> httpx.Response:
+            del kwargs
+            if path.endswith("/items"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "item_prev_1",
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "prior"}],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={})
+
+        async def post(self, path: str, **kwargs: Any) -> httpx.Response:
+            posted.append({"path": path, "json": kwargs.get("json")})
+            return httpx.Response(200, json={})
+
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=_RecordingServerClient(),  # type: ignore[arg-type]
+    )
+    sid = "b1d0f6a2c3e14f5a9b8c7d6e5f403177"
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        _drain_session_event_queue(_queues.get(sid))
+        resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "compact"})
+        assert resp.status_code == 200, resp.text
+        await _accumulate_session_events(sid, until_types={"response.completed"})
+
+    compaction_posts = [
+        call["json"]["data"]
+        for call in posted
+        if isinstance(call.get("json"), dict) and call["json"].get("type") == "compaction"
+    ]
+    assert len(compaction_posts) == 1
+    assert compaction_posts[0]["summary"] == ""
+    assert compaction_posts[0]["compacted_messages"] == compacted_msgs
 
 
 @pytest.mark.asyncio

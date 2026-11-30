@@ -15096,10 +15096,10 @@ def create_runner_app(
             if harness_name in ("claude-sdk", "pi"):
                 return await _handle_claude_sdk_compact(conversation_id)
             if is_acp_harness(harness_name):
-                live_acp, commands_known, live_commands = await _runtime_available_commands_status(
+                ready, commands_known, live_commands = await _runtime_available_commands_status(
                     conversation_id
                 )
-                if not live_acp:
+                if not ready:
                     return Response(status_code=204)
                 if any(cmd.get("name") == "compact" for cmd in live_commands):
                     return await _handle_claude_sdk_compact(conversation_id)
@@ -15848,19 +15848,21 @@ def create_runner_app(
         try:
             response = await client.get("/v1/available-commands", timeout=5.0)
         except (httpx.HTTPError, RuntimeError):
-            return True, False, []
+            return False, False, []
         if response.status_code != 200:
-            return True, False, []
+            return False, False, []
         try:
             payload = response.json()
         except ValueError:
-            return True, False, []
+            return False, False, []
         if not isinstance(payload, dict):
-            return True, False, []
+            return False, False, []
         rows = payload.get("commands", [])
         commands = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
         known = payload.get("known") is True or bool(commands)
-        return True, known, commands
+        raw_ready = payload.get("ready")
+        ready = raw_ready is True if raw_ready is not None else bool(commands)
+        return ready, known, commands
 
     async def _runtime_available_commands(session_id: str) -> list[_JsonObject]:
         _, _, commands = await _runtime_available_commands_status(session_id)

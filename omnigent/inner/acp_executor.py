@@ -49,6 +49,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -1505,13 +1506,226 @@ def _read_fd_bounded(fd: int, max_bytes: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _session_attachment_root(session_key: str | None) -> Path | None:
-    """Return this session's materialized attachment directory when *session_key* is set."""
-    if not session_key:
-        return None
-    from omnigent.inner.native_attachments import session_attachment_dir
+_INLINE_LINK_MATERIALIZE_MAX_BYTES = 10 * 1024 * 1024
 
-    return session_attachment_dir(session_key)
+
+def _open_session_attachment_file(session_key: str, raw_path: str) -> tuple[int, Path] | None:
+    """Open an already-materialized session attachment through a no-follow dir_fd chain."""
+    if not session_key or not raw_path or "\x00" in raw_path:
+        return None
+    from omnigent.inner.native_attachments import attachments_root, session_attachment_dir
+
+    root = attachments_root()
+    session_dir = session_attachment_dir(session_key)
+    try:
+        rel = Path(raw_path).relative_to(session_dir)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if len(parts) != 2 or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return None
+    file_id, local_name = parts
+    validated_path = session_dir / file_id / local_name
+
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+
+    if o_nofollow and o_directory and os.open in os.supports_dir_fd:
+        root_fd = session_fd = target_fd = -1
+        try:
+            root_fd = os.open(root, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+            session_fd = os.open(
+                session_dir.name,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=root_fd,
+            )
+            target_fd = os.open(
+                file_id,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=session_fd,
+            )
+            fd = os.open(
+                local_name,
+                os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec,
+                dir_fd=target_fd,
+            )
+        except OSError:
+            return None
+        finally:
+            for dir_fd in (target_fd, session_fd, root_fd):
+                if dir_fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(dir_fd)
+    else:
+        try:
+            fd = os.open(validated_path, os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec)
+        except OSError:
+            return None
+        if IS_WINDOWS:
+            root_norm = _windows_workspace_root_norm(str(session_dir))
+            final_norm = _windows_final_handle_path(fd)
+            if (
+                root_norm is None
+                or final_norm is None
+                or not final_norm.startswith(root_norm.rstrip("\\/") + os.sep)
+            ):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                return None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+    return fd, validated_path
+
+
+def _materialize_inline_upload(session_key: str, filename: str, raw: bytes) -> Path | None:
+    """Write an inline upload into the session attachment dir via no-follow dir_fd opens."""
+    if not session_key or not raw or len(raw) > _INLINE_LINK_MATERIALIZE_MAX_BYTES:
+        return None
+    from omnigent.inner.native_attachments import (
+        attachments_root,
+        session_attachment_dir,
+    )
+
+    raw_base = Path(filename or "file").name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_base).strip(".") or "file"
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    file_id = f"acp-{digest}"
+    root = attachments_root()
+    session_dir = session_attachment_dir(session_key)
+    target_path = session_dir / file_id / safe_name
+
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return None
+
+    if o_nofollow and o_directory and os.open in os.supports_dir_fd:
+        root_fd = session_fd = target_fd = -1
+        try:
+            root_fd = os.open(root, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(session_dir.name, mode=0o700, dir_fd=root_fd)
+            session_fd = os.open(
+                session_dir.name,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=root_fd,
+            )
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(file_id, mode=0o700, dir_fd=session_fd)
+            target_fd = os.open(
+                file_id,
+                os.O_RDONLY | o_directory | o_nofollow | o_cloexec,
+                dir_fd=session_fd,
+            )
+            try:
+                existing = os.stat(safe_name, dir_fd=target_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                if not stat.S_ISREG(existing.st_mode):
+                    return None
+                if existing.st_size == len(raw):
+                    return target_path
+            tmp_name = f".{safe_name}.{secrets.token_hex(4)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec
+            out_fd = os.open(tmp_name, flags, 0o600, dir_fd=target_fd)
+            try:
+                view = memoryview(raw)
+                written = 0
+                while written < len(raw):
+                    written += os.write(out_fd, view[written:])
+            finally:
+                os.close(out_fd)
+            os.replace(tmp_name, safe_name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+            return target_path
+        except OSError:
+            return None
+        finally:
+            for dir_fd in (target_fd, session_fd, root_fd):
+                if dir_fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(dir_fd)
+    try:
+        target_dir = session_dir / file_id
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target_path.exists():
+            if target_path.is_symlink() or not target_path.is_file():
+                return None
+            if target_path.stat().st_size == len(raw):
+                return target_path
+        tmp_path = target_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
+        tmp_path.write_bytes(raw)
+        os.replace(tmp_path, target_path)
+        return target_path
+    except OSError:
+        return None
+
+
+def _build_resource_or_link_from_fd(
+    fd: int,
+    validated_path: Path,
+    *,
+    line_range: tuple[int, int] | None,
+    embedded_context: bool,
+    seen: set[tuple[Path, tuple[int, int] | None]] | None = None,
+) -> _AcpJsonObject | None:
+    """Build an ACP ``resource`` or ``resource_link`` from an already-validated regular fd."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    dedupe_key = (validated_path, line_range)
+    if seen is not None:
+        if dedupe_key in seen:
+            return None
+        seen.add(dedupe_key)
+    size = int(st.st_size)
+    mime_type = _guess_file_mime(validated_path)
+    uri = validated_path.as_uri()
+    if (
+        embedded_context
+        and size < _EMBEDDED_RESOURCE_MAX_BYTES
+        and (_is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream")
+    ):
+        raw = _read_fd_bounded(fd, _EMBEDDED_RESOURCE_MAX_BYTES)
+        if raw is not None and len(raw) < _EMBEDDED_RESOURCE_MAX_BYTES:
+            decoded = _decode_text_bytes(raw)
+            if decoded is not None:
+                text = (
+                    _slice_line_range(decoded, line_range[0], line_range[1])
+                    if line_range is not None
+                    else decoded
+                )
+                return {
+                    "type": "resource",
+                    "resource": {
+                        "uri": uri,
+                        "mimeType": (
+                            "text/plain" if mime_type == "application/octet-stream" else mime_type
+                        ),
+                        "text": text,
+                    },
+                }
+    return {
+        "type": "resource_link",
+        "uri": uri,
+        "name": validated_path.name,
+        "mimeType": mime_type,
+        "size": size,
+    }
 
 
 def _open_and_build_file_block(
@@ -1548,9 +1762,19 @@ def _open_and_build_file_block(
                 candidates.append((path_part, (start_line, end_line)))
 
     for rel_str, line_range in candidates:
+        try:
+            candidate_path = Path(rel_str) if os.path.isabs(rel_str) else root_real / rel_str
+            validated_path = Path(os.path.realpath(candidate_path))
+            if not validated_path.is_relative_to(root_real):
+                continue
+            rel_parts = validated_path.relative_to(root_real).parts
+            if not rel_parts:
+                continue
+        except (OSError, ValueError):
+            continue
         fd = _open_workspace_regular_file(
             root_dir,
-            rel_str,
+            str(validated_path),
             workspace_fd=workspace_fd,
             workspace_win_handle=workspace_win_handle,
             workspace_real=str(root_real),
@@ -1558,54 +1782,13 @@ def _open_and_build_file_block(
         if fd is None:
             continue
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            candidate_path = Path(rel_str) if os.path.isabs(rel_str) else root_real / rel_str
-            resolved = Path(os.path.realpath(candidate_path))
-            if not resolved.is_relative_to(root_real):
-                continue
-            dedupe_key = (resolved, line_range)
-            if seen is not None:
-                if dedupe_key in seen:
-                    return None
-                seen.add(dedupe_key)
-            size = int(st.st_size)
-            mime_type = _guess_file_mime(resolved)
-            uri = resolved.as_uri()
-            if (
-                embedded_context
-                and size < _EMBEDDED_RESOURCE_MAX_BYTES
-                and (_is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream")
-            ):
-                raw = _read_fd_bounded(fd, _EMBEDDED_RESOURCE_MAX_BYTES)
-                if raw is not None and len(raw) < _EMBEDDED_RESOURCE_MAX_BYTES:
-                    decoded = _decode_text_bytes(raw)
-                    if decoded is not None:
-                        text = (
-                            _slice_line_range(decoded, line_range[0], line_range[1])
-                            if line_range is not None
-                            else decoded
-                        )
-                        return {
-                            "type": "resource",
-                            "resource": {
-                                "uri": uri,
-                                "mimeType": (
-                                    "text/plain"
-                                    if mime_type == "application/octet-stream"
-                                    else mime_type
-                                ),
-                                "text": text,
-                            },
-                        }
-            return {
-                "type": "resource_link",
-                "uri": uri,
-                "name": resolved.name,
-                "mimeType": mime_type,
-                "size": size,
-            }
+            return _build_resource_or_link_from_fd(
+                fd,
+                validated_path,
+                line_range=line_range,
+                embedded_context=embedded_context,
+                seen=seen,
+            )
         except OSError:
             continue
         finally:
@@ -1627,18 +1810,24 @@ def _build_attached_marker_block(
     workspace_real: str | None = None,
 ) -> _AcpJsonObject | None:
     """Resolve an ``[Attached: <path>]`` marker against session uploads or workspace."""
-    attach_root = _session_attachment_root(session_key)
     cleaned = raw_path.strip()
-    if attach_root is not None and cleaned and os.path.isabs(cleaned):
-        built = _open_and_build_file_block(
-            str(attach_root),
-            cleaned,
-            embedded_context=embedded_context,
-            seen=seen,
-            allow_line_range=False,
-        )
-        if built is not None:
-            return built
+    if session_key and cleaned and os.path.isabs(cleaned):
+        opened = _open_session_attachment_file(session_key, cleaned)
+        if opened is not None:
+            fd, validated_path = opened
+            try:
+                return _build_resource_or_link_from_fd(
+                    fd,
+                    validated_path,
+                    line_range=None,
+                    embedded_context=embedded_context,
+                    seen=seen,
+                )
+            except OSError:
+                return None
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
     if allow_workspace_mentions and cwd:
         return _open_and_build_file_block(
             cwd,
@@ -1716,60 +1905,67 @@ def _build_input_file_block(
             if built is not None:
                 return built
 
+    file_data = block.get("file_data")
+    if not file_data:
+        return None
     filename = block.get("filename") or block.get("file_id") or "file"
     name = str(filename)
-    if (
-        allow_workspace_mentions
-        and cwd
-        and isinstance(block.get("filename"), str)
-        and not block.get("file_data")
-    ):
-        built = _open_and_build_file_block(
-            cwd,
-            name,
-            embedded_context=embedded_context,
-            seen=seen,
-            allow_line_range=True,
-            workspace_fd=workspace_fd,
-            workspace_win_handle=workspace_win_handle,
-            workspace_real=workspace_real,
+
+    if embedded_context:
+        parsed_small = _parse_file_data_uri(file_data, max_bytes=_EMBEDDED_RESOURCE_MAX_BYTES)
+        if parsed_small is not None:
+            mime_type, raw = parsed_small
+            if mime_type == "application/octet-stream":
+                guessed = _guess_file_mime(Path(name))
+                if guessed != "application/octet-stream":
+                    mime_type = guessed
+            if _is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream":
+                decoded = _decode_text_bytes(raw)
+                if decoded is not None:
+                    return {
+                        "type": "resource",
+                        "resource": {
+                            "uri": f"attachment:///{quote(Path(name).name)}",
+                            "mimeType": (
+                                "text/plain"
+                                if mime_type == "application/octet-stream"
+                                else mime_type
+                            ),
+                            "text": decoded,
+                        },
+                    }
+
+    if session_key:
+        parsed_link = _parse_file_data_uri(
+            file_data, max_bytes=_INLINE_LINK_MATERIALIZE_MAX_BYTES + 1
         )
-        if built is not None:
-            return built
-
-    if not embedded_context:
-        return None
-    parsed = _parse_file_data_uri(block.get("file_data"), max_bytes=_EMBEDDED_RESOURCE_MAX_BYTES)
-    if parsed is None:
-        return None
-    mime_type, raw = parsed
-    if mime_type == "application/octet-stream":
-        guessed = _guess_file_mime(Path(name))
-        if guessed != "application/octet-stream":
-            mime_type = guessed
-    if not (_is_text_mime_candidate(mime_type) or mime_type == "application/octet-stream"):
-        return None
-    decoded = _decode_text_bytes(raw)
-    if decoded is None:
-        return None
-    uri = f"attachment:///{quote(Path(name).name)}"
-    return {
-        "type": "resource",
-        "resource": {
-            "uri": uri,
-            "mimeType": ("text/plain" if mime_type == "application/octet-stream" else mime_type),
-            "text": decoded,
-        },
-    }
+        if parsed_link is not None:
+            mime_type, raw = parsed_link
+            if mime_type == "application/octet-stream":
+                guessed = _guess_file_mime(Path(name))
+                if guessed != "application/octet-stream":
+                    mime_type = guessed
+            materialized = _materialize_inline_upload(session_key, name, raw)
+            if materialized is not None:
+                return {
+                    "type": "resource_link",
+                    "uri": materialized.as_uri(),
+                    "name": materialized.name,
+                    "mimeType": mime_type,
+                    "size": len(raw),
+                }
+    return None
 
 
-def _extract_compaction_text(value: object) -> str:
+def _extract_compaction_text(value: object, *, strip: bool = True) -> str:
     """Extract text from an ACP v1 compaction summary (string, block, or block array)."""
     if isinstance(value, str):
-        return value.strip()
+        return value.strip() if strip else value
     if isinstance(value, dict):
         text = value.get("text")
-        return text.strip() if isinstance(text, str) else ""
+        if not isinstance(text, str):
+            return ""
+        return text.strip() if strip else text
     if isinstance(value, list):
         parts: list[str] = []
         for item in value:
@@ -1779,7 +1975,8 @@ def _extract_compaction_text(value: object) -> str:
                 text = item.get("text")
                 if isinstance(text, str) and text:
                     parts.append(text)
-        return "".join(parts).strip()
+        joined = "".join(parts)
+        return joined.strip() if strip else joined
     return ""
 
 
@@ -4403,6 +4600,15 @@ class AcpExecutor(Executor):
         """Return whether an ``available_commands_update`` has been observed for this session."""
         return self._available_commands_received
 
+    def has_live_session(self) -> bool:
+        """Return whether a live ACP session with prior context is ready for controls."""
+        return (
+            self._session_id is not None
+            and self._system_prompt_sent
+            and self._proc is not None
+            and self._proc.returncode is None
+        )
+
     def supports_compact_command(self) -> bool:
         """Return whether the live session advertised a ``compact`` command."""
         return any(cmd.get("name") == "compact" for cmd in self._available_commands)
@@ -4823,71 +5029,78 @@ class AcpExecutor(Executor):
                     ):
                         self._tainted_interaction_calls.add(call_id)
         elif update_type == _UPDATE_USAGE:
-            if self._session_id is None or update_session_id in (None, self._session_id):
+            if self._session_id is None or update_session_id == self._session_id:
                 self._note_usage_update(update, in_turn=True)
         elif update_type == _UPDATE_AVAILABLE_COMMANDS:
-            if self._session_id is None or update_session_id in (None, self._session_id):
+            if self._session_id is None or update_session_id == self._session_id:
                 self._note_available_commands(update.get("availableCommands"))
         elif update_type == _UPDATE_COMPACTION_SUMMARY_CHUNK:
-            if self._session_id is None or update_session_id in (None, self._session_id):
+            if self._session_id is None or update_session_id == self._session_id:
                 raw_cid = update.get("compactionId")
                 cid = raw_cid if isinstance(raw_cid, str) and raw_cid else "__default__"
                 track = self._turn_compactions.setdefault(cid, _CompactionTrack())
                 if not track.completed and not track.failed:
-                    chunk = _extract_compaction_text(update.get("content")) or (
+                    chunk = _extract_compaction_text(update.get("content"), strip=False) or (
                         update.get("text", "") if isinstance(update.get("text"), str) else ""
                     )
                     if chunk:
                         track.summary_parts.append(chunk)
         elif update_type == _UPDATE_COMPACTION:
-            if self._session_id is None or update_session_id in (None, self._session_id):
+            if self._session_id is None or update_session_id == self._session_id:
                 raw_cid = update.get("compactionId")
                 cid = raw_cid if isinstance(raw_cid, str) and raw_cid else "__default__"
                 track = self._turn_compactions.setdefault(cid, _CompactionTrack())
-                raw_status = update.get("status") or update.get("state") or ""
-                status_str = raw_status.strip().lower() if isinstance(raw_status, str) else ""
-                summary_from_frame = _extract_compaction_text(
-                    update.get("summary")
-                ) or _extract_compaction_text(update.get("content"))
-                post_tokens: int | None = None
-                for tok_key in ("tokensAfter", "postTokens", "tokenCount", "used", "afterTokens"):
-                    val = update.get(tok_key)
-                    if type(val) is int and val >= 0:
-                        post_tokens = val
-                        break
-                if post_tokens is None and isinstance(update.get("usage"), dict):
-                    used_val = update["usage"].get("used")
-                    if type(used_val) is int and used_val >= 0:
-                        post_tokens = used_val
-                if post_tokens is not None:
-                    self._context_tokens = post_tokens
-                    self._turn_context_tokens = post_tokens
-                if status_str in ("in_progress", "started", "starting", "running", "pending"):
-                    if not track.started and not track.completed and not track.failed:
-                        already_started = any(t.started for t in self._turn_compactions.values())
-                        track.started = True
-                        if not already_started:
-                            events.append(CompactionStarted())
-                elif status_str in ("failed", "error", "cancelled", "canceled"):
-                    if not track.completed and not track.failed:
+                if not track.completed and not track.failed:
+                    raw_status = update.get("status") or update.get("state") or ""
+                    status_str = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+                    summary_from_frame = _extract_compaction_text(
+                        update.get("summary")
+                    ) or _extract_compaction_text(update.get("content"))
+                    post_tokens: int | None = None
+                    for tok_key in (
+                        "tokensAfter",
+                        "postTokens",
+                        "tokenCount",
+                        "used",
+                        "afterTokens",
+                    ):
+                        val = update.get(tok_key)
+                        if type(val) is int and val >= 0:
+                            post_tokens = val
+                            break
+                    if post_tokens is None and isinstance(update.get("usage"), dict):
+                        used_val = update["usage"].get("used")
+                        if type(used_val) is int and used_val >= 0:
+                            post_tokens = used_val
+                    if status_str in ("in_progress", "started", "starting", "running", "pending"):
+                        if not track.started:
+                            already_started = any(
+                                t.started for t in self._turn_compactions.values()
+                            )
+                            track.started = True
+                            if not already_started:
+                                events.append(CompactionStarted())
+                    elif status_str in ("failed", "error", "cancelled", "canceled"):
                         track.failed = True
-                elif (
-                    (
-                        status_str in ("completed", "complete", "done", "finished", "succeeded")
-                        or (not status_str and (summary_from_frame or track.summary_parts))
-                    )
-                    and not track.completed
-                    and not track.failed
-                ):
-                    track.completed = True
-                    summary_text = summary_from_frame or "".join(track.summary_parts).strip()
-                    events.append(
-                        CompactionComplete(
-                            summary=summary_text,
-                            token_count=post_tokens,
-                            model=self._active_model,
+                    elif status_str in (
+                        "completed",
+                        "complete",
+                        "done",
+                        "finished",
+                        "succeeded",
+                    ) or (not status_str and (summary_from_frame or track.summary_parts)):
+                        track.completed = True
+                        if post_tokens is not None:
+                            self._context_tokens = post_tokens
+                            self._turn_context_tokens = post_tokens
+                        summary_text = summary_from_frame or "".join(track.summary_parts).strip()
+                        events.append(
+                            CompactionComplete(
+                                summary=summary_text,
+                                token_count=post_tokens,
+                                model=self._active_model,
+                            )
                         )
-                    )
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -6063,15 +6276,19 @@ class AcpExecutor(Executor):
         image_blocks: list[_AcpJsonObject] = []
         ordered_prompt_blocks: list[_AcpJsonObject] | None = None
         latest_user_idx: int | None = None
-        omnigent_session_id: str | None = None
-        for msg in reversed(messages):
-            if (
-                isinstance(msg, dict)
-                and isinstance(msg.get("session_id"), str)
-                and msg["session_id"]
-            ):
-                omnigent_session_id = msg["session_id"]
-                break
+        raw_conv_id = config.extra.get("conversation_id") if config is not None else None
+        omnigent_session_id: str | None = (
+            raw_conv_id if isinstance(raw_conv_id, str) and raw_conv_id else None
+        )
+        if omnigent_session_id is None:
+            for msg in reversed(messages):
+                if (
+                    isinstance(msg, dict)
+                    and isinstance(msg.get("session_id"), str)
+                    and msg["session_id"]
+                ):
+                    omnigent_session_id = msg["session_id"]
+                    break
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None
         allow_workspace_mentions = self._is_agy_acp
@@ -6398,9 +6615,8 @@ class AcpExecutor(Executor):
                             "__default__", _CompactionTrack()
                         )
                         track.completed = True
-                        summary_text = "".join(track.summary_parts).strip()
                         yield CompactionComplete(
-                            summary=summary_text,
+                            summary="",
                             token_count=None,
                             model=self._active_model,
                         )
@@ -6700,9 +6916,8 @@ class AcpExecutor(Executor):
             ):
                 track = self._turn_compactions.setdefault("__default__", _CompactionTrack())
                 track.completed = True
-                summary_text = "".join(track.summary_parts).strip()
                 yield CompactionComplete(
-                    summary=summary_text,
+                    summary="",
                     token_count=None,
                     model=self._active_model,
                 )

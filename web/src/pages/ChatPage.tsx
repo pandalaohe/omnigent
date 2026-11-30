@@ -2444,6 +2444,25 @@ export function mergeSlashCommandCatalog(
 }
 
 /**
+ * True when *text* starts with a live advertised ACP agent command (e.g.
+ * ``/audit`` or ``/audit design notes``), so submit-time skill matching yields
+ * to the agent command even when a multi-word host skill shares the prefix.
+ */
+export function matchesAdvertisedAgentCommand(
+  text: string,
+  agentCommandNames: ReadonlySet<string>,
+): boolean {
+  if (agentCommandNames.size === 0) return false;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("/")) return false;
+  const token = trimmed.split(/\s+/, 1)[0].toLowerCase();
+  for (const name of agentCommandNames) {
+    if (name.toLowerCase() === token) return true;
+  }
+  return false;
+}
+
+/**
  * Whether the composer offers ``/clear`` for a session on *harness*.
  *
  * SDK clear requires its capability flag; native clear uses
@@ -4924,9 +4943,11 @@ function ComposerImpl(
       return;
     }
 
-    const skill = onSendSlashCommand
-      ? matchSlashCommandInvocation(trimmed, skillCommandNames)
-      : null;
+    const skill =
+      onSendSlashCommand &&
+      (mcpPanelRequested || !matchesAdvertisedAgentCommand(trimmed, agentCommandNames))
+        ? matchSlashCommandInvocation(trimmed, skillCommandNames)
+        : null;
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const opensGenericSideChat =
@@ -5102,9 +5123,10 @@ function ComposerImpl(
 
   // The workflow dialogs send straight to the chat and leave the draft alone.
   const sendWorkflowMessage = (message: string) => {
-    const skill = onSendSlashCommand
-      ? matchSlashCommandInvocation(message, skillCommandNames)
-      : null;
+    const skill =
+      onSendSlashCommand && !matchesAdvertisedAgentCommand(message, agentCommandNames)
+        ? matchSlashCommandInvocation(message, skillCommandNames)
+        : null;
     setCommandError(null);
     appendEntry(message);
     if (skill !== null) onSendSlashCommand?.(skill.command.slice(1), skill.args);

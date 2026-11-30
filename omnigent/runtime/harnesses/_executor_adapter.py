@@ -379,6 +379,11 @@ class ExecutorAdapter(HarnessApp):
             extra["permission_tier"] = request.permission_tier
         if request.host_permission_full:
             extra["host_permission_full"] = True
+        from omnigent.runtime.telemetry import current_session_id as _current_session_id
+
+        authoritative_session_id = ctx.session_id or _current_session_id()
+        if authoritative_session_id:
+            extra["conversation_id"] = authoritative_session_id
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,

@@ -7222,19 +7222,21 @@ for line in sys.stdin:
         assert turn_complete.usage["input_tokens"] == 28079
         assert turn_complete.usage["output_tokens"] == 173
 
-        # Foreign-session updates must not overwrite this session's usage or commands.
-        ex._handle_session_update(
-            {"sessionUpdate": "usage_update", "used": 999999, "size": 123},
-            update_session_id="other-session",
-        )
-        ex._handle_session_update(
-            {
-                "sessionUpdate": "available_commands_update",
-                "availableCommands": [{"name": "hijack", "description": "Wrong session"}],
-            },
-            update_session_id="other-session",
-        )
+        # Foreign-session AND missing-session updates must not overwrite usage or commands.
+        for bad_sid in ("other-session", None):
+            ex._handle_session_update(
+                {"sessionUpdate": "usage_update", "used": 999999, "size": 123},
+                update_session_id=bad_sid,
+            )
+            ex._handle_session_update(
+                {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "hijack", "description": "Wrong session"}],
+                },
+                update_session_id=bad_sid,
+            )
         assert ex.max_context_tokens() == 1048576
+        assert ex._context_tokens == 28252
         assert [c["name"] for c in ex.available_commands()] == ["goal", "compact", "plan"]
     finally:
         await ex.close()
@@ -7581,15 +7583,38 @@ for line in sys.stdin:
                 "params": {
                     "sessionId": "s-cu",
                     "update": {
+                        "sessionUpdate": "compaction_summary_chunk",
+                        "compactionId": "cmp-1",
+                        "content": {"type": "text", "text": "Retained key "},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_summary_chunk",
+                        "compactionId": "cmp-1",
+                        "content": {"type": "text", "text": "architecture facts."},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
                         "sessionUpdate": "compaction_update",
                         "compactionId": "cmp-1",
                         "status": "completed",
-                        "summary": [{"type": "text", "text": "Retained key architecture facts."}],
                         "tokensAfter": 4500,
                     },
                 },
             })
-            # Duplicate completed frame for cmp-1 is ignored.
+            # Duplicate completed frame for cmp-1 is ignored and must not overwrite tokens.
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -7600,6 +7625,7 @@ for line in sys.stdin:
                         "compactionId": "cmp-1",
                         "status": "completed",
                         "summary": [{"type": "text", "text": "Duplicate."}],
+                        "tokensAfter": 999999,
                     },
                 },
             })
@@ -7771,8 +7797,9 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
     )
     assert blocks_generic == [{"type": "text", "text": "Prose [Attached: src/hello.py]"}]
 
-    # 4. Inline upload embeds when small UTF-8, and a binary upload named README.md
-    #    must NEVER fall back to linking the workspace's README.md.
+    # 4. Inline upload embeds when small UTF-8, materializes to a session resource_link
+    #    when binary or embeddedContext=False (NEVER linking workspace README.md), and an
+    #    unresolved file_id without file_data never resolves to workspace README.md.
     small_b64 = base64.b64encode(b"hello notes\n").decode("ascii")
     bin_b64 = base64.b64encode(b"\x00\xffbinary").decode("ascii")
     blocks_upload = AcpExecutor._ordered_prompt_blocks(
@@ -7787,24 +7814,48 @@ def test_acp_at_file_mentions_and_attachments_build_resource_or_resource_link(
                 "filename": "README.md",
                 "file_data": f"data:application/octet-stream;base64,{bin_b64}",
             },
+            {
+                "type": "input_file",
+                "file_id": "missing-file-id",
+                "filename": "README.md",
+            },
         ],
         image_supported=True,
         embedded_context_supported=True,
         cwd=str(workspace),
         allow_workspace_mentions=True,
+        session_key=session_id,
     )
-    assert blocks_upload == [
-        {
-            "type": "resource",
-            "resource": {
-                "uri": "attachment:///notes.md",
-                "mimeType": "text/markdown",
-                "text": "hello notes\n",
-            },
+    assert blocks_upload[0] == {
+        "type": "resource",
+        "resource": {
+            "uri": "attachment:///notes.md",
+            "mimeType": "text/markdown",
+            "text": "hello notes\n",
         },
-        {"type": "text", "text": "[attached file: README.md]"},
-    ]
+    }
+    assert blocks_upload[1]["type"] == "resource_link"
+    assert blocks_upload[1]["name"] == "README.md"
+    assert blocks_upload[1]["size"] == len(b"\x00\xffbinary")
+    assert blocks_upload[1]["uri"] != readme.resolve().as_uri()
+    assert str(session_attachment_dir(session_id)) in blocks_upload[1]["uri"]
+    assert blocks_upload[2] == {"type": "text", "text": "[attached file: README.md]"}
     assert readme.exists()
+
+    # 5. Symlinked session attachment directory is refused by no-follow dir_fd open.
+    hijack_session = "conv-acp-symlink-session"
+    hijack_dir = session_attachment_dir(hijack_session)
+    hijack_dir.parent.mkdir(parents=True, exist_ok=True)
+    hijack_dir.symlink_to(tmp_path)
+    blocks_symlink_session = AcpExecutor._ordered_prompt_blocks(
+        [{"type": "input_text", "text": f"[Attached: {hijack_dir / 'project' / 'README.md'}]"}],
+        image_supported=True,
+        embedded_context_supported=True,
+        cwd=str(workspace),
+        allow_workspace_mentions=False,
+        session_key=hijack_session,
+    )
+    assert [b["type"] for b in blocks_symlink_session] == ["text"]
 
 
 @pytest.mark.asyncio
@@ -7828,12 +7879,13 @@ async def test_acp_harness_available_commands_endpoint_exposes_executor_commands
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        # Before executor lazily constructs: empty list with known=False.
+        # Before executor lazily constructs: empty list with known=False and ready=False.
         cold = await client.get("/v1/available-commands")
         assert cold.status_code == 200
-        assert cold.json() == {"commands": [], "known": False}
+        assert cold.json() == {"commands": [], "known": False, "ready": False}
 
     assert fake_ex.available_commands_known() is True
+    assert fake_ex.has_live_session() is False
     assert fake_ex.available_commands() == [
         {"name": "compact", "description": "Compact context"},
         {"name": "plan", "description": "Plan work"},
