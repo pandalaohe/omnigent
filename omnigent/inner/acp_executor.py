@@ -308,6 +308,8 @@ if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
 
 # A running tool can be silent for the harness's normal one-hour idle window.
 _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
+_ACP_IDLE_TRACE_LIMIT = 20
+_ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
 # Upper bound for keeping an Antigravity turn open after ``session/prompt``
 # returns while non-daemon background tools or subagents are still running.
@@ -1559,6 +1561,8 @@ class AcpExecutor(Executor):
         self._proc: asyncio.subprocess.Process | None = None
         self._context_source = AcpProcessContextSource("acp", lambda: self._proc)
         self._queue: asyncio.Queue[_AcpJsonObject] = asyncio.Queue()
+        self._prompt_frames: deque[_AcpJsonObject] | None = None
+        self._last_prompt_receive_at: float | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         # Last few agent stderr lines, attached to a startup failure. An agent
@@ -1745,6 +1749,84 @@ class AcpExecutor(Executor):
         if self._clock is not None:
             return self._clock()
         return asyncio.get_running_loop().time()
+
+    def _record_prompt_frame(self, direction: str, message: _AcpJsonObject) -> None:
+        if self._prompt_frames is None:
+            return
+        now = self._now()
+        if direction == "received":
+            self._last_prompt_receive_at = now
+        metadata: _AcpJsonObject = {"direction": direction, "monotonic_s": now}
+        method = message.get("method")
+        rpc_id = message.get("id")
+        if type(rpc_id) is int and -(2**53) < rpc_id < 2**53:
+            metadata["rpc_id"] = rpc_id
+        labels = {"method": method}
+        params = message.get("params")
+        if isinstance(params, dict):
+            if isinstance(params.get("sessionId"), str):
+                metadata["matches_prompt_session"] = params["sessionId"] == self._session_id
+            if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                update = params.get("update")
+                if isinstance(update, dict):
+                    labels["session_update"] = update.get("sessionUpdate")
+                    labels["tool_call_id"] = update.get("toolCallId")
+                    labels["status"] = update.get("status")
+                    if update.get("sessionUpdate") == "subagent_update":
+                        state = update.get("state")
+                        if isinstance(state, dict):
+                            labels["status"] = state.get("state")
+            elif method == _AGENT_REQUEST_REQUEST_PERMISSION:
+                tool_call = params.get("toolCall")
+                if isinstance(tool_call, dict):
+                    labels["tool_call_id"] = tool_call.get("toolCallId")
+                    labels["status"] = tool_call.get("status")
+        # Record protocol tags and identifiers as bounded single tokens.
+        metadata.update(
+            (key, value)
+            for key, value in labels.items()
+            if isinstance(value, str) and _ACP_TRACE_LABEL.fullmatch(value)
+        )
+        self._prompt_frames.append(metadata)
+
+    def _log_prompt_idle_timeout(
+        self,
+        now: float,
+        prompt_deadline: float,
+        running_tool_deadlines: Mapping[str, float],
+        bg_work: _AgyBackgroundWork | None,
+    ) -> None:
+        frames = list(self._prompt_frames or ())
+        last_receive = self._last_prompt_receive_at
+        reader_bg_work = self._reader_agy_bg_work
+        diagnostic = {
+            "monotonic_s": now,
+            "prompt_deadline_monotonic_s": prompt_deadline,
+            "seconds_since_last_frame": now - frames[-1]["monotonic_s"] if frames else None,
+            "seconds_since_last_received_frame": now - last_receive
+            if last_receive is not None
+            else None,
+            "recent_frames": frames,
+            "running_tool_window_count": len(running_tool_deadlines),
+            "running_tool_windows": [
+                {"tool_call_id": call_id, "deadline_monotonic_s": deadline}
+                for call_id, deadline in list(running_tool_deadlines.items())[
+                    -_ACP_IDLE_TRACE_LIMIT:
+                ]
+                if _ACP_TRACE_LABEL.fullmatch(call_id)
+            ],
+            "background_wait": {
+                "active": self._post_prompt_wait_active,
+                "deadline_monotonic_s": self._post_prompt_deadline,
+                "turn_has_live_work": bg_work is not None and bg_work.has_live(),
+                "reader_has_live_work": reader_bg_work is not None and reader_bg_work.has_live(),
+            },
+        }
+        logger.warning(
+            "ACP prompt idle timeout: %s",
+            json.dumps(diagnostic, separators=(",", ":")),
+            extra=debug_event("acp_prompt_idle_timeout"),
+        )
 
     def _wake_turn(self) -> None:
         if self._turn_wake_event is not None:
@@ -2073,6 +2155,8 @@ class AcpExecutor(Executor):
                     )
                     continue
 
+                if isinstance(msg, dict):
+                    self._record_prompt_frame("received", msg)
                 msg_id = msg.get("id")
                 # Match a response by "id + no method": the agent's own requests
                 # (session/request_permission) also carry an id, so the method
@@ -2159,6 +2243,7 @@ class AcpExecutor(Executor):
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
         async with self._write_lock:
             self._proc.stdin.write(encoded)
+            self._record_prompt_frame("sent", msg)
             await self._proc.stdin.drain()
 
     async def _rpc(
@@ -5467,6 +5552,9 @@ class AcpExecutor(Executor):
         self._post_prompt_wait_active = False
         self._post_prompt_deadline = None
         self._reader_agy_bg_work = reader_bg_work
+        if is_agy:
+            self._prompt_frames = deque(maxlen=_ACP_IDLE_TRACE_LIMIT)
+            self._last_prompt_receive_at = None
         permission_requests: dict[asyncio.Task[bool], _AcpJsonObject] = {}
 
         try:
@@ -5648,6 +5736,10 @@ class AcpExecutor(Executor):
                             # A pending card pauses the prompt idle clock.
                             remaining = max(remaining, self._poll_interval_s)
                         elif remaining <= 0:
+                            if is_agy:
+                                self._log_prompt_idle_timeout(
+                                    now, deadline, running_tool_deadlines, bg_work
+                                )
                             self._active_prompt_request_id = None
                             self._turn_prompt_id = None
                             yield ExecutorError(
@@ -5875,6 +5967,8 @@ class AcpExecutor(Executor):
             self._post_prompt_wait_active = False
             self._post_prompt_deadline = None
             self._reader_agy_bg_work = None
+            self._prompt_frames = None
+            self._last_prompt_receive_at = None
             self._denied_turn_tools.clear()
             if self._turn_cancel_event is cancel_event:
                 self._turn_cancel_event = None

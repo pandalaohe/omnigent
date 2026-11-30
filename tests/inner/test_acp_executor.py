@@ -4936,6 +4936,107 @@ async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) ->
 
 
 @pytest.mark.asyncio
+async def test_acp_idle_timeout_logs_bounded_wire_metadata(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(acp_executor_module, "_RUNNING_TOOL_TIMEOUT_SECONDS", 8.0)
+    clock = _FakeAcpClock()
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
+    clock.bind(executor)
+    stdout = asyncio.StreamReader()
+    stdin = Mock(drain=AsyncMock())
+    executor._proc = Mock(returncode=None, stdout=stdout, stdin=stdin)
+    executor._initialized = True
+    executor._session_id = "session-1"
+    executor._reader_task = asyncio.create_task(executor._read_stdout())
+
+    def feed(update: dict[str, object]) -> None:
+        frame = _acp_update_frame("session-1", update)
+        stdout.feed_data((json.dumps(frame) + "\n").encode())
+
+    task = asyncio.create_task(
+        _collect_events(executor.run_turn([{"role": "user", "content": "private prompt"}], [], ""))
+    )
+    try:
+        await clock.settle()
+        stdin.write.assert_called_once()
+        for update_index in range(20):
+            feed({"sessionUpdate": f"_extension_{update_index}"})
+        feed(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "status": "in_progress",
+                "title": "private title",
+                "rawInput": {"command": "private argument"},
+            }
+        )
+        await clock.advance(2)
+        # The reader consumes this update itself, without queuing it for the turn.
+        feed({"sessionUpdate": "config_option_update", "configOptions": []})
+        await clock.advance(1)
+        await executor._send({"jsonrpc": "2.0", "id": 24, "result": {"body": "private result"}})
+        await clock.advance(4)
+        assert not task.done()
+        await clock.advance(2)
+        events = await asyncio.wait_for(task, timeout=2)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        stdout.feed_eof()
+        await executor._reader_task
+
+    error = events[-1]
+    assert isinstance(error, ExecutorError)
+    assert error.retryable and error.code == "timeout"
+
+    records = [record for record in caplog.records if record.name == acp_executor_module.__name__]
+    [message] = [
+        record.getMessage()
+        for record in records
+        if getattr(record, "event_name", None) == "acp_prompt_idle_timeout"
+    ]
+    assert "\n" not in message
+    assert "private" not in message
+    diagnostic = json.loads(message.removeprefix("ACP prompt idle timeout: "))
+    assert diagnostic["seconds_since_last_frame"] == 6
+    assert diagnostic["seconds_since_last_received_frame"] == 7
+    assert diagnostic["running_tool_windows"] == [
+        {"tool_call_id": "call-1", "deadline_monotonic_s": 1008}
+    ]
+    assert diagnostic["background_wait"] == {
+        "active": False,
+        "deadline_monotonic_s": None,
+        "turn_has_live_work": True,
+        "reader_has_live_work": True,
+    }
+    frames = diagnostic["recent_frames"]
+    assert len(frames) == 20
+    assert frames[0]["session_update"] == "_extension_3"
+    assert frames[-3:] == [
+        {
+            "direction": "received",
+            "monotonic_s": 1000,
+            "method": "session/update",
+            "session_update": "tool_call",
+            "tool_call_id": "call-1",
+            "status": "in_progress",
+            "matches_prompt_session": True,
+        },
+        {
+            "direction": "received",
+            "monotonic_s": 1002,
+            "method": "session/update",
+            "session_update": "config_option_update",
+            "matches_prompt_session": True,
+        },
+        {"direction": "sent", "monotonic_s": 1003, "rpc_id": 24},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("command", "chunks", "stop_reason", "failed"),
     [
