@@ -221,6 +221,7 @@ interface DragTarget {
   ownerId: string | null;
   hasFit: boolean;
   startClientX: number;
+  startPx: number;
   moved: boolean;
   lastPx: number;
   previousItemState: ManualItemState | undefined;
@@ -423,6 +424,7 @@ export function useResizableInlinePanel(
         ownerId: content?.ownerId ?? null,
         hasFit,
         startClientX: e.clientX,
+        startPx: resolvedWidth,
         moved: false,
         lastPx: resolvedWidth,
         previousItemState:
@@ -525,7 +527,7 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (!target) return;
       if (!target.moved && pending === null && e.clientX === target.startClientX) return;
-      pending = window.innerWidth - e.clientX;
+      pending = e.clientX === target.startClientX ? target.startPx : window.innerWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
 

@@ -1385,8 +1385,14 @@ const WIDEN_WINDOW_SETTING_CHANGED_EVENT = "omnigent:widen-window-for-right-side
 export async function setWidenWindowForRightSidebar(enabled: boolean): Promise<boolean> {
   if (!supportsWidenWindowForRightSidebar()) return false;
   try {
-    const saved = (await electronApi()?.rightSidebarWindow?.setWidensWindow(enabled)) === true;
-    if (saved && typeof window !== "undefined") {
+    const bridge = electronApi()?.rightSidebarWindow;
+    const saved = (await bridge?.setWidensWindow(enabled)) === true;
+    // Newer shells broadcast across all windows; dispatch a DOM fallback only on older shells.
+    if (
+      saved &&
+      typeof bridge?.onWidensWindowChanged !== "function" &&
+      typeof window !== "undefined"
+    ) {
       window.dispatchEvent(
         new CustomEvent<boolean>(WIDEN_WINDOW_SETTING_CHANGED_EVENT, { detail: enabled }),
       );
@@ -1402,25 +1408,20 @@ export async function setWidenWindowForRightSidebar(enabled: boolean): Promise<b
 export function subscribeWidenWindowForRightSidebarChange(
   callback: (enabled: boolean) => void,
 ): () => void {
-  const unsubs: (() => void)[] = [];
-  if (typeof window !== "undefined") {
-    const handler = (event: Event) => {
-      callback((event as CustomEvent<boolean>).detail === true);
-    };
-    window.addEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
-    unsubs.push(() => window.removeEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler));
-  }
   const onShellChange = electronApi()?.rightSidebarWindow?.onWidensWindowChanged;
   if (typeof onShellChange === "function") {
     try {
-      unsubs.push(onShellChange(callback));
+      return onShellChange(callback);
     } catch {
-      /* shell bridge unavailable */
+      return () => {};
     }
   }
-  return () => {
-    for (const unsub of unsubs) unsub();
+  if (typeof window === "undefined") return () => {};
+  const handler = (event: Event) => {
+    callback((event as CustomEvent<boolean>).detail === true);
   };
+  window.addEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
+  return () => window.removeEventListener(WIDEN_WINDOW_SETTING_CHANGED_EVENT, handler);
 }
 
 /** A session switch starts fresh window-growth tracking without resizing the window. */

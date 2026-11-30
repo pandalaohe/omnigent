@@ -5926,9 +5926,10 @@ function registerIpc() {
         "set-right-sidebar-widens-window is only available to a connected server page",
       );
     }
+    const prev = rightSidebarWindow.enabled();
     const next = enabled === true;
     const saved = rightSidebarWindow.setEnabled(next);
-    if (saved) {
+    if (saved && prev !== next) {
       for (const [win] of windows) {
         if (!win.isDestroyed() && serverPageShown(win) === "app") {
           try {
