@@ -179,6 +179,25 @@
         "title": "AddCommentRequest",
         "type": "object"
       },
+      "AgentCommandSummary": {
+        "description": "Slash command advertised dynamically by a live agent (for example ACP).",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "AgentCommandSummary",
+        "type": "object"
+      },
       "AgentConfigObject": {
         "description": "Owner-only configuration read and PATCH result.",
         "properties": {
@@ -21398,6 +21417,20 @@
       "SkillsResponse": {
         "description": "User-invocable skill metadata discovered on a host.",
         "properties": {
+          "agent_commands": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/AgentCommandSummary"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Commands"
+          },
           "skills": {
             "items": {
               "$ref": "#/components/schemas/SkillSummary"
