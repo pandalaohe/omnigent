@@ -231,6 +231,9 @@ describe("CallingDefaultsSection", () => {
   });
 
   it("links separately installed agents to their own settings without adding harness defaults", async () => {
+    mocks.hosts = [
+      { ...HOST, configured_harnesses: { ...HOST.configured_harnesses, "devin-acp": true } },
+    ];
     mocks.installed = [
       {
         id: "agent-custom",
@@ -732,4 +735,81 @@ it("omits deployment-suppressed harnesses from Not installed and keeps folded ro
   expect(screen.queryByRole("button", { name: "Edit Codex" })).toBeNull();
   expect(screen.queryByText("Devin")).toBeNull();
   expect(screen.queryByRole("link", { name: "Devin details" })).toBeNull();
+});
+
+it("folds bare acp, unconfigured SDK harnesses, and unconfigured installed agents without hiding them", async () => {
+  mocks.hosts = [
+    {
+      ...HOST,
+      host_id: "host-mac",
+      name: "Mac Studio",
+      platform: "darwin",
+      configured_harnesses: {
+        "claude-native": true,
+        acp: true,
+        "acp:hermes-fn": true,
+        "openai-agents": "needs-auth",
+        "acp:ag-hds": false,
+      },
+    },
+    {
+      ...HOST,
+      host_id: "host-win",
+      name: "Windows Box",
+      platform: "win32",
+      configured_harnesses: {
+        acp: false,
+        "openai-agents": "needs-auth",
+      },
+    },
+  ];
+  mocks.capabilities = {
+    "claude-native": {
+      label: "Claude Code",
+      integration_mode: "native-tui",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    acp: {
+      label: "ACP",
+      integration_mode: "acp-subprocess",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "acp:hermes-fn": {
+      label: "Hermes-fn",
+      integration_mode: "acp-subprocess",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+    "openai-agents": {
+      label: "OpenAI Agents SDK",
+      integration_mode: "sdk-in-process",
+      calling_defaults: { model_options: true, inherits_from: null },
+    },
+  };
+  mocks.installed = [
+    { id: "ag-active", name: "Active helper", harness: "claude-native" },
+    { id: "ag-unconfigured", name: "Ag-hds", harness: "acp:ag-hds" },
+  ];
+  render(<CallingDefaultsSection />);
+  await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
+
+  // Configured on >=1 host stays visible on top (even when Windows shows "Not on Windows").
+  expect(screen.getByRole("link", { name: "Claude Code details" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "ACP · hermes-fn details" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Active helper details" })).toBeVisible();
+  expect(screen.getByText("Not on Windows")).toBeVisible();
+
+  // Bare "acp", needs-auth SDK, unconfigured ACP slug, and unconfigured custom agent fold instead of hiding invisibly.
+  expect(screen.queryByRole("link", { name: "ACP details" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "ACP · ag-hds details" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "OpenAI Agents SDK details" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Ag-hds details" })).toBeNull();
+
+  const toggle = screen.getByRole("button", { name: "Not installed (4)" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByRole("link", { name: "ACP details" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "ACP · ag-hds details" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "OpenAI Agents SDK details" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Ag-hds details" })).toBeVisible();
 });

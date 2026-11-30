@@ -30,6 +30,8 @@ const state = vi.hoisted(() => ({
   patchGate: null as Promise<Response> | null,
   user: "alice",
   listeners: new Set<() => void>(),
+  extraHosts: null as Record<string, unknown>[] | null,
+  extraItems: null as Record<string, unknown>[] | null,
 }));
 vi.mock("@/lib/identity", async (original) => ({
   ...(await original<typeof IdentityModule>()),
@@ -43,7 +45,7 @@ vi.mock("@/lib/identity", async (original) => ({
 vi.mock("@/hooks/useHosts", async (original) => ({
   ...(await original<typeof HostsModule>()),
   useHosts: () => ({
-    data: [
+    data: state.extraHosts ?? [
       {
         host_id: "h1",
         name: "Hawk",
@@ -54,6 +56,7 @@ vi.mock("@/hooks/useHosts", async (original) => ({
           "codex-native": false,
           pi: true,
           "pi-native": true,
+          other: true,
         },
       },
       {
@@ -82,7 +85,7 @@ vi.mock("@/lib/agentLabels", async (original) => ({
 vi.mock("@/hooks/useAgentRegistry", async (original) => ({
   ...(await original<typeof RegistryModule>()),
   useAgentRegistry: () => ({
-    items: [
+    items: state.extraItems ?? [
       {
         key: "harness:claude-native",
         label: "Claude Code",
@@ -154,6 +157,8 @@ beforeEach(() => {
   state.patchStatus = 200;
   state.patchGate = null;
   state.user = "alice";
+  state.extraHosts = null;
+  state.extraItems = null;
   server = {};
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   state.fetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -581,5 +586,91 @@ describe("KeepWarmSettings table", () => {
       setTimeout(resolve, 400);
     });
     expect(patches()).toEqual([]);
+  });
+
+  it("folds agents unavailable on every real host into Not installed instead of dropping them", async () => {
+    state.extraHosts = [
+      {
+        host_id: "h-mac",
+        name: "Mac",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "claude-native": true, "claude-sdk": "needs-auth" },
+      },
+      {
+        host_id: "h-win",
+        name: "Win",
+        owner: "alice",
+        status: "online",
+        platform: "win32",
+        configured_harnesses: { "claude-sdk": "needs-auth" },
+      },
+    ];
+    state.extraItems = [
+      {
+        key: "harness:claude-native",
+        label: "Claude Code",
+        harness: "claude-native",
+        section: "native",
+        source: "builtin",
+        deployed: true,
+      },
+      {
+        key: "harness:claude-sdk",
+        label: "Claude SDK",
+        harness: "claude-sdk",
+        section: "sdk",
+        source: "builtin",
+        deployed: false,
+      },
+    ];
+    await mount();
+    const claudeRow = screen.getByTestId("layered-row-harness:claude-native").closest("tr");
+    expect(claudeRow).toHaveTextContent("Not on Windows");
+    expect(screen.queryByTestId("layered-row-harness:claude-sdk")).toBeNull();
+    const toggle = screen.getByRole("button", { name: "Not installed (1)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("layered-row-harness:claude-sdk")).toBeVisible();
+  });
+
+  it("classifies Keep-warm rows from the real host snapshot even when registry deployed flags lag", async () => {
+    state.extraHosts = [
+      {
+        host_id: "h-mac",
+        name: "Mac",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "claude-native": true, "claude-sdk": "needs-auth" },
+      },
+    ];
+    state.extraItems = [
+      {
+        key: "harness:claude-native",
+        label: "Claude Code",
+        harness: "claude-native",
+        section: "native",
+        source: "builtin",
+        deployed: true,
+      },
+      {
+        key: "harness:claude-sdk",
+        label: "Claude SDK",
+        harness: "claude-sdk",
+        section: "sdk",
+        source: "builtin",
+        deployed: true,
+      },
+    ];
+    await mount();
+    expect(screen.getByTestId("layered-row-harness:claude-native")).toBeVisible();
+    expect(screen.queryByTestId("layered-row-harness:claude-sdk")).toBeNull();
+    expect(screen.getByRole("button", { name: "Not installed (1)" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
   });
 });

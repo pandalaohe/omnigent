@@ -313,4 +313,42 @@ describe("settings agent registry", () => {
       { id: "absent", label: "Absent", section: "other", deployed: true },
     ]);
   });
+
+  it("marks bare acp and Windows-only native harnesses as not deployed", () => {
+    const catalog: HarnessCatalog = {
+      ...harnesses,
+      rows: [
+        { id: "acp", label: "ACP", capabilities: { integration_mode: "acp-subprocess" } },
+        {
+          id: "acp:hermes-fn",
+          label: "Hermes-fn",
+          capabilities: { integration_mode: "acp-subprocess" },
+        },
+        {
+          id: "claude-native",
+          label: "Claude Code",
+          capabilities: { integration_mode: "native-tui" },
+        },
+      ],
+      capabilitiesByHarness: {
+        acp: { integration_mode: "acp-subprocess" },
+        "acp:hermes-fn": { integration_mode: "acp-subprocess" },
+        "claude-native": { integration_mode: "native-tui" },
+      },
+    };
+    const winOnly: Host[] = [
+      {
+        host_id: "win",
+        name: "Win",
+        owner: "me",
+        status: "online",
+        platform: "win32",
+        configured_harnesses: { acp: true, "acp:hermes-fn": true, "claude-native": true },
+      },
+    ];
+    const items = buildRegistry([], [], [], catalog, winOnly);
+    expect(items.find((item) => item.key === "harness:acp")?.deployed).toBe(false);
+    expect(items.find((item) => item.key === "harness:acp:hermes-fn")?.deployed).toBe(true);
+    expect(items.find((item) => item.key === "harness:claude-native")?.deployed).toBe(false);
+  });
 });

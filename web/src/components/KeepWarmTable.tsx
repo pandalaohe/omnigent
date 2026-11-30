@@ -27,7 +27,6 @@ import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
 import {
   productIdFor,
-  reportedOnAnyHost,
   rowsForAgentIds,
   useAgentRegistry,
   useAgentsWithSessions,
@@ -37,6 +36,7 @@ import {
 import { useHosts } from "@/hooks/useHosts";
 import { useKeepWarmPreferences } from "@/hooks/useKeepWarmPreferences";
 import { useHarnessCatalog, type HarnessCapability } from "@/lib/agentLabels";
+import { agentConfiguredOnHost } from "@/lib/agentSettings";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch, getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import {
@@ -895,6 +895,14 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
   const familyForItem = (item: RegistryItem) =>
     keepWarmFamilyForHarness(item.harness, capabilities);
 
+  const knownHosts = new Map((hostsQuery.data ?? []).map((host) => [host.host_id, host]));
+  const realHosts = (hostsQuery.data ?? []).filter((host) => !host.sandbox_provider);
+  const foldHostIds = realHosts.map((host) => host.host_id);
+  const isAvailableOnAnyRealHost = (item: RegistryItem) =>
+    realHosts.length === 0 ||
+    !item.harness ||
+    realHosts.some((host) => agentConfiguredOnHost(item.harness!, host, capabilities));
+
   const sessionRows = sessions.data
     ? rowsForAgentIds(registry.items, registry.legacyProducts, sessions.data)
     : null;
@@ -906,19 +914,21 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
     sessions.isError ||
     sessionRows === null;
   const isShown = (item: RegistryItem) => {
-    if (unknown) return true;
-    if (!item.deployed) return false;
+    if (unknown || !isAvailableOnAnyRealHost(item)) return true;
     return showAll || !!sessionRows?.has(item.key);
   };
   const channelItems = registry.items.filter((item) => familyForItem(item) !== null);
   const visibleRows = channelItems.filter(isShown);
   const hiddenCount = sessionRows
     ? channelItems.filter(
-        (item) => item.deployed && familyForItem(item) !== null && !sessionRows.has(item.key),
+        (item) =>
+          isAvailableOnAnyRealHost(item) &&
+          familyForItem(item) !== null &&
+          !sessionRows.has(item.key),
       ).length
     : 0;
   const noChannel = registry.items.filter(
-    (item) => familyForItem(item) === null && isShown(item) && item.deployed,
+    (item) => familyForItem(item) === null && isShown(item) && isAvailableOnAnyRealHost(item),
   );
   visibleRows.sort(
     (one, two) =>
@@ -938,13 +948,10 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
   const badgeIdFor = (item: RegistryItem) => productIdFor(item, registry) ?? null;
   const rowItemFor = (rowKey: string) => byKey.get(rowKey);
 
-  const knownHosts = new Map((hostsQuery.data ?? []).map((host) => [host.host_id, host]));
   const hosts = [
     ...new Set([
       "",
-      ...(hostsQuery.data ?? [])
-        .filter((host) => !host.sandbox_provider)
-        .map((host) => host.host_id),
+      ...realHosts.map((host) => host.host_id),
       ...Object.keys(layers?.hosts ?? {}),
       ...Object.keys(layers?.cells ?? {}),
       ...Object.keys(layers?.hostWins ?? {}),
@@ -1189,7 +1196,7 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
     const machine = knownHosts.get(host);
     const installed =
       host === "" ||
-      (machine ? reportedOnAnyHost(harness, capabilities[harness ?? ""], [machine]) : false);
+      (machine ? (harness ? agentConfiguredOnHost(harness, machine, capabilities) : true) : false);
     if (!installed) {
       return { content: null, unavailable: missingCellText(harness, machine?.platform) };
     }
@@ -1373,6 +1380,7 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
               detail: levelMarks(rowGlyph(item)),
               summary: glyphSummaryOf(rowGlyph(item)),
             }))}
+            foldUnavailableBy={foldHostIds.length > 0 ? foldHostIds : undefined}
             columns={hosts.map((host) => {
               const glyph = levelGlyph({ level: "col", col: host }, null);
               return {

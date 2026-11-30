@@ -1319,8 +1319,11 @@ async function auditScenario(
     await waitUntilSettled({ client, routes });
     const agentOverview = sectionId === "agents" && path === `/settings/${section}`;
     const fold = agentOverview
-      ? screen.getByRole("button", { name: /^Not installed \(\d+\)$/ })
+      ? screen.queryByRole("button", { name: /^Not installed \(\d+\)$/ })
       : null;
+    if (agentOverview && !scenario.includes("no machine")) {
+      expect(fold).not.toBeNull();
+    }
     for (const [id, reason] of Object.entries(hides)) {
       if (document.querySelector(rowSelector(id))) {
         problems.push(`${where}: ${id} renders, though the scenario hides it (${reason})`);
@@ -1342,7 +1345,7 @@ async function auditScenario(
     const drivenStates = new Map(
       Object.entries(states).map(([id, driven]) => [id, new Set(driven)]),
     );
-    if (agentOverview) {
+    if (fold) {
       drivenStates.set(AGENT_CALLING_DEFAULTS_ENTRY.id, new Set(["uninstalled rows"]));
     }
     let pageFindings = auditSettingsDomFindings({

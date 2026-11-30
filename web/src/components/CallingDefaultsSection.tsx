@@ -34,7 +34,7 @@ import { useCustomAgents as useManagedAgents } from "@/hooks/useCustomAgents";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useHarnessCapabilities } from "@/lib/agentLabels";
 import {
-  agentPresentOnHost,
+  agentConfiguredOnHost,
   agentSettingsHarnessLabel,
   customAgentSettingsPath,
   groupAgentHarnesses,
@@ -206,7 +206,7 @@ export function CallingDefaultsSection() {
     return !(native && curatedOut.has(native.harness));
   });
   const installedHarnesses = harnesses.filter((harness) =>
-    hostList.some((candidate) => agentPresentOnHost(harness, candidate)),
+    hostList.some((candidate) => agentConfiguredOnHost(harness, candidate, capabilities)),
   );
   const names = Object.fromEntries(
     harnesses.map((harness) => [
@@ -247,6 +247,10 @@ export function CallingDefaultsSection() {
         );
         return {
           id,
+          unavailable:
+            hostList.length > 0 &&
+            !!harness &&
+            !hostList.some((candidate) => agentConfiguredOnHost(harness, candidate, capabilities)),
           content: (
             <Link
               to={customAgentSettingsPath(id)}

@@ -6,8 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { LayeredLevel } from "@/lib/layeredValues";
 import { cn } from "@/lib/utils";
-import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
-import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import type { SettingsControlProps } from "@/pages/settings/search/settingsControl";
 
 export interface LayeredTableRow {
   id: string;
@@ -40,6 +39,13 @@ export interface LayeredCell {
 
 export type LayeredCellLevel = Extract<LayeredLevel, { level: "cell" }>;
 
+export interface LayeredDetailRow {
+  id: string;
+  content: ReactNode;
+  /** When true and `foldUnavailableBy` is active, this row joins the collapsed "Not installed" group. */
+  unavailable?: boolean;
+}
+
 export interface LayeredTableProps {
   label: string;
   cornerLabel: string;
@@ -56,7 +62,7 @@ export interface LayeredTableProps {
   legend?: ReactNode;
   rows: readonly LayeredTableRow[];
   /** Rows with their own settings link and no layered values. */
-  detailRows?: readonly { id: string; content: ReactNode }[];
+  detailRows?: readonly LayeredDetailRow[];
   columns: readonly LayeredTableColumn[];
   renderCell: (row: string, col: string) => LayeredCell;
   renderEditor: (at: LayeredLevel, trigger: ReactElement) => ReactNode;
@@ -66,6 +72,8 @@ export interface LayeredTableProps {
   readOnly?: boolean;
   /** Column ids, shown or not, that decide folding: a row unavailable on every one of them joins one collapsed "Not installed" group at the bottom. */
   foldUnavailableBy?: readonly string[];
+  /** Optional settings-search control props for the fold toggle button. */
+  foldControlProps?: (foldedCount: number) => SettingsControlProps;
 }
 
 function selectionKey(row: string, col: string): string {
@@ -208,19 +216,27 @@ export function LayeredTable({
   testId,
   readOnly = false,
   foldUnavailableBy,
+  foldControlProps,
 }: LayeredTableProps) {
   const firstColumn = cn(FIRST_COLUMN, rows.some((row) => row.action) && "min-w-50 max-w-50");
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [unfolded, setUnfolded] = useState(false);
+  const foldColumns = foldUnavailableBy?.length ? foldUnavailableBy : undefined;
   const topRows: LayeredTableRow[] = [];
   const foldedRows: LayeredTableRow[] = [];
   for (const row of rows) {
     const installed =
-      !foldUnavailableBy || foldUnavailableBy.some((col) => !renderCell(row.id, col).unavailable);
+      !foldColumns || foldColumns.some((col) => !renderCell(row.id, col).unavailable);
     (installed ? topRows : foldedRows).push(row);
   }
-  const foldedCount = foldedRows.length;
+  const topDetailRows: LayeredDetailRow[] = [];
+  const foldedDetailRows: LayeredDetailRow[] = [];
+  for (const row of detailRows ?? []) {
+    const installed = !foldColumns || !row.unavailable;
+    (installed ? topDetailRows : foldedDetailRows).push(row);
+  }
+  const foldedCount = foldedRows.length + foldedDetailRows.length;
   // Folded rows stay out of header and corner selection while they are hidden.
   const shownRows = unfolded ? [...topRows, ...foldedRows] : topRows;
   const availableLevels: LayeredCellLevel[] = shownRows.flatMap((row) =>
@@ -384,7 +400,7 @@ export function LayeredTable({
     );
   }
 
-  function renderDetailRow(row: { id: string; content: ReactNode }) {
+  function renderDetailRow(row: LayeredDetailRow) {
     return (
       <tr key={`detail:${row.id}`} className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
@@ -491,15 +507,13 @@ export function LayeredTable({
             {/* One keyed list, so a row keeps its controls when it moves between groups. */}
             {[
               ...topRows.map((row) => renderRow(row)),
-              ...(detailRows?.map(renderDetailRow) ?? []),
+              ...topDetailRows.map(renderDetailRow),
               foldedCount > 0 && (
                 <tr key="fold" className="[&:last-child>*]:border-b-0">
                   <td colSpan={columns.length + 1} className={cn(LEVEL_CELL, "bg-muted/40")}>
                     <button
                       type="button"
-                      {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "fold", {
-                        runtime: String(foldedCount),
-                      })}
+                      {...foldControlProps?.(foldedCount)}
                       aria-expanded={unfolded}
                       data-testid="layered-fold-toggle"
                       className="sticky left-0 flex min-h-11 w-fit items-center gap-1.5 px-2.5 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
@@ -517,7 +531,12 @@ export function LayeredTable({
                   </td>
                 </tr>
               ),
-              ...(unfolded ? foldedRows.map((row) => renderRow(row, true)) : []),
+              ...(unfolded
+                ? [
+                    ...foldedRows.map((row) => renderRow(row, true)),
+                    ...foldedDetailRows.map(renderDetailRow),
+                  ]
+                : []),
             ]}
           </tbody>
         </table>

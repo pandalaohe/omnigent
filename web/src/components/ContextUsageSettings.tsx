@@ -45,9 +45,10 @@ import { useStableProviderUsageLimits } from "@/hooks/useStableProviderUsageLimi
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { agentBadgeFor } from "@/lib/agentBadgePreferences";
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
+import { agentConfiguredOnHost } from "@/lib/agentSettings";
 import { formatTokenCountShort } from "@/lib/formatCost";
-import { harnessUnavailableReasonOnHost } from "@/lib/harnessSetup";
 import { missingCellText } from "@/lib/layeredValues";
+import type { HarnessCapabilityMap } from "@/lib/sessionDefaultModes";
 import {
   nativeCodingAgentForAgentName,
   nativeCodingAgentForHarness,
@@ -436,14 +437,16 @@ function hostColumns(
   return [ALL_COLUMN, ...columns];
 }
 
-function unavailableCell(row: ContextRow, column: ContextColumn): string | undefined {
+function unavailableCell(
+  row: ContextRow,
+  column: ContextColumn,
+  capabilities?: HarnessCapabilityMap,
+): string | undefined {
   if (!column.host || row.kind === "all") return undefined;
   const { harness } = row.entry;
-  const reason = harnessUnavailableReasonOnHost(harness, column.host);
-  if (reason === "platform-unsupported") return missingCellText(harness, column.host.platform);
-  if (reason === "binary-missing" || reason === "unconfigured")
-    return missingCellText(harness, null);
-  return undefined;
+  if (!harness) return undefined;
+  if (agentConfiguredOnHost(harness, column.host, capabilities)) return undefined;
+  return missingCellText(harness, column.host.platform);
 }
 
 /** A level's own value for one field, as a comparable string, or null when it holds none. */
@@ -1124,6 +1127,7 @@ export function ContextUsageSettings() {
   const [openGroups, setOpenGroups] = useState<readonly string[]>([]);
   const [sessionAddedGroups, setSessionAddedGroups] = useState<readonly string[]>([]);
   const [autoGroupsOpen, setAutoGroupsOpen] = useState(false);
+  const [unavailableGroupsOpen, setUnavailableGroupsOpen] = useState(false);
   const [missingSource, setMissingSource] = useState(false);
   const [undo, setUndo] = useState<UndoState | null>(null);
   const searchParams = useSearchParams()[0];
@@ -1462,10 +1466,18 @@ export function ContextUsageSettings() {
       return severalOpen ? [...current, id] : [id];
     });
   };
+  const realHostColumns = columns.filter((column) => column.host !== null);
+  const harnessIsUnavailable = (harness: string): boolean =>
+    Boolean(harness) &&
+    realHostColumns.length > 0 &&
+    realHostColumns.every(
+      (column) => !agentConfiguredOnHost(harness, column.host!, registry.capabilities),
+    );
   const addEntry = (entry: UsageContextListEntry) => {
     const id = groupIdOf(entry, registry.items);
     setSessionAddedGroups((current) => (current.includes(id) ? current : [...current, id]));
     addUsageContextEntry(preferences, entry);
+    if (harnessIsUnavailable(entry.harness)) setUnavailableGroupsOpen(true);
     if (entry.model) showGroup(id);
     revealRowRef.current = usageContextEntryKey(entry);
   };
@@ -1514,6 +1526,7 @@ export function ContextUsageSettings() {
       const id = groupIdOf(entry, registry.items);
       setSessionAddedGroups((current) => (current.includes(id) ? current : [...current, id]));
       addUsageContextEntry(preferences, entry);
+      if (harnessIsUnavailable(entry.harness)) setUnavailableGroupsOpen(true);
       showGroup(id);
       focusEditorRef.current = true;
       setOpenEditor({ row: usageContextEntryKey(entry), col: ALL_COLUMN.id });
@@ -1526,6 +1539,17 @@ export function ContextUsageSettings() {
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams, preferences.contextList, inUseFailed]);
+
+  const openEditorUnavailable = Boolean(
+    openEditor &&
+    (() => {
+      const row = rowById.get(openEditor.row);
+      return row && harnessIsUnavailable(row.entry.harness);
+    })(),
+  );
+  useEffect(() => {
+    if (openEditorUnavailable) setUnavailableGroupsOpen(true);
+  }, [openEditorUnavailable]);
 
   // Bring the cell the open editor belongs to on screen: a float anchored past the
   // viewport edge cannot be reached.
@@ -1594,7 +1618,7 @@ export function ContextUsageSettings() {
         : "Open a session to view usage limits.";
 
   const renderCell = (row: ContextRow, column: ContextColumn) => {
-    const unavailable = unavailableCell(row, column);
+    const unavailable = unavailableCell(row, column, registry.capabilities);
     if (unavailable) {
       return (
         <td key={column.id} className={cn(TABLE_CELL, BODY_COLUMN)}>
@@ -1682,7 +1706,7 @@ export function ContextUsageSettings() {
     group.models.some((row) =>
       columns.some(
         (column) =>
-          !unavailableCell(row, column) &&
+          !unavailableCell(row, column, registry.capabilities) &&
           !!cellWarning(
             effectivePreferences,
             row,
@@ -1761,18 +1785,52 @@ export function ContextUsageSettings() {
     openEditor?.row === group.agent.id ||
     group.models.some((row) => openEditor?.row === row.id);
 
-  const anyGroupHasValue = groups.some(groupHasValue);
+  const groupIsUnavailable = (group: ContextGroup): boolean =>
+    harnessIsUnavailable(group.agent.entry.harness);
+  const unavailableGroups = groups.filter(groupIsUnavailable);
+  const availableGroups = groups.filter((group) => !groupIsUnavailable(group));
+  const anyGroupHasValue = availableGroups.some(groupHasValue);
   const configuredGroups = anyGroupHasValue
-    ? groups.filter((group) => groupHasValue(group) || groupIsPinned(group))
+    ? availableGroups.filter((group) => groupHasValue(group) || groupIsPinned(group))
     : [];
   const autoGroups = anyGroupHasValue
-    ? groups.filter((group) => !groupHasValue(group) && !groupIsPinned(group))
+    ? availableGroups.filter((group) => !groupHasValue(group) && !groupIsPinned(group))
     : [];
-  const mainGroups = anyGroupHasValue ? configuredGroups : groups;
+  const mainGroups = anyGroupHasValue ? configuredGroups : availableGroups;
   const mainBuckets = INTEGRATION_TYPE_ORDER.map((type) => ({
     type,
     groups: mainGroups.filter((group) => group.typeGroup === type),
   })).filter((bucket) => bucket.groups.length > 0);
+  const foldedSections = [
+    ...(autoGroups.length > 0
+      ? [
+          {
+            id: "auto",
+            tbodyTestId: "context-auto-groups",
+            rowTestId: "context-auto-groups-row",
+            toggleTestId: "context-auto-groups-toggle",
+            open: autoGroupsOpen,
+            onToggle: () => setAutoGroupsOpen((current) => !current),
+            label: `Default (Auto) agents (${autoGroups.length}: ${autoGroups.map((group) => group.agent.label).join(", ")})`,
+            groups: autoGroups,
+          },
+        ]
+      : []),
+    ...(unavailableGroups.length > 0
+      ? [
+          {
+            id: "unavailable",
+            tbodyTestId: "context-unavailable-groups",
+            rowTestId: "context-unavailable-groups-row",
+            toggleTestId: "context-unavailable-groups-toggle",
+            open: unavailableGroupsOpen,
+            onToggle: () => setUnavailableGroupsOpen((current) => !current),
+            label: `Not installed (${unavailableGroups.length})`,
+            groups: unavailableGroups,
+          },
+        ]
+      : []),
+  ];
   const modelOptions = (group: ContextGroup): PickerOption[] => {
     const listedModelNames = new Set(group.models.map((row) => row.entry.model.toLowerCase()));
     return uniqueOf(
@@ -2020,74 +2078,71 @@ export function ContextUsageSettings() {
                   );
                 }),
               ])}
-              {autoGroups.length > 0 ? (
-                <tbody data-testid="context-auto-groups">
-                  <tr data-testid="context-auto-groups-row">
+              {foldedSections.flatMap((section) => [
+                <tbody key={`${section.id}-toggle`} data-testid={section.tbodyTestId}>
+                  <tr data-testid={section.rowTestId}>
                     <td
                       colSpan={columns.length + 1}
                       className={cn(TABLE_CELL, "bg-muted/30 px-3 py-1.5")}
                     >
                       <button
                         type="button"
-                        aria-expanded={autoGroupsOpen}
-                        data-testid="context-auto-groups-toggle"
+                        aria-expanded={section.open}
+                        data-testid={section.toggleTestId}
                         className="flex items-center gap-1.5 text-left text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                        onClick={() => setAutoGroupsOpen((current) => !current)}
+                        onClick={section.onToggle}
                       >
                         <ChevronRightIcon
                           aria-hidden
                           className={cn(
                             "size-3.5 shrink-0 transition-transform",
-                            autoGroupsOpen && "rotate-90",
+                            section.open && "rotate-90",
                           )}
                         />
-                        <span>
-                          Default (Auto) agents ({autoGroups.length}:{" "}
-                          {autoGroups.map((group) => group.agent.label).join(", ")})
-                        </span>
+                        <span>{section.label}</span>
                       </button>
                     </td>
                   </tr>
-                </tbody>
-              ) : null}
-              {autoGroupsOpen
-                ? autoGroups.map((group) => {
-                    const open = openGroups.includes(group.id);
-                    return (
-                      <tbody key={group.id} data-testid={`context-group-${group.agent.testId}`}>
-                        <tr data-testid={`context-row-${group.agent.testId}`}>
-                          <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN)}>
-                            {agentHeader(group, open)}
-                          </th>
-                          {columns.map((column) => renderCell(group.agent, column))}
-                        </tr>
-                        {open
-                          ? group.models.map((row) => (
-                              <tr key={row.id} data-testid={`context-row-${row.testId}`}>
-                                <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN)}>
-                                  <span
-                                    className={cn(
-                                      "group/label flex items-center gap-1 pr-1 pl-9 md:pl-8",
-                                      ROW_HEIGHT,
-                                    )}
-                                  >
+                </tbody>,
+                ...(section.open
+                  ? section.groups.map((group) => {
+                      const open = openGroups.includes(group.id);
+                      return (
+                        <tbody key={group.id} data-testid={`context-group-${group.agent.testId}`}>
+                          <tr data-testid={`context-row-${group.agent.testId}`}>
+                            <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN)}>
+                              {agentHeader(group, open)}
+                            </th>
+                            {columns.map((column) => renderCell(group.agent, column))}
+                          </tr>
+                          {open
+                            ? group.models.map((row) => (
+                                <tr key={row.id} data-testid={`context-row-${row.testId}`}>
+                                  <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN)}>
                                     <span
-                                      className="min-w-0 flex-1 truncate py-1 text-sm text-foreground"
-                                      title={row.label}
+                                      className={cn(
+                                        "group/label flex items-center gap-1 pr-1 pl-9 md:pl-8",
+                                        ROW_HEIGHT,
+                                      )}
                                     >
-                                      {row.label}
+                                      <span
+                                        className="min-w-0 flex-1 truncate py-1 text-sm text-foreground"
+                                        title={row.label}
+                                      >
+                                        {row.label}
+                                      </span>
+                                      {removeButton(row)}
                                     </span>
-                                    {removeButton(row)}
-                                  </span>
-                                </th>
-                                {columns.map((column) => renderCell(row, column))}
-                              </tr>
-                            ))
-                          : null}
-                      </tbody>
-                    );
-                  })
-                : null}
+                                  </th>
+                                  {columns.map((column) => renderCell(row, column))}
+                                </tr>
+                              ))
+                            : null}
+                        </tbody>
+                      );
+                    })
+                  : []),
+              ])}
             </table>
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 [contain:inline-size]">

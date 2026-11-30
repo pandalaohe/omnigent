@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Host } from "@/hooks/useHosts";
 import {
+  agentConfiguredOnHost,
   agentPresentOnHost,
   agentSettingsPath,
   groupAgentHarnesses,
@@ -27,6 +28,80 @@ describe("agent settings rows", () => {
         ...host,
         configured_harnesses: { "claude-native": "needs-auth" },
       }),
+    ).toBe(true);
+    // agentPresentOnHost keeps dynamic acp:<slug> unknown when only aggregate readiness is reported,
+    // matching harnessSetup's New Chat contract; agentConfiguredOnHost enforces the Settings fold rule.
+    expect(agentPresentOnHost("acp:demo", { ...host, configured_harnesses: { acp: false } })).toBe(
+      true,
+    );
+    // Bare "acp" is an aggregate flag with no runnable command of its own.
+    expect(
+      agentConfiguredOnHost("acp", {
+        ...host,
+        configured_harnesses: { acp: true, "acp:demo": true },
+      }),
+    ).toBe(false);
+    expect(agentConfiguredOnHost("acp", { ...host, configured_harnesses: null })).toBe(false);
+    // Concrete acp:<slug> is absent when the host reports no ACP readiness (acp: false or omitted),
+    // while a legacy host reporting only aggregate acp: true stays unknown/visible.
+    expect(
+      agentConfiguredOnHost("acp:demo", { ...host, configured_harnesses: { acp: false } }),
+    ).toBe(false);
+    expect(
+      agentConfiguredOnHost("acp:demo", {
+        ...host,
+        configured_harnesses: { "claude-native": true },
+      }),
+    ).toBe(false);
+    expect(
+      agentConfiguredOnHost("acp:demo", { ...host, configured_harnesses: { acp: true } }),
+    ).toBe(true);
+    expect(
+      agentConfiguredOnHost("acp:demo", {
+        ...host,
+        configured_harnesses: { acp: true, "acp:other": true },
+      }),
+    ).toBe(false);
+    expect(
+      agentConfiguredOnHost("acp:demo", {
+        ...host,
+        configured_harnesses: { acp: true, "acp:demo": true },
+      }),
+    ).toBe(true);
+    // agentPresentOnHost keeps needs-auth in-process SDK agents present (New Chat / prompt editor),
+    // while agentConfiguredOnHost excludes them so Settings host tables fold unconfigured SDK rows.
+    expect(
+      agentPresentOnHost("openai-agents", {
+        ...host,
+        configured_harnesses: { "openai-agents": "needs-auth" },
+      }),
+    ).toBe(true);
+    expect(
+      agentConfiguredOnHost("openai-agents", {
+        ...host,
+        configured_harnesses: { "openai-agents": "needs-auth" },
+      }),
+    ).toBe(false);
+    expect(
+      agentConfiguredOnHost(
+        "cursor",
+        { ...host, configured_harnesses: { cursor: "needs-auth" } },
+        { cursor: { integration_mode: "sdk-in-process" } },
+      ),
+    ).toBe(false);
+    expect(
+      agentConfiguredOnHost(
+        "openai-agents",
+        { ...host, configured_harnesses: { "openai-agents": true } },
+        { "openai-agents": { integration_mode: "sdk-in-process" } },
+      ),
+    ).toBe(true);
+    expect(
+      agentConfiguredOnHost(
+        "codex",
+        { ...host, configured_harnesses: { codex: "needs-auth" } },
+        { codex: { integration_mode: "cli-subprocess" } },
+      ),
     ).toBe(true);
   });
 

@@ -27,6 +27,7 @@ import {
   nativeCodingAgentForHarness,
 } from "@/lib/nativeCodingAgents";
 import { isAcpHarnessAgent, isSdkAgent } from "@/lib/agentGrouping";
+import { isSdkHarness } from "@/lib/harnessSetup";
 
 export type SectionId = "yours" | "native" | "sdk" | "acp" | "builtin" | "other";
 export type RegistryKey = string;
@@ -132,19 +133,31 @@ export function reportedOnAnyHost(
   capability: HarnessCapability | undefined,
   hosts: readonly Host[],
 ): boolean {
+  // Bare "acp" is an aggregate flag with no runnable command of its own.
+  if (harness === "acp") return false;
   // A harness absent from the server catalog cannot be assessed reliably.
   if (!harness || !capability) return true;
-  const reports = hosts
-    .filter((host) => !host.sandbox_provider)
-    .map((host) => host.configured_harnesses)
-    .filter((map): map is Record<string, boolean | string> => !!map && Object.keys(map).length > 0);
-  if (reports.length === 0) return true;
-  return reports.some((map) => {
-    const state = map[harness];
+  const realHosts = hosts.filter((host) => !host.sandbox_provider);
+  const reportingHosts = realHosts.filter(
+    (host) => !!host.configured_harnesses && Object.keys(host.configured_harnesses).length > 0,
+  );
+  if (reportingHosts.length === 0) {
+    if (realHosts.length > 0 && nativeCodingAgentForHarness(harness)) {
+      return realHosts.some((host) => host.platform !== "win32");
+    }
+    return true;
+  }
+  const sdkInProcess = capability.integration_mode === "sdk-in-process" || isSdkHarness(harness);
+  return reportingHosts.some((host) => {
+    if (host.platform === "win32" && nativeCodingAgentForHarness(harness)) return false;
+    const state = host.configured_harnesses![harness];
     return (
       state === true ||
-      ((state === "needs-auth" || state === "version-too-low") &&
-        capability?.integration_mode !== "sdk-in-process")
+      ((state === "needs-auth" ||
+        state === "version-too-low" ||
+        state === "cli-unresponsive" ||
+        state === "tmux-unavailable") &&
+        !sdkInProcess)
     );
   });
 }
@@ -407,6 +420,7 @@ export function useAgentRegistry() {
     installedServerAgents: catalog.data?.agents.filter((agent) => agent.builtin === false) ?? [],
     legacyProducts,
     legacyLabels,
+    capabilities: harnesses.data?.capabilitiesByHarness,
     isLoading:
       catalog.isPending ||
       harnesses.isPending ||

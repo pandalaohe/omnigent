@@ -363,4 +363,20 @@ describe("rankHostPickerEntries", () => {
     });
     expect(names(selected.foldedNotInstalled)).toEqual(["Codex"]);
   });
+
+  it("keeps needs-auth in-process SDK agents selectable in New Chat even with hideUnconfigured", () => {
+    const customSdk = agent("custom-sdk", "claude-sdk", "Custom SDK", {
+      integration_mode: "sdk-in-process",
+      builtin: false,
+    });
+    const result = rank({
+      primaryEntries: [customSdk],
+      multiAgentEntries: [],
+      host: host({ "claude-sdk": "needs-auth" }),
+      hideUnconfigured: true,
+    });
+    expect(result.top.map((entry) => entry.id)).toEqual([customSdk.id]);
+    expect(result.foldedNotInstalled).toEqual([]);
+    expect(result.statusLabels.get(customSdk.id)).toBeUndefined();
+  });
 });

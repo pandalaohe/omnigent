@@ -507,4 +507,43 @@ describe("agent layered defaults", () => {
       "false",
     );
   });
+
+  it("folds bare acp and needs-auth in-process SDK harnesses even when acp aggregate flag is true", () => {
+    const macHost: Host = {
+      host_id: "mac-host",
+      name: "Workstation Mac",
+      owner: "local",
+      status: "online",
+      platform: "darwin",
+      configured_harnesses: {
+        "claude-native": true,
+        acp: true,
+        "openai-agents": "needs-auth",
+      },
+    };
+    render(
+      <AgentDefaultsTable
+        hosts={[macHost]}
+        master={{}}
+        field="model"
+        catalogs={[]}
+        capabilities={{
+          "claude-native": { integration_mode: "native-tui" },
+          acp: { integration_mode: "acp-subprocess" },
+          "openai-agents": { integration_mode: "sdk-in-process" },
+        }}
+        harnesses={["claude-native", "acp", "openai-agents"]}
+        names={{ "claude-native": "Claude Code", acp: "ACP", "openai-agents": "OpenAI Agents" }}
+        foldUnavailable
+        onChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Claude Code")).toBeVisible();
+    expect(screen.queryByText("ACP")).toBeNull();
+    expect(screen.queryByText("OpenAI Agents")).toBeNull();
+    const fold = screen.getByRole("button", { name: "Not installed (2)" });
+    fireEvent.click(fold);
+    expect(screen.getByTestId("layered-row-acp")).toBeVisible();
+    expect(screen.getByTestId("layered-row-openai-agents")).toBeVisible();
+  });
 });

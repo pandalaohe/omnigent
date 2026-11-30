@@ -1035,4 +1035,103 @@ describe("ContextUsageSettings", () => {
       ).contextWindow.value,
     ).toBeNull();
   });
+
+  it("folds agents unavailable on every real host behind Not installed while keeping one-host agents visible", () => {
+    mocks.hosts = [
+      {
+        host_id: "host-mac",
+        name: "Mac",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: {
+          "claude-native": true,
+          "cursor-native": "binary-missing",
+        },
+      },
+      {
+        host_id: "host-win",
+        name: "Windows box",
+        owner: "alice",
+        status: "online",
+        platform: "win32",
+        configured_harnesses: {
+          "claude-native": true,
+          "cursor-native": false,
+        },
+      },
+    ];
+    const cursorEntry: UsageContextListEntry = {
+      agentName: "cursor",
+      harness: "cursor-native",
+      model: "",
+    };
+    const cursorModelEntry: UsageContextListEntry = {
+      agentName: "cursor",
+      harness: "cursor-native",
+      model: "cursor-fast",
+    };
+    store([AGENT, cursorEntry, cursorModelEntry]);
+    renderSettings();
+
+    expect(screen.getByTestId(`context-row-${CLAUDE_ROW}`)).toBeVisible();
+    expect(screen.getByText("Not on Windows")).toBeVisible();
+    expect(screen.queryByTestId("context-row-cursor-cursor-native")).toBeNull();
+
+    const toggle = screen.getByTestId("context-unavailable-groups-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Not installed (1)");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("context-row-cursor-cursor-native")).toBeVisible();
+
+    // Expanding a model inside an unavailable group keeps the group in Not installed.
+    fireEvent.click(screen.getByRole("button", { name: "Expand Cursor" }));
+    expect(screen.getByTestId("context-row-cursor-cursor-native-cursor-fast")).toBeVisible();
+    expect(screen.getByTestId("context-unavailable-groups-toggle")).toHaveTextContent(
+      "Not installed (1)",
+    );
+  });
+
+  it("opens Not installed when delayed host inventory moves an active ctx deep-link editor into it", () => {
+    mocks.hosts = [];
+    const cursorEntry: UsageContextListEntry = {
+      agentName: "cursor",
+      harness: "cursor-native",
+      model: "",
+    };
+    store([AGENT, cursorEntry]);
+    const deepLink = usageContextSourceKey({
+      hostId: "",
+      agentName: "cursor",
+      harness: "cursor-native",
+      model: "cursor-fast",
+    });
+    const view = renderSettings(`/settings/general?ctx=${encodeURIComponent(deepLink)}`);
+    expect(screen.getByRole("spinbutton", { name: /Context total/i })).toBeVisible();
+
+    // Host inventory arrives after ctx was consumed and marks cursor-native unavailable.
+    mocks.hosts = [
+      {
+        host_id: "host-mac",
+        name: "Mac",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "claude-native": true, "cursor-native": "binary-missing" },
+      },
+    ];
+    view.rerender(
+      <MemoryRouter initialEntries={["/settings/general"]}>
+        <ContextUsageSettings />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("context-unavailable-groups-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByRole("spinbutton", { name: /Context total/i })).toBeVisible();
+  });
 });

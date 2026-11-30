@@ -561,4 +561,62 @@ describe("LayeredTable and LayeredEditor", () => {
     expect(screen.getByTestId("layered-cell-codex-desktop")).toHaveTextContent("5 min");
     expect(screen.getByTestId("layered-cell-codex-desktop")).not.toHaveTextContent("1 min");
   });
+
+  it("folds unavailable detailRows with unavailable rows and does not fold when foldUnavailableBy is empty", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <LayeredTable
+        label="Detail folding"
+        cornerLabel="Agent"
+        readOnly
+        foldUnavailableBy={[]}
+        rows={[{ id: "missing", label: "Missing" }]}
+        detailRows={[
+          { id: "custom-ok", content: <span>Custom ok</span>, unavailable: false },
+          { id: "custom-off", content: <span>Custom off</span>, unavailable: true },
+        ]}
+        columns={[]}
+        renderCell={() => ({ content: null, unavailable: "Not installed here" })}
+        renderEditor={(_at, trigger) => trigger}
+      />,
+    );
+    // Empty foldUnavailableBy must not fold rows when no hosts exist yet.
+    expect(screen.queryByTestId("layered-fold-toggle")).toBeNull();
+    expect(screen.getByTestId("layered-row-missing")).toBeVisible();
+    expect(screen.getByText("Custom off")).toBeVisible();
+
+    rerender(
+      <LayeredTable
+        label="Detail folding"
+        cornerLabel="Agent"
+        readOnly
+        foldUnavailableBy={["desktop"]}
+        rows={[
+          { id: "present", label: "Present" },
+          { id: "missing", label: "Missing" },
+        ]}
+        detailRows={[
+          { id: "custom-ok", content: <span>Custom ok</span>, unavailable: false },
+          { id: "custom-off", content: <span>Custom off</span>, unavailable: true },
+        ]}
+        columns={[{ id: "desktop", label: "Desktop" }]}
+        renderCell={(row) =>
+          row === "present"
+            ? { content: "Default" }
+            : { content: null, unavailable: "Not installed here" }
+        }
+        renderEditor={(_at, trigger) => trigger}
+      />,
+    );
+    expect(rowOrder()).toEqual(["layered-row-present", "Custom ok", "Not installed (2)"]);
+    expect(screen.queryByText("Custom off")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Not installed (2)" }));
+    expect(rowOrder()).toEqual([
+      "layered-row-present",
+      "Custom ok",
+      "Not installed (2)",
+      "layered-row-missing",
+      "Custom off",
+    ]);
+  });
 });
