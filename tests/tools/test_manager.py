@@ -734,6 +734,7 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "session_id",
         "args",
         "correlation_id",
+        "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",
     }
@@ -754,6 +755,7 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "session_id",
         "args",
         "correlation_id",
+        "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",
     }

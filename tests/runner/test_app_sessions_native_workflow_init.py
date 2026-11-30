@@ -749,6 +749,7 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "startup_required",
                 "ensure_comment_relay",
                 "global_instructions",
+                "fallback_permission_args",
             },
         ),
     ],

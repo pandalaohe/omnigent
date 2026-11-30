@@ -365,7 +365,9 @@ async def resolve_create_calling_stores(
 
     master = await load_master(user_id, preferences_store, warnings=warnings)
     controls_doc: dict[str, Any] | None = None
-    if preferences_store is not None:
+    if preferences_store is not None and callable(
+        getattr(preferences_store, "read_agent_controls", None)
+    ):
         controls_doc, _ = await asyncio.to_thread(
             preferences_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
         )

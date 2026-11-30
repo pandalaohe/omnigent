@@ -3356,7 +3356,7 @@ def test_fork_tier_rejected_for_other_harness_and_invalid_value_rejected():
     response = client.post(f"/v1/sessions/{source.id}/fork", json={"permission_tier": "full"})
     assert response.status_code == 400, response.text
     assert not store.fork_calls
-    response = client.post(f"/v1/sessions/{source.id}/fork", json={"permission_tier": "invalid"})
+    response = client.post(f"/v1/sessions/{source.id}/fork", json={"permission_tier": "INVALID!"})
     assert response.status_code == 422, response.text
 
 

@@ -3054,6 +3054,8 @@ async def _run_antigravity_auto_create(
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
         async def post(self, url: str, *, json: dict[str, Any], **_kwargs: Any) -> httpx.Response:
+            if url == f"/v1/sessions/{session_id}/hooks/agent-control-launch-confirm":
+                return httpx.Response(200, json={}, request=httpx.Request("POST", url))
             assert url == f"/v1/sessions/{session_id}/events"
             assert launch_notices is not None
             launch_notices.append(json)

@@ -19162,7 +19162,7 @@ async def test_patch_permission_mode_rejects_modes_the_cycle_cannot_reach(
     )
 
     assert resp.status_code == 400, resp.text
-    assert "permission_mode must be one of" in resp.text
+    assert "This permission setting applies at session start only." in resp.text
 
 
 async def test_patch_permission_mode_rejects_non_claude_session(
