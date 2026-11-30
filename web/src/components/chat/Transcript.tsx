@@ -1811,10 +1811,10 @@ export function useChatFind({
   ]);
 
   const openFind = useCallback((returnFocusTo?: HTMLElement | null) => {
-    if (!openRef.current) {
-      previousFocusRef.current =
-        returnFocusTo ??
-        (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    if (returnFocusTo != null) {
+      previousFocusRef.current = returnFocusTo;
+    } else if (!openRef.current && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement;
     }
     // Mount and focus synchronously inside the gesture so iOS opens the keyboard.
     flushSync(() => setOpen(true));

@@ -616,6 +616,20 @@ describe("Transcript Find integration", () => {
       fireEvent.keyDown(input, { key: "Escape" });
       expect(screen.queryByTestId("chat-find-bar")).toBeNull();
       expect(trigger).toHaveFocus();
+
+      // Re-invoking from the menu while the bar is already open also updates returnFocusTo.
+      trigger.blur();
+      act(() => {
+        requestChatFind();
+      });
+      act(() => {
+        requestChatFind({ returnFocusTo: trigger });
+      });
+      const reopenedInput = screen.getByRole("textbox", { name: "Find in conversation" });
+      expect(reopenedInput).toHaveFocus();
+      fireEvent.keyDown(reopenedInput, { key: "Escape" });
+      expect(screen.queryByTestId("chat-find-bar")).toBeNull();
+      expect(trigger).toHaveFocus();
     } finally {
       trigger.remove();
       transientItem.remove();
