@@ -44,6 +44,7 @@ from omnigent.inner.executor import (
     LiveMcpServerStatus,
     Message,
     ReasoningChunk,
+    SessionAutoTitle,
     SessionModeChanged,
     SessionModelChanged,
     SubAgentCompleted,
@@ -90,6 +91,8 @@ from omnigent.server.schemas import (
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
     SDKPeerReceiptEvent,
+    SessionAcpSessionIdEvent,
+    SessionAutoTitleEvent,
     SessionModelEvent,
     SessionPermissionModeEvent,
     StartupProofEvent,
@@ -291,6 +294,8 @@ class ExecutorAdapter(HarnessApp):
         # dispatch_tool emits the function_call_output, so ToolCallComplete for these ids
         # must be suppressed in _translate_event to avoid duplicates.
         self._dispatched_call_ids: set[str] = set()
+        # Last ACP vendor session ID emitted to the runner/server for warm resume.
+        self._reported_acp_session_id: str | None = None
         # Observed (harness-run) tool calls → (name, arguments) from the inline
         # ToolCallRequest, so the matching ToolCallComplete can re-emit a *completed*
         # function_call. The initial observed emission is status "in_progress", which
@@ -375,6 +380,8 @@ class ExecutorAdapter(HarnessApp):
         if request.session_mode is not None:
             extra["session_mode"] = request.session_mode
             extra["session_mode_selection"] = request.session_mode_selection
+        if request.acp_session_id is not None:
+            extra["acp_session_id"] = request.acp_session_id
         if request.permission_tier is not None:
             extra["permission_tier"] = request.permission_tier
         if request.host_permission_full:
@@ -603,6 +610,7 @@ class ExecutorAdapter(HarnessApp):
                     config=config,
                 )
                 async for event in turn_events:
+                    self._maybe_emit_acp_session_id(executor, ctx, request)
                     if isinstance(
                         event, (TextChunk, ReasoningChunk, ToolCallRequest, TurnComplete)
                     ):
@@ -764,6 +772,7 @@ class ExecutorAdapter(HarnessApp):
                                 undelivered=event.undelivered,
                             )
                         raise RuntimeError(f"inner executor error: {detail}")
+                self._maybe_emit_acp_session_id(executor, ctx, request)
                 # A kept native session can end its interrupted turn without another event.
                 interrupted_turn_ended = (
                     ctx.cancelled.is_set() and executor.resumes_after_interrupt()
@@ -1722,6 +1731,35 @@ class ExecutorAdapter(HarnessApp):
             self._executor = executor
             return executor
 
+    def _maybe_emit_acp_session_id(
+        self,
+        executor: Executor,
+        ctx: TurnContext,
+        request: CreateResponseRequest,
+    ) -> None:
+        """Emit the executor's active ACP session ID once per bind or change."""
+        raw_id = getattr(executor, "acp_session_id", None)
+        acp_session_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+        if not acp_session_id or acp_session_id == self._reported_acp_session_id:
+            return
+        if len(acp_session_id) > 256:
+            _logger.debug(
+                "skipping ACP session id persistence: length %d exceeds 256-char limit",
+                len(acp_session_id),
+            )
+            self._reported_acp_session_id = acp_session_id
+            return
+        self._reported_acp_session_id = acp_session_id
+        if acp_session_id == request.acp_session_id:
+            return
+        ctx.emit(
+            SessionAcpSessionIdEvent(
+                type="session.acp_session_id",
+                conversation_id=ctx.session_id or self._session_key,
+                acp_session_id=acp_session_id,
+            )
+        )
+
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
         if isinstance(event, ExecutorWait):
@@ -1745,6 +1783,14 @@ class ExecutorAdapter(HarnessApp):
                     conversation_id=ctx.session_id or self._session_key,
                     model=event.model,
                     reported=True,
+                )
+            )
+        elif isinstance(event, SessionAutoTitle):
+            ctx.emit(
+                SessionAutoTitleEvent(
+                    type="session.auto_title",
+                    conversation_id=ctx.session_id or self._session_key,
+                    title=event.title,
                 )
             )
         elif isinstance(event, TextChunk):

@@ -16,6 +16,8 @@ CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_sdk.permission_mode"
 CODEX_SDK_APPROVAL_MODE_LABEL_KEY = "omnigent.codex_sdk.approval_mode"
 ACP_SESSION_MODE_LABEL_KEY = "omnigent.acp.session_mode"
 ACP_SESSION_MODE_SELECTION_LABEL_KEY = "omnigent.acp.session_mode_selection"
+ACP_SESSION_ID_LABEL_KEY = "omnigent.acp.session_id"
+AUTO_TITLE_DISABLED_LABEL_KEY = "omnigent.auto_title_disabled"
 
 
 def codex_approval_mode_tightens(previous: str | None, requested: str | None) -> bool:

@@ -2224,6 +2224,11 @@ async def test_fork_cursor_pi_native_carry_gating(
         # opencode clones the source session natively when the source DB is
         # reachable, so the route keeps the source-session directive for it.
         ("opencode-native", True),
+        # ag-acp, generic acp:<slug>, and pi carry fork history as a preamble
+        # and never clone the source's external session id.
+        ("ag-acp", False),
+        ("acp:custom-agent", False),
+        ("pi", False),
     ],
 )
 @pytest.mark.asyncio
@@ -2233,6 +2238,8 @@ async def test_fork_preamble_harness_source_directive(
     expect_resume_source: bool,
 ) -> None:
     """A same-agent opencode fork keeps the source native session directive."""
+    from omnigent.sdk_permission_modes import ACP_SESSION_ID_LABEL_KEY
+
     conv = _make_conversation()
     conv_store = _ConversationStore(
         conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
@@ -2248,7 +2255,11 @@ async def test_fork_preamble_harness_source_directive(
     )
     client = TestClient(_build_app(conv_store))
 
-    resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={},
+        headers={"X-Omnigent-Permission-Tiers": "1"},
+    )
 
     assert resp.status_code == 201, f"Expected 201, got {resp.status_code}: {resp.text}"
     fork_call = conv_store.fork_calls[0]
@@ -2256,6 +2267,7 @@ async def test_fork_preamble_harness_source_directive(
     assert fork_call["resume_source_native_session"] is expect_resume_source, (
         f"A {harness} fork should pass resume_source_native_session={expect_resume_source}."
     )
+    assert ACP_SESSION_ID_LABEL_KEY in fork_call["dropped_label_keys"]
 
 
 @pytest.mark.parametrize(

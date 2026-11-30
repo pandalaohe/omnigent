@@ -293,6 +293,7 @@ from omnigent.sdk_peer_delivery import (
     SDKPeerOutcome,
 )
 from omnigent.sdk_permission_modes import (
+    ACP_SESSION_ID_LABEL_KEY,
     ACP_SESSION_MODE_LABEL_KEY,
     ACP_SESSION_MODE_SELECTION_LABEL_KEY,
     CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY,
@@ -2671,6 +2672,7 @@ def create_runner_app(
     _session_permission_mode: dict[str, str] = {}
     _session_acp_mode: dict[str, str] = {}
     _session_acp_mode_selection: dict[str, str] = {}
+    _session_acp_session_id: dict[str, str] = {}
     _session_approval_mode: dict[str, str] = {}
     _session_service_tier: dict[str, str] = {}
     _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool]] = {}
@@ -3849,6 +3851,10 @@ def create_runner_app(
             actual_mode = event_body.get("permission_mode")
             if isinstance(actual_mode, str):
                 _session_acp_mode[session_id] = actual_mode
+        elif event_body.get("type") == "session.acp_session_id":
+            acp_sid = event_body.get("acp_session_id")
+            if isinstance(acp_sid, str) and acp_sid.strip():
+                _session_acp_session_id[session_id] = acp_sid.strip()
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -4850,6 +4856,10 @@ def create_runner_app(
         else:
             _session_acp_mode.pop(session_id, None)
             _session_acp_mode_selection.pop(session_id, None)
+        if acp_sid := snapshot.labels.get(ACP_SESSION_ID_LABEL_KEY):
+            _session_acp_session_id[session_id] = acp_sid
+        else:
+            _session_acp_session_id.pop(session_id, None)
         if approval_mode := snapshot.labels.get(CODEX_SDK_APPROVAL_MODE_LABEL_KEY):
             _session_approval_mode[session_id] = approval_mode
         service_tier = snapshot.labels.get(SPEED_TIER_LABEL_KEY)
@@ -6840,6 +6850,7 @@ def create_runner_app(
         _session_permission_mode.pop(session_id, None)
         _session_acp_mode.pop(session_id, None)
         _session_acp_mode_selection.pop(session_id, None)
+        _session_acp_session_id.pop(session_id, None)
         _session_approval_mode.pop(session_id, None)
         _session_service_tier.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
@@ -11516,6 +11527,10 @@ def create_runner_app(
             harness_body["permission_mode"] = permission_mode
         if harness_name == "codex" and (approval_mode := _session_approval_mode.get(conv)):
             harness_body["approval_mode"] = approval_mode
+        harness_body.pop("acp_session_id", None)
+        if is_acp_harness(harness_name):
+            if acp_sid := _session_acp_session_id.get(conv):
+                harness_body["acp_session_id"] = acp_sid
         if is_acp_permission_harness(harness_name):
             if acp_mode := _session_acp_mode.get(conv):
                 harness_body["session_mode"] = acp_mode
@@ -12404,6 +12419,10 @@ def create_runner_app(
                 event_body.pop("startup_required", None)
             event_body.pop("permission_tier", None)
             event_body.pop("host_permission_full", None)
+            event_body.pop("acp_session_id", None)
+            if is_acp_harness(harness_name):
+                if acp_sid := _session_acp_session_id.get(conv_id):
+                    event_body["acp_session_id"] = acp_sid
             if is_acp_permission_harness(harness_name):
                 if acp_mode := _session_acp_mode.get(conv_id):
                     event_body["session_mode"] = acp_mode

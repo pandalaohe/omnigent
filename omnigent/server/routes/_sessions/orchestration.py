@@ -13013,6 +13013,16 @@ async def _dispatch_session_event_to_runner_impl(
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+    if not background_titles_enabled and conv.parent_conversation_id is None:
+        from omnigent.sdk_permission_modes import AUTO_TITLE_DISABLED_LABEL_KEY
+
+        if conv.labels.get(AUTO_TITLE_DISABLED_LABEL_KEY) != "1":
+            with contextlib.suppress(ConversationNotFoundError):
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    session_id,
+                    {AUTO_TITLE_DISABLED_LABEL_KEY: "1"},
+                )
     usage_admission = None
     if body.type == "message":
         # G1 usage cutover gate: refuse while the session's domain (or any
@@ -14465,6 +14475,32 @@ async def _relay_runner_stream_once(
                             session_id,
                             conversation_store,
                         )
+                        continue
+                    if evt_type == "session.acp_session_id":
+                        from omnigent.sdk_permission_modes import ACP_SESSION_ID_LABEL_KEY
+
+                        acp_sid = event.get("acp_session_id")
+                        if (
+                            conversation_store is not None
+                            and isinstance(acp_sid, str)
+                            and 0 < len(acp_sid.strip()) <= 256
+                        ):
+                            with contextlib.suppress(ConversationNotFoundError):
+                                await asyncio.to_thread(
+                                    conversation_store.set_labels,
+                                    session_id,
+                                    {ACP_SESSION_ID_LABEL_KEY: acp_sid.strip()},
+                                )
+                        continue
+                    if evt_type == "session.auto_title":
+                        if conversation_store is not None:
+                            from omnigent.server.routes._sessions.helpers import (
+                                _apply_auto_session_title,
+                            )
+
+                            await _apply_auto_session_title(
+                                session_id, event.get("title"), conversation_store
+                            )
                         continue
                     if evt_type == "session.permission_mode" and event.get("harness") == "acp":
                         from omnigent.sdk_permission_modes import (

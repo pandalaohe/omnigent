@@ -103,6 +103,7 @@ from omnigent.inner.executor import (
     InjectionDeliveryAmbiguous,
     Message,
     ReasoningChunk,
+    SessionAutoTitle,
     SessionModeChanged,
     SessionModelChanged,
     SubAgentCompleted,
@@ -180,6 +181,8 @@ _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_AUTHENTICATE = "authenticate"
 _AGENT_METHOD_SESSION_NEW = "session/new"
 _AGENT_METHOD_SESSION_CLOSE = "session/close"
+_AGENT_METHOD_SESSION_RESUME = "session/resume"
+_AGENT_METHOD_SESSION_LOAD = "session/load"
 _AGENT_METHOD_SESSION_PROMPT = "session/prompt"
 _ACP_SESSION_CLOSE_TIMEOUT_S = 10.0
 _ACP_KEEP_WARM_PROMPT = "Reply with OK. Do not call any tools."
@@ -280,6 +283,7 @@ _UPDATE_CONFIG_OPTION = "config_option_update"
 _UPDATE_AVAILABLE_COMMANDS = "available_commands_update"
 _UPDATE_COMPACTION = "compaction_update"
 _UPDATE_COMPACTION_SUMMARY_CHUNK = "compaction_summary_chunk"
+_UPDATE_SESSION_INFO = "session_info_update"
 
 # Hybrid ACP file delivery threshold (matches agent-shell): small UTF-8 text files
 # under 100 KiB embed as ``resource`` when ``promptCapabilities.embeddedContext`` is
@@ -2505,6 +2509,8 @@ class AcpExecutor(Executor):
         self._stdout_eof_event: asyncio.Event | None = None
 
         self._session_id: str | None = None
+        self._last_session_id: str | None = None
+        self._session_context_established: bool = False
         self._initialized: bool = False
         self._initialization_deadline: float | None = None
         self._image_supported: bool = False
@@ -2513,6 +2519,13 @@ class AcpExecutor(Executor):
         self._keep_warm_active: bool = False
         self._keep_warm_tool_attempted: bool = False
         self._embedded_context_supported: bool = False
+        self._resume_supported: bool = False
+        self._load_supported: bool = False
+        self._native_system_prompt_append: bool = False
+        self._native_system_prompt_sent: bool = False
+        self._replaying_load: bool = False
+        self._last_session_title: str | None = None
+        self._pending_auto_title: str | None = None
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
         self._authenticated: bool = False
@@ -2620,6 +2633,10 @@ class AcpExecutor(Executor):
         self._initialized = False
         self._image_supported = False
         self._embedded_context_supported = False
+        self._resume_supported = False
+        self._load_supported = False
+        self._native_system_prompt_append = False
+        self._replaying_load = False
         self._authenticated = False
         self._auth_advertisement = {}
         self._reset_session_state()
@@ -3190,6 +3207,14 @@ class AcpExecutor(Executor):
                     if msg.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE and isinstance(
                         update, dict
                     ):
+                        if self._replaying_load:
+                            # Suppress historical chunks replayed by session/load while
+                            # still absorbing live option/mode snapshots.
+                            if update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION:
+                                self._note_config_options(update.get("configOptions"))
+                            elif update.get("sessionUpdate") == "current_mode_update":
+                                self._note_session_modes(update)
+                            continue
                         if self._reader_agy_bg_work is not None and isinstance(params, dict):
                             self._reader_agy_bg_work.observe(params.get("sessionId"), update)
                         if (
@@ -3414,22 +3439,34 @@ class AcpExecutor(Executor):
             self._warn_initialize_failed(str(message))
             raise RuntimeError(f"ACP initialize failed: {message}")
         result = resp.get("result") or {}
-        prompt_caps = (
-            result.get("agentCapabilities", {}).get("promptCapabilities", {})
-            if isinstance(result, dict)
-            else {}
+        agent_caps = result.get("agentCapabilities") if isinstance(result, dict) else None
+        if not isinstance(agent_caps, dict):
+            agent_caps = {}
+        prompt_caps = agent_caps.get("promptCapabilities")
+        self._image_supported = bool(isinstance(prompt_caps, dict) and prompt_caps.get("image"))
+        session_caps = agent_caps.get("sessionCapabilities")
+        if not isinstance(session_caps, dict):
+            session_caps = agent_caps.get("session_capabilities")
+        if not isinstance(session_caps, dict):
+            session_caps = {}
+        self._resume_supported = (
+            session_caps.get("resume") is not None and session_caps.get("resume") is not False
         )
-        self._image_supported = prompt_caps.get("image") is True
-        self._embedded_context_supported = prompt_caps.get("embeddedContext") is True
-        session_caps = (
-            result.get("agentCapabilities", {}).get("sessionCapabilities", {})
-            if isinstance(result, dict)
-            else {}
+        self._load_supported = bool(
+            agent_caps.get("loadSession") or agent_caps.get("load_session")
+        ) or (session_caps.get("load") is not None and session_caps.get("load") is not False)
+        agent_meta = agent_caps.get("_meta")
+        agy_meta = agent_meta.get("antigravity") if isinstance(agent_meta, dict) else None
+        sp_meta = agy_meta.get("systemPrompt") if isinstance(agy_meta, dict) else None
+        self._native_system_prompt_append = bool(
+            isinstance(sp_meta, dict) and sp_meta.get("append") is True
+        )
+        self._image_supported = isinstance(prompt_caps, dict) and prompt_caps.get("image") is True
+        self._embedded_context_supported = (
+            isinstance(prompt_caps, dict) and prompt_caps.get("embeddedContext") is True
         )
         self._session_close_supported = (
-            isinstance(session_caps, dict)
-            and session_caps.get("close") is not None
-            and session_caps.get("close") is not False
+            session_caps.get("close") is not None and session_caps.get("close") is not False
         )
         # Stash the advertised auth methods but do NOT authenticate here:
         # sending an unsolicited ``authenticate`` would change the handshake
@@ -3450,7 +3487,7 @@ class AcpExecutor(Executor):
             else []
         )
 
-    async def _authenticate(self, method_id: str) -> None:
+    async def _authenticate(self, method_id: str, *, timeout: float | None = None) -> None:
         """Send ACP ``authenticate`` with *method_id* and latch success.
 
         Called reactively from :meth:`_ensure_session` after ``session/new``
@@ -3460,7 +3497,7 @@ class AcpExecutor(Executor):
         auth_resp = await self._rpc(
             _AGENT_METHOD_AUTHENTICATE,
             {"methodId": method_id},
-            timeout=self._config.init_timeout_s,
+            timeout=self._config.init_timeout_s if timeout is None else timeout,
         )
         if "error" in auth_resp:
             error = auth_resp["error"]
@@ -3468,89 +3505,59 @@ class AcpExecutor(Executor):
             raise RuntimeError(f"ACP authenticate failed: {message}")
         self._authenticated = True
 
-    async def _authenticate_and_retry_session_new(
-        self, resp: _AcpJsonObject, params: _AcpJsonObject
+    async def _authenticate_and_retry_session_rpc(
+        self,
+        method: str,
+        resp: _AcpJsonObject,
+        params: _AcpJsonObject,
+        *,
+        timeout: float | None = None,
     ) -> _AcpJsonObject:
-        """Authenticate with an advertised headless method and retry once.
-
-        Grok Build (``grok agent stdio``) rejects ``session/new`` with
-        ``Authentication required`` until the client sends ``authenticate``;
-        its ``_meta.defaultAuthMethodId`` (``cached_token`` when
-        ``~/.grok/auth.json`` holds a token) completes headlessly. If the
-        agent advertises only interactive/browser methods — or a malformed
-        list with no usable id — raise a clear diagnosis instead of attempting
-        a login that cannot succeed on a headless host. With no advertised
-        methods at all, return the original error untouched.
-        """
+        """Authenticate with an advertised headless method and retry *method* once."""
         method_id = _unattended_auth_method_id(self._auth_advertisement)
         if method_id is None:
             if self._auth_advertisement.get("authMethods"):
                 error = resp["error"]
                 message = error.get("message", error) if isinstance(error, dict) else error
                 raise RuntimeError(
-                    "ACP session/new requires authentication, but the agent "
+                    f"ACP {method} requires authentication, but the agent "
                     "advertises no headless auth method (browser-only or "
                     f"malformed authMethods): {message}"
                 )
             return resp
-        await self._authenticate(method_id)
-        return await self._rpc(
-            _AGENT_METHOD_SESSION_NEW, params, timeout=self._config.init_timeout_s
-        )
+        rpc_timeout = self._config.init_timeout_s if timeout is None else timeout
+        await self._authenticate(method_id, timeout=rpc_timeout)
+        return await self._rpc(method, params, timeout=rpc_timeout)
 
-    async def _ensure_session(self) -> str:
-        if self._session_id is not None:
-            return self._session_id
-        attempt = self._context_source.begin_session()
-        try:
-            return await self._ensure_session_unobserved(attempt)
-        except BaseException:
-            self._context_source.failed(attempt)
-            raise
+    def _session_system_prompt_meta(self, system_prompt: str) -> _AcpJsonObject | None:
+        """Build native ``_meta`` system-prompt append payload when advertised."""
+        if (
+            not system_prompt
+            or not self._config.inject_system_prompt
+            or not self._native_system_prompt_append
+        ):
+            return None
+        return {"antigravity": {"systemPrompt": {"append": system_prompt}}}
 
-    async def _ensure_session_unobserved(self, attempt: AcpContextAttempt) -> str:
-        """Create (or reuse) an ACP session, returning the session id.
-
-        In ``server`` mode we send only ``cwd`` + ``mcpServers`` and adopt the id
-        the agent returns. In ``client`` mode we generate the id and send it.
-        ``mcpServers`` carries Omnigent's builtin tools (via the shared serve-mcp
-        relay) unless disabled — see :class:`OmnigentAcpMcp`.
-        """
-        if self._session_id is not None:
-            return self._session_id
-
-        params: _AcpJsonObject = {
-            "cwd": self._cwd,
-            # ACP requires this field even with no per-session MCP servers; the
-            # helper returns [] when Omnigent MCP is disabled.
-            "mcpServers": self._session_mcp_servers(),
-        }
-        client_id: str | None = None
-        if self._config.session_id_mode == "client":
-            client_id = secrets.token_urlsafe(16)
-            params["sessionId"] = client_id
-        if self._config.send_model_in_session_new and self._config.model:
-            params["model"] = self._config.model
-
-        resp = await self._rpc(
-            _AGENT_METHOD_SESSION_NEW, params, timeout=self._config.init_timeout_s
-        )
-        if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
-            resp = await self._authenticate_and_retry_session_new(resp, params)
-        if "error" in resp:
-            raise RuntimeError(
-                f"ACP session/new failed: {resp['error'].get('message', resp['error'])}"
-            )
+    def _bind_session_result(
+        self,
+        attempt: AcpContextAttempt,
+        resp: _AcpJsonObject,
+        *,
+        fallback_session_id: str | None,
+        method: str,
+    ) -> str:
+        """Bind a session id and option catalog from a session/new|resume|load reply."""
         result = resp.get("result", {})
         server_session_id = result.get("sessionId") if isinstance(result, dict) else None
-        session_id = server_session_id or client_id
+        session_id = server_session_id or fallback_session_id
         if not session_id:
             raise RuntimeError(
-                "ACP session/new response missing sessionId: " + json.dumps(resp)[:200]
+                f"ACP {method} response missing sessionId: " + json.dumps(resp)[:200]
             )
         if not self._context_source.accepts_reply(attempt):
-            raise RuntimeError("ACP session/new crossed process generation")
-        self._context_source.bind(attempt, server_session_id)
+            raise RuntimeError(f"ACP {method} crossed process generation")
+        self._context_source.bind(attempt, server_session_id or session_id)
         self._session_id = session_id
         if self._startup_session_updates:
             buffered = list(self._startup_session_updates)
@@ -3562,7 +3569,7 @@ class AcpExecutor(Executor):
                     self._note_available_commands(upd.get("availableCommands"))
                 elif upd.get("sessionUpdate") == _UPDATE_USAGE:
                     self._note_usage_update(upd, in_turn=False)
-        # Capture the agent's advertised model from session/new's config options, so a
+        # Capture the agent's advertised model from session config options, so a
         # turn's usage can name it. Agents that report the model here (e.g. jcode) would
         # otherwise leave it unknown until a later config_option_update, leaving the
         # server unable to attribute per-model token usage for the turn.
@@ -3573,6 +3580,199 @@ class AcpExecutor(Executor):
         self._initial_model = self._active_model
         self._update_effort_catalog()
         return self._session_id
+
+    async def _ensure_session(
+        self,
+        *,
+        resume_session_id: str | None = None,
+        system_prompt: str = "",
+    ) -> str:
+        if self._session_id is not None:
+            return self._session_id
+        attempt = self._context_source.begin_session()
+        try:
+            return await self._ensure_session_unobserved(
+                attempt,
+                resume_session_id=resume_session_id,
+                system_prompt=system_prompt,
+            )
+        except BaseException:
+            self._context_source.failed(attempt)
+            raise
+
+    async def _ensure_session_unobserved(
+        self,
+        attempt: AcpContextAttempt,
+        *,
+        resume_session_id: str | None = None,
+        system_prompt: str = "",
+    ) -> str:
+        """Reattach (``session/resume`` or ``session/load``) or create an ACP session.
+
+        When a prior session id is known and the agent advertises resume/load,
+        prefer ``session/resume`` (no replay), then ``session/load`` (suppressing
+        replayed updates), falling back to a fresh ``session/new`` on any error.
+        """
+        if self._session_id is not None:
+            return self._session_id
+
+        mcp_servers = self._session_mcp_servers()
+        sp_meta = self._session_system_prompt_meta(system_prompt)
+        candidate_id = resume_session_id or self._last_session_id
+
+        if candidate_id:
+            # Cap reattach attempts (including auth retry) so a stalled or
+            # failing reattach leaves budget for cold session/new fallback.
+            reattach_timeout = min(15.0, self._config.init_timeout_s / 4.0)
+            if self._resume_supported:
+                resume_params: _AcpJsonObject = {
+                    "sessionId": candidate_id,
+                    "cwd": self._cwd,
+                    "mcpServers": mcp_servers,
+                }
+                if sp_meta is not None:
+                    resume_params["_meta"] = sp_meta
+                try:
+                    async with asyncio.timeout(reattach_timeout):
+                        resp = await self._rpc(
+                            _AGENT_METHOD_SESSION_RESUME,
+                            resume_params,
+                            timeout=reattach_timeout,
+                        )
+                        if (
+                            "error" in resp
+                            and not self._authenticated
+                            and _is_auth_required_error(resp["error"])
+                        ):
+                            resp = await self._authenticate_and_retry_session_rpc(
+                                _AGENT_METHOD_SESSION_RESUME,
+                                resp,
+                                resume_params,
+                                timeout=reattach_timeout,
+                            )
+                except (TimeoutError, RuntimeError) as exc:
+                    logger.warning(
+                        "acp[%s] session/resume failed for %s (%s); trying fallback",
+                        self._config.name,
+                        candidate_id,
+                        exc or f"timed out after {reattach_timeout:.1f}s",
+                    )
+                    resp = {"error": {"message": str(exc) or "session/resume timed out"}}
+                if "error" not in resp:
+                    session_id = self._bind_session_result(
+                        attempt,
+                        resp,
+                        fallback_session_id=candidate_id,
+                        method=_AGENT_METHOD_SESSION_RESUME,
+                    )
+                    self._last_session_id = session_id
+                    self._session_context_established = True
+                    self._system_prompt_sent = True
+                    self._native_system_prompt_sent = sp_meta is not None
+                    return session_id
+                logger.info(
+                    "acp[%s] session/resume failed for %s (%s); trying fallback",
+                    self._config.name,
+                    candidate_id,
+                    resp["error"].get("message", resp["error"])
+                    if isinstance(resp["error"], dict)
+                    else resp["error"],
+                )
+
+            if self._load_supported:
+                load_params: _AcpJsonObject = {
+                    "sessionId": candidate_id,
+                    "cwd": self._cwd,
+                    "mcpServers": mcp_servers,
+                }
+                if sp_meta is not None:
+                    load_params["_meta"] = sp_meta
+                self._replaying_load = True
+                try:
+                    async with asyncio.timeout(reattach_timeout):
+                        resp = await self._rpc(
+                            _AGENT_METHOD_SESSION_LOAD,
+                            load_params,
+                            timeout=reattach_timeout,
+                        )
+                        if (
+                            "error" in resp
+                            and not self._authenticated
+                            and _is_auth_required_error(resp["error"])
+                        ):
+                            resp = await self._authenticate_and_retry_session_rpc(
+                                _AGENT_METHOD_SESSION_LOAD,
+                                resp,
+                                load_params,
+                                timeout=reattach_timeout,
+                            )
+                except (TimeoutError, RuntimeError) as exc:
+                    logger.warning(
+                        "acp[%s] session/load failed for %s (%s); falling back to new",
+                        self._config.name,
+                        candidate_id,
+                        exc or f"timed out after {reattach_timeout:.1f}s",
+                    )
+                    resp = {"error": {"message": str(exc) or "session/load timed out"}}
+                finally:
+                    self._replaying_load = False
+                if "error" not in resp:
+                    session_id = self._bind_session_result(
+                        attempt,
+                        resp,
+                        fallback_session_id=candidate_id,
+                        method=_AGENT_METHOD_SESSION_LOAD,
+                    )
+                    self._last_session_id = session_id
+                    self._session_context_established = True
+                    self._system_prompt_sent = True
+                    self._native_system_prompt_sent = sp_meta is not None
+                    return session_id
+                logger.info(
+                    "acp[%s] session/load failed for %s (%s); falling back to cold session/new",
+                    self._config.name,
+                    candidate_id,
+                    resp["error"].get("message", resp["error"])
+                    if isinstance(resp["error"], dict)
+                    else resp["error"],
+                )
+
+            self._last_session_id = None
+
+        params: _AcpJsonObject = {
+            "cwd": self._cwd,
+            # ACP requires this field even with no per-session MCP servers; the
+            # helper returns [] when Omnigent MCP is disabled.
+            "mcpServers": mcp_servers,
+        }
+        client_id: str | None = None
+        if self._config.session_id_mode == "client":
+            client_id = secrets.token_urlsafe(16)
+            params["sessionId"] = client_id
+        if self._config.send_model_in_session_new and self._config.model:
+            params["model"] = self._config.model
+        if sp_meta is not None:
+            params["_meta"] = sp_meta
+
+        resp = await self._rpc(
+            _AGENT_METHOD_SESSION_NEW, params, timeout=self._config.init_timeout_s
+        )
+        if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
+            resp = await self._authenticate_and_retry_session_rpc(
+                _AGENT_METHOD_SESSION_NEW, resp, params
+            )
+        if "error" in resp:
+            raise RuntimeError(
+                f"ACP session/new failed: {resp['error'].get('message', resp['error'])}"
+            )
+        session_id = self._bind_session_result(
+            attempt,
+            resp,
+            fallback_session_id=client_id,
+            method=_AGENT_METHOD_SESSION_NEW,
+        )
+        self._native_system_prompt_sent = sp_meta is not None
+        return session_id
 
     def _note_session_models(self, models: object) -> None:
         """Record the model catalog an agent returns from ``session/new``.
@@ -5429,10 +5629,18 @@ class AcpExecutor(Executor):
         candidates = {c for c in (name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
 
+    @property
+    def acp_session_id(self) -> str | None:
+        """Return the active ACP session ID once context has been established."""
+        if self._session_id is None or not self._session_context_established:
+            return None
+        return self._session_id
+
     def _reset_session_state(self) -> None:
         """Forget state that is only valid for the current ACP session."""
         self._context_source.reset_session()
         self._session_id = None
+        self._session_context_established = False
         self._initial_model = None
         self._active_model = None
         self._active_mode = None
@@ -5450,6 +5658,10 @@ class AcpExecutor(Executor):
         self._model_selection_pending = False
         self._model_options = []
         self._system_prompt_sent = False
+        self._native_system_prompt_sent = False
+        self._replaying_load = False
+        self._last_session_title = None
+        self._pending_auto_title = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._tool_raw_meta.clear()
@@ -5776,8 +5988,24 @@ class AcpExecutor(Executor):
             self._note_config_options(update.get("configOptions"))
         elif update_type == "current_mode_update":
             self._note_session_modes(update)
+        elif update_type == _UPDATE_SESSION_INFO:
+            if self._session_id is not None and update_session_id == self._session_id:
+                title = self._extract_session_info_title(update)
+                if title is not None:
+                    events.append(SessionAutoTitle(title=title))
 
         return events
+
+    def _extract_session_info_title(self, update: _AcpJsonObject) -> str | None:
+        """Extract a new single-line session title from ``session_info_update``."""
+        raw_title = update.get("title")
+        if not isinstance(raw_title, str) or "\n" in raw_title or "\r" in raw_title:
+            return None
+        title = " ".join(raw_title.split())[:200].rstrip()
+        if len(title) < 2 or title == self._last_session_title:
+            return None
+        self._last_session_title = title
+        return title
 
     async def _is_agy_read_backfill_allowed(
         self, call_id: str, raw_name: str, spec: _AgyReadSpec
@@ -6805,6 +7033,16 @@ class AcpExecutor(Executor):
                     upd_sid = params.get("sessionId") if isinstance(params, dict) else None
                     if self._session_id is None or upd_sid == self._session_id:
                         self._note_usage_update(update, in_turn=False)
+                elif (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") == _UPDATE_SESSION_INFO
+                    and self._session_id is not None
+                    and isinstance(params, dict)
+                    and params.get("sessionId") == self._session_id
+                ):
+                    title = self._extract_session_info_title(update)
+                    if title is not None:
+                        self._pending_auto_title = title
             elif stale.get("id") is not None and stale.get("method"):
                 await self._respond_to_agent_request(stale)
 
@@ -6843,10 +7081,19 @@ class AcpExecutor(Executor):
             self._initialization_deadline = (
                 asyncio.get_running_loop().time() + self._config.init_timeout_s
             )
+            raw_resume_id = config.extra.get("acp_session_id") if config else None
+            resume_session_id = (
+                raw_resume_id.strip()
+                if isinstance(raw_resume_id, str) and raw_resume_id.strip()
+                else None
+            )
             try:
                 async with asyncio.timeout_at(self._initialization_deadline + 5):
                     await self._ensure_initialized()
-                    session_id = await self._ensure_session()
+                    session_id = await self._ensure_session(
+                        resume_session_id=resume_session_id,
+                        system_prompt=system_prompt,
+                    )
             finally:
                 self._initialization_deadline = None
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
@@ -7057,7 +7304,11 @@ class AcpExecutor(Executor):
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
         if not is_compact_turn and fresh_session:
-            if system_prompt and self._config.inject_system_prompt:
+            if (
+                system_prompt
+                and self._config.inject_system_prompt
+                and not self._native_system_prompt_sent
+            ):
                 fresh_context_parts.insert(0, system_prompt)
             self._system_prompt_sent = True
 
@@ -7068,7 +7319,11 @@ class AcpExecutor(Executor):
             elif (
                 latest_user_idx is not None
                 and latest_user_idx > 0
-                and not (system_prompt and self._config.inject_system_prompt)
+                and not (
+                    system_prompt
+                    and self._config.inject_system_prompt
+                    and not self._native_system_prompt_sent
+                )
             ):
                 user_text = (
                     f"{fresh_context_parts[0]}\n\nuser: {user_text}"
@@ -7146,6 +7401,10 @@ class AcpExecutor(Executor):
         if is_compact_turn:
             self._turn_compactions["__default__"] = _CompactionTrack(started=True)
             yield CompactionStarted()
+        if self._pending_auto_title is not None:
+            pending_title = self._pending_auto_title
+            self._pending_auto_title = None
+            yield SessionAutoTitle(title=pending_title)
 
         self._rpc_id += 1
         req_id = self._rpc_id
@@ -7274,10 +7533,13 @@ class AcpExecutor(Executor):
                                 prompt_wait_declined = True
                                 continue
                             if "Session not found" in error_msg:
+                                self._last_session_id = None
                                 self._reset_session_state()
                             yield ExecutorError(message=error_msg, retryable=True)
                             return
                     result = response.get("result", {}) if isinstance(response, dict) else {}
+                    self._session_context_established = True
+                    self._last_session_id = session_id
                     stop_reason = result.get("stopReason") if isinstance(result, dict) else None
                     if (
                         not prompt_wait_declined

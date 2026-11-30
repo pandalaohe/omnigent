@@ -1558,6 +1558,7 @@ class CreateResponseRequest(BaseModel):
     permission_mode: str | None = None
     session_mode: SkipJsonSchema[str | None] = None
     session_mode_selection: SkipJsonSchema[str | None] = None
+    acp_session_id: SkipJsonSchema[str | None] = None
     permission_tier: SkipJsonSchema[str | None] = None
     host_permission_full: SkipJsonSchema[bool] = False
     approval_mode: str | None = None
@@ -7289,6 +7290,22 @@ class InputExecutionClaimEvent(_SSEEventBase):
     claim: InputExecutionClaim
 
 
+class SessionAcpSessionIdEvent(_SSEEventBase):
+    """ACP session id bound on the subprocess; consumed internally for warm resume."""
+
+    type: Literal["session.acp_session_id"] = "session.acp_session_id"
+    conversation_id: str
+    acp_session_id: str = Field(min_length=1, max_length=256)
+
+
+class SessionAutoTitleEvent(_SSEEventBase):
+    """Vendor-proposed automatic title; consumed by the server with seed-only CAS."""
+
+    type: Literal["session.auto_title"] = "session.auto_title"
+    conversation_id: str
+    title: str = Field(min_length=1, max_length=USER_SESSION_TITLE_MAX_CHARS)
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -7301,6 +7318,8 @@ HarnessStreamEvent = (
     | StartupProofEvent
     | StartupClaimRequestEvent
     | InputExecutionClaimEvent
+    | SessionAcpSessionIdEvent
+    | SessionAutoTitleEvent
 )
 
 

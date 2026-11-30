@@ -391,9 +391,11 @@ def test_builtin_background_title_generators_are_registered() -> None:
         "claude-native",
         "codex",
         "codex-native",
+        "pi",
     }
     assert generators["claude-sdk"].generator.endswith("sdk:generate_background_title")
     assert generators["codex"].generator == generators["claude-sdk"].generator
+    assert generators["pi"].generator == generators["claude-sdk"].generator
     assert generators["claude-native"].resolver_harness == "claude-sdk"
     assert generators["codex-native"].resolver_harness is None
 

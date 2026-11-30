@@ -107,6 +107,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.sdk_permission_modes import (
+    ACP_SESSION_ID_LABEL_KEY,
     ACP_SESSION_MODE_LABEL_KEY,
     ACP_SESSION_MODE_SELECTION_LABEL_KEY,
     CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY,
@@ -9784,7 +9785,7 @@ def register_core_routes(
         # sends no launch args and the label carries over as before.
         from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
 
-        dropped_label_keys_set: set[str] = {LAUNCHED_MODEL_LABEL}
+        dropped_label_keys_set: set[str] = {LAUNCHED_MODEL_LABEL, ACP_SESSION_ID_LABEL_KEY}
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

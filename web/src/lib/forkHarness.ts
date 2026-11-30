@@ -120,12 +120,17 @@ const PREAMBLE_FORK_HARNESSES: ReadonlySet<string> = new Set([
   "native-devin",
   "opencode-native",
   "native-opencode",
+  "pi",
+  "acp",
+  "ag-acp",
+  "grok",
+  "jcode",
 ]);
 
 /**
  * Whether forking into `targetHarness` keeps the source's conversation
  * history (and so should be offered in the fork picker): a native-rebuild
- * target, a preamble (cursor/opencode) target, or an SDK-family target (which
+ * target, a preamble (cursor/opencode/pi/acp) target, or an SDK-family target (which
  * replays the transcript as context). Conservatively false for an
  * unclassifiable harness (the catalog can report harness=null when the bundle
  * failed to load) and for native harnesses with no carry path
@@ -145,6 +150,7 @@ export function forkTargetCarriesHistory(targetHarness: string | null | undefine
   return (
     NATIVE_REBUILD_HARNESSES.has(targetHarness) ||
     PREAMBLE_FORK_HARNESSES.has(targetHarness) ||
+    targetHarness.startsWith("acp:") ||
     harnessFamily(targetHarness) !== null
   );
 }

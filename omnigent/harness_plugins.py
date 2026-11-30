@@ -661,6 +661,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=False,
         interrupt=True,
         streaming=True,
+        fork_history=_FH.PREAMBLE,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
         keep_warm_family="pi",
         workspace_file_mentions=True,
@@ -703,19 +704,20 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
     ),
-    # Generic ACP harness — drives any user-configured ACP agent command. Same
-    # profile as goose/qwen (own-auth, cold resume, SSE permission), but its
-    # interrupt IS implemented (ACP ``session/cancel``), not just declared.
+    # Generic ACP harness — drives any user-configured ACP agent command.
+    # Warm reattach uses session/resume or session/load when advertised and
+    # falls back to cold replay; forks carry prior history as a preamble.
     "acp": _C(
         _IM.ACP_SUBPROCESS,
         _EL.SSE_PERMISSION,
-        _RS.COLD_ONLY,
+        _RS.WARM_REATTACH,
         _EF.DYNAMIC,
         _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
         streaming=True,
+        fork_history=_FH.PREAMBLE,
         instruction_delivery=_ID.FIRST_USER_PREFIX,
     ),
     "goose": _C(
@@ -1017,6 +1019,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         ),
         "codex-native": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.codex_native:generate_background_title"
+        ),
+        "pi": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.sdk:generate_background_title"
         ),
     },
     harness_labels={

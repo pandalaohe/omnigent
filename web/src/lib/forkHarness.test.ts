@@ -84,6 +84,13 @@ describe("forkTargetCarriesHistory", () => {
     // antigravity is the Gemini-family SDK target.
     ["antigravity"],
     ["agy"],
+    // Pi RPC and ACP harnesses carry fork history as a preamble.
+    ["pi"],
+    ["acp"],
+    ["ag-acp"],
+    ["acp:custom-agent"],
+    ["grok"],
+    ["jcode"],
   ])("SDK target %s carries history", (target) => {
     expect(forkTargetCarriesHistory(target)).toBe(true);
   });
