@@ -1695,6 +1695,17 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class AgyControlDeadlineExpired(RuntimeError):
+    """The delivery or control operation spent its pane deadline."""
+
+    code = "agy_control_deadline"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Antigravity control unavailable: deadline expired; retry after checking the terminal"
+        )
+
+
 def _deadline_after(timeout_s: float) -> float:
     return min(_CONTROL_DEADLINE.get(), time.monotonic() + timeout_s)
 
@@ -1712,10 +1723,14 @@ def agy_control_deadline(deadline: float) -> Iterator[None]:
 def _control_remaining(timeout_s: float) -> float:
     remaining = min(timeout_s, _CONTROL_DEADLINE.get() - time.monotonic())
     if remaining <= 0:
-        raise RuntimeError(
-            "Antigravity control unavailable: deadline expired; retry after checking the terminal"
-        )
+        raise AgyControlDeadlineExpired()
     return remaining
+
+
+def _check_tmux_deadline(timeout: float, exc: subprocess.TimeoutExpired) -> None:
+    """Preserve a deadline-limited tmux timeout as a delivery or control expiry."""
+    if timeout < _TMUX_SEND_TIMEOUT_S or time.monotonic() >= _CONTROL_DEADLINE.get():
+        raise AgyControlDeadlineExpired() from exc
 
 
 def _bounded_control(default_timeout_s: float) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
@@ -1736,25 +1751,30 @@ def _bounded_control(default_timeout_s: float) -> Callable[[Callable[_P, _R]], C
     return decorate
 
 
-def _run_tmux(socket_path: str, *args: str) -> None:
+def _run_tmux(socket_path: str, *args: str, before_run: Callable[[], None] | None = None) -> None:
     """
     Invoke ``tmux -S <socket> <args...>`` and raise on failure.
 
     :param socket_path: tmux server socket path.
     :param args: tmux subcommand and arguments, e.g.
         ``("send-keys", "-t", "main", "Enter")``.
+    :param before_run: Callback after the deadline check and before starting tmux.
     :returns: None.
     :raises RuntimeError: On a non-zero exit or a timeout.
     """
+    timeout = _control_remaining(_TMUX_SEND_TIMEOUT_S)
+    if before_run is not None:
+        before_run()
     try:
         proc = subprocess.run(
             ["tmux", "-S", socket_path, *args],
             check=False,
             capture_output=True,
             text=True,
-            timeout=_control_remaining(_TMUX_SEND_TIMEOUT_S),
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
+        _check_tmux_deadline(timeout, exc)
         raise RuntimeError(f"tmux command timed out after {_TMUX_SEND_TIMEOUT_S:.0f}s") from exc
     except OSError as exc:
         raise RuntimeError(f"tmux could not be executed: {exc}") from exc
@@ -1771,15 +1791,19 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str:
     :param tmux_target: tmux pane target.
     :returns: The pane text, or ``""`` when the capture fails.
     """
+    timeout = _control_remaining(_TMUX_SEND_TIMEOUT_S)
     try:
         proc = subprocess.run(
             ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", tmux_target],
             check=False,
             capture_output=True,
             text=True,
-            timeout=_control_remaining(_TMUX_SEND_TIMEOUT_S),
+            timeout=timeout,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired as exc:
+        _check_tmux_deadline(timeout, exc)
+        return ""
+    except OSError:
         return ""
     return proc.stdout if proc.returncode == 0 else ""
 
@@ -1792,15 +1816,19 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     :param tmux_target: tmux pane target.
     :returns: ``True`` when ``has-session`` reports the target exists.
     """
+    timeout = _control_remaining(_TMUX_SEND_TIMEOUT_S)
     try:
         proc = subprocess.run(
             ["tmux", "-S", socket_path, "has-session", "-t", tmux_target],
             check=False,
             capture_output=True,
             text=True,
-            timeout=_control_remaining(_TMUX_SEND_TIMEOUT_S),
+            timeout=timeout,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired as exc:
+        _check_tmux_deadline(timeout, exc)
+        return False
+    except OSError:
         return False
     return proc.returncode == 0
 
@@ -2072,7 +2100,13 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
-def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _wait_for_agy_prompt_ready(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    on_running: Callable[[], None] | None = None,
+) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
 
@@ -2094,6 +2128,8 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+            if on_running is not None and _agy_turn_running(pane):
+                on_running()
             return
         if _agy_notice_footer(pane):
             _logger.info("agy TUI showing dismissable notice banner; auto-dismissing with Escape")
@@ -2113,6 +2149,8 @@ def _submit_and_verify(
     baseline_region: str = "",
     draft_seen: bool = False,
     before_submit: Callable[[], None] | None = None,
+    on_submit_attempt: Callable[[], None] | None = None,
+    on_running: Callable[[], None] | None = None,
     extra_needles: tuple[str, ...] = (),
 ) -> None:
     """
@@ -2149,12 +2187,19 @@ def _submit_and_verify(
     def submit() -> None:
         if before_submit is not None:
             before_submit()
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+        if on_submit_attempt is not None:
+            _run_tmux(
+                socket_path, "send-keys", "-t", tmux_target, "Enter", before_run=on_submit_attempt
+            )
+        else:
+            _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
 
     # Mid-turn steer: a turn is already running, so verifying via draft
     # disappearance is unreliable and a re-sent Enter could queue an empty turn.
     # Deliver one best-effort Enter and return (see the docstring).
     if _agy_turn_running(_capture_pane(socket_path, tmux_target)):
+        if on_running is not None:
+            on_running()
         submit()
         return
     if not draft_seen:
@@ -2318,6 +2363,8 @@ def _paste_and_submit(
     *,
     content: str,
     before_submit: Callable[[], None] | None = None,
+    on_submit_attempt: Callable[[], None] | None = None,
+    on_running: Callable[[], None] | None = None,
     validate_baseline: Callable[[str], None] | None = None,
 ) -> None:
     """
@@ -2381,6 +2428,8 @@ def _paste_and_submit(
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
     mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target))
+    if mid_turn and on_running is not None:
+        on_running()
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = _deadline_after(_PASTE_COMMIT_TIMEOUT_S)
@@ -2410,6 +2459,8 @@ def _paste_and_submit(
         baseline_region=baseline_region,
         draft_seen=draft_seen,
         before_submit=before_submit,
+        on_submit_attempt=on_submit_attempt,
+        on_running=on_running,
         extra_needles=extra_needles,
     )
 
@@ -2576,6 +2627,8 @@ def inject_user_message_via_tui(
     content: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
     before_submit: Callable[[], None] | None = None,
+    on_submit_attempt: Callable[[], None] | None = None,
+    on_running: Callable[[], None] | None = None,
 ) -> None:
     """
     Deliver a user message into the agy TUI via a tmux bracketed paste + Enter.
@@ -2606,7 +2659,9 @@ def inject_user_message_via_tui(
         (``tmux.json`` advertised, then the input box mounted) so the worst case
         is one ``timeout_s``, including account-verification retries.
     :param before_submit: Persist a delivery fence immediately before Enter.
+    :param on_submit_attempt: Observe submission after its final deadline check.
         A failure before this callback has not submitted the input.
+    :param on_running: Record a native turn visible before input is submitted.
     :returns: None.
     :raises RuntimeError: When the tmux target is never advertised, the agy TUI
         has exited, a tmux command fails, the submit never starts a turn, or agy
@@ -2630,7 +2685,10 @@ def inject_user_message_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        tmux_target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        on_running=on_running,
     )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -2650,6 +2708,8 @@ def inject_user_message_via_tui(
                 tmux_target,
                 content=content,
                 before_submit=before_submit,
+                on_submit_attempt=on_submit_attempt,
+                on_running=on_running,
             )
             rejected = _account_verification_rejected(socket_path, tmux_target)
         except BaseException:
@@ -2871,6 +2931,16 @@ def _agy_control_pane(bridge_dir: Path) -> str:
     if info is None:
         raise RuntimeError("antigravity-native tmux target not advertised")
     return _capture_pane(info["socket_path"], info["tmux_target"])
+
+
+def agy_idle_prompt_ready(bridge_dir: Path) -> bool:
+    """Require a fresh idle footer before retrying input refused by a busy pane."""
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return False
+    pane = _capture_pane(info["socket_path"], info["tmux_target"])
+    footer = next((line for line in reversed(pane.splitlines()) if line.strip()), "")
+    return _AGY_IDLE_MARKER in footer and not _agy_turn_running(pane)
 
 
 def _require_idle_pane(pane: str) -> str:

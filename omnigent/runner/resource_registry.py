@@ -971,10 +971,14 @@ class SessionResourceRegistry:
                 self._set_session_status_memo_locked(session_id, status, False)
             return True
 
-    def _published_status_edge(self, session_id: str) -> tuple[str, str | None, int | None] | None:
-        """Return the last ``(status, blocked_on)`` edge published for a session."""
+    def published_status_edge(self, session_id: str) -> tuple[str, str | None, int | None] | None:
+        """Return the last terminal-observed status, blocker, and background count."""
         with self._lock:
             return self._published_session_status.get(session_id)
+
+    def _published_status_edge(self, session_id: str) -> tuple[str, str | None, int | None] | None:
+        """Keep the former private accessor working for existing callers."""
+        return self.published_status_edge(session_id)
 
     def _active_turn_generation(self, session_id: str) -> int | None:
         """Return the active turn's generation, or ``None`` between turns."""
@@ -2365,7 +2369,7 @@ class SessionResourceRegistry:
         def _check_hidden_input_box(watch: _HiddenInputBoxWatch) -> None:
             from omnigent.harnesses.claude_native.bridge import claude_pane_input_box_shown
 
-            edge = self._published_status_edge(session_id)
+            edge = self.published_status_edge(session_id)
             status_edge = edge[:2] if edge is not None else None
             alerting = status_edge == ("running", NATIVE_TERMINAL_PROMPT_BLOCKED_ON)
             turn = self._active_turn_generation(session_id)

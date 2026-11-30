@@ -5344,6 +5344,50 @@ def test_nested_pane_operations_share_deadline_and_stop_late_keys(monkeypatch):
     assert _mod._CONTROL_DEADLINE.get() == float("inf")
 
 
+@pytest.mark.parametrize("expired_before_enter", [False, True])
+def test_submit_fence_runs_only_when_tmux_can_start(monkeypatch, expired_before_enter):
+    clock = [0.0]
+    commands = []
+    submitted = []
+    monkeypatch.setattr(_mod.time, "monotonic", lambda: clock[0])
+
+    def tmux_times_out(command, *, timeout, **_kwargs):
+        commands.append(command)
+        raise _mod.subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(_mod.subprocess, "run", tmux_times_out)
+    with _mod.agy_control_deadline(0.5):
+        if expired_before_enter:
+            clock[0] = 0.5
+        with pytest.raises(_mod.AgyControlDeadlineExpired, match="deadline expired"):
+            _mod._run_tmux(
+                "/tmp/example/tmux.sock",
+                "send-keys",
+                "Enter",
+                before_run=lambda: submitted.append(True),
+            )
+    if expired_before_enter:
+        assert commands == [] and submitted == []
+    else:
+        assert len(commands) == 1 and commands[0][-1] == "Enter"
+        assert submitted == [True]
+
+
+@pytest.mark.parametrize(
+    ("pane", "ready"),
+    [
+        ("", False),
+        (">\nesc to cancel", False),
+        ("? for shortcuts\npermission required", False),
+        (">\n? for shortcuts", True),
+    ],
+)
+def test_agy_busy_retry_requires_a_fresh_idle_footer(tmp_path, monkeypatch, pane, ready):
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
+    monkeypatch.setattr(_mod, "_capture_pane", lambda *_args: pane)
+    assert _mod.agy_idle_prompt_ready(tmp_path) is ready
+
+
 def test_submit_reserves_time_for_coalesced_enter_retry(monkeypatch):
     clock = [0.0]
     enters = []

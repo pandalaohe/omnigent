@@ -564,16 +564,25 @@ def _prompt_wait_expired_failure(body: Mapping[str, Any]) -> _JsonObject:
     :param body: The queued message body, e.g. ``{"type": "message", "content": [...]}``.
     :returns: A ``response.failed`` event.
     """
-    payload = _response_failed_payload(
+    return _input_only_failure(
+        body,
         {
             "code": "native_prompt_wait_expired",
             "message": _PROMPT_WAIT_EXPIRED_MESSAGE,
             "undelivered": True,
         },
-        input_identity=_input_identity(body),
     )
+
+
+def _input_only_failure(
+    body: Mapping[str, Any], error: Mapping[str, object], *, source: str = "execution"
+) -> _JsonObject:
+    """Report input delivery separately from a native session's running turn."""
+    payload = _response_failed_payload(error, source=source, input_identity=_input_identity(body))
     payload["input_only"] = True
     cast(_JsonObject, payload["response"])["id"] = f"resp_{uuid.uuid4().hex}"
+    if error.get("undelivered") is not True:
+        return payload
     content = body.get("content")
     if isinstance(content, list) and content:
         try:
@@ -6827,6 +6836,10 @@ def create_runner_app(
         agent = native_coding_agent_for_harness(_session_harness_name(conv_id))
         return agent is not None and agent.key in _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
 
+    def _agy_observed_running(conv_id: str) -> bool:
+        edge = resource_registry.published_status_edge(conv_id)
+        return edge is not None and edge[0] in _IN_FLIGHT_SESSION_STATUSES
+
     def _publish_turn_status(
         conv_id: str,
         status: str,
@@ -7812,6 +7825,8 @@ def create_runner_app(
     _post_sign_in_hold_notice = _sign_in_watch.post_sign_in_hold_notice
 
     _admission_history_entries: dict[str, list[_JsonObject]] = {}
+    _agy_running_during_input: set[str] = set()
+    _agy_queued_pane_checks: dict[str, Path] = {}
 
     def _begin_turn_slot(
         conv_id: str,
@@ -7831,6 +7846,11 @@ def create_runner_app(
         """
         _unknown_sdk_peers(conv_id, "runner_turn_rebound")
         _active_turns[conv_id] = None
+        _agy_running_during_input.discard(conv_id)
+        if _session_harness_name(conv_id) == "antigravity-native" and _agy_observed_running(
+            conv_id
+        ):
+            _agy_running_during_input.add(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
@@ -7839,6 +7859,7 @@ def create_runner_app(
         if history_entries is not None and (
             source.get("input_admission_required") is True
             or source.get("workflow_run_id") is not None
+            or _session_harness_name(conv_id) == "antigravity-native"
         ):
             _admission_history_entries[conv_id] = history_entries
         identity = TurnIdentity.from_data(source).model_dump()
@@ -7936,6 +7957,7 @@ def create_runner_app(
         _live_response_id.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
+        _agy_running_during_input.discard(conv_id)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
 
@@ -8283,6 +8305,7 @@ def create_runner_app(
         cancelled: bool = False,
         input_identity: Mapping[str, object] | None = None,
         admission_refused: bool = False,
+        input_only_failure: bool = False,
         native_acceptance: NativeTurnAcceptance | None = None,
         acceptance_request: _subagent_work._ChildAcceptanceRequest | None = None,
     ) -> None:
@@ -8307,7 +8330,7 @@ def create_runner_app(
         delivery_unknown = (
             error is not None and error.get("code") == "input_execution_acceptance_unknown"
         )
-        input_unrun = admission_refused or delivery_unknown
+        input_unrun = admission_refused or delivery_unknown or input_only_failure
         if input_unrun and (entries := _admission_history_entries.get(conv_id)) is not None:
             # Remove only this turn's history entries, matched by object identity.
             history = _session_histories.get(conv_id)
@@ -8349,6 +8372,10 @@ def create_runner_app(
             # Nothing failed: the queued message is sent once the sign-in completes
             # or the busy pane's input box is usable.
             pass
+        elif input_only_failure:
+            # The forwarder still owns the live agy turn.
+            if has_buffered:
+                _start_claude_prompt_waiter(conv_id)
         elif delivery_unknown and _is_native_harness(conv_id):
             # The native CLI has its own lifecycle stream. A missing admission
             # receipt cannot terminate that execution or deliver a false failure.
@@ -8864,9 +8891,23 @@ def create_runner_app(
             return bridge_dir
         return None
 
+    async def _agy_waits_for_idle_pane(session_id: str) -> bool:
+        if _agy_observed_running(session_id):
+            return True
+        bridge_dir = _agy_queued_pane_checks.get(session_id)
+        if bridge_dir is None:
+            return False
+        from omnigent.harnesses.antigravity_native.bridge import agy_idle_prompt_ready
+
+        ready = await asyncio.to_thread(agy_idle_prompt_ready, bridge_dir)
+        if ready and _agy_queued_pane_checks.get(session_id) is bridge_dir:
+            _agy_queued_pane_checks.pop(session_id)
+        return not ready or _agy_observed_running(session_id)
+
     def _cancel_claude_prompt_waiter(session_id: str) -> None:
         """Discard waiting input before explicit terminal interruption or teardown."""
         _sign_in_holds.pop(session_id, None)
+        _agy_queued_pane_checks.pop(session_id, None)
         # A refusal still streaming can no longer hold the cancelled turn's message.
         _turn_message_bodies.pop(session_id, None)
         waiter = _claude_prompt_waiters.pop(session_id, None)
@@ -8886,6 +8927,7 @@ def create_runner_app(
         async def _wait_for_prompt() -> None:
             resolved_dir = bridge_dir
             warned = False
+            agy = _session_harness_name(session_id) == "antigravity-native"
             try:
                 while _session_message_buffers.get(session_id):
                     if session_id in _active_turns:
@@ -8893,7 +8935,7 @@ def create_runner_app(
                     if _sign_in_hold_waiting(session_id):
                         await asyncio.sleep(_CLAUDE_PENDING_PROMPT_POLL_S)
                         continue
-                    if resolved_dir is None:
+                    if not agy and resolved_dir is None:
                         try:
                             resolved_dir = await _claude_prompt_bridge_dir(session_id)
                         except (HTTPException, httpx.HTTPError, RuntimeError, OSError):
@@ -8908,24 +8950,26 @@ def create_runner_app(
                                 )
                             await asyncio.sleep(_CLAUDE_PENDING_PROMPT_POLL_S)
                             continue
-                    try:
-                        if resolved_dir is None:
-                            resolved_dir = await _claude_prompt_bridge_dir(session_id)
-                        queued = _session_message_buffers.get(session_id)
-                        pending = await asyncio.to_thread(
-                            _claude_input_blocked, resolved_dir, queued[0] if queued else None
-                        )
-                    except HTTPException:
-                        await asyncio.sleep(_CLAUDE_PENDING_PROMPT_POLL_S)
-                        continue
-                    except (OSError, RuntimeError):
-                        _logger.warning(
-                            "Failed to inspect pending Claude prompt for %s; retrying",
-                            session_id,
-                            exc_info=True,
-                            extra={"session_id": session_id},
-                        )
-                        pending = True
+                    if agy:
+                        pending = await _agy_waits_for_idle_pane(session_id)
+                    else:
+                        assert resolved_dir is not None
+                        try:
+                            queued = _session_message_buffers.get(session_id)
+                            pending = await asyncio.to_thread(
+                                _claude_input_blocked, resolved_dir, queued[0] if queued else None
+                            )
+                        except HTTPException:
+                            await asyncio.sleep(_CLAUDE_PENDING_PROMPT_POLL_S)
+                            continue
+                        except (OSError, RuntimeError):
+                            _logger.warning(
+                                "Failed to inspect pending Claude prompt for %s; retrying",
+                                session_id,
+                                exc_info=True,
+                                extra={"session_id": session_id},
+                            )
+                            pending = True
                     if not pending:
                         # A cancelled waiter must not abandon an ordered ingest ticket.
                         drain = asyncio.create_task(_check_and_start_next_turn(session_id))
@@ -9010,7 +9054,7 @@ def create_runner_app(
             history.pop()
         _session_message_buffers.setdefault(conv_id, []).insert(0, body)
         _logger.info(
-            "Queueing a message for %s again until Claude's input box is usable",
+            "Queueing a message for %s again until the native terminal can take input",
             conv_id,
             extra={"session_id": conv_id, "event_name": "native_input_held_for_busy_pane"},
         )
@@ -9135,6 +9179,16 @@ def create_runner_app(
                 return
 
             if _sign_in_hold_waiting(session_id):
+                _start_claude_prompt_waiter(session_id)
+                return
+            if _session_harness_name(session_id) == "antigravity-native" and _agy_observed_running(
+                session_id
+            ):
+                _start_claude_prompt_waiter(session_id)
+                return
+            if session_id in _agy_queued_pane_checks and await _agy_waits_for_idle_pane(
+                session_id
+            ):
                 _start_claude_prompt_waiter(session_id)
                 return
             try:
@@ -11961,6 +12015,8 @@ def create_runner_app(
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
             _stream_failed_error: _JsonObject | None = None
+            _input_delivery_failed = False
+            _requeue_agy_input = False
             # A sign-in or busy-pane refusal kept from the chat while its message waits.
             _held_refusal: _JsonObject | None = None
             _held_body: _JsonObject | None = None
@@ -12030,6 +12086,21 @@ def create_runner_app(
                     else:
                         _requeue_message_for_busy_pane(conv_id)
                     _held_refusal = None
+                if (
+                    _requeue_agy_input
+                    and conv_id in _turn_message_bodies
+                    and conv_id not in _interrupted_sessions
+                    and lifecycle_event is None
+                ):
+                    if (_stream_failed_error or {}).get("code") == "agy_busy_control_deadline":
+                        from omnigent.harnesses.antigravity_native.bridge import (
+                            ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
+                        )
+
+                        agy_bridge = (spawn_env or {}).get(ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR)
+                        if agy_bridge is not None:
+                            _agy_queued_pane_checks[conv_id] = Path(agy_bridge)
+                    _requeue_message_for_busy_pane(conv_id)
                 if lifecycle_event is not None:
                     _publish_event(conv_id, lifecycle_event)
                 # Only this turn's opening input counts, never another turn's or a steer's.
@@ -12037,12 +12108,19 @@ def create_runner_app(
                 _on_proxy_stream_end(
                     conv_id,
                     error=lifecycle_error
-                    or (None if holding or cancelled else _stream_failed_error),
+                    or (
+                        None
+                        if holding or cancelled or _input_delivery_failed
+                        else _stream_failed_error
+                    ),
                     owner_response_id=_response_id,
                     sign_in_hold=holding,
                     cancelled=cancelled,
                     input_identity=turn_input_identity,
                     admission_refused=admission_refused,
+                    input_only_failure=(
+                        _input_delivery_failed and lifecycle_event is None and not cancelled
+                    ),
                     native_acceptance=_native_acceptance,
                     acceptance_request=acceptance_request,
                 )
@@ -12412,7 +12490,48 @@ def create_runner_app(
                                         _terminal_response_type == "response.failed"
                                         and _owns_live_turn()
                                     ):
-                                        # The turn's own error supersedes an earlier exit stand-in.
+                                        if (
+                                            harness_name == "antigravity-native"
+                                            and _stream_failed_error.get("code")
+                                            in {
+                                                "agy_control_deadline",
+                                                "agy_busy_control_deadline",
+                                            }
+                                            and (
+                                                conv_id in _agy_running_during_input
+                                                or _agy_observed_running(conv_id)
+                                                or _stream_failed_error.get("code")
+                                                == "agy_busy_control_deadline"
+                                            )
+                                        ):
+                                            _input_delivery_failed = True
+                                            if _stream_failed_error.get("undelivered") is True:
+                                                if dispatch is not None:
+                                                    _requeue_agy_input = True
+                                                    continue
+                                                report = _input_only_failure(
+                                                    body, _stream_failed_error, source="harness"
+                                                )
+                                                if _server_accepts_input_only_failures:
+                                                    _undelivered_input_reports.setdefault(
+                                                        conv_id, []
+                                                    ).append(report)
+                                                    _wake_input_report_delivery()
+                                            else:
+                                                # The mirror can still report this input.
+                                                report = {
+                                                    "type": "response.error",
+                                                    "source": "harness",
+                                                    "error": {
+                                                        **_stream_failed_error,
+                                                        "code": "native_input_delivery_uncertain",
+                                                    },
+                                                    **turn_input_identity,
+                                                }
+                                                _publish_event(conv_id, report)
+                                            yield _encode_sse_event(report)
+                                            continue
+                                        # A turn error supersedes an earlier exit stand-in.
                                         _required_terminal_exit_errors.pop(conv_id, None)
                                     if (
                                         dispatch is not None
@@ -14192,6 +14311,22 @@ def create_runner_app(
                         },
                     )
 
+                if (
+                    not stream
+                    and _session_harness_name(conversation_id) == "antigravity-native"
+                    and _agy_observed_running(conversation_id)
+                ):
+                    if conversation_id not in _session_histories:
+                        _session_histories[conversation_id] = await _load_history_as_input(
+                            conversation_id, drop_item_id=message_body.get("persisted_item_id")
+                        )
+                    _session_message_buffers.setdefault(conversation_id, []).append(message_body)
+                    _start_claude_prompt_waiter(conversation_id)
+                    return JSONResponse(
+                        status_code=202,
+                        content={"status": "buffered", "detail": "Antigravity is still working."},
+                    )
+
                 if _session_harness_name(conversation_id) == "claude-native":
                     pending_bridge_dir = None
                     has_queued_messages = bool(_session_message_buffers.get(conversation_id))
@@ -14535,6 +14670,11 @@ def create_runner_app(
                 # completion edge, and the idle watchdog reads them for native turns.
                 _record_native_pane_status(conversation_id, status)
                 if status in ("running", "waiting"):
+                    if (
+                        conversation_id in _active_turns
+                        and _session_harness_name(conversation_id) == "antigravity-native"
+                    ):
+                        _agy_running_during_input.add(conversation_id)
                     note_subagent_child_start_reported(
                         conversation_id,
                         response_id=data.get("response_id")
