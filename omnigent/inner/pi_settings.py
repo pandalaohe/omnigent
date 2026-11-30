@@ -20,82 +20,12 @@ from pathlib import Path
 from typing import TypeAlias, cast
 from urllib.parse import unquote, urlsplit
 
-from omnigent.harnesses.pi_cli import pi_cli_argv
-
 _logger = logging.getLogger(__name__)
 
 _Settings: TypeAlias = dict[str, object]
 
 # Default global Pi agent root (``PI_CODING_AGENT_DIR`` when unset).
 DEFAULT_PI_AGENT_DIR = Path.home() / ".pi" / "agent"
-
-# The SDK appends inline factories after file, package and built-in extensions.
-_INLINE_LAUNCHER_JS = r"""
-#!/usr/bin/env node
-const fs = require("node:fs");
-const path = require("node:path");
-const { pathToFileURL } = require("node:url");
-const dist = __PI_SDK_DIR__;
-const extensionPath = __OMNIGENT_EXTENSION__;
-const resourceAgentSource = __PI_RESOURCE_AGENT_DIR__;
-const scopedHandoff = __OMNIGENT_SCOPED_HANDOFF__;
-let handoff;
-(async () => {
-  handoff = scopedHandoff
-    ? await require(__OMNIGENT_SCOPED_CLIENT__).connectFromHandoff(scopedHandoff) : null;
-  const load = (name) => import(pathToFileURL(path.join(dist, name)).href);
-  const { setupCli } = await load("cli/setup.js");
-  const { main } = await load("main.js");
-  const { DefaultResourceLoader } = await load("core/resource-loader.js");
-  const { DefaultPackageManager } = await load("core/package-manager.js");
-  const { SettingsManager } = await load("core/settings-manager.js");
-  const { resolvePath } = await load("utils/paths.js");
-  const resourceAgentDir = resolvePath(resourceAgentSource);
-  // Managed model/auth files must not relocate the user's resource root.
-  const resolve = DefaultPackageManager.prototype.resolve;
-  DefaultPackageManager.prototype.resolve = function (...args) {
-    if (path.resolve(this.agentDir) === resourceAgentDir) return resolve.apply(this, args);
-    const settingsManager = SettingsManager.create(this.cwd, resourceAgentDir, {
-      projectTrusted: this.settingsManager.isProjectTrusted(),
-    });
-    if (settingsManager.drainErrors().length) throw new Error("Invalid Pi resource settings");
-    const resources = new DefaultPackageManager({
-      cwd: this.cwd, agentDir: resourceAgentDir, settingsManager,
-      builtinExtensions: this.builtinExtensions,
-    });
-    resources.setProgressCallback(this.progressCallback);
-    return resolve.apply(resources, args);
-  };
-  const factory = require(extensionPath);
-  if (typeof factory !== "function") throw new Error("Omnigent extension factory unavailable");
-  // Validate the real loader result, including built-ins and project trust passes.
-  const getExtensions = DefaultResourceLoader.prototype.getExtensions;
-  if (scopedHandoff) {
-    const sdk = await load("index.js");
-    const bootstrapUrl = pathToFileURL(__OMNIGENT_SCOPED_BOOTSTRAP__).href;
-    const { installScopedSdk } = await import(bootstrapUrl);
-    installScopedSdk(sdk, handoff, {
-      sdkVersion:__PI_SDK_VERSION__, sdkEntry:path.join(dist,"index.js")});
-  }
-  if (!scopedHandoff) DefaultResourceLoader.prototype.getExtensions = function () {
-    const result = getExtensions.call(this);
-    const last = result.extensions.at(-1);
-    if (result.errors.length || !last || last.path !== "<inline:omnigent-permission>") {
-      throw new Error("Pi cannot order all extensions before the Omnigent permission check");
-    }
-    return result;
-  };
-  process.env.OMNIGENT_PI_PERMISSION_INLINE = fs.realpathSync(extensionPath);
-  setupCli();
-  await main(process.argv.slice(2), {
-    extensionFactories: [{ name: "omnigent-permission", factory }],
-  });
-})().catch(() => {
-  handoff?.connection.close();
-  console.error("Pi cannot prove permission extension ordering; check Pi SDK/extension errors.");
-  process.exitCode = 1;
-});
-"""
 
 
 class PiSdkLoaderUnavailableError(ValueError):
@@ -108,95 +38,6 @@ class PiSdkLoaderUnavailableError(ValueError):
             "Pi cannot prove extension ordering: this CLI installation does not expose "
             "the supported Pi SDK loader"
         )
-
-
-def ordered_pi_launch(
-    executable: str,
-    args: list[str],
-    *,
-    extension: Path,
-    resource_agent_dir: Path | None = None,
-    scoped_handoff: Path | None = None,
-) -> tuple[str, list[str]]:
-    """Use Pi's own CLI/resource loader with a verified final inline policy factory."""
-    required = (
-        "cli/setup.js",
-        "main.js",
-        "core/resource-loader.js",
-        "core/package-manager.js",
-        "core/settings-manager.js",
-        "utils/paths.js",
-    )
-    dist = next(
-        (
-            parent
-            for parent in Path(pi_cli_argv(executable)[-1]).resolve().parents
-            if all((parent / name).is_file() for name in required)
-        ),
-        None,
-    )
-    if dist is None:
-        raise PiSdkLoaderUnavailableError
-    sdk_version = None
-    if scoped_handoff is not None:
-        try:
-            sdk_version = json.loads((dist.parent / "package.json").read_text()).get("version")
-            if sdk_version not in ("1.3.0", "1.5.0", "1.6.0"):
-                raise PiSdkLoaderUnavailableError
-        except (OSError, ValueError, AttributeError):
-            raise PiSdkLoaderUnavailableError from None
-    remaining: list[str] = []
-    index = 0
-    while index < len(args):
-        if (
-            args[index] == "--extension"
-            and index + 1 < len(args)
-            and args[index + 1] == str(extension)
-        ):
-            index += 2
-            continue
-        remaining.append(args[index])
-        index += 1
-    launcher = extension.with_name("omnigent_pi_permissions.cjs")
-    source = (
-        _INLINE_LAUNCHER_JS.lstrip()
-        .replace("__PI_SDK_DIR__", json.dumps(str(dist)))
-        .replace("__PI_SDK_VERSION__", json.dumps(sdk_version))
-        .replace("__OMNIGENT_EXTENSION__", json.dumps(str(extension)))
-        .replace(
-            "__OMNIGENT_SCOPED_CLIENT__",
-            json.dumps(
-                str(
-                    Path(__file__).resolve().parent.parent
-                    / "resources/pi_native/scoped_client.cjs"
-                )
-            ),
-        )
-        .replace(
-            "__OMNIGENT_SCOPED_HANDOFF__",
-            json.dumps(str(scoped_handoff)) if scoped_handoff else "null",
-        )
-        .replace(
-            "__OMNIGENT_SCOPED_BOOTSTRAP__",
-            json.dumps(
-                str(
-                    Path(__file__).resolve().parent.parent
-                    / "resources/pi_native/scoped_bootstrap.mjs"
-                )
-            ),
-        )
-        .replace(
-            "__PI_RESOURCE_AGENT_DIR__",
-            json.dumps(
-                str(resource_agent_dir)
-                if resource_agent_dir is not None
-                else os.environ.get("PI_CODING_AGENT_DIR") or str(DEFAULT_PI_AGENT_DIR)
-            ),
-        )
-    )
-    launcher.write_text(source, encoding="utf-8")
-    launcher.chmod(0o700)
-    return str(launcher), remaining
 
 
 PI_CONTEXT_FILE_NAMES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")

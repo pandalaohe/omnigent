@@ -538,13 +538,6 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
 
     published: list[dict[str, Any]] = []
 
-    ordered_calls = []
-
-    def ordered(executable, args, *, extension, scoped_handoff=None):
-        ordered_calls.append((executable, extension, scoped_handoff))
-        return "/opt/launchers/controlled-pi", args
-
-    monkeypatch.setattr("omnigent.inner.pi_settings.ordered_pi_launch", ordered)
     from omnigent.runner.native import orchestration
 
     offset = [0.0]
@@ -660,7 +653,6 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     assert captured["session_key"] == "main"
     assert captured["resource_role"] == PI_NATIVE_TERMINAL_ROLE
     assert captured["spec"].command == "pi"
-    assert not ordered_calls
     # Preserve the exited pane so the idle watcher can report its output.
     assert captured["spec"].keep_alive_after_exit is True
     assert captured["spec"].env_unset == expected_env_unset

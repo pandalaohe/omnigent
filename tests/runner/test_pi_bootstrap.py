@@ -8,7 +8,6 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 import threading
 from concurrent.futures import Future
 from dataclasses import asdict
@@ -1860,77 +1859,6 @@ require(process.argv[1]).connectFromHandoff(process.argv[2]).then(({connection})
         assert not locator.exists()
         with pytest.raises(ValueError):
             broker.publish_handoff(actor, locator)
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "normal",
-        "loss",
-        "replacement",
-        "missing-bootstrap",
-        "incompatible",
-        "mcp-startup",
-        "mcp-late",
-        "mcp-child",
-        "unknown-source",
-        "control-shape",
-    ],
-)
-async def test_real_sdk_scoped_read_rpc_exception_and_jsonl_confine_receipts(mode):
-    node, pi = shutil.which("node"), shutil.which("pi")
-    if not node or not pi:
-        pytest.skip("installed Pi SDK and Node required")
-    sdk = next(
-        (
-            parent
-            for parent in Path(pi_cli_argv(pi)[-1]).resolve().parents
-            if (parent / "package.json").is_file() and (parent / "dist/index.js").is_file()
-        ),
-        None,
-    )
-    version = json.loads((sdk / "package.json").read_text()).get("version") if sdk else None
-    if sdk is None or version not in ("1.3.0", "1.5.0", "1.6.0"):
-        pytest.skip("a reviewed Pi SDK (1.3.0, 1.5.0, or 1.6.0) is required")
-    if (mode.startswith("mcp-") or mode == "control-shape") and version == "1.3.0":
-        pytest.skip("Pi 1.5.0 or 1.6.0 built-in MCP is required")
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        str(Path(__file__).with_name("pi_scoped_sdk_consumer.py")),
-        node,
-        str(sdk),
-        mode,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        output, error = await asyncio.wait_for(process.communicate(), 30)
-        assert process.returncode == 0, (output + error).decode()
-        assert b'"receiptExcluded":true' in output
-        expected = {
-            "missing-bootstrap": b'"evaluate": 0, "execute": 0, "finish": 0',
-            "normal": b'"evaluate": 3, "execute": 3, "finish": 3',
-            "loss": b'"evaluate": 1, "execute": 1, "finish": 0',
-            "replacement": b'"evaluate": 1, "execute": 1, "finish": 0',
-        }
-        assert expected.get(mode, b'"evaluate": 1, "execute": 1, "finish": 1') in output
-        notice = {
-            "control-shape": b"2 total, unrecognized: 1, builtin:mcp: 1",
-            "unknown-source": b"1 total, unrecognized: 1",
-        }.get(mode)
-        if mode.startswith("mcp-"):
-            notice = b"1 total, builtin:mcp: 1"
-        if notice is not None:
-            prefix = b"Scoped Pi left out tools from unsupported sources"
-            assert error.count(prefix) == 1
-            assert prefix + b" (" + notice + b")." in error
-            assert b"mcp__fixture__echo" not in error
-            assert b"opaque_fixture_tool" not in error
     finally:
         if process.returncode is None:
             process.kill()

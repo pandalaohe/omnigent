@@ -254,13 +254,13 @@ def test_scoped_prepare_uses_authenticated_harness_route_without_returning_capab
 @pytest.mark.parametrize("failure", ["sdk", "ack", "scoped", "private", "unknown"])
 def test_permission_bootstrap_reports_safe_startup_failure(tmp_path, monkeypatch, failure):
     from omnigent.inner.pi_executor import PiExecutor, PiPermissionBootstrapError
-    from omnigent.inner.pi_settings import ordered_pi_launch
+    from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
 
     executor = PiExecutor(pi_path="/opt/bin/pi", permission_controlled=True)
 
     async def fail_start(*args, **kwargs):
         if failure == "sdk":
-            ordered_pi_launch("/opt/bin/unsupported-pi", [], extension=tmp_path / "guard.js")
+            raise PiSdkLoaderUnavailableError
         if failure == "ack":
             raise PiPermissionBootstrapError("ack_mismatch (field=extension_sha256)")
         if failure == "scoped":

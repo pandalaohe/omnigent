@@ -313,12 +313,9 @@ def test_windows_resource_paths_and_filters(value, source_root, expected, monkey
 
 
 @pytest.mark.parametrize("trusted", [True, False])
-@pytest.mark.parametrize("route", ["own", "full", "ordered", "ordered-windows"])
-def test_inline_guard_follows_actual_sdk_extensions(tmp_path, monkeypatch, trusted, route):
-    """Use Pi's consumer for context, MCP, resources, trust and guard ordering."""
-
-    from omnigent.harnesses import pi_cli
-    from omnigent.inner.pi_settings import ordered_pi_launch
+@pytest.mark.parametrize("route", ["own", "full"])
+def test_managed_agent_dir_follows_actual_sdk_resources(tmp_path, monkeypatch, trusted, route):
+    """Use Pi's consumer for context, MCP, resources and trust."""
 
     pi = shutil.which("pi")
     node = shutil.which("node")
@@ -406,8 +403,6 @@ def test_inline_guard_follows_actual_sdk_extensions(tmp_path, monkeypatch, trust
     active_agent = agent if route == "own" else tmp_path / "managed"
     if route != "own":
         prepare_managed_pi_agent_dir(active_agent, global_agent_dir=agent)
-    guard = tmp_path / "guard.js"
-    guard.write_text("module.exports = pi => pi.on('tool_call', () => {});")
     # Replace only the CLI front end; keep the real SDK loader and built-ins.
     sdk = tmp_path / "sdk"
     (sdk / "cli").mkdir(parents=True)
@@ -462,27 +457,13 @@ export async function main(args, options) {{
         "import {main} from './main.js'; await main(process.argv.slice(2), {});"
     )
     monkeypatch.setenv("PI_CODING_AGENT_DIR", agent.as_uri())
-    executable = sdk / "cli.js"
-    if route == "ordered-windows":
-        executable = tmp_path / "pi.CMD"
-        executable.write_text('@node "%dp0%\\sdk\\cli.js" %*\n')
-        monkeypatch.setattr(pi_cli, "IS_WINDOWS", True)
-        monkeypatch.setattr(pi_cli, "resolve_cli_binary", lambda _: node)
-    launcher, args = ordered_pi_launch(
-        str(executable),
-        [str(project), str(active_agent), "--extension", str(guard)],
-        extension=guard,
-    )
-    if not route.startswith("ordered"):
-        launcher, args = str(sdk / "probe.js"), [str(project), str(active_agent)]
+    launcher, args = str(sdk / "probe.js"), [str(project), str(active_agent)]
     home = tmp_path / "home"
     home.mkdir()
 
     def load_resources():
         result = subprocess.run(
-            [*pi_cli.pi_cli_argv(launcher), *args]
-            if route == "ordered-windows"
-            else [node, launcher, *args],
+            [node, launcher, *args],
             text=True,
             capture_output=True,
             check=True,
@@ -500,8 +481,6 @@ export async function main(args, options) {{
     paths = [
         str(Path(path).resolve()) if Path(path).is_absolute() else path for path in loaded["paths"]
     ]
-    if route.startswith("ordered"):
-        assert paths[-1] == "<inline:omnigent-permission>"
     assert str(user) in paths
     assert str(package_extension) in paths
     assert str(relative_extension) in paths
@@ -527,53 +506,6 @@ export async function main(args, options) {{
         refreshed = load_resources()
         assert "GLOBAL_REFRESHED_CONTEXT" in refreshed["context"]
         assert "GLOBAL_OVERRIDE_CONTEXT" not in refreshed["context"]
-
-
-def test_inline_launch_refuses_unsupported_sdk(tmp_path):
-    from omnigent.inner.pi_settings import ordered_pi_launch
-
-    with pytest.raises(ValueError, match="does not expose"):
-        ordered_pi_launch("/opt/bin/standalone-pi", [], extension=tmp_path / "guard.js")
-
-
-@pytest.mark.parametrize(
-    ("version", "allowed"),
-    [
-        ("1.3.0", True),
-        ("1.5.0", True),
-        ("1.6.0", True),
-        ("1.4.0", False),
-        ("1.5.1", False),
-        ("1.6.1", False),
-        ("unknown", False),
-    ],
-)
-def test_scoped_inline_launch_admits_only_reviewed_versions(
-    tmp_path, monkeypatch, version, allowed
-):
-    from omnigent.inner import pi_settings
-
-    dist = tmp_path / "sdk" / "dist"
-    for name in (
-        "cli/setup.js",
-        "main.js",
-        "core/resource-loader.js",
-        "core/package-manager.js",
-        "core/settings-manager.js",
-        "utils/paths.js",
-    ):
-        file = dist / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.touch()
-    (dist.parent / "package.json").write_text(json.dumps({"version": version}))
-    monkeypatch.setattr(pi_settings, "pi_cli_argv", lambda _: [str(dist / "cli.js")])
-    kwargs = {"extension": tmp_path / "guard.js", "scoped_handoff": tmp_path / "handoff"}
-    if not allowed:
-        with pytest.raises(pi_settings.PiSdkLoaderUnavailableError):
-            pi_settings.ordered_pi_launch("pi", [], **kwargs)
-    else:
-        launcher, _ = pi_settings.ordered_pi_launch("pi", [], **kwargs)
-        assert f'sdkVersion:"{version}"' in Path(launcher).read_text()
 
 
 def test_prepare_managed_pi_agent_dir_links_only_supported_resources(tmp_path: Path) -> None:
