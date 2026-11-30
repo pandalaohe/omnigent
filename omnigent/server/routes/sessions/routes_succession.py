@@ -574,7 +574,8 @@ def register_succession_routes(
                 if not status.enabled or not status.eligible:
                     deferred = "switch_off"
                 elif (
-                    labels.get(NOTICED_COUNT_LABEL_KEY) not in {None, marker}
+                    status.compactions < status.compactions_setting
+                    or labels.get(NOTICED_COUNT_LABEL_KEY) not in {None, marker}
                     or labels.get(FRESH_ROUND_LABEL_KEY) != marker
                 ):
                     deferred = "compacted"

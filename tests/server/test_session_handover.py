@@ -361,9 +361,15 @@ async def test_handover_empty_text_refused(
 @pytest.mark.parametrize("mode", ["off", "due", "compacted", "above_threshold"])
 async def test_auto_handover_rechecks_context(client, store, harness, mode):
     from omnigent.server.auto_rotation import FRESH_ROUND_LABEL_KEY, NOTICED_COUNT_LABEL_KEY
+    from tests.server.test_auto_rotation import _compact
 
     conv = store.create_conversation(harness_override=harness)
-    marker = "4" if harness == "antigravity-native" else "0"
+    if harness == "antigravity-native":
+        marker = "4"
+    else:
+        for _ in range(4):
+            _compact(store, conv.id)
+        marker = str(store.get_compaction_stats(conv.id).last_compaction_at * 1_000_000)
     store.set_labels(
         conv.id,
         {
