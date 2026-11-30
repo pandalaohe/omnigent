@@ -11821,6 +11821,9 @@ async def _forward_event_to_runner(
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
     runner_body.pop("runtime_notice", None)
+    runner_body.pop("_queue_own_turn", None)
+    if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
+        runner_body["runtime_notice"] = True
     requires_pi_input = await _resolve_harness_async(conv) == "pi"
 
     async def apply_input_identity(input_id: str) -> None:

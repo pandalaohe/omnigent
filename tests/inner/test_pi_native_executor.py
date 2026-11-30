@@ -296,3 +296,191 @@ async def test_run_turn_without_model_queues_only_message(tmp_path: Path) -> Non
 
     queued = [json.loads(p.read_text()) for p in (tmp_path / "inbox").glob("*.json")]
     assert [q["type"] for q in queued] == ["user_message"]
+
+
+async def test_run_turn_strict_steer_confirmed_by_extension_ack(tmp_path: Path) -> None:
+    """Strict steer awaits the extension's ack file and completes when ``ok=True``."""
+    import json
+
+    from omnigent.inner.executor import ExecutorConfig
+
+    ex = pne.PiNativeExecutor(bridge_dir=tmp_path)
+
+    async def _respond_ack() -> None:
+        inbox = tmp_path / "inbox"
+        for _ in range(100):
+            files = list(inbox.glob("*.json")) if inbox.is_dir() else []
+            if files:
+                payload = json.loads(files[0].read_text())
+                assert payload["strictSteer"] is True
+                assert payload["deliverAs"] == "steer"
+                ack_dir = tmp_path / "steer_acks"
+                ack_dir.mkdir(exist_ok=True)
+                (ack_dir / f"{payload['id']}.json").write_text(
+                    json.dumps({"id": payload["id"], "ok": True, "delivered_as": "steer"})
+                )
+                files[0].unlink()
+                return
+            await asyncio.sleep(0.01)
+
+    responder = asyncio.create_task(_respond_ack())
+    events = [
+        e
+        async for e in ex.run_turn(
+            [{"role": "user", "content": "pivot now"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"delivery_mode": "steer"}),
+        )
+    ]
+    await responder
+    assert len(events) == 1 and isinstance(events[0], TurnComplete)
+
+
+async def test_run_turn_strict_steer_refused_by_extension_ack(tmp_path: Path) -> None:
+    """An extension refusal ack surfaces as an undelivered ``ExecutorError`` with its reason."""
+    import json
+
+    from omnigent.inner.executor import ExecutorConfig
+
+    ex = pne.PiNativeExecutor(bridge_dir=tmp_path)
+
+    async def _respond_refusal() -> None:
+        inbox = tmp_path / "inbox"
+        for _ in range(100):
+            files = list(inbox.glob("*.json")) if inbox.is_dir() else []
+            if files:
+                payload = json.loads(files[0].read_text())
+                ack_dir = tmp_path / "steer_acks"
+                ack_dir.mkdir(exist_ok=True)
+                (ack_dir / f"{payload['id']}.json").write_text(
+                    json.dumps(
+                        {
+                            "id": payload["id"],
+                            "ok": False,
+                            "reason": "no_active_turn",
+                            "detail": "No active Pi turn to steer.",
+                        }
+                    )
+                )
+                files[0].unlink()
+                return
+            await asyncio.sleep(0.01)
+
+    responder = asyncio.create_task(_respond_refusal())
+    events = [
+        e
+        async for e in ex.run_turn(
+            [{"role": "user", "content": "steer idle"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"delivery_mode": "steer"}),
+        )
+    ]
+    await responder
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].code == "no_active_turn"
+    assert events[0].undelivered is True
+    assert events[0].preserve_session is True
+
+
+async def test_run_turn_strict_steer_timeout_retracts_or_marks_ambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout retracts unconsumed inbox files (undelivered) and marks consumed ones uncertain."""
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+    from omnigent.inner.executor import ExecutorConfig
+
+    monkeypatch.setattr(pi_bridge, "STEER_ACK_TIMEOUT_S", 0.05)
+    ex = pne.PiNativeExecutor(bridge_dir=tmp_path)
+
+    # 1. Unconsumed file retracted -> provably undelivered steer_timeout, honoring
+    #    the monkeypatched STEER_ACK_TIMEOUT_S at call time (not import-time default).
+    started = asyncio.get_running_loop().time()
+    events = [
+        e
+        async for e in ex.run_turn(
+            [{"role": "user", "content": "nobody listening"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"delivery_mode": "steer"}),
+        )
+    ]
+    assert asyncio.get_running_loop().time() - started < 1.0
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].code == "steer_timeout"
+    assert events[0].undelivered is True
+    assert list((tmp_path / "inbox").glob("*.json")) == []
+
+    # 2. Consumed without writing an ack -> native_input_delivery_uncertain (ambiguous).
+    async def _consume_silently() -> None:
+        inbox = tmp_path / "inbox"
+        for _ in range(100):
+            files = list(inbox.glob("*.json")) if inbox.is_dir() else []
+            if files:
+                files[0].unlink()
+                return
+            await asyncio.sleep(0.005)
+
+    consumer = asyncio.create_task(_consume_silently())
+    events_ambig = [
+        e
+        async for e in ex.run_turn(
+            [{"role": "user", "content": "silent consumer"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"delivery_mode": "steer"}),
+        )
+    ]
+    await consumer
+    assert len(events_ambig) == 1 and isinstance(events_ambig[0], ExecutorError)
+    assert events_ambig[0].code == "native_input_delivery_uncertain"
+    assert events_ambig[0].undelivered is False
+
+
+def test_pi_bridge_steer_acks_ignores_symlinks(tmp_path: Path) -> None:
+    """Symlinked steer_acks dirs or ack files are never read or deleted by bridge helpers."""
+    import json
+
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    msg_id = "steer_" + "a" * 32
+    outside_ack = outside_dir / f"{msg_id}.json"
+    outside_ack.write_text(json.dumps({"id": msg_id, "ok": True}))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "steer_acks").symlink_to(outside_dir)
+
+    assert pi_bridge._read_steer_ack(bridge_dir, msg_id) is None
+    pi_bridge.clear_inbox(bridge_dir)
+    assert outside_ack.exists()
+
+    # Replace with real dir containing a symlinked ack file -> also ignored and untouched.
+    (bridge_dir / "steer_acks").unlink()
+    real_ack_dir = bridge_dir / "steer_acks"
+    real_ack_dir.mkdir()
+    (real_ack_dir / f"{msg_id}.json").symlink_to(outside_ack)
+
+    assert pi_bridge._read_steer_ack(bridge_dir, msg_id) is None
+    pi_bridge.clear_inbox(bridge_dir)
+    assert outside_ack.exists()
+
+
+def test_pi_bridge_steer_ack_fifo_does_not_block(tmp_path: Path) -> None:
+    """A FIFO planted under steer_acks is rejected without blocking the event loop."""
+    import os
+
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO test requires POSIX mkfifo")
+    bridge_dir = tmp_path / "bridge"
+    ack_dir = bridge_dir / "steer_acks"
+    ack_dir.mkdir(parents=True)
+    msg_id = "steer_" + "b" * 32
+    os.mkfifo(ack_dir / f"{msg_id}.json")
+
+    assert pi_bridge._read_steer_ack(bridge_dir, msg_id) is None

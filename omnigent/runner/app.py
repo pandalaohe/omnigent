@@ -489,6 +489,7 @@ _STEERABLE_NATIVE_HARNESSES = frozenset(
         "claude-native",
         "codex-native",
         "antigravity-native",
+        "pi-native",
     }
 )
 _NON_STEERABLE_SLASH_COMMANDS = frozenset(
@@ -9513,12 +9514,14 @@ def create_runner_app(
             # message and silently no-opping it (the runner already returned 200,
             # so the server won't fall back). Each input that needs final
             # admission must also open its own turn, in queue order.
+            _drain_is_acp = is_acp_harness(_session_harness_name(session_id))
             if (
                 _is_native_harness(session_id)
                 or any(_is_sdk_compact_body(b) for b in buf)
                 or any(b.get("input_admission_required") is True for b in buf)
                 or any(b.get("workflow_run_id") is not None for b in buf)
                 or buf[0].get("delivery_mode") == "queue"
+                or (_drain_is_acp and buf[0].get("runtime_notice") is True)
             ):
                 drained: list[dict[str, Any]] = []
                 while buf:
@@ -9530,11 +9533,18 @@ def create_runner_app(
                     _session_message_buffers.pop(session_id, None)
                 if not drained:
                     return
-            elif any(b.get("delivery_mode") == "queue" for b in buf):
+            elif any(
+                b.get("delivery_mode") == "queue"
+                or (_drain_is_acp and b.get("runtime_notice") is True)
+                for b in buf
+            ):
                 # Preserve legacy coalescing for leading omitted-mode messages while
-                # keeping every explicit delivery_mode="queue" message in its own turn.
+                # keeping every explicit queue or queued ACP notice in its own turn.
                 first_queue_idx = next(
-                    idx for idx, item in enumerate(buf) if item.get("delivery_mode") == "queue"
+                    idx
+                    for idx, item in enumerate(buf)
+                    if item.get("delivery_mode") == "queue"
+                    or (_drain_is_acp and item.get("runtime_notice") is True)
                 )
                 drained = [
                     candidate
@@ -11469,6 +11479,7 @@ def create_runner_app(
             "auto_retry",
             "input_admission_deadline",
             "strict_native_steer",
+            "expected_native_turn_id",
         ):
             if admission_field in msg_body:
                 harness_body[admission_field] = msg_body[admission_field]
@@ -14664,6 +14675,14 @@ def create_runner_app(
                         _native_steer_body = dict(message_body)
                         _native_steer_body.pop("delivery_mode", None)
                         _native_steer_body["strict_native_steer"] = True
+                        if _steer_harness == "pi-native":
+                            _pi_turn_id = _turn_identities.get(conversation_id, {}).get("turn_id")
+                            if not isinstance(_pi_turn_id, str) or not _pi_turn_id:
+                                return _steer_refused_response(
+                                    "no_active_turn",
+                                    "No active Pi turn identity to steer.",
+                                )
+                            _native_steer_body["expected_native_turn_id"] = _pi_turn_id
                         _steer_startup_env = _fresh_session_init_envelope(conversation_id)
                         _steer_startup_labels = (
                             _steer_startup_env.snapshot.labels
@@ -14923,10 +14942,16 @@ def create_runner_app(
                     _record_input_stamp(conversation_id, message_body)
                     _native = _is_native_harness(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
+                    _active_harness = _session_harness_name(conversation_id)
+                    _acp_runner_notice = bool(
+                        is_acp_harness(_active_harness)
+                        and message_body.get("runtime_notice") is True
+                    )
                     _can_forward = (
                         _delivery_mode != "queue"
                         and not _native
                         and not _awaiting_approval
+                        and not _acp_runner_notice
                         and message_body.get("workflow_run_id") is None
                         and conversation_id in _live_response_id
                     )

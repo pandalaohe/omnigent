@@ -1930,6 +1930,99 @@ function markInputReady(config) {
   }
 }
 
+function isOwnerOnlyDir(st) {
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+  if (typeof process.getuid === "function") {
+    if (st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+  }
+  return true;
+}
+
+function ensureSafeSteerAckDir(bridgeDir) {
+  let bridgeStat;
+  try {
+    bridgeStat = fs.lstatSync(bridgeDir);
+  } catch (_err) {
+    return null;
+  }
+  if (!isOwnerOnlyDir(bridgeStat)) return null;
+  const ackDir = path.join(bridgeDir, "steer_acks");
+  try {
+    const dirStat = fs.lstatSync(ackDir);
+    if (!isOwnerOnlyDir(dirStat)) return null;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") return null;
+    try {
+      fs.mkdirSync(ackDir, { mode: 0o700 });
+      const created = fs.lstatSync(ackDir);
+      if (!isOwnerOnlyDir(created)) return null;
+    } catch (_mkErr) {
+      return null;
+    }
+  }
+  try {
+    if (path.dirname(fs.realpathSync(ackDir)) !== fs.realpathSync(bridgeDir)) {
+      return null;
+    }
+  } catch (_err) {
+    return null;
+  }
+  return ackDir;
+}
+
+function writeSteerAck(config, id, ackPayload) {
+  if (!config || !config.bridgeDir || typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) {
+    return;
+  }
+  const ackDir = ensureSafeSteerAckDir(config.bridgeDir);
+  if (!ackDir) return;
+  const finalPath = path.join(ackDir, `${id}.json`);
+  const tmpPath = path.join(
+    ackDir,
+    `.${id}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 10)}.tmp`,
+  );
+  let fd = null;
+  try {
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    if (!fs.fstatSync(fd).isFile()) {
+      fs.closeSync(fd);
+      fd = null;
+      return;
+    }
+    fs.writeFileSync(fd, `${JSON.stringify(ackPayload)}\n`, "utf8");
+    fs.closeSync(fd);
+    fd = null;
+    // Re-verify containment immediately before moving into finalPath.
+    if (ensureSafeSteerAckDir(config.bridgeDir) !== ackDir) {
+      throw new Error("steer_acks directory changed");
+    }
+    try {
+      const existing = fs.lstatSync(finalPath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new Error("refusing unsafe steer ack target");
+      }
+    } catch (statErr) {
+      if (!statErr || statErr.code !== "ENOENT") throw statErr;
+    }
+    fs.renameSync(tmpPath, finalPath);
+  } catch (_err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_closeErr) {}
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (_cleanupErr) {}
+  }
+}
+
 function startInboxPoller(
   pi,
   config,
@@ -1940,6 +2033,7 @@ function startInboxPoller(
   isTurnActive,
   isCompacting,
   handlePermissionTierChange,
+  getActiveTurnId,
 ) {
   if (!config || !config.inboxDir || pi.__omnigentInboxPoller) return;
   // Bound the dedup set (FIFO eviction) — delivered files are unlinked, so a
@@ -1978,6 +2072,77 @@ function startInboxPoller(
       if (!payload || (id !== null && seen.has(id))) {
         try {
           fs.unlinkSync(fullPath);
+        } catch (_err) {}
+        continue;
+      }
+      if (payload.type === "user_message" && payload.strictSteer === true) {
+        // Atomically claim the inbox file before acting so a concurrent
+        // Python timeout withdrawal cannot both unlink the file and report
+        // definite non-delivery while this poller sends the message.
+        const claimedPath = `${fullPath}.claimed`;
+        try {
+          fs.renameSync(fullPath, claimedPath);
+        } catch (_claimErr) {
+          continue;
+        }
+        // Strict steer is point-in-time: refuse immediately when compacting,
+        // idle, or when the expected native turn has already rotated to a
+        // successor turn, instead of leaving the message on disk.
+        const turnActive = typeof isTurnActive === "function" && isTurnActive();
+        const activeTurnId =
+          typeof getActiveTurnId === "function" ? getActiveTurnId() : null;
+        if (isCompacting()) {
+          writeSteerAck(config, id, {
+            id,
+            ok: false,
+            reason: "compacting",
+            detail: "Pi is compacting and cannot be steered.",
+          });
+        } else if (!turnActive) {
+          writeSteerAck(config, id, {
+            id,
+            ok: false,
+            reason: "no_active_turn",
+            detail: "No active Pi turn to steer.",
+          });
+        } else if (
+          typeof payload.expectedTurnId === "string" &&
+          payload.expectedTurnId &&
+          activeTurnId !== payload.expectedTurnId
+        ) {
+          writeSteerAck(config, id, {
+            id,
+            ok: false,
+            reason: "no_active_turn",
+            detail: "Target Pi turn already ended before steering arrived.",
+          });
+        } else if (typeof payload.content !== "string" || !payload.content) {
+          writeSteerAck(config, id, {
+            id,
+            ok: false,
+            reason: "empty_message",
+            detail: "Cannot steer with an empty message.",
+          });
+        } else {
+          try {
+            pi.sendUserMessage(payload.content, { deliverAs: "steer" });
+            writeSteerAck(config, id, {
+              id,
+              ok: true,
+              delivered_as: "steer",
+            });
+          } catch (err) {
+            writeSteerAck(config, id, {
+              id,
+              ok: false,
+              reason: "steer_rejected",
+              detail: String((err && err.message) || err || "Pi rejected mid-turn steering."),
+            });
+          }
+        }
+        if (id !== null) rememberSeen(id);
+        try {
+          fs.unlinkSync(claimedPath);
         } catch (_err) {}
         continue;
       }
@@ -3237,6 +3402,7 @@ module.exports = function (pi) {
           });
         } catch (_err) {}
       },
+      () => turnStatusResponseId,
     );
     markInputReady(config);
     const nativeSessionId =

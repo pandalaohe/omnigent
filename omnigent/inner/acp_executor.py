@@ -95,10 +95,12 @@ from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     CompactionComplete,
     CompactionStarted,
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    InjectionDeliveryAmbiguous,
     Message,
     ReasoningChunk,
     SessionModeChanged,
@@ -378,6 +380,18 @@ _AGY_BACKGROUND_SETTLE_GRACE_SECONDS = 3.0
 _AGY_MODEL_NOT_FOUND = "NOT_FOUND (code 404): Requested entity was not found."
 # Upper bound for sending a best-effort abort reply to a cancelled agent request.
 _ABORT_REPLY_TIMEOUT_SECONDS = 1.0
+# Upper bound for confirming an Antigravity concurrent ``session/prompt`` steer.
+_ACP_STEER_CONFIRM_TIMEOUT_SECONDS = 5.0
+
+
+def _accumulate_acp_usage(acc: dict[str, int], part: dict[str, Any] | None) -> None:
+    """Sum numeric token counts from one ACP prompt result into *acc*."""
+    if not part:
+        return
+    for key, value in part.items():
+        if isinstance(value, int) and not isinstance(value, bool):
+            acc[key] = acc.get(key, 0) + value
+
 
 # Default deadline for each initial ACP handshake / session setup RPC.
 _INIT_TIMEOUT_SECONDS = 180.0
@@ -2469,7 +2483,14 @@ class AcpExecutor(Executor):
         self._rpc_id: int = 0
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
         self._active_prompt_request_id: int | None = None
+        self._active_prompt_future: asyncio.Future[_AcpJsonObject] | None = None
         self._turn_prompt_id: int | None = None
+        self._steer_lock = asyncio.Lock()
+        self._pending_steer: tuple[int, int, asyncio.Future[_AcpJsonObject]] | None = None
+        self._handed_off_prompts: dict[
+            int, tuple[int, asyncio.Future[_AcpJsonObject], _AcpJsonObject]
+        ] = {}
+        self._handoff_fallback: dict[int, _AcpJsonObject] = {}
         self._turn_permission_tier: str | None = None
         self._turn_host_permission_full: bool = False
         self._cancel_grace_deadline: float | None = None
@@ -2772,7 +2793,11 @@ class AcpExecutor(Executor):
         if self._cancel_grace_deadline is not None:
             return None
         if self._active_prompt_request_id is not None:
-            return self._active_prompt_request_id
+            return (
+                self._turn_prompt_id
+                if self._turn_prompt_id is not None
+                else self._active_prompt_request_id
+            )
         if self._post_prompt_wait_active and self._turn_accepts_permissions:
             return self._turn_prompt_id
         return None
@@ -2801,8 +2826,9 @@ class AcpExecutor(Executor):
                     or self._is_stdout_closed()
                 ):
                     break
-                if not phase2 and prompt_fut is not None and prompt_fut.done():
-                    if _prompt_fut_is_terminal_abort(prompt_fut):
+                active_fut = self._active_prompt_future or prompt_fut
+                if not phase2 and active_fut is not None and active_fut.done():
+                    if _prompt_fut_is_terminal_abort(active_fut):
                         break
                     # When the reader already observed end_turn without entering Phase 2,
                     # the turn is over and cannot transition; direct-queue unit tests leave
@@ -2826,8 +2852,8 @@ class AcpExecutor(Executor):
                     e_task = asyncio.create_task(self._stdout_eof_event.wait())
                     waiters.add(e_task)
                     extra_tasks.append(e_task)
-                if not phase2 and prompt_fut is not None and not prompt_fut.done():
-                    waiters.add(prompt_fut)
+                if not phase2 and active_fut is not None and not active_fut.done():
+                    waiters.add(active_fut)
                 if self._turn_wake_event is not None:
                     self._turn_wake_event.clear()
                     w_task = asyncio.create_task(self._turn_wake_event.wait())
@@ -3075,47 +3101,89 @@ class AcpExecutor(Executor):
                 # check prevents a colliding request from mis-resolving our future.
                 if msg_id is not None and "method" not in msg and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
+                    # Wire-order single writer: if the pending steer's new prompt
+                    # settles before the active prompt (rejected error or immediate
+                    # ack), clear _pending_steer here so a subsequent end_turn on
+                    # the active prompt never transfers ownership to a settled RPC.
+                    if self._pending_steer is not None and msg_id == self._pending_steer[1]:
+                        self._pending_steer = None
                     was_active_prompt = msg_id == self._active_prompt_request_id
+                    handed_off = False
                     if was_active_prompt:
-                        self._active_prompt_request_id = None
-                        # run_turn may already be cancelled when the response arrives.
                         error_msg = _prompt_response_error_message(msg)
-                        if error_msg is not None:
-                            error = msg.get("error") if isinstance(msg, dict) else None
+                        pending_steer = (
+                            self._pending_steer
+                            if self._pending_steer is not None and self._pending_steer[0] == msg_id
+                            else None
+                        )
+                        if pending_steer is not None:
+                            self._pending_steer = None
+                        result_obj = msg.get("result", {}) if isinstance(msg, dict) else {}
+                        stop_reason = (
+                            result_obj.get("stopReason") if isinstance(result_obj, dict) else None
+                        )
+                        if (
+                            pending_steer is not None
+                            and error_msg is None
+                            and stop_reason == "end_turn"
+                        ):
+                            _, new_req_id, new_fut = pending_steer
+                            self._active_prompt_request_id = new_req_id
+                            self._active_prompt_future = new_fut
+                            self._handed_off_prompts[msg_id] = (new_req_id, new_fut, msg)
+                            self._handoff_fallback[new_req_id] = msg
+                            handed_off = True
                             logger.debug(
-                                "acp[%s] session/prompt %s error code=%s message=%s",
+                                "acp[%s] session/prompt %s handed off to steer %s",
                                 self._config.name,
                                 msg_id,
-                                error.get("code") if isinstance(error, dict) else None,
-                                error_msg,
+                                new_req_id,
                             )
                         else:
-                            result = msg.get("result", {})
-                            reason = result.get("stopReason") if isinstance(result, dict) else None
-                            logger.debug(
-                                "acp[%s] session/prompt %s stopReason=%s",
-                                self._config.name,
-                                msg_id,
-                                reason,
-                            )
-                            if (
-                                reason == "end_turn"
-                                and self._reader_agy_bg_work is not None
-                                and self._reader_agy_bg_work.has_live()
-                                and (
-                                    self._turn_cancel_event is None
-                                    or not self._turn_cancel_event.is_set()
+                            self._active_prompt_request_id = None
+                            self._active_prompt_future = None
+                            # run_turn may already be cancelled when the response arrives.
+                            if error_msg is not None:
+                                error = msg.get("error") if isinstance(msg, dict) else None
+                                logger.debug(
+                                    "acp[%s] session/prompt %s error code=%s message=%s",
+                                    self._config.name,
+                                    msg_id,
+                                    error.get("code") if isinstance(error, dict) else None,
+                                    error_msg,
                                 )
-                            ):
-                                self._post_prompt_deadline = (
-                                    self._now() + _AGY_BACKGROUND_WAIT_SECONDS
+                            else:
+                                result = msg.get("result", {})
+                                reason = (
+                                    result.get("stopReason") if isinstance(result, dict) else None
                                 )
-                                self._post_prompt_wait_active = True
-                                self._wake_turn()
+                                logger.debug(
+                                    "acp[%s] session/prompt %s stopReason=%s",
+                                    self._config.name,
+                                    msg_id,
+                                    reason,
+                                )
+                                if (
+                                    reason == "end_turn"
+                                    and self._reader_agy_bg_work is not None
+                                    and self._reader_agy_bg_work.has_live()
+                                    and (
+                                        self._turn_cancel_event is None
+                                        or not self._turn_cancel_event.is_set()
+                                    )
+                                ):
+                                    self._post_prompt_deadline = (
+                                        self._now() + _AGY_BACKGROUND_WAIT_SECONDS
+                                    )
+                                    self._post_prompt_wait_active = True
+                                    self._wake_turn()
                     if not fut.done():
                         fut.set_result(msg)
-                    if was_active_prompt:
-                        await self._queue.put({"_omnigent_prompt_done": msg_id})
+                    if handed_off:
+                        self._wake_turn()
+                        self._queue.put_nowait({"_omnigent_prompt_handoff": msg_id})
+                    elif was_active_prompt:
+                        self._queue.put_nowait({"_omnigent_prompt_done": msg_id})
                 else:
                     params = msg.get("params", {})
                     update = params.get("update", {}) if isinstance(params, dict) else {}
@@ -4975,6 +5043,198 @@ class AcpExecutor(Executor):
     def supports_streaming(self) -> bool:
         return True
 
+    def supports_live_message_queue(self) -> bool:
+        """Whether mid-turn steering via concurrent ``session/prompt`` is supported."""
+        return self._is_agy_command()
+
+    def preserves_message_content_blocks(self) -> bool:
+        """Keep image/file blocks intact when steering an Antigravity ACP turn."""
+        return self.supports_live_message_queue()
+
+    def _prompt_blocks_for_enqueued_content(
+        self, content: EnqueuedContent
+    ) -> list[_AcpJsonObject]:
+        if isinstance(content, str):
+            return [{"type": "text", "text": content}] if content else []
+        if isinstance(content, list):
+            return self._ordered_prompt_blocks(content, image_supported=self._image_supported)
+        text = str(content)
+        return [{"type": "text", "text": text}] if text else []
+
+    async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
+        """Steer an active Antigravity ACP turn via a concurrent ``session/prompt``.
+
+        ``agy acp`` handles a ``session/prompt`` arriving during a running turn by
+        immediately resolving the prior prompt RPC (``stopReason: "end_turn"``) and
+        continuing the turn under the new prompt RPC.
+        """
+        del session_key
+        if not self.supports_live_message_queue():
+            return False
+        prompt_blocks = self._prompt_blocks_for_enqueued_content(content)
+        if not prompt_blocks:
+            return False
+        async with self._steer_lock:
+            loop = asyncio.get_running_loop()
+            async with self._write_lock:
+                if (
+                    self._proc is None
+                    or self._proc.stdin is None
+                    or self._proc.returncode is not None
+                    or self._session_id is None
+                    or self._is_stdout_closed()
+                    or self._post_prompt_wait_active
+                    or self._cancel_grace_deadline is not None
+                    or (self._turn_cancel_event is not None and self._turn_cancel_event.is_set())
+                ):
+                    return False
+                old_req_id = self._active_prompt_request_id
+                old_fut = self._active_prompt_future
+                if (
+                    old_req_id is None
+                    or old_fut is None
+                    or old_fut.done()
+                    or self._pending_steer is not None
+                ):
+                    return False
+
+                new_req_id = self._rpc_id + 1
+                encoded = (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": new_req_id,
+                            "method": _AGENT_METHOD_SESSION_PROMPT,
+                            "params": {
+                                "sessionId": self._session_id,
+                                "prompt": prompt_blocks,
+                                "_meta": {_META_INPUT_ITEM_ID: None},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                self._rpc_id = new_req_id
+                new_fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
+                new_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                self._pending[new_req_id] = new_fut
+                pending_entry = (old_req_id, new_req_id, new_fut)
+                self._pending_steer = pending_entry
+                wrote_bytes = False
+                try:
+                    wrote_bytes = True
+                    self._proc.stdin.write(encoded)
+                    await self._proc.stdin.drain()
+                except asyncio.CancelledError as exc:
+                    if not wrote_bytes:
+                        if self._pending_steer is pending_entry:
+                            self._pending_steer = None
+                        self._pending.pop(new_req_id, None)
+                        raise
+                    if new_fut.done() and not new_fut.cancelled():
+                        try:
+                            new_resp = new_fut.result()
+                        except Exception:  # noqa: BLE001
+                            raise InjectionDeliveryAmbiguous(
+                                f"ACP agent {self._config.name!r} cancelled after steer write"
+                            ) from exc
+                        return _prompt_response_error_message(new_resp) is None
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} cancelled while writing steer"
+                    ) from exc
+                except Exception as exc:
+                    if not wrote_bytes:
+                        if self._pending_steer is pending_entry:
+                            self._pending_steer = None
+                        self._pending.pop(new_req_id, None)
+                        logger.debug("acp[%s] steer send failed: %s", self._config.name, exc)
+                        return False
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} transport failed while writing steer: "
+                        f"{exc}"
+                    ) from exc
+
+            eof_waiter: asyncio.Task[bool] | None = (
+                asyncio.create_task(self._stdout_eof_event.wait())
+                if self._stdout_eof_event is not None
+                else None
+            )
+            wait_targets: set[asyncio.Future[Any]] = {old_fut, new_fut}
+            if eof_waiter is not None:
+                wait_targets.add(eof_waiter)
+            try:
+                done, _ = await asyncio.wait(
+                    wait_targets,
+                    timeout=_ACP_STEER_CONFIRM_TIMEOUT_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError as exc:
+                if new_fut.done() and not new_fut.cancelled():
+                    try:
+                        new_resp = new_fut.result()
+                    except Exception:  # noqa: BLE001
+                        raise InjectionDeliveryAmbiguous(
+                            f"ACP agent {self._config.name!r} cancelled awaiting steer"
+                        ) from exc
+                    return _prompt_response_error_message(new_resp) is None
+                raise InjectionDeliveryAmbiguous(
+                    f"ACP agent {self._config.name!r} cancelled awaiting steer confirmation"
+                ) from exc
+            finally:
+                if eof_waiter is not None and not eof_waiter.done():
+                    eof_waiter.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await eof_waiter
+
+            if not done:
+                raise InjectionDeliveryAmbiguous(
+                    f"ACP agent {self._config.name!r} did not confirm concurrent "
+                    f"session/prompt steer within {_ACP_STEER_CONFIRM_TIMEOUT_SECONDS:g}s"
+                )
+
+            if new_fut.done():
+                try:
+                    new_resp = new_fut.result()
+                except Exception as exc:
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} transport closed before confirming steer"
+                    ) from exc
+                err_msg = _prompt_response_error_message(new_resp)
+                if err_msg is not None:
+                    logger.debug(
+                        "acp[%s] concurrent session/prompt steer rejected: %s",
+                        self._config.name,
+                        err_msg,
+                    )
+                    return False
+                return True
+
+            if old_fut.done():
+                try:
+                    old_resp = old_fut.result()
+                except Exception as exc:
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} transport closed during steer handoff"
+                    ) from exc
+                if _prompt_response_error_message(old_resp) is not None:
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} errored prior prompt during handoff"
+                    )
+                old_result = old_resp.get("result", {}) if isinstance(old_resp, dict) else {}
+                old_stop_reason = (
+                    old_result.get("stopReason") if isinstance(old_result, dict) else None
+                )
+                if old_stop_reason != "end_turn":
+                    raise InjectionDeliveryAmbiguous(
+                        f"ACP agent {self._config.name!r} ended prior prompt with "
+                        f"{old_stop_reason!r} during steer handoff"
+                    )
+                return True
+
+            raise InjectionDeliveryAmbiguous(
+                f"ACP agent {self._config.name!r} closed stdout before confirming steer"
+            )
+
     def preserves_empty_initiating_message(self) -> bool:
         """Keep the initiating item identity even when its ACP prompt is empty."""
         return True
@@ -5077,7 +5337,12 @@ class AcpExecutor(Executor):
                 out[omni_key] = value
         return out or None
 
-    def _usage_with_active_model(self, result: _AcpJsonObject) -> dict[str, Any] | None:
+    def _usage_with_active_model(
+        self,
+        result: _AcpJsonObject,
+        *,
+        accumulated: dict[str, int] | None = None,
+    ) -> dict[str, Any] | None:
         """Usage from the result, tagged with the active model for cost attribution.
 
         ACP ``result.usage`` carries token counts but no model id, so the server
@@ -5089,9 +5354,13 @@ class AcpExecutor(Executor):
         agent already reported one on the result.
 
         :param result: The ACP ``session/prompt`` result object.
+        :param accumulated: Prior step usage accumulated across steer handoffs
+            within the same turn.
         :returns: The usage dict (with ``model`` when known), or ``None``.
         """
-        usage = self._usage_from_result(result)
+        merged: dict[str, int] = dict(accumulated) if accumulated else {}
+        _accumulate_acp_usage(merged, self._usage_from_result(result))
+        usage: dict[str, Any] | None = dict(merged) if merged else None
         if self._active_model:
             usage = {"model": self._active_model, **(usage or {})}
         return usage
@@ -5115,9 +5384,14 @@ class AcpExecutor(Executor):
                 )
         return self._context_tokens
 
-    def _turn_usage(self, result: _AcpJsonObject) -> dict[str, Any] | None:
+    def _turn_usage(
+        self,
+        result: _AcpJsonObject,
+        *,
+        accumulated: dict[str, int] | None = None,
+    ) -> dict[str, Any] | None:
         """Build final ``TurnComplete.usage`` with context fill and window readings."""
-        base = self._usage_with_active_model(result)
+        base = self._usage_with_active_model(result, accumulated=accumulated)
         context_tokens = self._resolve_context_tokens(base)
         out: dict[str, Any] = dict(base) if base else {}
         if context_tokens is not None:
@@ -5187,7 +5461,11 @@ class AcpExecutor(Executor):
         self._pending_read_backfills.clear()
         self._tainted_interaction_calls.clear()
         self._observed_terminal_calls.clear()
+        self._active_prompt_request_id = None
+        self._active_prompt_future = None
         self._turn_prompt_id = None
+        self._pending_steer = None
+        self._handed_off_prompts.clear()
         self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
@@ -5593,6 +5871,7 @@ class AcpExecutor(Executor):
         )
         try:
             while not check_task.done():
+                active_fut = self._active_prompt_future or prompt_fut
                 if not self._can_backfill_read(
                     expected_session_id=expected_session_id,
                     update_session_id=update_session_id,
@@ -5601,11 +5880,11 @@ class AcpExecutor(Executor):
                     phase2=phase2,
                     deadline=deadline,
                     cancel_event=cancel_event,
-                    prompt_fut=prompt_fut,
+                    prompt_fut=active_fut,
                 ):
                     break
                 if self._is_stdout_closed() and (
-                    phase2 or prompt_fut is None or not prompt_fut.done()
+                    phase2 or active_fut is None or not active_fut.done()
                 ):
                     break
                 effective_deadline = (
@@ -5632,13 +5911,13 @@ class AcpExecutor(Executor):
                     waiters.add(tc_task)
                     extra_tasks.append(tc_task)
                 if self._stdout_eof_event is not None and (
-                    phase2 or prompt_fut is None or not prompt_fut.done()
+                    phase2 or active_fut is None or not active_fut.done()
                 ):
                     e_task = asyncio.create_task(self._stdout_eof_event.wait())
                     waiters.add(e_task)
                     extra_tasks.append(e_task)
-                if not phase2 and prompt_fut is not None and not prompt_fut.done():
-                    waiters.add(prompt_fut)
+                if not phase2 and active_fut is not None and not active_fut.done():
+                    waiters.add(active_fut)
                 if self._turn_wake_event is not None:
                     self._turn_wake_event.clear()
                     w_task = asyncio.create_task(self._turn_wake_event.wait())
@@ -6487,7 +6766,10 @@ class AcpExecutor(Executor):
         rather than lost, so the model it names and its option id are current.
         """
         self._active_prompt_request_id = None
+        self._active_prompt_future = None
         self._turn_prompt_id = None
+        self._pending_steer = None
+        self._handed_off_prompts.clear()
         self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
@@ -6867,11 +7149,13 @@ class AcpExecutor(Executor):
 
         self._rpc_id += 1
         req_id = self._rpc_id
+        turn_prompt_id = req_id
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
-        self._turn_prompt_id = req_id
+        self._active_prompt_future = fut
+        self._turn_prompt_id = turn_prompt_id
         raw_turn_tier = config.extra.get("permission_tier") if config is not None else None
         if isinstance(raw_turn_tier, str) and raw_turn_tier:
             self._turn_permission_tier = raw_turn_tier
@@ -6930,6 +7214,8 @@ class AcpExecutor(Executor):
                 yield TextChunk(text=notice)
 
             prompt_result: _AcpJsonObject | None = None
+            handoff_usage: dict[str, int] = {}
+            fallback_usage_counted = False
             bg_deadline: float | None = None
             settle_deadline: float | None = None
             prompt_marker_seen = False
@@ -6938,6 +7224,16 @@ class AcpExecutor(Executor):
             agy_error_notice: TextChunk | None = None
 
             while True:
+                while req_id in self._handed_off_prompts:
+                    new_req_id, new_fut, old_resp = self._handed_off_prompts.pop(req_id)
+                    old_result = old_resp.get("result", {}) if isinstance(old_resp, dict) else {}
+                    if isinstance(old_result, dict):
+                        _accumulate_acp_usage(handoff_usage, self._usage_from_result(old_result))
+                    req_id = new_req_id
+                    fut = new_fut
+                    prompt_marker_seen = False
+                    prompt_wait_declined = False
+                    deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
                 # Enter AG background wait in wire order at the prompt marker so burst
                 # post-prompt frames are not dropped; ordinary turns still drain the queue
                 # completely before emitting TurnComplete or ExecutorError.
@@ -6950,6 +7246,8 @@ class AcpExecutor(Executor):
                     prompt_marker_seen = False
                     if self._active_prompt_request_id == req_id:
                         self._active_prompt_request_id = None
+                    if self._active_prompt_future is fut:
+                        self._active_prompt_future = None
                     try:
                         response = fut.result()
                     except Exception as exc:
@@ -6962,15 +7260,23 @@ class AcpExecutor(Executor):
                         return
                     error_msg = _prompt_response_error_message(response)
                     if error_msg is not None:
-                        self._post_prompt_wait_active = False
-                        self._post_prompt_deadline = None
-                        if marker_triggered and not self._queue.empty():
-                            prompt_wait_declined = True
-                            continue
-                        if "Session not found" in error_msg:
-                            self._reset_session_state()
-                        yield ExecutorError(message=error_msg, retryable=True)
-                        return
+                        fallback_msg = self._handoff_fallback.get(req_id)
+                        if fallback_msg is not None:
+                            # Prior prompt already ended cleanly; keep its fallback across
+                            # queue-drain retries so normal completion and background wait run.
+                            response = fallback_msg
+                            fallback_usage_counted = True
+                            error_msg = None
+                        else:
+                            self._post_prompt_wait_active = False
+                            self._post_prompt_deadline = None
+                            if marker_triggered and not self._queue.empty():
+                                prompt_wait_declined = True
+                                continue
+                            if "Session not found" in error_msg:
+                                self._reset_session_state()
+                            yield ExecutorError(message=error_msg, retryable=True)
+                            return
                     result = response.get("result", {}) if isinstance(response, dict) else {}
                     stop_reason = result.get("stopReason") if isinstance(result, dict) else None
                     if (
@@ -6980,7 +7286,11 @@ class AcpExecutor(Executor):
                         and not cancel_event.is_set()
                         and bg_work.has_live()
                     ):
-                        prompt_result = result if isinstance(result, dict) else {}
+                        prompt_result = (
+                            {}
+                            if fallback_usage_counted
+                            else (result if isinstance(result, dict) else {})
+                        )
                         if self._post_prompt_deadline is None:
                             self._post_prompt_deadline = self._now() + _AGY_BACKGROUND_WAIT_SECONDS
                         bg_deadline = self._post_prompt_deadline
@@ -6993,7 +7303,11 @@ class AcpExecutor(Executor):
                     if marker_triggered and not self._queue.empty():
                         prompt_wait_declined = True
                         continue
-                    prompt_result = result if isinstance(result, dict) else None
+                    prompt_result = (
+                        ({} if fallback_usage_counted else result)
+                        if isinstance(result, dict)
+                        else ({} if handoff_usage else None)
+                    )
                     break
 
                 if prompt_result is not None:
@@ -7099,6 +7413,9 @@ class AcpExecutor(Executor):
                         if notification is None:
                             continue
 
+                if notification.get("_omnigent_prompt_handoff") is not None:
+                    continue
+
                 if notification.get("_omnigent_prompt_done") == req_id:
                     prompt_marker_seen = True
                     continue
@@ -7166,7 +7483,9 @@ class AcpExecutor(Executor):
                                     _notify_turn_progress()
                         in_phase2 = prompt_result is not None
                         if in_phase2:
-                            wire_prompt_id = req_id if self._turn_accepts_permissions else None
+                            wire_prompt_id = (
+                                turn_prompt_id if self._turn_accepts_permissions else None
+                            )
                         elif (
                             not prompt_wait_declined
                             and not cancel_event.is_set()
@@ -7177,7 +7496,7 @@ class AcpExecutor(Executor):
                                 or self._now() < self._post_prompt_deadline
                             )
                         ):
-                            wire_prompt_id = req_id
+                            wire_prompt_id = turn_prompt_id
                         else:
                             wire_prompt_id = None
                         events = self._handle_session_update(
@@ -7290,7 +7609,11 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
 
-            usage = self._turn_usage(prompt_result) if prompt_result is not None else None
+            usage = (
+                self._turn_usage(prompt_result, accumulated=handoff_usage)
+                if prompt_result is not None
+                else (self._turn_usage({}, accumulated=handoff_usage) if handoff_usage else None)
+            )
             if self._active_mode and self._active_mode != reported_mode:
                 yield SessionModeChanged(
                     mode=self._active_mode,
@@ -7327,8 +7650,13 @@ class AcpExecutor(Executor):
                 await asyncio.gather(*permission_requests, return_exceptions=True)
             if self._active_prompt_request_id == req_id and self._cancel_grace_deadline is None:
                 self._active_prompt_request_id = None
-            if self._turn_prompt_id == req_id:
+            if self._active_prompt_future is fut and self._cancel_grace_deadline is None:
+                self._active_prompt_future = None
+            if self._turn_prompt_id == turn_prompt_id:
                 self._turn_prompt_id = None
+            self._pending_steer = None
+            self._handed_off_prompts.clear()
+            self._handoff_fallback.clear()
             self._turn_permission_tier = None
             self._turn_host_permission_full = False
             self._post_prompt_wait_active = False
@@ -7651,7 +7979,10 @@ class AcpExecutor(Executor):
                     )
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
+        self._active_prompt_future = None
         self._turn_prompt_id = None
+        self._pending_steer = None
+        self._handed_off_prompts.clear()
         self._turn_permission_tier = None
         self._turn_host_permission_full = False
         self._post_prompt_wait_active = False
