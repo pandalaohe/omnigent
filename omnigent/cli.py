@@ -118,6 +118,7 @@ from omnigent.host.local_server import (
     _pid_alive,
     consume_failed_server_log_tail,
     ensure_local_omnigent_server,
+    find_untracked_local_server_pid,
     local_server_status,
     local_server_still_serves,
     local_server_url_if_healthy,
@@ -3186,6 +3187,12 @@ def _terminate_host_unit(record: _HostDaemonRecord, *, reason: str) -> None:
         ``"config changed (auth)"`` or ``"host tunnel is offline"``.
     :returns: None.
     """
+    _ensure_not_inside_host_tree(
+        action=f"{cli_invocation()} host",
+        daemon_records=[record],
+        check_local_server=record.mode == "local",
+        check_session_env=False,
+    )
     click.echo(
         f"Restarting host daemon for {_host_display_url(record.target)!r} ({reason}).", err=True
     )
@@ -5427,6 +5434,67 @@ def server(
             clear_local_server_record()
 
 
+def _ensure_not_inside_host_tree(
+    *,
+    action: str,
+    service: HostService | None = None,
+    services: Sequence[HostService] = (),
+    daemon_records: Sequence[_HostDaemonRecord] = (),
+    extra_pids: Sequence[int] | set[int] = (),
+    check_local_server: bool = False,
+    check_session_env: bool = True,
+    allow_if_other_daemon_is_ancestor: Sequence[_HostDaemonRecord] = (),
+) -> None:
+    """Refuse to run a host-stopping command from inside the host it would stop."""
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.host.service import HostServiceError, ensure_not_inside_host_tree
+
+    try:
+        ensure_not_inside_host_tree(
+            action=action,
+            service=service,
+            services=services,
+            daemon_records=daemon_records,
+            extra_pids=extra_pids,
+            check_local_server=check_local_server,
+            check_session_env=check_session_env,
+            allow_if_other_daemon_is_ancestor=allow_if_other_daemon_is_ancestor,
+        )
+    except HostServiceError as exc:
+        error = click.ClickException(str(exc))
+        setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise error from exc
+
+
+def _uninstall_pidfile_pids(state_home: Path) -> set[int]:
+    """Collect PIDs that ``scripts/uninstall_oss.sh`` will signal from state pidfiles."""
+    pids: set[int] = set()
+    if not state_home.is_dir():
+        return pids
+    candidates: list[Path] = []
+    for sub in ("run", "daemons", "runners", "local_server"):
+        root = state_home / sub
+        if root.is_dir():
+            for path in root.rglob("*"):
+                if path.is_file() and (path.suffix == ".pid" or path.name == "local_server.pid"):
+                    candidates.append(path)
+    for direct in ("local_server.pid", "host.pid"):
+        path = state_home / direct
+        if path.is_file():
+            candidates.append(path)
+    for pidfile in candidates:
+        try:
+            first_line = pidfile.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        match = re.match(r"^(\d+)", first_line)
+        if match:
+            pid = int(match.group(1))
+            if pid > 0:
+                pids.add(pid)
+    return pids
+
+
 def _stop_local_server_and_daemon(*, force: bool) -> bool:
     """Stop the background Omnigent server and the local host daemon that owns it.
 
@@ -5521,6 +5589,22 @@ def server_stop(force: bool) -> None:
         does not exit on SIGTERM.
     :returns: None.
     """
+    from omnigent.host.service import running_in_omnigent_session_env
+
+    local_record = _find_daemon_record(_LOCAL_DAEMON_MARKER)
+    local_records = [local_record] if local_record is not None else []
+    has_live_local = running_in_omnigent_session_env() and (
+        (local_record is not None and _pid_is_recorded_daemon(local_record))
+        or local_server_url_if_healthy() is not None
+        or find_untracked_local_server_pid() is not None
+    )
+    _ensure_not_inside_host_tree(
+        action=f"{cli_invocation()} server stop",
+        daemon_records=local_records,
+        check_local_server=True,
+        check_session_env=has_live_local,
+        allow_if_other_daemon_is_ancestor=_list_daemon_records(),
+    )
     if _stop_local_server_and_daemon(force=force):
         click.echo("Stopped the background server.")
     else:
@@ -5654,9 +5738,23 @@ def stop(force: bool) -> None:
         do not exit on SIGTERM.
     :returns: None.
     """
+    from omnigent.host.service import running_in_omnigent_session_env
+
+    records = _list_daemon_records()
+    has_live_target = running_in_omnigent_session_env() and (
+        any(_pid_is_recorded_daemon(record) for record in records)
+        or local_server_url_if_healthy() is not None
+        or find_untracked_local_server_pid() is not None
+    )
+    _ensure_not_inside_host_tree(
+        action=f"{cli_invocation()} stop",
+        daemon_records=records,
+        check_local_server=True,
+        check_session_env=has_live_target,
+    )
     stopped = 0
     failures: list[str] = []
-    for record in _list_daemon_records():
+    for record in records:
         # Terminating the daemon reaps its runners (orphan-watchdog), so the
         # off-switch doesn't need the graceful per-session HTTP stop that
         # `host stop` does — that keeps teardown quiet and dependency-free.
@@ -5980,6 +6078,19 @@ def uninstall(
             snapshot = installed_user_host_service()
             preview = dry_run or not yes
             if not preview:
+                from omnigent.host.service import current_platform_host_service
+
+                target_service = (
+                    snapshot[0]
+                    if snapshot is not None
+                    else (current_platform_host_service() if sys.platform == "win32" else None)
+                )
+                _ensure_not_inside_host_tree(
+                    action=f"{cli_invocation()} uninstall",
+                    service=target_service,
+                    daemon_records=_list_daemon_records(),
+                    check_session_env=snapshot is not None,
+                )
                 disable_user_host_service()
         except HostServiceError as exc:
             raise click.ClickException(str(exc)) from exc
@@ -6047,6 +6158,23 @@ def uninstall(
             raise SystemExit(3)
         click.echo("No Omnigent install detected; nothing to uninstall.", err=True)
         raise SystemExit(3)
+
+    if not effective_dry_run:
+        from omnigent.host.service import HostService
+
+        ledger_services = [
+            HostService(kind=entry.kind, path=Path(entry.path), label=entry.label)
+            for entry in ledger.entries.launch_agents
+            if entry.kind in ("launchd", "systemd_user")
+        ]
+        _ensure_not_inside_host_tree(
+            action=f"{cli_invocation()} uninstall",
+            services=ledger_services,
+            daemon_records=_list_daemon_records(),
+            extra_pids=_uninstall_pidfile_pids(data_dir()),
+            check_local_server=True,
+            check_session_env=True,
+        )
 
     script_path = _uninstall_script_path()
     args = [str(script_path)]
@@ -6248,6 +6376,13 @@ def _upgrade_host_service(*, force: bool) -> Iterator[None]:
     except HostServiceError as exc:
         raise click.ClickException(str(exc)) from exc
     if IS_WINDOWS:
+        _ensure_not_inside_host_tree(
+            action=f"{cli_invocation(name='omni')} up",
+            service=snapshot[0] if snapshot is not None else None,
+            daemon_records=_list_daemon_records(),
+            check_local_server=True,
+            check_session_env=True,
+        )
         with _upgrade_windows_host_service(snapshot, force=force):
             yield
         return
@@ -6262,6 +6397,28 @@ def _upgrade_host_service(*, force: bool) -> Iterator[None]:
                     refresh_env = {**os.environ, WRAPPER_COMMAND_ENV: wrapper}
         except HostServiceError as exc:
             raise click.ClickException(str(exc)) from exc
+    posix_targets: list[_HostDaemonRecord] = []
+    seen_pids: set[int] = set()
+    for target in (
+        _LOCAL_DAEMON_MARKER,
+        *(
+            [_normalize_daemon_target(snapshot[1])]
+            if snapshot is not None and snapshot[1] is not None
+            else []
+        ),
+    ):
+        record = _find_daemon_record(target)
+        if record is not None and record.pid not in seen_pids:
+            seen_pids.add(record.pid)
+            posix_targets.append(record)
+    _ensure_not_inside_host_tree(
+        action=f"{cli_invocation(name='omni')} up",
+        service=snapshot[0] if snapshot is not None else None,
+        daemon_records=posix_targets,
+        check_local_server=True,
+        check_session_env=True,
+        allow_if_other_daemon_is_ancestor=_list_daemon_records(),
+    )
     _drain_and_stop_local_server(force=force)
     if snapshot is None:
         yield
@@ -12329,6 +12486,8 @@ def host_enable(
     from omnigent.host.service import (
         HostServiceError,
         enable_user_host_service,
+        installed_user_host_service,
+        running_in_omnigent_session_env,
         validate_user_host_service,
     )
 
@@ -12341,6 +12500,32 @@ def host_enable(
 
     target = _normalize_daemon_target(resolved_server)
     record = _find_daemon_record(target)
+    from omnigent.host.service import current_platform_host_service
+
+    installed_snapshot: tuple[HostService, str | None] | None = None
+    target_service: HostService | None = None
+    if not IS_WINDOWS or sys.platform == "win32":
+        with contextlib.suppress(HostServiceError):
+            installed_snapshot = installed_user_host_service()
+        target_service = (
+            installed_snapshot[0]
+            if installed_snapshot is not None
+            else current_platform_host_service()
+        )
+    service_present = installed_snapshot is not None or (
+        target_service is not None and target_service.path.exists()
+    )
+    if record is not None or target_service is not None:
+        check_env = running_in_omnigent_session_env() and (
+            (record is not None and _pid_is_recorded_daemon(record)) or service_present
+        )
+        _ensure_not_inside_host_tree(
+            action=f"{cli_invocation()} host enable",
+            service=target_service,
+            daemon_records=[record] if record is not None else (),
+            check_session_env=check_env,
+            allow_if_other_daemon_is_ancestor=_list_daemon_records(),
+        )
     if record is not None:
         # Replacing the daemon kills its runners, so let running turns finish first.
         if not force and _daemon_owner_is_live(record):
@@ -12389,8 +12574,48 @@ def host_enable(
 @host.command("disable")
 def host_disable() -> None:
     """Stop and remove the current user's host system service."""
-    from omnigent.host.service import HostServiceError, disable_user_host_service
+    from omnigent.host.service import (
+        HostServiceError,
+        current_platform_host_service,
+        disable_user_host_service,
+        installed_user_host_service,
+    )
 
+    snapshot: tuple[HostService, str | None] | None = None
+    with contextlib.suppress(HostServiceError):
+        snapshot = installed_user_host_service()
+    target_service = (
+        snapshot[0]
+        if snapshot is not None
+        else (
+            current_platform_host_service()
+            if (not IS_WINDOWS or sys.platform == "win32")
+            else None
+        )
+    )
+    service_present = snapshot is not None or (
+        target_service is not None and target_service.path.exists()
+    )
+    if target_service is not None:
+        service_daemons: list[_HostDaemonRecord] = []
+        if IS_WINDOWS:
+            service_daemons = list(_list_daemon_records())
+        elif snapshot is not None:
+            target_key = (
+                _normalize_daemon_target(snapshot[1])
+                if snapshot[1] is not None
+                else _LOCAL_DAEMON_MARKER
+            )
+            matched = _find_daemon_record(target_key)
+            if matched is not None:
+                service_daemons = [matched]
+        _ensure_not_inside_host_tree(
+            action=f"{cli_invocation()} host disable",
+            service=target_service,
+            daemon_records=service_daemons,
+            check_session_env=service_present,
+            allow_if_other_daemon_is_ancestor=_list_daemon_records(),
+        )
     try:
         service = disable_user_host_service()
     except HostServiceError as exc:
@@ -12856,6 +13081,17 @@ def host_stop(
     if not records:
         click.echo("No matching host daemon found.")
         return
+    from omnigent.host.service import running_in_omnigent_session_env
+
+    has_live_target = running_in_omnigent_session_env() and any(
+        _pid_is_recorded_daemon(record) for record in records
+    )
+    _ensure_not_inside_host_tree(
+        action=f"{cli_invocation()} host stop",
+        daemon_records=records,
+        check_session_env=has_live_target,
+        allow_if_other_daemon_is_ancestor=_list_daemon_records(),
+    )
     stopped_local_daemon = False
     for record in records:
         stopped = 0

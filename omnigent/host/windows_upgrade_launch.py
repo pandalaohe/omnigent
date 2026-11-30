@@ -44,14 +44,20 @@ def launch(
     info: _InstalledWheelInfo, target: str, *, extras: tuple[str, ...], force: bool, dry_run: bool
 ) -> None:
     from omnigent import cli
-    from omnigent.host.service import installed_user_host_service
+    from omnigent.host.daemon_lifecycle import read_daemon_records
+    from omnigent.host.service import (
+        HostService,
+        ensure_not_inside_host_tree,
+        installed_user_host_service,
+    )
 
-    if (
-        os.environ.get("OMNIGENT_RUNNER_ID")
-        or os.environ.get("OMNIGENT_SESSION_ID")
-        or os.environ.get("OMNIGENT") == "1"
-    ):
-        raise RuntimeError("Run `omni up` from a PowerShell window outside Omnigent.")
+    ensure_not_inside_host_tree(
+        action="omni up",
+        service=HostService("windows_task", Path(), ""),
+        daemon_records=read_daemon_records(base_dir=data_dir()),
+        check_local_server=True,
+        check_session_env=True,
+    )
     uv = windows_upgrade.resolve_uv_executable()
     prefix = Path(sys.prefix)
     launchers = windows_upgrade.installed_launchers()

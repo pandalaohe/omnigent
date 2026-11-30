@@ -184,6 +184,74 @@ def test_upgrade_inside_detached_runner_is_refused(
     assert runner.alive
 
 
+@pytest.mark.parametrize(
+    "ancestor_args",
+    [
+        ["/opt/tools/omnigent/Scripts/python.exe", "-P", "-m", "omnigent.runner._zygote"],
+        ["/opt/bin/wrapper.exe", "omni", "host-service-entry", "--local"],
+    ],
+)
+def test_upgrade_inside_zygote_or_wrapper_service_entry_is_refused(
+    monkeypatch: pytest.MonkeyPatch, process_table: list[Process], ancestor_args: list[str]
+) -> None:
+    ancestor = Process(25, ancestor_args)
+    monkeypatch.setattr(windows.psutil.Process, "parents", lambda _: [ancestor])
+    process_table.append(ancestor)
+    with pytest.raises(RuntimeError, match="outside the Host"):
+        windows.capture_host_tree(include_install_users=True)
+    assert ancestor.alive
+
+
+def test_upgrade_inside_recorded_daemon_outside_prefix_is_refused(
+    monkeypatch: pytest.MonkeyPatch, process_table: list[Process], tmp_path: Path
+) -> None:
+    from omnigent.host import daemon_lifecycle
+
+    trampoline = Process(35, ["/opt/base-python/python.exe", "host"])
+    record = daemon_lifecycle.HostDaemonRecord(
+        pid=35,
+        target="https://example.test",
+        mode="server",
+        server_url="https://example.test",
+        log_path=None,
+        started_at=35,
+    )
+    monkeypatch.setattr(daemon_lifecycle, "read_daemon_records", lambda: [record])
+    monkeypatch.setattr(windows.psutil.Process, "parents", lambda _: [trampoline])
+    process_table.append(trampoline)
+    with pytest.raises(RuntimeError, match="outside the Host"):
+        windows.capture_host_tree(
+            include_install_users=True,
+            prefix=tmp_path / "tools" / "omnigent",
+            bin_dir=tmp_path / "bin",
+        )
+    assert trampoline.alive
+
+
+def test_capture_ignores_python_c_ancestor_with_service_entry_text(
+    monkeypatch: pytest.MonkeyPatch, process_table: list[Process], tmp_path: Path
+) -> None:
+    """Unrelated ``python -c`` text mentioning ``-m omnigent.host.service_entry`` is allowed."""
+    benign_ancestor = Process(
+        45,
+        [
+            "/opt/other-python/python.exe",
+            "-c",
+            "pass",
+            "-m",
+            "omnigent.host.service_entry",
+        ],
+    )
+    monkeypatch.setattr(windows.psutil.Process, "parents", lambda _: [benign_ancestor])
+    process_table.append(benign_ancestor)
+    captured = windows.capture_host_tree(
+        include_install_users=True,
+        prefix=tmp_path / "tools" / "omnigent",
+        bin_dir=tmp_path / "bin",
+    )
+    assert captured == []
+
+
 def test_tree_that_will_not_exit_blocks_install(
     monkeypatch: pytest.MonkeyPatch, process_table: list[Process]
 ) -> None:
