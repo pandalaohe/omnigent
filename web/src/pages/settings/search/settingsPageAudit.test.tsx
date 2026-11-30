@@ -51,6 +51,8 @@ import {
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DETAIL_ENTRIES,
+  HARNESS_TERMINAL_ACCESS_ENTRIES,
+  HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   HARNESS_PLUGIN_ENTRIES,
   HARNESS_SKILL_ENTRIES,
   HARNESSES_GRID_ENTRY,
@@ -403,8 +405,10 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
   [
     ...ALL_HARNESSES.flatMap((harness) => [
       HARNESS_DETAIL_ENTRIES.entry(harness).id,
+      HARNESS_TERMINAL_ACCESS_ENTRIES.entry(harness).id,
       HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
     ]),
+    HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id,
     ...HARNESS_PLUGIN_ENTRIES.members.map((harness) => HARNESS_PLUGIN_ENTRIES.entry(harness).id),
     ...HARNESS_SKILL_ENTRIES.members.map((harness) => HARNESS_SKILL_ENTRIES.entry(harness).id),
     ...MCP_SERVER_LIST_ENTRIES.members.map((harness) => MCP_SERVER_LIST_ENTRIES.entry(harness).id),
@@ -550,6 +554,7 @@ const nestedPageIds = (harness: NativeHarnessId) => [
 /** A harness page's rows: its own, its credential card's, its MCP list's and its nested pages'. */
 const pageRowIds = (harness: NativeHarnessId) => [
   HARNESS_DETAIL_ENTRIES.entry(harness).id,
+  HARNESS_TERMINAL_ACCESS_ENTRIES.entry(harness).id,
   HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
   ...(isInventoryPageHarness(harness) ? [MCP_SERVER_LIST_ENTRIES.entry(harness).id] : []),
   ...nestedPageIds(harness),
@@ -567,6 +572,7 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
       .flatMap(pageRowIds)
       .map((id) => [id, ON_OTHER_PAGE]),
   ),
+  [HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id]: ON_OTHER_PAGE,
   ...Object.fromEntries(nestedPageIds(harness).map((id) => [id, NESTED_PAGE_CLOSED])),
 });
 

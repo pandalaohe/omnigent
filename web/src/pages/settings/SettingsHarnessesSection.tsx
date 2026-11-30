@@ -65,6 +65,7 @@ import { BackButton, HarnessCatalog } from "./HarnessCatalog";
 import { HarnessFixDialog } from "./HarnessFixDialog";
 import { AgentSettingsFolder } from "./AgentSettingsFolder";
 import { AgentModelList } from "./AgentModelList";
+import { AgentTerminalAccessCard } from "./AgentTerminalAccessCard";
 import {
   applyHarnessFixResult,
   harnessFixMode,
@@ -78,6 +79,8 @@ import {
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DESCRIPTIONS,
   HARNESS_DETAIL_ENTRIES,
+  HARNESS_TERMINAL_ACCESS_ENTRIES,
+  HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   type HarnessCredentialActionName,
   type HarnessFixActionName,
   harnessInventoryPage,
@@ -1057,11 +1060,23 @@ function HarnessDetail({
         )}
       </div>
     ) : null;
+  const terminalAccessCard = nativeId ? (
+    <SettingsOwner entry={HARNESS_TERMINAL_ACCESS_ENTRIES.entry(nativeId)}>
+      <AgentTerminalAccessCard harness={entry.harness} />
+    </SettingsOwner>
+  ) : (
+    <SettingsOwner entry={HARNESS_TERMINAL_ACCESS_OTHER_ENTRY}>
+      <AgentTerminalAccessCard harness={entry.harness} />
+    </SettingsOwner>
+  );
   if (host && status.reason === "platform-unsupported") {
     return (
       <>
         {header}
-        <p className="mt-6 text-sm text-muted-foreground">Not on Windows</p>
+        <div className="mt-6 flex flex-col gap-6">
+          {terminalAccessCard}
+          <p className="text-sm text-muted-foreground">Not on Windows</p>
+        </div>
       </>
     );
   }
@@ -1074,7 +1089,10 @@ function HarnessDetail({
           header={
             <>
               {header}
-              <div className="mt-6">{settings}</div>
+              <div className="mt-6 flex flex-col gap-6">
+                {terminalAccessCard}
+                {settings}
+              </div>
             </>
           }
           footer={
@@ -1092,6 +1110,7 @@ function HarnessDetail({
     <SettingsItem entry={detail}>
       {header}
       <div className="mt-6 flex flex-col gap-6">
+        {terminalAccessCard}
         {!host ? (
           <NoHostNotice loading={hostsLoading} />
         ) : (

@@ -2744,6 +2744,18 @@ def create_app(
             preferences=user_preferences_store,
         )
 
+    def _allow_terminals(conversation: Conversation) -> bool:
+        from omnigent.server.routes._sessions.helpers import resolve_session_allow_terminals
+
+        return resolve_session_allow_terminals(
+            conversation,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            user_preferences_store=user_preferences_store,
+        )
+
     from omnigent.server.model_resolution import resolve_session_model
 
     runner_session_initializer = RunnerSessionInitializer(
@@ -2770,6 +2782,7 @@ def create_app(
             permission_store=permission_store,
             prefs_store=user_preferences_store,
         ),
+        allow_terminals_resolver=_allow_terminals,
         startup_control_resolver=lambda conversation: (
             startup_policy is not None,
             active_startup_attempt(conversation.id) if startup_policy is not None else None,

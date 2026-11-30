@@ -176,6 +176,7 @@ class _CommentRelayBinding:
     bridge_dir: Path
     peer_messaging_enabled: bool = False
     session_open_enabled: bool = False
+    allow_terminals: bool = True
     pi_scope_relay: PiScopeRelay | None = dataclasses.field(default=None, repr=False)
     mcp_discovery_failed: bool = False
     workflows_enabled: bool = False

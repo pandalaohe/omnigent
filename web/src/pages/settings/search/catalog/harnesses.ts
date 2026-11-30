@@ -487,11 +487,35 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
   presence: { fold: { states: ["uninstalled rows"] } },
 });
 
+export const HARNESS_TERMINAL_ACCESS_ENTRIES = settingsEntryFamily({
+  key: "harness-terminal-access",
+  members: NATIVE_HARNESS_IDS,
+  build: (harness): SettingsEntry =>
+    settingsEntry({
+      id: `harness-${harness}-terminal-access`,
+      section: "agents",
+      harness,
+      label: "Allow terminal use",
+      description: `Allow ${harnessName(harness)} sessions on all hosts to use Omnigent terminal tools.`,
+      keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
+    }),
+});
+
+export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
+  id: "harness-other-terminal-access",
+  section: "agents",
+  label: "Allow terminal use",
+  description: "Allow sessions for this agent on all hosts to use Omnigent terminal tools.",
+  keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
+});
+
 export const HARNESS_SETTINGS: readonly SettingsEntry[] = [
   AGENT_CALLING_DEFAULTS_ENTRY,
   HARNESSES_GRID_ENTRY,
   ...HARNESS_CARD_ENTRIES.entries,
   ...HARNESS_DETAIL_ENTRIES.entries,
+  ...HARNESS_TERMINAL_ACCESS_ENTRIES.entries,
+  HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   ...HARNESS_CREDENTIAL_ENTRIES.entries,
   ...HARNESS_PLUGIN_ENTRIES.entries,
   ...HARNESS_SKILL_ENTRIES.entries,

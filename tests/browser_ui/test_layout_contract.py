@@ -343,6 +343,17 @@ def test_settings_layout(
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")
         expect(edit_badge).to_be_visible(timeout=5_000)
+        terminal_card = page.get_by_test_id("agent-terminal-access-card")
+        expect(terminal_card).to_be_visible(timeout=5_000)
+        terminal_switch = page.get_by_test_id("agent-allow-terminals-codex")
+        expect(terminal_switch).to_have_attribute("aria-checked", "true")
+        expect(terminal_switch).to_be_in_viewport(ratio=1)
+        expect(page.get_by_test_id("agent-terminal-access-scope")).to_be_in_viewport(ratio=1)
+        assert_layout(
+            page.get_by_role("main").filter(has=terminal_card).last,
+            "settings-agents-detail",
+            Path(output_path),
+        )
         edit_badge.click()
         dialog = page.get_by_role("dialog")
         expect(dialog.get_by_test_id("agent-badge-editor")).to_be_visible(timeout=5_000)

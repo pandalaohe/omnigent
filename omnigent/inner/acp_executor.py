@@ -5261,6 +5261,16 @@ class AcpExecutor(Executor):
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
+        if self._config.omnigent_mcp:
+            self._mcp.sync_tools(
+                tools=self._omnigent_tools,
+                tool_executor=(
+                    self._dispatch_bridge_tool
+                    if self._managed_agy and self._tool_executor is not None
+                    else self._tool_executor
+                ),
+                compact_for_agy=self._is_agy_acp,
+            )
 
         # Apply a ``/model`` pick to the live session before prompting, so the
         # switch takes effect on this turn with the transcript intact. Drain first:

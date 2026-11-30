@@ -11547,6 +11547,7 @@ async def _forward_event_to_runner(
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
+    allow_terminals: bool = True,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11765,6 +11766,7 @@ async def _forward_event_to_runner(
         # registration), so a non-renderer viewer keeps tools advertised
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
+        "allow_terminals": allow_terminals,
         **browser_agent_tools_turn_flag(conv.labels),
     }
     runner_body.pop("workflow_run_id", None)
@@ -12854,6 +12856,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
+    allow_terminals: bool = True,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13486,6 +13489,7 @@ async def _dispatch_session_event_to_runner_impl(
             startup_context=startup_input,
             before_forward=before_forward,
             delivery_outcome_out=sdk_delivery_outcomes,
+            allow_terminals=allow_terminals,
         )
     return _SessionEventDispatchResult(
         item_id=item_id,
@@ -19978,6 +19982,38 @@ async def _handle_mcp_tools_call(
     from omnigent.server.registry_gateway import resolve_selected_registry_tool
 
     permission_harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
+    from omnigent.runner.tool_dispatch import _TERMINAL_TOOLS
+
+    if namespaced_name in _TERMINAL_TOOLS and request is not None:
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_store is not None:
+            from omnigent.agent_controls import (
+                allow_terminals_for_agent,
+                terminal_tools_disabled_message,
+            )
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+            from omnigent.server.session_collab import collab_owner_for
+
+            perm_store = getattr(request.app.state, "permission_store", None)
+            owner_id = await asyncio.to_thread(
+                collab_owner_for, conv, conversation_store, perm_store
+            )
+            owner_doc, unreadable = await asyncio.to_thread(
+                prefs_store.read_agent_controls,
+                owner_id or credential_user or RESERVED_USER_LOCAL,
+            )
+            terminal_harness = await asyncio.to_thread(
+                _resolve_harness,
+                conv,
+                agent_store=agent_store,
+                preserve_acp_namespace=True,
+            )
+            if not unreadable and not allow_terminals_for_agent(terminal_harness, owner_doc):
+                return _mcp_error_response(
+                    rpc_id,
+                    -32000,
+                    terminal_tools_disabled_message(terminal_harness),
+                )
     permission_call_id = params.get("_omnigent_permission_call_id") or operation_id
     if permission_call_id is None:
         permission_call_id = "mcp:" + uuid.uuid4().hex

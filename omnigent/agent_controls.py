@@ -293,11 +293,19 @@ def validate_agent_controls(document: object) -> dict[str, Any]:
                 raise ValueError(f"agent_controls.agents has invalid agent key {harness!r}")
             if not isinstance(agent_cfg, dict):
                 raise ValueError(f"agent_controls.agents[{harness!r}] must be an object")
-            unknown_agent = set(agent_cfg) - {"permission"}
+            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals"}
             if unknown_agent:
                 bad_key = sorted(unknown_agent)[0]
                 raise ValueError(f"agent_controls.agents[{harness!r}] has unknown key {bad_key!r}")
             clean_agent: dict[str, Any] = {}
+            if "allow_terminals" in agent_cfg:
+                allow_terminals_val = agent_cfg["allow_terminals"]
+                if type(allow_terminals_val) is not bool:
+                    raise ValueError(
+                        f"agent_controls.agents[{harness!r}].allow_terminals must be a boolean"
+                    )
+                if allow_terminals_val is False:
+                    clean_agent["allow_terminals"] = False
             perm = agent_cfg.get("permission")
             if perm is not None:
                 if not isinstance(perm, dict):
@@ -524,50 +532,65 @@ def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]
                 if not isinstance(harness, str) or not isinstance(cfg, Mapping):
                     warnings.append(f"Ignored malformed agent entry {harness!r}.")
                     continue
+                parsed_agent: dict[str, Any] = {}
+                if "allow_terminals" in cfg:
+                    raw_allow = cfg.get("allow_terminals")
+                    if type(raw_allow) is bool:
+                        if raw_allow is False:
+                            parsed_agent["allow_terminals"] = False
+                    else:
+                        warnings.append(f"Ignored malformed allow_terminals on {harness!r}.")
                 perm = cfg.get("permission")
-                if not isinstance(perm, Mapping):
-                    continue
-                parsed_perm: dict[str, Any] = {}
-                if isinstance(perm.get("entries"), Mapping):
-                    parsed_entries: dict[str, dict[str, Any]] = {}
-                    for entry_id, entry_cfg in perm["entries"].items():
-                        if (
-                            not isinstance(entry_id, str)
-                            or not entry_id
-                            or not isinstance(entry_cfg, Mapping)
-                        ):
-                            warnings.append(
-                                f"Ignored malformed permission entry {entry_id!r} on {harness!r}."
-                            )
-                            continue
-                        clean_ec: dict[str, Any] = {}
-                        if isinstance(entry_cfg.get("base"), str) and entry_cfg["base"].strip():
-                            clean_ec["base"] = entry_cfg["base"].strip()
-                        if isinstance(entry_cfg.get("native"), Mapping):
-                            native_in = entry_cfg["native"]
-                            clean_native: dict[str, Any] = {}
+                if isinstance(perm, Mapping):
+                    parsed_perm: dict[str, Any] = {}
+                    if isinstance(perm.get("entries"), Mapping):
+                        parsed_entries: dict[str, dict[str, Any]] = {}
+                        for entry_id, entry_cfg in perm["entries"].items():
                             if (
-                                isinstance(native_in.get("mode"), str)
-                                and native_in["mode"].strip()
+                                not isinstance(entry_id, str)
+                                or not entry_id
+                                or not isinstance(entry_cfg, Mapping)
                             ):
-                                clean_native["mode"] = native_in["mode"].strip()
-                            if isinstance(native_in.get("launch_args"), list) and all(
-                                isinstance(a, str) and a and a != "--"
-                                for a in native_in["launch_args"]
+                                warnings.append(
+                                    f"Ignored malformed permission entry {entry_id!r} "
+                                    f"on {harness!r}."
+                                )
+                                continue
+                            clean_ec: dict[str, Any] = {}
+                            if (
+                                isinstance(entry_cfg.get("base"), str)
+                                and entry_cfg["base"].strip()
                             ):
-                                clean_native["launch_args"] = list(native_in["launch_args"])
-                            if clean_native:
-                                clean_ec["native"] = clean_native
-                        if clean_ec:
-                            parsed_entries[entry_id] = clean_ec
-                    if parsed_entries:
-                        parsed_perm["entries"] = parsed_entries
-                if isinstance(perm.get("hidden"), list):
-                    hidden_list = [h for h in perm["hidden"] if isinstance(h, str) and h.strip()]
-                    if hidden_list:
-                        parsed_perm["hidden"] = list(dict.fromkeys(hidden_list))
-                if parsed_perm:
-                    agents[harness] = {"permission": parsed_perm}
+                                clean_ec["base"] = entry_cfg["base"].strip()
+                            if isinstance(entry_cfg.get("native"), Mapping):
+                                native_in = entry_cfg["native"]
+                                clean_native: dict[str, Any] = {}
+                                if (
+                                    isinstance(native_in.get("mode"), str)
+                                    and native_in["mode"].strip()
+                                ):
+                                    clean_native["mode"] = native_in["mode"].strip()
+                                if isinstance(native_in.get("launch_args"), list) and all(
+                                    isinstance(a, str) and a and a != "--"
+                                    for a in native_in["launch_args"]
+                                ):
+                                    clean_native["launch_args"] = list(native_in["launch_args"])
+                                if clean_native:
+                                    clean_ec["native"] = clean_native
+                            if clean_ec:
+                                parsed_entries[entry_id] = clean_ec
+                        if parsed_entries:
+                            parsed_perm["entries"] = parsed_entries
+                    if isinstance(perm.get("hidden"), list):
+                        hidden_list = [
+                            h for h in perm["hidden"] if isinstance(h, str) and h.strip()
+                        ]
+                        if hidden_list:
+                            parsed_perm["hidden"] = list(dict.fromkeys(hidden_list))
+                    if parsed_perm:
+                        parsed_agent["permission"] = parsed_perm
+                if parsed_agent:
+                    agents[harness] = parsed_agent
 
     failures: dict[str, dict[str, dict[str, str]]] = {}
     raw_failures = raw.get("failures")
@@ -1626,6 +1649,46 @@ def answer_native_permission(
     return "allow_once", "rules_allowed_once"
 
 
+def _canonical_harness_key(harness: str | None) -> str | None:
+    if not isinstance(harness, str) or not harness.strip():
+        return None
+    raw = harness.strip()
+    if raw.startswith("acp:"):
+        return raw
+    from omnigent.harness_aliases import canonicalize_harness
+
+    return canonicalize_harness(raw) or raw
+
+
+def allow_terminals_for_agent(
+    harness: str | None,
+    document: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether *harness* is allowed to use Omnigent terminal tools (default on)."""
+    key = _canonical_harness_key(harness)
+    if key is None or document is None:
+        return True
+    parsed, _ = parse_agent_controls_lenient(document)
+    agents_map = parsed.get("agents")
+    if not isinstance(agents_map, Mapping):
+        return True
+    entry = agents_map.get(key)
+    if not isinstance(entry, Mapping) and isinstance(harness, str):
+        entry = agents_map.get(harness)
+    if not isinstance(entry, Mapping):
+        return True
+    return entry.get("allow_terminals") is not False
+
+
+def terminal_tools_disabled_message(harness: str | None = None) -> str:
+    """Return a clear refusal when terminal tools are disabled for an agent."""
+    target = f" ({harness})" if isinstance(harness, str) and harness else ""
+    return (
+        f"Terminal tools are disabled for this agent{target}. "
+        "Enable 'Allow terminal use' in Settings -> Agents to use them."
+    )
+
+
 def agent_controls_snapshot(
     document: Mapping[str, Any] | None,
     *,
@@ -1652,9 +1715,16 @@ def agent_controls_snapshot(
     agents_payload: dict[str, Any] = {}
     for harness in target_harnesses:
         eff = _effective_controls_from_parsed(harness, parsed)
+        agent_cfg = parsed["agents"].get(harness)
+        allow_terminals = (
+            agent_cfg.get("allow_terminals") is not False
+            if isinstance(agent_cfg, Mapping)
+            else True
+        )
         agents_payload[harness] = {
             "harness": harness,
             "customized": eff.customized,
+            "allow_terminals": allow_terminals,
             "supports_composite": harness in COMPOSITE_SUPPORTED_HARNESSES,
             "composite_relabel_only": harness in PI_COMPOSITE_ALIAS_HARNESSES,
             "known_modes": list(eff.known_modes),

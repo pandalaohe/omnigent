@@ -1170,6 +1170,10 @@ class GooseExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+            self._mcp.sync_tools(
+                tools=self._omnigent_tools,
+                tool_executor=self._tool_executor,
+            )
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001

@@ -6420,11 +6420,14 @@ def register_events_routes(
                         else None
                     ),
                 )
-        # A flipped collaboration setting re-sends the session-init envelope
-        # before this forward.
+        # A flipped collaboration or terminal-tools setting re-sends the
+        # session-init envelope before this forward.
         if not _runner_needs_session_init and body.type in ("message", _SLASH_COMMAND_TYPE):
             initializer = getattr(request.app.state, "runner_session_initializer", None)
-            if initializer is not None and await initializer.peer_flag_stale(conv, runner_client):
+            if initializer is not None and (
+                await initializer.peer_flag_stale(conv, runner_client)
+                or await initializer.allow_terminals_flag_stale(conv, runner_client)
+            ):
                 _runner_needs_session_init = True
         native_terminal_ready = False
         initializer = getattr(request.app.state, "runner_session_initializer", None)
@@ -6537,6 +6540,17 @@ def register_events_routes(
                     conversation=conv,
                     prompt=_prompt_for_display,
                 )
+        from omnigent.server.routes._sessions.helpers import resolve_session_allow_terminals
+
+        turn_allow_terminals = await asyncio.to_thread(
+            resolve_session_allow_terminals,
+            conv,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            agent_store=agent_store,
+            user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
+            fallback_owner=created_by,
+        )
         if body.type == _SLASH_COMMAND_TYPE:
             if _agent is None:
                 raise OmnigentError(
@@ -6556,6 +6570,7 @@ def register_events_routes(
                 created_by=created_by,
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
+                allow_terminals=turn_allow_terminals,
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
@@ -6614,6 +6629,7 @@ def register_events_routes(
             # one; absent, the dispatch forwards as before.
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
+            allow_terminals=turn_allow_terminals,
         )
         if not dispatch.forwarded and (
             comment_ids

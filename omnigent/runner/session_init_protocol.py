@@ -79,6 +79,7 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     archive_fenced: bool = False
     archive_states: list[RunnerArchiveState] = Field(default_factory=list)
     peer_messaging_enabled: bool = False
+    allow_terminals: bool = True
     global_instructions: str | None = None
     instructions_override: str | None = None
     project_code: list[ProjectCodeLocation] | None = None
@@ -147,6 +148,7 @@ def build_runner_session_init_payload(
     suppress_recovery_turn: bool = False,
     archive_states: list[RunnerArchiveState] | None = None,
     peer_messaging_enabled: bool = False,
+    allow_terminals: bool = True,
     global_instructions: str | None = None,
     instructions_override: str | None = None,
     project_code: list[ProjectCodeLocation] | None = None,
@@ -222,6 +224,7 @@ def build_runner_session_init_payload(
             archive_fenced=own_archive_state.archived,
             archive_states=effective_archive_states,
             peer_messaging_enabled=peer_messaging_enabled,
+            allow_terminals=allow_terminals,
             global_instructions=global_instructions,
             instructions_override=instructions_override,
             project_code=project_code,

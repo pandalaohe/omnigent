@@ -553,3 +553,159 @@ def test_agent_control_fallback_hook_records_failure_and_notice(
         assert any(
             "future-auto" in json.dumps(getattr(item, "data", {}), default=str) for item in items
         )
+
+
+def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
+    tmp_path: Path, db_uri: str
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    import httpx
+
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.routes._sessions.helpers import resolve_session_allow_terminals
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+
+    app, prefs, convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        # Default is on for all agents.
+        initial = client.get("/v1/agent-controls")
+        assert initial.status_code == 200
+        assert initial.json()["agents"]["pi-native"]["allow_terminals"] is True
+        assert initial.json()["agents"]["claude-native"]["allow_terminals"] is True
+
+        pi_id = builtin_agent_id("pi-native-ui")
+        claude_id = builtin_agent_id("claude-native-ui")
+        pi_sess = client.post("/v1/sessions", json={"agent_id": pi_id})
+        claude_sess = client.post("/v1/sessions", json={"agent_id": claude_id})
+        assert pi_sess.status_code == 201
+        assert claude_sess.status_code == 201
+        pi_sid = pi_sess.json()["id"]
+        claude_sid = claude_sess.json()["id"]
+
+        # Turn off terminal use for pi-native only.
+        patch_off = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"pi-native": {"allow_terminals": False}},
+                }
+            },
+        )
+        assert patch_off.status_code == 200, patch_off.text
+        after_off = client.get("/v1/agent-controls").json()
+        assert after_off["agents"]["pi-native"]["allow_terminals"] is False
+        assert after_off["agents"]["claude-native"]["allow_terminals"] is True
+
+        # Direct MCP terminal calls on pi-native are refused clearly before dispatch.
+        captured_runner_calls: list[dict[str, object]] = []
+
+        async def _fake_runner_handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            captured_runner_calls.append(payload)
+            return httpx.Response(
+                200,
+                json={"result": {"output": json.dumps({"status": "ok"})}},
+            )
+
+        fake_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_fake_runner_handler),
+            base_url="http://runner.invalid",
+        )
+        from omnigent.runtime import set_runner_client
+
+        fake_router = MagicMock()
+        fake_router.get_client = AsyncMock(return_value=fake_client)
+        fake_router.get_client_for_session = AsyncMock(return_value=fake_client)
+
+        set_server_runner_router(fake_router)
+        set_runner_client(fake_client)
+        try:
+            for tool_name in (
+                "sys_terminal_launch",
+                "sys_terminal_send",
+                "sys_terminal_request_access",
+                "sys_terminal_read",
+                "sys_terminal_list",
+                "sys_terminal_close",
+            ):
+                resp = client.post(
+                    f"/v1/sessions/{pi_sid}/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {}},
+                    },
+                )
+                assert resp.status_code == 200
+                body = resp.json()
+                assert "error" in body, f"{tool_name} should be refused for pi-native: {body}"
+                assert "Terminal tools are disabled" in body["error"]["message"]
+                assert "pi-native" in body["error"]["message"]
+            assert captured_runner_calls == []
+
+            # Another agent (claude-native) is unaffected and reaches runner dispatch.
+            claude_resp = client.post(
+                f"/v1/sessions/{claude_sid}/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "sys_terminal_list", "arguments": {}},
+                },
+            )
+            assert claude_resp.status_code == 200
+            assert "error" not in claude_resp.json()
+            assert len(captured_runner_calls) == 1
+
+            # RunnerSessionInitializer tracks allow_terminals staleness across flips.
+            conv_pi = convs.get_conversation(pi_sid)
+            assert conv_pi is not None
+            conv_pi.runner_id = "runner-1"
+
+            init_payloads: list[dict[str, object]] = []
+
+            async def _init_handler(request: httpx.Request) -> httpx.Response:
+                init_payloads.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(200, json={"ok": True})
+
+            init_client = httpx.AsyncClient(
+                transport=httpx.MockTransport(_init_handler),
+                base_url="http://runner.invalid",
+            )
+            initializer = RunnerSessionInitializer(
+                TunnelRegistry(),
+                server_version="test",
+                allow_terminals_resolver=lambda c: resolve_session_allow_terminals(
+                    c,
+                    conversation_store=convs,
+                    user_preferences_store=prefs,
+                ),
+            )
+
+            async def _exercise_init() -> None:
+                r1 = await initializer.initialize(conv_pi, init_client, timeout=5.0)
+                assert r1.status_code == 200
+                assert init_payloads[-1]["session_init"]["snapshot"]["allow_terminals"] is False
+                assert await initializer.allow_terminals_flag_stale(conv_pi, init_client) is False
+
+                # Re-enable terminals for pi-native -> flag becomes stale and re-init sends True.
+                client.patch(
+                    "/v1/me/preferences/agent_controls",
+                    json={
+                        "value": {"version": 1, "agents": {"pi-native": {"allow_terminals": True}}}
+                    },
+                )
+                assert await initializer.allow_terminals_flag_stale(conv_pi, init_client) is True
+                r2 = await initializer.initialize(conv_pi, init_client, timeout=5.0)
+                assert r2.status_code == 200
+                assert init_payloads[-1]["session_init"]["snapshot"]["allow_terminals"] is True
+                assert await initializer.allow_terminals_flag_stale(conv_pi, init_client) is False
+
+            asyncio.run(_exercise_init())
+        finally:
+            set_runner_client(None)
+            set_server_runner_router(None)

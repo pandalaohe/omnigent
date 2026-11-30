@@ -3942,10 +3942,12 @@ async def _auto_create_pi_terminal(
     # the session MCP proxy; scoped tiers use the authenticated Pi relay.
     pi_tools: list[_JsonObject] = []
     try:
+        from omnigent.runner.app import get_session_allow_terminals
         from omnigent.runner.journal_tools import server_workflows_enabled
         from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
+            filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
@@ -3957,6 +3959,9 @@ async def _auto_create_pi_terminal(
         )
         pi_tools = filter_workflow_tool_schemas(
             pi_tools, enabled=await server_workflows_enabled(server_client)
+        )
+        pi_tools = filter_terminal_tool_schemas(
+            pi_tools, enabled=get_session_allow_terminals(session_id)
         )
         pi_tools = await filter_native_relay_browser_tools(
             pi_tools, session_id=session_id, server_client=server_client

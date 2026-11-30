@@ -151,6 +151,16 @@ def _mcp_enabled() -> bool:
     return os.environ.get(_ENV_KILL_SWITCH, "1").strip().lower() not in ("0", "false", "no")
 
 
+def _notify_acp_tools_changed(bridge_dir: Path) -> None:
+    """Best-effort notify a live stdio serve-mcp process that tools changed."""
+    try:
+        from omnigent.harnesses.claude_native.bridge import post_tools_changed
+
+        post_tools_changed(bridge_dir)
+    except Exception:
+        logger.debug("acp tools_changed notify skipped for %s", bridge_dir, exc_info=True)
+
+
 def _to_acp_mcp_servers(config: _JsonObject) -> list[_JsonObject]:
     """Convert :func:`claude_native_bridge.build_mcp_config` → ACP ``mcpServers``.
 
@@ -190,6 +200,7 @@ class OmnigentAcpMcp:
         self._bridge_dir: Path | None = None
         # ``None`` = not yet resolved; a list (possibly empty) = resolved+cached.
         self._acp_servers: list[_JsonObject] | None = None
+        self._advertised_tool_names: tuple[str, ...] = ()
 
     def session_new_servers(
         self,
@@ -232,11 +243,17 @@ class OmnigentAcpMcp:
             # carrying a token-only bridge.json → serve-mcp serves ONLY the relay
             # tools (no raw sys_os_* fs tools; the ACP agent owns those).
             self._bridge_dir = prepare_acp_mcp_bridge_dir()
+            relay_tools = _fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools)
             self._relay = start_tool_relay(
                 bridge_dir=self._bridge_dir,
-                tools=_fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools),
+                tools=relay_tools,
                 tool_executor=tool_executor,
                 loop=loop,
+            )
+            self._advertised_tool_names = tuple(
+                name
+                for spec in relay_tools
+                if isinstance(spec, dict) and isinstance((name := spec.get("name")), str) and name
             )
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
             logger.info(
@@ -254,6 +271,32 @@ class OmnigentAcpMcp:
             self._acp_servers = []
             self._cleanup()
             return []
+
+    def sync_tools(
+        self,
+        *,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor | None,
+        compact_for_agy: bool = False,
+    ) -> None:
+        """Refresh a live ACP relay when the advertised tool surface changes."""
+        if self._relay is None or self._bridge_dir is None or tool_executor is None:
+            return
+        relay_tools = _fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools)
+        next_names = tuple(
+            name
+            for spec in relay_tools
+            if isinstance(spec, dict) and isinstance((name := spec.get("name")), str) and name
+        )
+        if next_names == self._advertised_tool_names:
+            return
+        self._relay.update_tools(relay_tools, tool_executor)
+        self._advertised_tool_names = next_names
+        bridge_dir = self._bridge_dir
+        try:
+            asyncio.get_running_loop().run_in_executor(None, _notify_acp_tools_changed, bridge_dir)
+        except RuntimeError:
+            _notify_acp_tools_changed(bridge_dir)
 
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""
