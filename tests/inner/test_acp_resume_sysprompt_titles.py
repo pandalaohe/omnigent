@@ -478,6 +478,7 @@ async def test_apply_auto_session_title_guards_user_and_parent_titles(
         [
             NewConversationItem(
                 type="message",
+                response_id="resp_seed_1",
                 data=MessageData(
                     role="user", content=[{"type": "input_text", "text": "reply OK"}]
                 ),
@@ -495,6 +496,7 @@ async def test_apply_auto_session_title_guards_user_and_parent_titles(
         [
             NewConversationItem(
                 type="message",
+                response_id="resp_custom_1",
                 data=MessageData(
                     role="user", content=[{"type": "input_text", "text": "reply OK"}]
                 ),
@@ -685,6 +687,12 @@ async def test_acp_session_id_not_exposed_before_prompt_and_oversized_id_skipped
 
     class _OversizedIdExecutor:
         acp_session_id = "x" * 300
+
+        def replays_tool_history(self) -> bool:
+            return False
+
+        def preserves_message_content_blocks(self) -> bool:
+            return False
 
         def handles_tools_internally(self) -> bool:
             return True
