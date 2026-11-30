@@ -57,9 +57,11 @@ import {
   type FileContentResponse,
   FilePreviewTooLargeError,
   fileContentToBlob,
+  type LargeTextFirstScreen,
   type useBinaryFilePreview,
   type useFileContent,
 } from "@/hooks/useFileContent";
+import { LargeTextViewer } from "./LargeTextViewer";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
@@ -567,6 +569,16 @@ export interface CodeViewerProps {
   path: string;
   fileQuery: ReturnType<typeof useFileContent>;
   binaryQuery?: ReturnType<typeof useBinaryFilePreview>;
+  /** Initial 32 KiB Range first screen and its required handoff/reload callbacks. */
+  largeText?: {
+    source: LargeTextFirstScreen;
+    onOpenInEditor: () => void;
+    onReload: () => void | Promise<unknown>;
+  };
+  /** True while the initial 32 KiB Range probe is in flight. */
+  largeTextLoading?: boolean;
+  /** True when the 32 KiB Range probe identified a large non-previewable binary file. */
+  largeBinary?: boolean;
   comments: Comment[];
   /** Addressed comments are available for temporarily revealing a selected anchor. */
   addressedComments?: Comment[];
@@ -648,6 +660,9 @@ export function CodeViewer({
   path,
   fileQuery,
   binaryQuery,
+  largeText,
+  largeTextLoading = false,
+  largeBinary = false,
   comments,
   addressedComments = EMPTY_COMMENTS,
   activeSelection,
@@ -785,7 +800,7 @@ export function CodeViewer({
 
   // Kick off Shiki highlighting whenever content or language changes.
   useEffect(() => {
-    if (showMonaco) return; // Monaco does its own highlighting.
+    if (showMonaco || largeText) return; // Monaco / LargeTextViewer own rendering.
     if (viewMode === "editor" && lang === "markdown") return;
     if (isRenderedPreview) {
       // Drop stale tokens so a later switch to source view can't briefly render
@@ -803,7 +818,7 @@ export function CodeViewer({
     return () => {
       cancelled = true;
     };
-  }, [content, lang, viewMode, showMonaco, isRenderedPreview]);
+  }, [content, lang, viewMode, showMonaco, largeText, isRenderedPreview]);
 
   // Scroll to the line containing the active selection when it changes
   // (e.g. user clicked a comment in the panel).
@@ -862,9 +877,9 @@ export function CodeViewer({
 
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
-    // Skip in Monaco mode (Monaco owns Cmd+F) and markdown editor mode (handled
-    // above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco) return;
+    // Skip in Monaco mode (Monaco owns Cmd+F), LargeTextViewer (owns its own
+    // find bar), and markdown editor mode (handled above with its own find bar).
+    if (!panelOpen || isMarkdownEditor || showMonaco || largeText) return;
     const handler = (e: KeyboardEvent) => {
       if (
         hasCommandModifier(e) &&
@@ -904,6 +919,7 @@ export function CodeViewer({
     panelOpen,
     isMarkdownEditor,
     showMonaco,
+    largeText,
     searchOpen,
     setSearchOpen,
     searchInputRef,
@@ -1112,6 +1128,37 @@ export function CodeViewer({
       }
     }
     return null;
+  }
+  if (largeTextLoading) {
+    return (
+      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+        Loading…
+      </div>
+    );
+  }
+  if (largeBinary) {
+    return (
+      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+        Preview not available for binary files.
+      </div>
+    );
+  }
+  if (largeText) {
+    return (
+      <LargeTextViewer
+        path={path}
+        source={largeText.source}
+        canEdit={canEdit}
+        wrapLines={wrapLines}
+        panelOpen={panelOpen}
+        ownsFindShortcut={ownsFindShortcut}
+        searchOpen={searchOpen}
+        setSearchOpen={setSearchOpen}
+        searchInputRef={searchInputRef}
+        onOpenInEditor={largeText.onOpenInEditor}
+        onReload={largeText.onReload}
+      />
+    );
   }
   if (fileQuery.isLoading) {
     return (

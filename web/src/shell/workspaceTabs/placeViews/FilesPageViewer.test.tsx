@@ -4,7 +4,11 @@ import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
-import { type FileContentResponse, useFileContent } from "@/hooks/useFileContent";
+import {
+  type FileContentResponse,
+  useFileContent,
+  useLargeTextPreview,
+} from "@/hooks/useFileContent";
 import type { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import type { FileViewer } from "@/shell/FileViewer";
 
@@ -15,7 +19,10 @@ const captured = vi.hoisted(() => ({
   viewer: null as ComponentProps<typeof FileViewer> | null,
 }));
 
-vi.mock("@/hooks/useFileContent", () => ({ useFileContent: vi.fn() }));
+vi.mock("@/hooks/useFileContent", () => ({
+  useFileContent: vi.fn(),
+  useLargeTextPreview: vi.fn(() => ({ data: { kind: "fallback" }, isLoading: false })),
+}));
 const comparison = vi.hoisted(() => ({
   diff: { base: "head" } as ReturnType<typeof useComparisonFileDiff>,
   useDiff: vi.fn(),
@@ -71,6 +78,11 @@ beforeEach(() => {
   captured.viewer = null;
   comparison.useDiff.mockClear();
   vi.mocked(useFileContent).mockReset();
+  vi.mocked(useLargeTextPreview).mockReset();
+  vi.mocked(useLargeTextPreview).mockReturnValue({
+    data: { kind: "fallback" },
+    isLoading: false,
+  } as unknown as ReturnType<typeof useLargeTextPreview>);
 });
 afterEach(cleanup);
 
@@ -340,6 +352,45 @@ describe("FilesPageViewer", () => {
       await screen.findByRole("button", { name: "Discard changes" });
       unmount();
       await expect(answer!).resolves.toBe("cancel");
+    });
+
+    it("gates useFileContent while showing LargeTextViewer, toggles wrap, and switches to CodeMirror on demand", async () => {
+      vi.mocked(useLargeTextPreview).mockReturnValue({
+        data: {
+          kind: "large-text",
+          source: {
+            url: "/v1/sessions/conv_1/resources/environments/default/filesystem/logs/app.log?download=true&wake=false",
+            totalBytes: 50 * 1024 * 1024,
+            initialText: "2026-11-29 INFO boot ok\n",
+            initialEndsWithNewline: true,
+            nextByteOffset: 24,
+            etag: '"log-1"',
+          },
+        },
+        isLoading: false,
+        refetch: vi.fn(),
+      } as unknown as ReturnType<typeof useLargeTextPreview>);
+      vi.mocked(useFileContent).mockImplementation((_conv, requestedPath) =>
+        requestedPath === null
+          ? ({ isFetching: false, data: undefined } as FileResult)
+          : ({ isFetching: false, data: file(requestedPath, "full prefix") } as FileResult),
+      );
+      render(
+        <FilesPageViewer conversationId="conv_1" path="logs/app.log" active onClose={vi.fn()} />,
+      );
+
+      expect(screen.getByTestId("large-text-viewer")).toBeInTheDocument();
+      expect(screen.queryByTestId("editor")).toBeNull();
+      expect(useFileContent).toHaveBeenLastCalledWith("conv_1", null, { visible: true });
+
+      const wrapBtn = screen.getByRole("button", { name: /Wrap/i });
+      expect(wrapBtn).toHaveAttribute("aria-pressed", "false");
+      await userEvent.click(wrapBtn);
+      expect(wrapBtn).toHaveAttribute("aria-pressed", "true");
+
+      await userEvent.click(screen.getByRole("button", { name: /Open in editor/i }));
+      expect(useFileContent).toHaveBeenLastCalledWith("conv_1", "logs/app.log", { visible: true });
+      expect(screen.getByTestId("editor")).toHaveTextContent("full prefix");
     });
   });
 });

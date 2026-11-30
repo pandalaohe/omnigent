@@ -1900,4 +1900,65 @@ describe("CodeViewer refresh failures", () => {
     } as unknown as ReturnType<typeof useFileContent>);
     expect(container.textContent).toContain("Error loading file: 404 Not Found");
   });
+
+  it("renders LargeTextViewer without mounting Monaco when largeText is provided", () => {
+    const onOpenInEditor = vi.fn();
+    render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path="logs/huge.log"
+        fileQuery={
+          { data: undefined, isLoading: false } as unknown as ReturnType<typeof useFileContent>
+        }
+        largeText={{
+          source: {
+            url: "/v1/sessions/conv_1/resources/environments/default/filesystem/logs/huge.log?download=true&wake=false",
+            totalBytes: 50 * 1024 * 1024,
+            initialText: "2026-11-29 INFO startup complete\n",
+            initialEndsWithNewline: true,
+            nextByteOffset: 33,
+            etag: '"huge-1"',
+          },
+          onOpenInEditor,
+          onReload: vi.fn(),
+        }}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="source"
+      />,
+    );
+    expect(screen.getByTestId("large-text-viewer")).toBeInTheDocument();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Open in editor/i }));
+    expect(onOpenInEditor).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows binary notice without waiting on fileQuery when largeBinary is true", () => {
+    render(
+      <CodeViewer
+        markdownSourceFallback={false}
+        conversationId="conv_1"
+        path="dump.raw"
+        fileQuery={
+          { data: undefined, isLoading: false } as unknown as ReturnType<typeof useFileContent>
+        }
+        largeBinary
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={noopRef}
+        viewMode="source"
+      />,
+    );
+    expect(screen.getByText("Preview not available for binary files.")).toBeInTheDocument();
+  });
 });

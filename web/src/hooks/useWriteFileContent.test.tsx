@@ -2,6 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import {
+  clearLargeTextFirstScreenCache,
+  getCachedLargeTextFirstScreen,
+  largeTextCacheKey,
+  rememberLargeTextFirstScreen,
+} from "@/shell/largeTextHelpers";
 import { useWriteFileContent } from "./useWriteFileContent";
 
 const fetchMock = vi.fn();
@@ -27,6 +33,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  clearLargeTextFirstScreenCache();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
@@ -79,6 +86,43 @@ describe("useWriteFileContent", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["workspace-changed-files", "sess_2"],
     });
+  });
+
+  it("cancels and removes cached large-text first screen (LRU and TanStack probe) on save", async () => {
+    fetchMock.mockResolvedValue(okResponse());
+    const key = largeTextCacheKey("sess_2", "logs/app.log");
+    const cachedSource = {
+      url: "/v1/sessions/sess_2/resources/environments/default/filesystem/logs/app.log?download=true&wake=false",
+      totalBytes: 512 * 1024,
+      initialText: "old head\n",
+      initialEndsWithNewline: true,
+      nextByteOffset: 9,
+      etag: '"old"',
+    };
+    rememberLargeTextFirstScreen(key, cachedSource);
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    qc.setQueryData(["file-large-text-probe", "sess_2", "logs/app.log"], {
+      kind: "large-text",
+      source: cachedSource,
+    });
+    const cancelSpy = vi.spyOn(qc, "cancelQueries");
+    const resetSpy = vi.spyOn(qc, "resetQueries");
+    const { result } = renderHook(() => useWriteFileContent("sess_2"), { wrapper: wrapper(qc) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ path: "logs/app.log", content: "new head\n" });
+    });
+
+    expect(cancelSpy).toHaveBeenCalledWith({
+      queryKey: ["file-large-text-probe", "sess_2", "logs/app.log"],
+    });
+    expect(resetSpy).toHaveBeenCalledWith({
+      queryKey: ["file-large-text-probe", "sess_2", "logs/app.log"],
+      exact: true,
+      type: "active",
+    });
+    expect(getCachedLargeTextFirstScreen(key)).toBeUndefined();
+    expect(qc.getQueryData(["file-large-text-probe", "sess_2", "logs/app.log"])).toBeUndefined();
   });
 
   it("updates file-content cache immediately on success when prior data exists", async () => {

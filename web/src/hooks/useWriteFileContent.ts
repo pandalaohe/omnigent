@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { browseLocationBase, browseLocationSegment } from "@/hooks/useWorkspaceChangedFiles";
+import { evictLargeTextFirstScreen, largeTextCacheKey } from "@/shell/largeTextHelpers";
 import type { FileContentResponse } from "./useFileContent";
 
 const DEFAULT_ENVIRONMENT_ID = "default";
@@ -69,19 +70,36 @@ export function useWriteFileContent(conversationId: string) {
   return useMutation({
     mutationFn: ({ path, content }: { path: string; content: string }) => {
       void queryClient.cancelQueries({ queryKey: ["file-content", conversationId, path] });
+      void queryClient.cancelQueries({ queryKey: ["file-large-text-probe", conversationId, path] });
       return trackFileWrite(conversationId, path, writeFileContent(conversationId, path, content));
     },
     onSuccess: (_, { path, content }) => {
+      evictLargeTextFirstScreen(largeTextCacheKey(conversationId, path));
       queryClient.setQueryData<FileContentResponse>(
         ["file-content", conversationId, path],
         (old) => (old ? { ...old, content } : undefined),
       );
+      queryClient.removeQueries({
+        queryKey: ["file-large-text-probe", conversationId, path],
+        exact: true,
+        type: "inactive",
+      });
+      void queryClient.resetQueries({
+        queryKey: ["file-large-text-probe", conversationId, path],
+        exact: true,
+        type: "active",
+      });
       queryClient.invalidateQueries({ queryKey: ["file-content", conversationId, path] });
       queryClient.invalidateQueries({ queryKey: ["workspace-changed-files", conversationId] });
     },
     // The write cancelled any read in flight; re-read so its result isn't lost.
     onError: (_, { path }) => {
       void queryClient.invalidateQueries({ queryKey: ["file-content", conversationId, path] });
+      if (queryClient.getQueryState(["file-large-text-probe", conversationId, path])) {
+        void queryClient.invalidateQueries({
+          queryKey: ["file-large-text-probe", conversationId, path],
+        });
+      }
     },
   });
 }
