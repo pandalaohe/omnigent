@@ -386,6 +386,8 @@ class StartupInputOptions(BaseModel):
     recovery_id: str | None = None
     managed_move_attempt: str | None = None
     scheduled_run: ScheduledRunLogContext | None = None
+    # Server-stamped subtree-cancel generation; persisted in DB, omitted from OpenAPI.
+    cancel_generation: SkipJsonSchema[int | None] = Field(default=None)
     # Set by the store when it claims a native send; never exposed as request options.
     receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
 

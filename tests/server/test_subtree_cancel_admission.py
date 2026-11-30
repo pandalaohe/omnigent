@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -520,3 +521,74 @@ async def test_f7_6_host_load_release_startup_admission_and_recovery_fenced(db_u
     assert env["resume_interrupted_turn"] is False
     assert env["recovery_id"] is None
     assert env["snapshot"]["cancel_generation"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sp2_startup_input_preserves_cancel_generation_and_drops_stale(
+    db_uri: str,
+) -> None:
+    """SP-2a: saved startup input keeps admission cancel_generation and drops after cancel."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="startup-gen")
+    dispatched: list[SessionEventInput] = []
+
+    async def fake_dispatch(_ctx: Any, _sid: str, event: SessionEventInput) -> dict[str, Any]:
+        dispatched.append(event)
+        return {"queued": True}
+
+    inputs = ManagedStartupInputs(
+        store,
+        SimpleNamespace(get=lambda _h: None),  # type: ignore[arg-type]
+    )
+    inputs.dispatch = fake_dispatch  # type: ignore[assignment]
+
+    ev = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "queued startup"}],
+            "_cancel_generation": 0,
+        },
+    )
+    saved_item = await inputs.enqueue(
+        conv.id, ev, user_id="user@example.com", headers=Headers({}), first=True
+    )
+
+    # Install and settle a subtree cancel (bumping cancel_generation from 0 -> 1).
+    op = store.install_subtree_cancel(conv.id, now=100).op
+    store.update_subtree_cancel_target(conv.id, op.root_generation, conv.id, state="confirmed")
+    store.settle_subtree_cancel_op(conv.id, op.root_generation, now=101)
+
+    # Replaying the pre-cancel saved input after settlement MUST drop it, not dispatch it.
+    fake_app = SimpleNamespace(state=SimpleNamespace(startup_admission=None))
+    outcome = await inputs._deliver(
+        fake_app,  # type: ignore[arg-type]
+        conv.id,
+        saved_item,
+    )
+    assert outcome == "not_dispatched"
+    assert dispatched == []
+
+
+def test_s3_client_codex_side_keys_stripped_at_ingress() -> None:
+    """S-3b: strip_client_cancel_keys drops client-supplied codex_side_* routing keys."""
+    payload: dict[str, Any] = {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+        "codex_side_thread_id": "thr_spoof",
+        "codex_side_session_id": "victim",
+        "codex_side_turn_id": "turn_spoof",
+        "cancel_queued": True,
+        "subtree_mode": "stop",
+    }
+    strip_client_cancel_keys(payload)
+    assert "codex_side_thread_id" not in payload
+    assert "codex_side_session_id" not in payload
+    assert "codex_side_turn_id" not in payload
+    assert "cancel_queued" not in payload
+    assert "subtree_mode" not in payload
+    assert payload["role"] == "user"

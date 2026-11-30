@@ -8078,6 +8078,53 @@ async def test_sys_cancel_task_handles_async_session_send_and_session_create() -
                 inbox_items.append(session_inbox.get_nowait())
             create_reports = [i for i in inbox_items if i.get("handle_id") == create_handle]
             assert create_reports and create_reports[-1]["status"] == "cancelled"
+
+            # 3. Named sys_session_send (no explicit session_id) resolves child via subagent work.
+            from omnigent.runner.subagent_work import forget_subagent_work, register_subagent_work
+
+            named_child_id = "conv_named_child_1"
+            register_subagent_work(
+                parent_session_id=parent_id,
+                child_session_id=named_child_id,
+                agent="researcher",
+                title="named-job",
+            )
+            try:
+                named_handle_json = json.loads(
+                    tool_dispatch._spawn_async_tool(
+                        {
+                            "tool": "sys_session_send",
+                            "args": json.dumps(
+                                {"agent": "researcher", "title": "named-job", "args": "go"}
+                            ),
+                        },
+                        session_inbox=session_inbox,
+                        session_async_tasks=session_async_tasks,
+                        server_client=server_client,
+                        terminal_registry=None,
+                        resource_registry=None,
+                        agent_spec=None,
+                        conversation_id=parent_id,
+                        task_id=None,
+                        agent_id=None,
+                        agent_name=None,
+                        runner_workspace=None,
+                        mcp_manager=None,
+                    )
+                )
+                named_handle = named_handle_json["handle_id"]
+                named_cancel = json.loads(
+                    await tool_dispatch._execute_task_lifecycle_tool(
+                        {"task_id": named_handle},
+                        session_async_tasks=session_async_tasks,
+                        conversation_id=parent_id,
+                        server_client=server_client,
+                    )
+                )
+                assert named_cancel["cancelled"] is True
+                assert named_child_id in cascaded_ids
+            finally:
+                forget_subagent_work(parent_id)
     finally:
         tool_dispatch.execute_tool = orig_execute  # type: ignore[assignment]
         for task, _ in list(session_async_tasks.values()):

@@ -517,6 +517,24 @@ def get_or_create_conversation_engine(conv_uri: str) -> Engine:
     return _engine_cache[conv_uri]
 
 
+def _ensure_split_conversation_columns(connection: Any) -> None:
+    """Add additive subtree-cancel columns to an existing split AP conversations table."""
+    inspector = inspect(connection)
+    if not inspector.has_table("conversations"):
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("conversations")}
+    if "cancel_generation" not in existing_cols:
+        connection.execute(
+            text(
+                "ALTER TABLE conversations ADD COLUMN cancel_generation INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+    if "cancel_fenced_generation" not in existing_cols:
+        connection.execute(
+            text("ALTER TABLE conversations ADD COLUMN cancel_fenced_generation INTEGER NULL")
+        )
+
+
 def _ensure_conversation_tables(engine: Engine) -> None:
     """Create AP tables (conversations, conversation_items, conversation_labels) if absent."""
     from omnigent.db.db_models import ConversationBase
@@ -528,9 +546,12 @@ def _ensure_conversation_tables(engine: Engine) -> None:
             with engine.connect() as connection:
                 _prepare_crdb_schema_transaction(connection, version)
                 ConversationBase.metadata.create_all(bind=connection, checkfirst=True)
+                _ensure_split_conversation_columns(connection)
                 connection.commit()
         else:
             ConversationBase.metadata.create_all(bind=engine, checkfirst=True)
+            with engine.begin() as connection:
+                _ensure_split_conversation_columns(connection)
         ensure_fts_table(engine)
 
 

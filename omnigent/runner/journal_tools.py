@@ -500,6 +500,9 @@ def _deliver_answer_as_message(
     elicitation_id: str,
 ) -> None:
     """Once a still-open question is answered or dismissed, tell its session in a message."""
+    from omnigent.runner.app import get_current_turn_stamp
+
+    dispatch_generation = get_current_turn_stamp(conversation_id)
 
     async def deliver() -> None:
         try:
@@ -519,7 +522,11 @@ def _deliver_answer_as_message(
             for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
                 generation = pending_approvals.current_server_generation()
                 if await _deliver_subagent_wake_post(
-                    server_client, conversation_id, notice, workflow_answer_id=elicitation_id
+                    server_client,
+                    conversation_id,
+                    notice,
+                    workflow_answer_id=elicitation_id,
+                    wake_generation=dispatch_generation,
                 ):
                     return
                 with contextlib.suppress(TimeoutError):
@@ -527,7 +534,11 @@ def _deliver_answer_as_message(
                         generation, timeout_seconds=delay_s
                     )
             if not await _deliver_subagent_wake_post(
-                server_client, conversation_id, notice, workflow_answer_id=elicitation_id
+                server_client,
+                conversation_id,
+                notice,
+                workflow_answer_id=elicitation_id,
+                wake_generation=dispatch_generation,
             ):
                 _logger.warning(
                     "could not deliver the answer to workflow question %s",

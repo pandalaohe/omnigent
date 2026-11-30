@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -273,16 +274,35 @@ def test_claim_renew_release_and_stale_takeover(
         == "claimed"
     )
 
+    # Stale claim token cannot mutate target rows after takeover (S-2).
+    assert (
+        conversation_store.update_subtree_cancel_target(
+            root.id,
+            op.root_generation,
+            root.id,
+            state="confirmed",
+            claim_token="tok-1",
+            updated_at=312,
+        )
+        is None
+    )
+    after_stale = conversation_store.get_subtree_cancel_op(root.id, op.root_generation)
+    assert after_stale is not None and after_stale.targets[0].state == "pending"
+
     # Partial outcome when a target ends unconfirmed.
-    conversation_store.update_subtree_cancel_target(
-        root.id,
-        op.root_generation,
-        root.id,
-        state="unconfirmed",
-        attempts=5,
-        last_status=409,
-        last_detail="refused",
-        updated_at=315,
+    assert (
+        conversation_store.update_subtree_cancel_target(
+            root.id,
+            op.root_generation,
+            root.id,
+            state="unconfirmed",
+            claim_token="tok-3",
+            attempts=5,
+            last_status=409,
+            last_detail="refused",
+            updated_at=315,
+        )
+        is not None
     )
     settled = conversation_store.settle_subtree_cancel_op(
         root.id, op.root_generation, claim_token="tok-3", now=320
@@ -295,6 +315,110 @@ def test_claim_renew_release_and_stale_takeover(
         )
         == "stale"
     )
+
+
+def test_concurrent_duplicate_install_and_overlapping_settle(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """S-1/F-5: barrier-driven duplicate install joins cleanly; concurrent settles clear fence."""
+    root = conversation_store.create_conversation(title="par-root")
+    child = conversation_store.create_conversation(
+        title="par-child", parent_conversation_id=root.id
+    )
+
+    # 1. Duplicate install race on root: exactly one installs, the other joins.
+    dup_barrier = threading.Barrier(2)
+    dup_results: list[tuple[bool, int]] = []
+
+    def do_install() -> None:
+        dup_barrier.wait()
+        res = conversation_store.install_subtree_cancel(root.id, now=100)
+        dup_results.append((res.joined, res.op.root_generation))
+
+    t1 = threading.Thread(target=do_install)
+    t2 = threading.Thread(target=do_install)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert len(dup_results) == 2
+    assert sorted(j for j, _ in dup_results) == [False, True]
+    assert {g for _, g in dup_results} == {1}
+
+    # Settle op 1 to reset fences for the overlapping-settle race.
+    for tid in (root.id, child.id):
+        conversation_store.update_subtree_cancel_target(
+            root.id, 1, tid, state="confirmed", updated_at=105
+        )
+    conversation_store.settle_subtree_cancel_op(root.id, 1, now=106)
+
+    # 2. Overlapping child op + root op settling concurrently under a barrier.
+    child_op = conversation_store.install_subtree_cancel(child.id, now=200).op
+    root_op = conversation_store.install_subtree_cancel(root.id, now=201).op
+    conversation_store.update_subtree_cancel_target(
+        child.id, child_op.root_generation, child.id, state="confirmed", updated_at=202
+    )
+    for tid in (root.id, child.id):
+        conversation_store.update_subtree_cancel_target(
+            root.id, root_op.root_generation, tid, state="confirmed", updated_at=203
+        )
+
+    settle_barrier = threading.Barrier(2)
+    settle_errors: list[BaseException] = []
+
+    def settle_one(rid: str, gen: int) -> None:
+        try:
+            settle_barrier.wait()
+            conversation_store.settle_subtree_cancel_op(rid, gen, now=210)
+        except BaseException as exc:
+            settle_errors.append(exc)
+
+    s1 = threading.Thread(target=settle_one, args=(child.id, child_op.root_generation))
+    s2 = threading.Thread(target=settle_one, args=(root.id, root_op.root_generation))
+    s1.start()
+    s2.start()
+    s1.join(timeout=15.0)
+    s2.join(timeout=15.0)
+    assert settle_errors == []
+
+    root_after = conversation_store.get_conversation(root.id)
+    child_after = conversation_store.get_conversation(child.id)
+    assert root_after is not None and root_after.cancel_fenced_generation is None
+    assert child_after is not None and child_after.cancel_fenced_generation is None
+
+
+def test_split_db_existing_schema_upgrade_adds_cancel_columns(tmp_path: Path) -> None:
+    """S-4/F-8.1: reopening a pre-change split AP DB upgrades conversations with cancel columns."""
+    import sqlalchemy as sa
+
+    meta_uri = f"sqlite:///{tmp_path / 'meta_pre.db'}"
+    conv_path = tmp_path / "conv_pre.db"
+    conv_uri = f"sqlite:///{conv_path}"
+
+    # Create a split AP DB schema and strip the two new columns to simulate pre-change DB.
+    pre_store = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    existing = pre_store.create_conversation(title="pre-upgrade-conv")
+    pre_engine = sa.create_engine(conv_uri)
+    with pre_engine.begin() as conn:
+        conn.execute(sa.text("DROP TABLE subtree_cancel_targets"))
+        conn.execute(sa.text("DROP TABLE subtree_cancel_ops"))
+        conn.execute(sa.text("ALTER TABLE conversations DROP COLUMN cancel_fenced_generation"))
+        conn.execute(sa.text("ALTER TABLE conversations DROP COLUMN cancel_generation"))
+    pre_engine.dispose()
+
+    from omnigent.db import utils as db_utils
+
+    with db_utils._engine_lock:
+        db_utils._engine_cache.pop(db_utils.normalize_database_url(conv_uri), None)
+
+    reopened = SqlAlchemyConversationStore(meta_uri, conv_uri)
+    loaded = reopened.get_conversation(existing.id)
+    assert loaded is not None
+    assert loaded.cancel_generation == 0
+    assert loaded.cancel_fenced_generation is None
+    installed = reopened.install_subtree_cancel(existing.id, now=100)
+    assert installed.joined is False
+    assert installed.op.root_generation == 1
 
 
 def test_split_conversation_db_install_and_workspace_discovery(tmp_path: Path) -> None:

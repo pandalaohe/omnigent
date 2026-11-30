@@ -2852,6 +2852,7 @@ def create_runner_app(
     _commits_idle_events: dict[str, asyncio.Event] = {}
     _cancel_control_locks: dict[str, asyncio.Lock] = {}
     _setup_phase_turns: dict[str, asyncio.Task[None]] = {}
+    _active_side_turns: dict[tuple[str, str], str] = {}
     global _known_cancel_generation_ref, _turn_stamp_ref
     _known_cancel_generation_ref = _known_cancel_generation
     _turn_stamp_ref = _turn_stamp
@@ -5079,6 +5080,10 @@ def create_runner_app(
                 snap_gen := _parse_cancel_generation(raw_snapshot.get("cancel_generation"))
             ) is not None:
                 _observe_cancel_generation(session_id, snap_gen)
+        # Capture cancel generation and turn token before any init await so a
+        # cancel landing during handshake or recovery admission invalidates it.
+        initial_cancel_gen = _known_cancel_generation.get(session_id, 0)
+        initial_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
         expected_runtime_token = _cli_runtime_lifecycle.runtime_token(session_id)
         init_lock = _session_init_locks.setdefault(session_id, asyncio.Lock())
         # Shared: a handshake USES the runtime, so it must not queue behind a
@@ -5103,7 +5108,11 @@ def create_runner_app(
                 session_runtime_generation=expected_runtime_token,
             ):
                 _cli_runtime_lifecycle.mark_starting(session_id)
-                response = await _initialize_session_locked(body)
+                response = await _initialize_session_locked(
+                    body,
+                    initial_cancel_gen=initial_cancel_gen,
+                    initial_turn_token=initial_turn_token,
+                )
                 if response.status_code < 400:
                     _cli_runtime_lifecycle.mark_live(session_id)
                 else:
@@ -5120,7 +5129,12 @@ def create_runner_app(
                 )
                 return response
 
-    async def _initialize_session_locked(body: _JsonObject) -> JSONResponse:
+    async def _initialize_session_locked(
+        body: _JsonObject,
+        *,
+        initial_cancel_gen: int | None = None,
+        initial_turn_token: str | None = None,
+    ) -> JSONResponse:
         from omnigent.runner.session_init_protocol import RunnerInferenceConfigMismatch
 
         raw_id = body.get("session_id")
@@ -5894,14 +5908,22 @@ def create_runner_app(
         needs_recovery_admission = bool(
             init_context.envelope is not None and init_context.envelope.require_recovery_admission
         )
-        # Capture cancel generation and turn token before any recovery await
-        # so a cancel arriving during admission or history fetch invalidates it.
-        recovery_cancel_gen = _known_cancel_generation.get(session_id, 0)
+        # Use the cancel generation and turn token captured before the first init await
+        # so a cancel arriving during handshake, admission, or history fetch invalidates it.
+        recovery_cancel_gen = (
+            initial_cancel_gen
+            if initial_cancel_gen is not None
+            else _known_cancel_generation.get(session_id, 0)
+        )
         if init_context.envelope is not None:
             recovery_cancel_gen = max(
                 recovery_cancel_gen, init_context.envelope.snapshot.cancel_generation
             )
-        recovery_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
+        recovery_turn_token = (
+            initial_turn_token
+            if initial_turn_token is not None
+            else _cli_runtime_lifecycle.turn_token(session_id)
+        )
 
         async def admit_recovery_turn() -> bool:
             nonlocal recovery_usage_admission
@@ -12309,7 +12331,6 @@ def create_runner_app(
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
-            native_commit_tracked = False
             try:
                 if not _owns_live_turn():
                     return
@@ -12371,9 +12392,6 @@ def create_runner_app(
                 if _setup_phase_turns.get(conv_id) is asyncio.current_task():
                     _setup_phase_turns.pop(conv_id, None)
                 dispatched = True
-                if is_native_harness(harness_name):
-                    _begin_commit_in_flight(conv_id)
-                    native_commit_tracked = True
                 async with client.stream(
                     "POST",
                     f"/v1/sessions/{conv_id}/events",
@@ -13165,8 +13183,6 @@ def create_runner_app(
                 raise
 
             finally:
-                if native_commit_tracked:
-                    _end_commit_in_flight(conv_id)
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
                 if _response_id is not None:
@@ -13416,6 +13432,9 @@ def create_runner_app(
                             },
                         )
                     _side_turn_id = body.get("codex_side_turn_id")
+                    _side_turn_key = (conversation_id, str(_side_thread_id))
+                    if not isinstance(_side_turn_id, str) or not _side_turn_id:
+                        _side_turn_id = _active_side_turns.get(_side_turn_key)
                     _side_state = await _codex_native_bridge_state_for_session(
                         conversation_id, action="side chat subtree_cancel"
                     )
@@ -13446,6 +13465,7 @@ def create_runner_app(
                                 await side_chat.interrupt_side_turn(
                                     _side_client, str(_side_thread_id), _side_turn_id
                                 )
+                                _active_side_turns.pop(_side_turn_key, None)
                             except CodexAppServerResponseError as exc:
                                 _rpc_message = exc.message or str(exc)
                                 _rpc_fold = _rpc_message.casefold()
@@ -13461,6 +13481,7 @@ def create_runner_app(
                                             "detail": _rpc_message,
                                         },
                                     )
+                                _active_side_turns.pop(_side_turn_key, None)
                             except (ConnectionError, OSError, TimeoutError, WebSocketException):
                                 return JSONResponse(
                                     status_code=503,
@@ -13508,7 +13529,12 @@ def create_runner_app(
                         },
                     )
             else:
-                if _is_stale_for_cancel(_side_session_id, body):
+                # Read-only stale check before verifying a live bridge so an unverified
+                # message cannot advance another session's known cancel generation.
+                _side_stamp = _body_cancel_stamp(body)
+                if _side_stamp is not None and _side_stamp < _known_cancel_generation.get(
+                    _side_session_id, 0
+                ):
                     return _stale_cancel_response()
                 _side_text = side_chat.side_chat_text_from_content(
                     body.get("content") if isinstance(body, dict) else None
@@ -13594,7 +13620,7 @@ def create_runner_app(
                         return _stale_cancel_response()
                     _record_input_stamp(_side_session_id, body)
                     with _track_commit_in_flight(_side_session_id):
-                        await side_chat.submit_side_turn(
+                        _started_side_turn = await side_chat.submit_side_turn(
                             _side_client,
                             str(_side_thread_id),
                             _side_text,
@@ -13604,6 +13630,10 @@ def create_runner_app(
                             reset_effort="reasoning_effort" in body
                             and body["reasoning_effort"] is None,
                         )
+                        if isinstance(_started_side_turn, str) and _started_side_turn:
+                            _active_side_turns[(conversation_id, str(_side_thread_id))] = (
+                                _started_side_turn
+                            )
             except CodexAppServerResponseError as exc:
                 # Codex refused the turn (e.g. typing into a multi-agent-v2
                 # sub-agent, or a thread that no longer exists).
@@ -15796,7 +15826,10 @@ def create_runner_app(
             if _session_harness_name(conversation_id) == "devin-native":
                 return await _handle_devin_native_compact(conversation_id)
             if _session_harness_name(conversation_id) in ("claude-sdk", "pi"):
-                return await _handle_claude_sdk_compact(conversation_id)
+                return await _handle_claude_sdk_compact(
+                    conversation_id,
+                    cancel_generation=_body_cancel_stamp(body) if isinstance(body, dict) else None,
+                )
             return Response(status_code=204)
 
         if body_type == "clear":
@@ -16424,6 +16457,10 @@ def create_runner_app(
         resource_registry=resource_registry,
         server_client=server_client,
         _finish_codex_native_helpers=_finish_codex_native_helpers,
+        _cancel_hold=_cancel_hold,
+        _is_stale_for_cancel=_is_stale_for_cancel,
+        _record_input_stamp=_record_input_stamp,
+        _stale_cancel_response=_stale_cancel_response,
     )
     _codex_native_model_options = _native_controls.codex_native_model_options
     _handle_antigravity_native_permission_mode_change = (

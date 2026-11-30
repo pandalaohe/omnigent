@@ -15659,7 +15659,12 @@ _SESSION_TARGET_ASYNC_TOOLS = frozenset({"sys_session_send", "sys_session_messag
 _SESSION_CREATE_ASYNC_TOOLS = frozenset({"sys_session_create"})
 
 
-def _extract_async_target_session_id(target_tool: str, target_args: str) -> str | None:
+def _extract_async_target_session_id(
+    target_tool: str,
+    target_args: str,
+    *,
+    parent_session_id: str | None = None,
+) -> str | None:
     """Extract a target session id from async tool arguments when targeting a session."""
     if target_tool not in _SESSION_TARGET_ASYNC_TOOLS:
         return None
@@ -15673,6 +15678,16 @@ def _extract_async_target_session_id(target_tool: str, target_args: str) -> str 
         val = parsed.get(key)
         if isinstance(val, str) and val:
             return val
+    # Named sys_session_send calls identify an existing child by (agent, title).
+    if target_tool == "sys_session_send" and parent_session_id:
+        agent = parsed.get("agent")
+        title = parsed.get("title")
+        if isinstance(agent, str) and isinstance(title, str) and agent and title:
+            from omnigent.runner.subagent_work import list_subagent_work
+
+            for entry in list_subagent_work(parent_session_id):
+                if entry.agent == agent and entry.title == title:
+                    return entry.child_session_id
     return None
 
 
@@ -15816,7 +15831,11 @@ def _spawn_async_tool(
         "dispatch_generation": dispatch_generation,
         "target_tool": target_tool,
         "target_args": target_args,
-        "target_session_id": _extract_async_target_session_id(target_tool, target_args),
+        "target_session_id": _extract_async_target_session_id(
+            target_tool,
+            target_args,
+            parent_session_id=conversation_id,
+        ),
         "cascade_on_complete": False,
     }
 
@@ -15915,18 +15934,68 @@ def _spawn_async_tool(
             result = execution_task.result()
             meta = _async_handle_metadata.get(handle_id)
             if meta is not None and meta.get("cascade_on_complete") is True:
-                created_sid = _extract_created_session_id(result)
+                created_sid = _extract_created_session_id(result) or (
+                    meta.get("target_session_id")
+                    if isinstance(meta.get("target_session_id"), str)
+                    else None
+                )
                 if (
                     created_sid is not None
                     and server_client is not None
                     and conversation_id is not None
                 ):
-                    with contextlib.suppress(Exception):
-                        await _post_subtree_cancel(
+                    try:
+                        cascade_resp = await _post_subtree_cancel(
                             server_client,
                             created_sid,
                             caller_session_id=conversation_id,
                         )
+                    except (httpx.HTTPError, ValueError) as exc:
+                        detail = json.dumps(
+                            {
+                                "cancelled": False,
+                                "cancel_confirmed": False,
+                                "task_id": created_sid,
+                                "error": f"cascade_failed: {type(exc).__name__}: {exc}",
+                            }
+                        )
+                        _report("failed", detail)
+                        return detail
+                    if cascade_resp.status_code >= 400:
+                        detail = json.dumps(
+                            {
+                                "cancelled": False,
+                                "cancel_confirmed": False,
+                                "task_id": created_sid,
+                                "status_code": cascade_resp.status_code,
+                                "error": cascade_resp.text[:200],
+                            }
+                        )
+                        _report("failed", detail)
+                        return detail
+                    try:
+                        payload = cascade_resp.json()
+                    except ValueError:
+                        payload = {}
+                    op_state = payload.get("state") if isinstance(payload, dict) else None
+                    if op_state != "completed":
+                        detail = json.dumps(
+                            {
+                                "cancelled": False,
+                                "cancel_requested": True,
+                                "cancel_confirmed": False,
+                                "task_id": created_sid,
+                                "state": op_state,
+                                "unconfirmed": payload.get("unconfirmed", [])
+                                if isinstance(payload, dict)
+                                else [],
+                                "not_stoppable": payload.get("not_stoppable", [])
+                                if isinstance(payload, dict)
+                                else [],
+                            }
+                        )
+                        _report("failed", detail)
+                        return detail
                 _report("cancelled", "")
                 return ""
             status = "failed" if flows._step_error(result) is not None else "completed"
@@ -16047,7 +16116,11 @@ async def _execute_task_lifecycle_tool(
     ):
         meta = _async_handle_metadata.get(raw_id)
         target_tool = meta.get("target_tool") if meta is not None else None
-        if target_tool in _SESSION_CREATE_ASYNC_TOOLS and meta is not None:
+        target_sid = meta.get("target_session_id") if meta is not None else None
+        if (
+            target_tool in _SESSION_CREATE_ASYNC_TOOLS
+            or (target_tool in _SESSION_TARGET_ASYNC_TOOLS and not target_sid)
+        ) and meta is not None:
             meta["cascade_on_complete"] = True
             return json.dumps(
                 {
@@ -16062,7 +16135,6 @@ async def _execute_task_lifecycle_tool(
             args,
             session_async_tasks=session_async_tasks,
         )
-        target_sid = meta.get("target_session_id") if meta is not None else None
         if (
             isinstance(target_sid, str)
             and target_sid
@@ -16094,17 +16166,6 @@ async def _execute_task_lifecycle_tool(
         args,
         conversation_id=conversation_id,
         server_client=server_client,
-    )
-
-
-def _cached_subagent_cancel_result(task_id: str, status: str) -> str:
-    """Return the cached terminal status for a sub-agent cancel."""
-    return json.dumps(
-        {
-            "cancelled": status == "cancelled",
-            "task_id": task_id,
-            "status": status,
-        }
     )
 
 

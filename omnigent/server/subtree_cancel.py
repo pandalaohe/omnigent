@@ -73,9 +73,13 @@ def parse_cancel_generation_stamp(data: Mapping[str, object] | None) -> int | No
 
 
 def strip_client_cancel_keys(data: dict[str, Any]) -> None:
-    """Drop client-supplied ``cancel_*`` and ``subtree_*`` keys from event data."""
-    for key in [k for k in data if k.startswith(("cancel_", "subtree_"))]:
+    """Drop client-supplied ``cancel_*``, ``subtree_*``, and ``codex_side_*`` keys."""
+    for key in [k for k in data if k.startswith(("cancel_", "subtree_", "codex_side_"))]:
         data.pop(key, None)
+
+
+class _ClaimLostError(Exception):
+    """Raised when a coordinator worker loses ownership of an operation lease."""
 
 
 def strip_http_cancel_stamp(data: dict[str, Any]) -> None:
@@ -93,14 +97,27 @@ def subtree_cancel_admission(conv: Conversation) -> int:
     return conv.cancel_generation
 
 
-def is_runner_subtree_cancelled_response(response: httpx.Response) -> bool:
+def is_runner_subtree_cancelled_response(response: Any) -> bool:
     """Return whether a runner 409 response indicates stale cancel-generation rejection."""
-    if response.status_code != 409:
+    if getattr(response, "status_code", None) != 409:
         return False
-    try:
-        payload = response.json()
-    except ValueError:
-        return False
+    payload: object = None
+    json_fn = getattr(response, "json", None)
+    if callable(json_fn):
+        try:
+            payload = json_fn()
+        except ValueError:
+            return False
+    else:
+        raw_body = getattr(response, "body", None)
+        if not isinstance(raw_body, str) or not raw_body:
+            return False
+        import json as _json
+
+        try:
+            payload = _json.loads(raw_body)
+        except ValueError:
+            return False
     return isinstance(payload, dict) and payload.get("error") == SUBTREE_CANCEL_REASON
 
 
@@ -183,7 +200,6 @@ class SubtreeCancelCoordinator:
         self._observe_idle_poll_seconds = observe_idle_poll_seconds
         self._install_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._op_tasks: dict[tuple[int, str, int], asyncio.Task[None]] = {}
-        self._op_settled_events: dict[tuple[int, str, int], asyncio.Event] = {}
         self._scan_task: asyncio.Task[None] | None = None
 
     def bind_runtime(
@@ -305,10 +321,7 @@ class SubtreeCancelCoordinator:
                 requested_by=requested_by,
             )
         op = installed.op
-        key = (ws_id, op.root_id, op.root_generation)
-        settled_event = self._op_settled_events.setdefault(key, asyncio.Event())
         if op.state != "active":
-            settled_event.set()
             return format_subtree_cancel_response(op)
         task = self._ensure_op_task(ws_id, op.root_id, op.root_generation)
         try:
@@ -329,8 +342,6 @@ class SubtreeCancelCoordinator:
         )
         if latest is None:
             return format_subtree_cancel_response(op)
-        if latest.state != "active":
-            self._op_settled_events.pop(key, None)
         return format_subtree_cancel_response(latest)
 
     async def _execute_operation(
@@ -364,16 +375,28 @@ class SubtreeCancelCoordinator:
                     )
                 return
 
+            drive_task = asyncio.create_task(
+                self._drive_claimed_operation(op, claim_token=claim_token),
+                name=f"subtree-cancel-drive:{root_id}:{root_generation}",
+            )
             heartbeat_task = asyncio.create_task(
-                self._renew_claim_loop(workspace_id, root_id, root_generation, claim_token),
+                self._renew_claim_loop(
+                    workspace_id, root_id, root_generation, claim_token, drive_task
+                ),
                 name=f"subtree-cancel-hb:{root_id}:{root_generation}",
             )
             try:
-                await self._drive_claimed_operation(op, claim_token=claim_token)
+                await drive_task
+            except (_ClaimLostError, asyncio.CancelledError):
+                pass
             finally:
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat_task
+                if not drive_task.done():
+                    drive_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, _ClaimLostError, Exception):
+                        await drive_task
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(
                         self._conversation_store.release_subtree_cancel_claim,
@@ -383,7 +406,12 @@ class SubtreeCancelCoordinator:
                     )
 
     async def _renew_claim_loop(
-        self, workspace_id: int, root_id: str, root_generation: int, claim_token: str
+        self,
+        workspace_id: int,
+        root_id: str,
+        root_generation: int,
+        claim_token: str,
+        drive_task: asyncio.Task[None],
     ) -> None:
         while True:
             await asyncio.sleep(_LEASE_HEARTBEAT_S)
@@ -396,7 +424,38 @@ class SubtreeCancelCoordinator:
                     claimed_at=int(time.time()),
                 )
                 if not ok:
+                    if not drive_task.done():
+                        drive_task.cancel()
                     return
+
+    async def _update_target_owned(
+        self,
+        op: SubtreeCancelOp,
+        target_id: str,
+        *,
+        claim_token: str | None,
+        state: Any,
+        attempts: int | None = None,
+        next_attempt_at: int | None = None,
+        last_status: int | None = None,
+        last_detail: str | None = None,
+        owner_id: str | None = None,
+    ) -> None:
+        updated = await asyncio.to_thread(
+            self._conversation_store.update_subtree_cancel_target,
+            op.root_id,
+            op.root_generation,
+            target_id,
+            state=state,
+            claim_token=claim_token,
+            attempts=attempts,
+            next_attempt_at=next_attempt_at,
+            last_status=last_status,
+            last_detail=last_detail,
+            owner_id=owner_id,
+        )
+        if updated is None:
+            raise _ClaimLostError()
 
     async def _drive_claimed_operation(
         self, op: SubtreeCancelOp, *, claim_token: str | None = None
@@ -435,12 +494,21 @@ class SubtreeCancelCoordinator:
                     op,
                     target,
                     convs_by_id.get(target.target_id),
+                    claim_token=claim_token,
                     member_ids=member_ids,
                     pending_snapshot=pending_snapshots.get(target.target_id, []),
                 )
 
         if non_mirrors:
-            await asyncio.gather(*(_bounded_control(t) for t in non_mirrors))
+            tasks = [asyncio.create_task(_bounded_control(t)) for t in non_mirrors]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
         # Re-read target states before resolving mirrors against their owners.
         if mirrors:
@@ -457,6 +525,7 @@ class SubtreeCancelCoordinator:
                     op,
                     mirror,
                     convs_by_id.get(mirror.target_id),
+                    claim_token=claim_token,
                     member_ids=member_ids,
                     target_states=target_states,
                     pending_snapshot=pending_snapshots.get(mirror.target_id, []),
@@ -477,9 +546,6 @@ class SubtreeCancelCoordinator:
                 op.root_generation,
                 claim_token=claim_token,
             )
-            key = (current_workspace_id(), op.root_id, op.root_generation)
-            if (ev := self._op_settled_events.get(key)) is not None:
-                ev.set()
 
     def _is_non_sidechat_mirror(self, conv: Conversation) -> bool:
         from omnigent.server.routes._sessions.orchestration import _codex_side_chat_thread_id
@@ -497,22 +563,19 @@ class SubtreeCancelCoordinator:
             else None
         )
         if retry_journal is not None and hasattr(retry_journal, "close_for_subtree_cancel"):
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    retry_journal.close_for_subtree_cancel,
-                    member_ids,
-                    reason={"code": SUBTREE_CANCEL_REASON},
-                )
+            await asyncio.to_thread(
+                retry_journal.close_for_subtree_cancel,
+                member_ids,
+                reason={"code": SUBTREE_CANCEL_REASON},
+            )
 
         now = int(time.time())
         for target in op.targets:
             tid = target.target_id
             if self._startup_inputs is not None:
-                with contextlib.suppress(Exception):
-                    await self._startup_inputs.cancel(tid)
+                await self._startup_inputs.cancel(tid)
             if self._host_load_inputs is not None:
-                with contextlib.suppress(Exception):
-                    await self._host_load_inputs.cancel(tid)
+                await self._host_load_inputs.cancel(tid)
             if self._peer_message_store is not None:
                 await self._cancel_peer_messages(tid, member_ids)
             if self._scheduled_task_store is not None:
@@ -521,18 +584,16 @@ class SubtreeCancelCoordinator:
             if conv is None:
                 continue
             if self._host_session_recoverer is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self._host_session_recoverer.stop_recovery, conv)
+                await asyncio.to_thread(self._host_session_recoverer.stop_recovery, conv)
             # Mark undelivered dispatch markers of children whose parent is in S delivered.
             if target.parent_id in member_ids:
                 dispatch_id = undelivered_subagent_dispatch_id(conv.labels)
                 if dispatch_id is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(
-                            self._conversation_store.set_labels,
-                            tid,
-                            {SUBAGENT_DELIVERED_ID_LABEL_KEY: dispatch_id},
-                        )
+                    await asyncio.to_thread(
+                        self._conversation_store.set_labels,
+                        tid,
+                        {SUBAGENT_DELIVERED_ID_LABEL_KEY: dispatch_id},
+                    )
             # Mark child-idle reminder already reported for this idle period & settle follow-ups.
             idle_label = _IdleState(
                 turn=conv.labels.get("omnigent.running_since"),
@@ -541,12 +602,11 @@ class SubtreeCancelCoordinator:
                 attempted=1,
                 signal=SUBTREE_CANCEL_REASON,
             ).label()
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self._conversation_store.set_labels,
-                    tid,
-                    {CHILD_IDLE_LABEL: idle_label},
-                )
+            await asyncio.to_thread(
+                self._conversation_store.set_labels,
+                tid,
+                {CHILD_IDLE_LABEL: idle_label},
+            )
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
                     self._conversation_store.delete_label,
@@ -559,28 +619,31 @@ class SubtreeCancelCoordinator:
                 if k.startswith(CHECKIN_LABEL_PREFIX + FOLLOWUP_PREFIX)
             }
             if followup_labels:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        settle_checkin_followups,
-                        self._conversation_store,
-                        tid,
-                        followup_labels,
-                        "accepted",
-                    )
+                await asyncio.to_thread(
+                    settle_checkin_followups,
+                    self._conversation_store,
+                    tid,
+                    followup_labels,
+                    "accepted",
+                )
 
     async def _cancel_peer_messages(self, target_id: str, member_ids: set[str]) -> None:
-        try:
+        seen_ids: set[str] = set()
+        while True:
             records = await asyncio.to_thread(
                 self._peer_message_store.list_for_session,
                 target_id,
                 ("queued", "held", "delivering"),
                 500,
             )
-        except Exception:
-            _logger.warning("Failed to list peer messages for %s", target_id, exc_info=True)
-            return
-        for msg in records:
-            with contextlib.suppress(Exception):
+            if not records:
+                return
+            progressed = False
+            for msg in records:
+                if msg.id in seen_ids:
+                    continue
+                seen_ids.add(msg.id)
+                progressed = True
                 await asyncio.to_thread(
                     self._peer_message_store.transition,
                     msg.id,
@@ -589,19 +652,16 @@ class SubtreeCancelCoordinator:
                     ("queued", "held", "delivering"),
                     notice=(msg.sender_session_id not in member_ids),
                 )
+            if not progressed or len(records) < 500:
+                return
 
     async def _cancel_session_timers(self, target_id: str) -> None:
-        try:
-            active_tasks = await asyncio.to_thread(self._scheduled_task_store.list_active)
-        except Exception:
-            _logger.warning("Failed to list scheduled timers for %s", target_id, exc_info=True)
-            return
+        active_tasks = await asyncio.to_thread(self._scheduled_task_store.list_active)
         for task in active_tasks:
             if getattr(task, "kind", None) == "timer" and getattr(task, "session_id", None) == (
                 target_id
             ):
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self._scheduled_task_store.delete, task.id)
+                await asyncio.to_thread(self._scheduled_task_store.delete, task.id)
 
     async def _resolve_mirror_target(
         self,
@@ -609,54 +669,52 @@ class SubtreeCancelCoordinator:
         target: SubtreeCancelTarget,
         conv: Conversation | None,
         *,
+        claim_token: str | None,
         member_ids: set[str],
         target_states: Mapping[str, str],
         pending_snapshot: list[str],
     ) -> None:
         if conv is None or conv.archived or conv.archive_close_requested_revision is not None:
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 target.target_id,
+                claim_token=claim_token,
                 state="gone",
                 last_detail="archived_or_deleted",
             )
             return
         owner_id = conv.parent_conversation_id
         if owner_id is None or owner_id not in member_ids:
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 target.target_id,
+                claim_token=claim_token,
                 state="not_stoppable",
                 owner_id=owner_id,
                 last_detail="parent_session_interrupt",
             )
             return
         owner_state = target_states.get(owner_id)
-        if owner_state in {"confirmed", "owner_resolved", "gone"}:
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
-                target.target_id,
-                state="owner_resolved",
-                owner_id=owner_id,
-                last_detail="owner_confirmed",
-            )
+        if owner_state in {"confirmed", "owner_resolved"}:
             await self._settle_confirmed_target(
+                op,
                 conv,
                 pending_snapshot=pending_snapshot,
                 runner_discarded=[],
             )
-        elif owner_state in {"unconfirmed", "not_stoppable"}:
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 target.target_id,
+                claim_token=claim_token,
+                state="owner_resolved",
+                owner_id=owner_id,
+                last_detail="owner_confirmed",
+            )
+        elif owner_state in {"unconfirmed", "not_stoppable", "gone"}:
+            await self._update_target_owned(
+                op,
+                target.target_id,
+                claim_token=claim_token,
                 state="unconfirmed",
                 owner_id=owner_id,
                 last_detail=f"owner_{owner_state}",
@@ -704,10 +762,12 @@ class SubtreeCancelCoordinator:
         target: SubtreeCancelTarget,
         conv: Conversation | None,
         *,
+        claim_token: str | None,
         member_ids: set[str],
         pending_snapshot: list[str],
     ) -> None:
         del member_ids
+        from omnigent.server.routes._sessions.common import _session_active_response_cache
         from omnigent.server.routes._sessions.helpers import (
             _publish_status,
             _resolve_harness_async,
@@ -721,11 +781,10 @@ class SubtreeCancelCoordinator:
 
         tid = target.target_id
         if conv is None or conv.archived or conv.archive_close_requested_revision is not None:
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 tid,
+                claim_token=claim_token,
                 state="gone",
                 last_detail="archived_or_deleted",
             )
@@ -767,30 +826,57 @@ class SubtreeCancelCoordinator:
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
                         host_session_recoverer=self._host_session_recoverer,
                     )
+                    # Recheck binding and liveness in case the orphan CAS lost to a reconnect.
+                    recheck_conn = (
+                        await asyncio.to_thread(
+                            self._conversation_store.get_session_connectivity,
+                            [control_session_id],
+                        )
+                    ).get(control_session_id)
+                    recheck_conv = await asyncio.to_thread(
+                        self._conversation_store.get_conversation, tid
+                    )
+                    if (
+                        recheck_conn is not None
+                        and recheck_conn.runner_id is not None
+                        and runner_seen_is_fresh(recheck_conn.runner_last_seen)
+                    ) or (
+                        recheck_conv is not None
+                        and recheck_conv.live_status in ("running", "waiting")
+                    ):
+                        now = int(time.time())
+                        await self._update_target_owned(
+                            op,
+                            tid,
+                            claim_token=claim_token,
+                            state="pending",
+                            next_attempt_at=now + _target_backoff_seconds(op.created_at, now),
+                            last_detail="runner_reconnected",
+                        )
+                        return
                 elif conv.live_status in ("running", "waiting") or _session_status_from_cache(
                     tid, conv.live_status
                 ) in ("running", "waiting"):
                     _publish_status(tid, "idle", background_task_count=0)
-                await asyncio.to_thread(
-                    self._conversation_store.update_subtree_cancel_target,
-                    op.root_id,
-                    op.root_generation,
-                    tid,
-                    state="confirmed",
-                    last_detail="no_runtime",
-                )
                 await self._settle_confirmed_target(
+                    op,
                     conv,
                     pending_snapshot=pending_snapshot,
                     runner_discarded=[],
                 )
+                await self._update_target_owned(
+                    op,
+                    tid,
+                    claim_token=claim_token,
+                    state="confirmed",
+                    last_detail="no_runtime",
+                )
                 return
             now = int(time.time())
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 tid,
+                claim_token=claim_token,
                 state="pending",
                 next_attempt_at=now + _target_backoff_seconds(op.created_at, now),
                 last_detail="runner_unreachable",
@@ -823,6 +909,13 @@ class SubtreeCancelCoordinator:
             if side_thread_id is not None:
                 payload["type"] = "interrupt"
                 payload["codex_side_thread_id"] = side_thread_id
+                active_resp = _session_active_response_cache.get(tid)
+                if (
+                    isinstance(active_resp, str)
+                    and active_resp.startswith("codex_")
+                    and active_resp not in ("codex_", "codex_native")
+                ):
+                    payload["codex_side_turn_id"] = active_resp.removeprefix("codex_")
 
         try:
             resp = await runner_client.post(
@@ -832,11 +925,10 @@ class SubtreeCancelCoordinator:
             )
         except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
             now = int(time.time())
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 tid,
+                claim_token=claim_token,
                 state="pending",
                 next_attempt_at=now + _target_backoff_seconds(op.created_at, now),
                 last_detail=f"transport_error: {type(exc).__name__}"[:512],
@@ -845,11 +937,10 @@ class SubtreeCancelCoordinator:
 
         if resp.status_code >= 500:
             now = int(time.time())
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 tid,
+                claim_token=claim_token,
                 state="pending",
                 next_attempt_at=now + _target_backoff_seconds(op.created_at, now),
                 last_status=resp.status_code,
@@ -861,6 +952,7 @@ class SubtreeCancelCoordinator:
             await self._record_rejection(
                 op,
                 target,
+                claim_token=claim_token,
                 runner_client=runner_client if supports_modern else None,
                 control_session_id=control_session_id,
                 status_code=resp.status_code,
@@ -886,6 +978,7 @@ class SubtreeCancelCoordinator:
                 await self._record_rejection(
                     op,
                     target,
+                    claim_token=claim_token,
                     runner_client=runner_client,
                     control_session_id=control_session_id,
                     status_code=resp.status_code,
@@ -902,6 +995,7 @@ class SubtreeCancelCoordinator:
             await self._record_rejection(
                 op,
                 target,
+                claim_token=claim_token,
                 runner_client=runner_client if supports_modern else None,
                 control_session_id=control_session_id,
                 status_code=resp.status_code,
@@ -910,19 +1004,20 @@ class SubtreeCancelCoordinator:
             )
             return
 
-        await asyncio.to_thread(
-            self._conversation_store.update_subtree_cancel_target,
-            op.root_id,
-            op.root_generation,
-            tid,
-            state="confirmed",
-            last_status=resp.status_code,
-            last_detail="confirmed" if supports_modern else "legacy_runner",
-        )
+        # Settle target effects BEFORE recording confirmed so a crash replays them.
         await self._settle_confirmed_target(
+            op,
             conv,
             pending_snapshot=pending_snapshot,
             runner_discarded=discarded,
+        )
+        await self._update_target_owned(
+            op,
+            tid,
+            claim_token=claim_token,
+            state="confirmed",
+            last_status=resp.status_code,
+            last_detail="confirmed" if supports_modern else "legacy_runner",
         )
 
     async def _record_rejection(
@@ -930,6 +1025,7 @@ class SubtreeCancelCoordinator:
         op: SubtreeCancelOp,
         target: SubtreeCancelTarget,
         *,
+        claim_token: str | None,
         runner_client: httpx.AsyncClient | None,
         control_session_id: str,
         status_code: int,
@@ -960,11 +1056,10 @@ class SubtreeCancelCoordinator:
             if all_ids:
                 with contextlib.suppress(Exception):
                     pending_inputs.mark_interrupted(target.target_id, all_ids)
-            await asyncio.to_thread(
-                self._conversation_store.update_subtree_cancel_target,
-                op.root_id,
-                op.root_generation,
+            await self._update_target_owned(
+                op,
                 target.target_id,
+                claim_token=claim_token,
                 state="unconfirmed",
                 attempts=attempts,
                 next_attempt_at=None,
@@ -973,11 +1068,10 @@ class SubtreeCancelCoordinator:
             )
             return
 
-        await asyncio.to_thread(
-            self._conversation_store.update_subtree_cancel_target,
-            op.root_id,
-            op.root_generation,
+        await self._update_target_owned(
+            op,
             target.target_id,
+            claim_token=claim_token,
             state="rejected",
             attempts=attempts,
             next_attempt_at=now + _target_backoff_seconds(op.created_at, now),
@@ -987,6 +1081,7 @@ class SubtreeCancelCoordinator:
 
     async def _settle_confirmed_target(
         self,
+        op: SubtreeCancelOp,
         conv: Conversation,
         *,
         pending_snapshot: list[str],
@@ -1019,16 +1114,24 @@ class SubtreeCancelCoordinator:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._conversation_store.delete_label, tid, key)
         if conv.kind == "sub_agent":
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self._conversation_store.set_labels,
-                    tid,
-                    {_SUBAGENT_TERMINAL_STATUS_LABEL_KEY: "stopped"},
-                )
+            await asyncio.to_thread(
+                self._conversation_store.set_labels,
+                tid,
+                {_SUBAGENT_TERMINAL_STATUS_LABEL_KEY: "stopped"},
+            )
 
+        notice_response_id = f"subtree_cancel_{op.root_id}_{op.root_generation}_{tid}"
+        existing_items = await asyncio.to_thread(
+            self._conversation_store.list_items,
+            tid,
+            order="desc",
+            limit=20,
+        )
+        if any(item.response_id == notice_response_id for item in existing_items.data):
+            return
         notice_item = NewConversationItem(
             type="message",
-            response_id=f"subtree_cancel_{secrets.token_hex(8)}",
+            response_id=notice_response_id,
             data=MessageData(
                 role="assistant",
                 agent=conv.agent_id or "system",
@@ -1036,9 +1139,8 @@ class SubtreeCancelCoordinator:
                 is_meta=True,
             ),
         )
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(
-                self._conversation_store.append,
-                tid,
-                [notice_item],
-            )
+        await asyncio.to_thread(
+            self._conversation_store.append,
+            tid,
+            [notice_item],
+        )

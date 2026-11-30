@@ -1386,6 +1386,21 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                 return None
             attempt = row.accepted_attempts + 1
             input_id = retry_identity("subagent-retry-input", chain_id, str(attempt))
+            retry_data: dict[str, Any] = {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "retry"}],
+                "stable_id": input_id,
+                "auto_retry": {
+                    "chain_id": chain_id,
+                    "input_id": input_id,
+                    "attempt": attempt,
+                    "of": row.retry_limit,
+                },
+            }
+            with self._conversation_read("read_retry_child_cancel_generation") as ap:
+                child_row = ap.get(SqlConversation, (current_workspace_id(), row.child_id))
+                if child_row is not None:
+                    retry_data["_cancel_generation"] = child_row.cancel_generation
             receipt = SqlRetryInput(
                 input_id=input_id,
                 chain_id=chain_id,
@@ -1400,17 +1415,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                 reason=None,
                 payload={
                     "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "retry"}],
-                        "stable_id": input_id,
-                        "auto_retry": {
-                            "chain_id": chain_id,
-                            "input_id": input_id,
-                            "attempt": attempt,
-                            "of": row.retry_limit,
-                        },
-                    },
+                    "data": retry_data,
                 },
             )
             db.add(receipt)
@@ -1600,7 +1605,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         *,
         reason: dict[str, Any],
     ) -> tuple[int, int]:
-        """Close non-terminal wake/retry inputs and open retry chains touching *session_ids*."""
+        """Close open retry chains and non-terminal wake/retry inputs touching *session_ids*."""
         if not session_ids:
             return (0, 0)
         ids = sorted(session_ids)
@@ -1608,26 +1613,7 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
 
         def write(db: Session) -> tuple[int, int]:
             ws = current_workspace_id()
-            inputs = list(
-                db.scalars(
-                    select(SqlRetryInput)
-                    .where(
-                        SqlRetryInput.workspace_id == ws,
-                        SqlRetryInput.target_id.in_(ids),
-                        SqlRetryInput.kind.in_(("wake", "retry")),
-                        SqlRetryInput.state.in_(("prepared", "claimed")),
-                    )
-                    .order_by(SqlRetryInput.input_id)
-                    .with_for_update()
-                ).all()
-            )
-            closed_inputs = 0
-            for inp in inputs:
-                inp.state = "closed"
-                inp.reason = detail
-                inp.version += 1
-                closed_inputs += 1
-
+            # Lock chains BEFORE inputs to match the retry store's chain -> input lock order.
             chains = list(
                 db.scalars(
                     select(SqlRetryChain)
@@ -1640,13 +1626,38 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
                 ).all()
             )
             closed_chains = 0
+            chain_ids: list[str] = []
             for chain in chains:
+                chain_ids.append(chain.chain_id)
                 if not chain.retry_closed or chain.phase != "finalized":
                     chain.retry_closed = True
                     chain.phase = "finalized"
                     chain.due_at = None
                     chain.version += 1
                     closed_chains += 1
+
+            input_match = SqlRetryInput.target_id.in_(ids)
+            if chain_ids:
+                input_match = input_match | SqlRetryInput.chain_id.in_(chain_ids)
+            inputs = list(
+                db.scalars(
+                    select(SqlRetryInput)
+                    .where(
+                        SqlRetryInput.workspace_id == ws,
+                        input_match,
+                        SqlRetryInput.kind.in_(("wake", "retry")),
+                        SqlRetryInput.state.notin_(("accepted", "closed", "rejected")),
+                    )
+                    .order_by(SqlRetryInput.input_id)
+                    .with_for_update()
+                ).all()
+            )
+            closed_inputs = 0
+            for inp in inputs:
+                inp.state = "closed"
+                inp.reason = detail
+                inp.version += 1
+                closed_inputs += 1
             return (closed_inputs, closed_chains)
 
         return run_write_transaction(self._session, "close_subtree_cancel_retries", write)
@@ -1841,6 +1852,11 @@ class SqlAlchemySubagentRetryStore(SubagentRetryStore):
         if data.get("stable_id", notice_id) != notice_id:
             raise ValueError("Final wake payload has another input identity")
         data["stable_id"] = notice_id
+        if "wake_generation" not in data:
+            with self._conversation_read("read_retry_parent_cancel_generation") as ap:
+                parent_row = ap.get(SqlConversation, (current_workspace_id(), chain.parent_id))
+                if parent_row is not None:
+                    data["wake_generation"] = parent_row.cancel_generation
         final_outcome = outcome.model_copy(
             update={
                 "error": outcome.error if outcome.error is not None else _json(chain.latest_error)

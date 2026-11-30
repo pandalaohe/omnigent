@@ -367,7 +367,7 @@ class NativeControls:
     ]
     handle_claude_native_slash_command: Callable[..., Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_claude_sdk_compact: Callable[..., Coroutine[Any, Any, Response]]
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
     stop_codex_native_helpers: Callable[..., Coroutine[Any, Any, bool]]
     handle_codex_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
@@ -440,6 +440,10 @@ def build_native_controls(
     resource_registry: SessionResourceRegistry,
     server_client: httpx.AsyncClient,
     _finish_codex_native_helpers: Callable[..., Coroutine[Any, Any, bool]],
+    _cancel_hold: dict[str, tuple[int, list[_JsonObject]]] | None = None,
+    _is_stale_for_cancel: Callable[[str, Mapping[str, object] | None], bool] | None = None,
+    _record_input_stamp: Callable[[str, Mapping[str, object] | None], int] | None = None,
+    _stale_cancel_response: Callable[[], JSONResponse] | None = None,
 ) -> NativeControls:
     """Build the native-harness control handlers over the runner app's session state.
 
@@ -3082,7 +3086,9 @@ def build_native_controls(
             and part.get("text") == "/compact"
         )
 
-    async def _handle_claude_sdk_compact(conv_id: str) -> Response:
+    async def _handle_claude_sdk_compact(
+        conv_id: str, *, cancel_generation: int | None = None
+    ) -> Response:
         """Compact a claude-sdk session by sending it the ``/compact`` command.
 
         The Claude SDK owns its own context window in the harness subprocess,
@@ -3102,6 +3108,18 @@ def build_native_controls(
             "content": [{"type": "input_text", "text": "/compact"}],
             "conversation_id": conv_id,
         }
+        if cancel_generation is not None:
+            compact_body["_cancel_generation"] = cancel_generation
+
+        def _compact_cancelled() -> Response | None:
+            if (_cancel_hold is not None and conv_id in _cancel_hold) or (
+                _is_stale_for_cancel is not None and _is_stale_for_cancel(conv_id, compact_body)
+            ):
+                if _stale_cancel_response is not None:
+                    return _stale_cancel_response()
+                return JSONResponse(status_code=409, content={"error": "subtree_cancelled"})
+            return None
+
         # Serialize the active-turn check + slot bind through the same ingest
         # gate the message path uses. Without it, the idle branch's check and
         # its `_active_turns` bind straddle an `await` (history load), so a
@@ -3119,6 +3137,8 @@ def build_native_controls(
             while _ingest_now_serving.get(conv_id, 0) != _seq:
                 await _cond.wait()
         try:
+            if (cancelled_resp := _compact_cancelled()) is not None:
+                return cancelled_resp
             # A turn is already running: buffer so /compact runs as the next turn
             # rather than racing the live one; the buffer drains via
             # _check_and_start_next_turn once the active turn ends. The buffered
@@ -3126,32 +3146,40 @@ def build_native_controls(
             # — publishing an up-front spinner here would show "Compacting…" while
             # the prior turn is still working, so only the idle path does that.
             if conv_id in _active_turns:
+                if _record_input_stamp is not None:
+                    _record_input_stamp(conv_id, compact_body)
                 _session_message_buffers.setdefault(conv_id, []).append(compact_body)
                 return Response(status_code=200)
 
-            # Publish the compaction spinner up front so the UI shows "Compacting
-            # conversation…" immediately, like the native handlers — the executor's
-            # own in_progress fires only once the SDK PreCompact hook hits (mid-turn),
-            # by which point the generic running status has shown "Working…". The
-            # relay swallows the executor's later duplicate; `completed` (or the
-            # turn-end `failed` fallback in _on_proxy_stream_end) clears the spinner.
-            _publish_event(
-                conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id}
-            )
-            _sdk_compact_inprogress.add(conv_id)
             try:
                 new_item: _JsonObject = {
                     "type": "message",
                     "role": "user",
                     "content": compact_body["content"],
                 }
-                if conv_id in _session_histories:
-                    _session_histories[conv_id].append(new_item)
+                loaded_history: list[_JsonObject] | None = None
+                if conv_id not in _session_histories:
+                    loaded_history = await _load_history_as_input(conv_id)
+                if (cancelled_resp := _compact_cancelled()) is not None:
+                    return cancelled_resp
+                if _record_input_stamp is not None:
+                    _record_input_stamp(conv_id, compact_body)
+                if loaded_history is not None:
+                    loaded_history.append(new_item)
+                    _session_histories[conv_id] = loaded_history
                 else:
-                    loaded = await _load_history_as_input(conv_id)
-                    loaded.append(new_item)
-                    _session_histories[conv_id] = loaded
+                    _session_histories[conv_id].append(new_item)
 
+                # Publish the compaction spinner up front so the UI shows "Compacting
+                # conversation…" immediately, like the native handlers — the executor's
+                # own in_progress fires only once the SDK PreCompact hook hits (mid-turn),
+                # by which point the generic running status has shown "Working…". The
+                # relay swallows the executor's later duplicate; `completed` (or the
+                # turn-end `failed` fallback in _on_proxy_stream_end) clears the spinner.
+                _publish_event(
+                    conv_id, {"type": "response.compaction.in_progress", "task_id": conv_id}
+                )
+                _sdk_compact_inprogress.add(conv_id)
                 _begin_turn_slot(conv_id)
                 _publish_turn_status(conv_id, "running")
                 _turn_task = asyncio.create_task(
@@ -3167,8 +3195,11 @@ def build_native_controls(
                 _background_tasks.add(_turn_task)
             except Exception:
                 # Never strand the spinner if the turn fails to start.
-                _sdk_compact_inprogress.discard(conv_id)
-                _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
+                if conv_id in _sdk_compact_inprogress:
+                    _sdk_compact_inprogress.discard(conv_id)
+                    _publish_event(
+                        conv_id, {"type": "response.compaction.failed", "task_id": conv_id}
+                    )
                 raise
             return Response(status_code=200)
         finally:

@@ -4005,6 +4005,7 @@ class ConversationStore(ABC):
         target_id: str,
         *,
         state: SubtreeCancelTargetState,
+        claim_token: str | None = None,
         attempts: int | None = None,
         next_attempt_at: int | None = None,
         last_status: int | None = None,
@@ -4013,7 +4014,7 @@ class ConversationStore(ABC):
         updated_at: int | None = None,
     ) -> SubtreeCancelTarget | None:
         """Update one target row inside an active subtree cancel operation."""
-        del root_id, root_generation, target_id, state, attempts
+        del root_id, root_generation, target_id, state, claim_token, attempts
         del next_attempt_at, last_status, last_detail, owner_id, updated_at
         raise NotImplementedError
 

@@ -4135,12 +4135,27 @@ def register_events_routes(
             # TUI budget, not the 5s default: the claude-native handler
             # drives a delivery-verified slash-command inject, and a timeout
             # here would surface as an error mid-TUI-compact.
+            from omnigent.server.subtree_cancel import (
+                SUBTREE_CANCEL_REASON,
+                is_runner_subtree_cancelled_response,
+                parse_cancel_generation_stamp,
+            )
+
+            compact_cancel_gen = parse_cancel_generation_stamp(body.data)
+            if compact_cancel_gen is None:
+                compact_cancel_gen = conv.cancel_generation
+            compact_payload: dict[str, Any] = {
+                "type": _COMPACT_TYPE,
+                "_cancel_generation": compact_cancel_gen,
+            }
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
-                {"type": _COMPACT_TYPE},
+                compact_payload,
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
+            if runner_result is not None and is_runner_subtree_cancelled_response(runner_result):
+                return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
             if runner_result is not None and runner_result.status_code == 200:
                 return {"queued": False}
             if runner_result is not None and runner_result.status_code != 204:
@@ -4170,9 +4185,13 @@ def register_events_routes(
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
-                        {"type": _COMPACT_TYPE},
+                        compact_payload,
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
+                    if runner_result is not None and is_runner_subtree_cancelled_response(
+                        runner_result
+                    ):
+                        return {"queued": False, "reason": SUBTREE_CANCEL_REASON}
                     if runner_result is not None and runner_result.status_code == 200:
                         return {"queued": False}
                     if runner_result is not None and runner_result.status_code != 204:

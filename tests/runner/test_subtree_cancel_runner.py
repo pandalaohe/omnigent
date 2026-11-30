@@ -806,7 +806,7 @@ async def test_f9_antigravity_placeholder_returns_409_then_200(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.rpc.force_stop_cascade_tree",
-        AsyncMock(return_value=True),
+        lambda *_a, **_kw: True,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.reader.withdraw_guard_approvals",
@@ -1041,3 +1041,150 @@ async def test_s2c_f7_2_async_policy_denied_suppressed_and_flow_cancelled(
         timeout_s=2.0,
     )
     assert flow_id not in flows._session_flows.get("p-async", {})
+
+
+@pytest.mark.asyncio
+async def test_sp1_side_chat_submit_records_turn_id_and_interrupts_without_disk_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SP-1b: side-chat submit records returned turn_id so subtree_cancel interrupts directly."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server, side_chat
+
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    interrupted: list[tuple[str, str]] = []
+
+    class _FakeSideClient:
+        async def connect(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_submit(*_a: Any, **_kw: Any) -> str:
+        return "turn_live_ack_1"
+
+    async def fake_interrupt(_client: Any, thread_id: str, turn_id: str) -> None:
+        interrupted.append((thread_id, turn_id))
+
+    monkeypatch.setattr(app_server, "client_for_transport", lambda *_a, **_kw: _FakeSideClient())
+    monkeypatch.setattr(side_chat, "submit_side_turn", fake_submit)
+    monkeypatch.setattr(side_chat, "interrupt_side_turn", fake_interrupt)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_active_child_turns",
+        lambda _dir: {},
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_bridge_state",
+        lambda _dir: SimpleNamespace(
+            session_id="parent", socket_path="ws://127.0.0.1:9999", thread_id="thr_parent"
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id",
+        lambda _bid: tmp_path,
+    )
+
+    async with _runner_client(app) as client:
+        sub = await client.post(
+            "/v1/sessions/parent/events",
+            json={
+                "type": "message",
+                "content": [{"type": "input_text", "text": "hi side"}],
+                "codex_side_thread_id": "thr_child_live",
+                "codex_side_session_id": "child_live",
+                "_cancel_generation": 0,
+            },
+        )
+        assert sub.status_code == 202
+
+        can = await client.post(
+            "/v1/sessions/parent/events",
+            json={
+                "type": "subtree_cancel",
+                "generation": 1,
+                "codex_side_thread_id": "thr_child_live",
+                "codex_side_session_id": "child_live",
+            },
+        )
+        assert can.status_code == 200
+        assert interrupted == [("thr_child_live", "turn_live_ack_1")]
+
+
+@pytest.mark.asyncio
+async def test_s3_unbridged_side_chat_message_cannot_bump_other_session_generation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """S-3b: unbridged side-chat message must not advance another session's known generation."""
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.read_bridge_state",
+        lambda _dir: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id",
+        lambda _bid: tmp_path,
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions/attacker/events",
+            json={
+                "type": "message",
+                "content": [{"type": "input_text", "text": "spoof"}],
+                "codex_side_thread_id": "thr_spoof",
+                "codex_side_session_id": "victim_session",
+                "_cancel_generation": 99,
+            },
+        )
+        assert resp.status_code == 503
+        assert app.state.known_cancel_generation.get("victim_session", 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_sp2_claude_sdk_compact_refuses_stale_stamp_after_history_await() -> None:
+    """SP-2b: /compact carrying an old cancel stamp returns 409 when cancel lands mid-history."""
+    history_entered = asyncio.Event()
+    release_history = asyncio.Event()
+    server = _RecordingServerClient()
+
+    async def on_get(url: str, _kwargs: dict[str, Any]) -> Any:
+        if "/items" in url:
+            history_entered.set()
+            await release_history.wait()
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        return httpx.Response(200, json={})
+
+    server.on_get = on_get
+    pm = _FakeProcessManager(_ScriptedHarnessClient([]))
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(_harness_spec("claude-sdk")),
+        server_client=server,  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json=_init_body("s-compact", cancel_generation=0))
+        app.state.session_histories.pop("s-compact", None)
+
+        compact_task = asyncio.create_task(
+            client.post(
+                "/v1/sessions/s-compact/events",
+                json={"type": "compact", "_cancel_generation": 0},
+            )
+        )
+        await asyncio.wait_for(history_entered.wait(), timeout=2.0)
+
+        cancel_resp = await client.post(
+            "/v1/sessions/s-compact/events",
+            json={"type": "subtree_cancel", "generation": 1, "mode": "interrupt", "op": "r:1"},
+        )
+        assert cancel_resp.status_code == 200
+        release_history.set()
+
+        compact_resp = await asyncio.wait_for(compact_task, timeout=2.0)
+        assert compact_resp.status_code == 409
+        assert compact_resp.json()["error"] == "subtree_cancelled"
+        assert "s-compact" not in app.state.active_turns
+        assert "s-compact" not in app.state.session_histories

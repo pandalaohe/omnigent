@@ -9,7 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.auth import AuthProvider
 from omnigent.server.permissions import LEVEL_OWNER
 from omnigent.server.routes._auth_helpers import (
@@ -18,7 +18,6 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
-from omnigent.server.routes.sessions.routes_peer import _runner_authorized_for_sender
 from omnigent.server.session_collab import AGENT_SESSION_HEADER
 from omnigent.server.subtree_cancel import SubtreeCancelCoordinator
 from omnigent.stores import ConversationStore, PermissionStore
@@ -92,7 +91,18 @@ def register_subtree_cancel_routes(
             caller = await asyncio.to_thread(conversation_store.get_conversation, caller_id)
             if caller is None:
                 raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-            if not _runner_authorized_for_sender(request, caller, runner_tunnel_tokens):
+            token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+            bound_runner: str | None = None
+            if token:
+                try:
+                    bound_runner = token_bound_runner_id(token)
+                except RuntimeError:
+                    bound_runner = None
+            if (
+                not token
+                or not isinstance(caller.runner_id, str)
+                or bound_runner != caller.runner_id
+            ):
                 raise OmnigentError(
                     "Runner tunnel token is not bound to the calling session's runner",
                     code=ErrorCode.FORBIDDEN,
@@ -113,21 +123,10 @@ def register_subtree_cancel_routes(
             request.app.state, "subtree_cancel_coordinator", None
         )
         if coordinator is None:
-            coordinator = SubtreeCancelCoordinator(
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                peer_message_store=getattr(request.app.state, "peer_message_store", None),
-                scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
-                subagent_retry_admission=getattr(
-                    request.app.state, "subagent_retry_admission", None
-                ),
-                startup_inputs=getattr(request.app.state, "startup_inputs", None),
-                host_load_inputs=getattr(request.app.state, "host_load_inputs", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+            raise OmnigentError(
+                "Subtree cancel coordinator is not initialized on this server",
+                code=ErrorCode.INTERNAL_ERROR,
             )
-            request.app.state.subtree_cancel_coordinator = coordinator
 
         result = await coordinator.request_cancel(session_id, requested_by=user_id)
         status_code = 202 if result.get("state") == "active" else 200

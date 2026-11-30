@@ -6,6 +6,7 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -666,6 +667,13 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
     conv_store = SqlAlchemyConversationStore(db_uri)
     perm_store = SqlAlchemyPermissionStore(db_uri)
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    from omnigent.runner.identity import token_bound_runner_id
+
+    tok_r1 = "tok_r1_secret"
+    tok_r2 = "tok_r2_secret"
+    r1_id = token_bound_runner_id(tok_r1)
+    r2_id = token_bound_runner_id(tok_r2)
+
     app: FastAPI = create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
@@ -675,7 +683,7 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
         comment_store=SqlAlchemyCommentStore(db_uri),
         permission_store=perm_store,
         auth_provider=UnifiedAuthProvider(source="header"),
-        runner_tunnel_tokens=frozenset({"tok_r1"}),
+        runner_tunnel_tokens=frozenset({tok_r1, tok_r2, "static_allowlisted_tok"}),
     )
 
     root = conv_store.create_conversation(title="root")
@@ -684,9 +692,9 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
         title="grandchild", parent_conversation_id=child.id
     )
     sibling = conv_store.create_conversation(title="sibling", parent_conversation_id=root.id)
-    assert conv_store.set_runner_id(root.id, "r1")
-    assert conv_store.set_runner_id(child.id, "r1")
-    assert conv_store.set_runner_id(sibling.id, "r1")
+    assert conv_store.set_runner_id(root.id, r1_id)
+    assert conv_store.set_runner_id(child.id, r1_id)
+    assert conv_store.set_runner_id(sibling.id, r2_id)
 
     perm_store.ensure_user("admin@example.com", is_admin=True)
     for conv_id in (root.id, child.id, grandchild.id, sibling.id):
@@ -707,7 +715,7 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
         assert (
             client.post(
                 f"/v1/sessions/{child.id}/subtree-cancel",
-                headers={**owner_hdr, RUNNER_TUNNEL_TOKEN_HEADER: "tok_r1"},
+                headers={**owner_hdr, RUNNER_TUNNEL_TOKEN_HEADER: tok_r1},
             ).status_code
             == 400
         )
@@ -725,6 +733,21 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
             == 403
         )
 
+        # S-3a: allow-listed token belonging to ANOTHER runner (tok_r2) or static unbound token
+        # cannot claim an ancestor bound to r1_id -> 403.
+        for bad_tok in (tok_r2, "static_allowlisted_tok"):
+            assert (
+                client.post(
+                    f"/v1/sessions/{grandchild.id}/subtree-cancel",
+                    headers={
+                        **owner_hdr,
+                        RUNNER_TUNNEL_TOKEN_HEADER: bad_tok,
+                        AGENT_SESSION_HEADER: root.id,
+                    },
+                ).status_code
+                == 403
+            )
+
         # Runner calling on self / ancestor / sibling -> 403.
         for caller, target in (
             (child.id, child.id),
@@ -735,18 +758,18 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
                 f"/v1/sessions/{target}/subtree-cancel",
                 headers={
                     **owner_hdr,
-                    RUNNER_TUNNEL_TOKEN_HEADER: "tok_r1",
+                    RUNNER_TUNNEL_TOKEN_HEADER: tok_r1,
                     AGENT_SESSION_HEADER: caller,
                 },
             )
             assert resp.status_code == 403, f"expected 403 for {caller} -> {target}"
 
-        # Strict ancestor (root -> grandchild) with valid runner token -> 200.
+        # Strict ancestor (root -> grandchild) with valid bound runner token -> 200.
         ok_runner = client.post(
             f"/v1/sessions/{grandchild.id}/subtree-cancel",
             headers={
                 **owner_hdr,
-                RUNNER_TUNNEL_TOKEN_HEADER: "tok_r1",
+                RUNNER_TUNNEL_TOKEN_HEADER: tok_r1,
                 AGENT_SESSION_HEADER: root.id,
             },
         )
@@ -765,3 +788,132 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
         )
         assert ok_admin.status_code == 200
         assert ok_admin.json()["state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_s2_settlement_before_confirmed_and_sp3_dispatching_wake_closed(
+    db_uri: str,
+) -> None:
+    """S-2/SP-3: append failure keeps pending; retry is idempotent; dispatching wake closed."""
+    from omnigent.entities.subagent_retry import RetryOutcome
+    from omnigent.entities.subagent_terminal import TerminalEnvelope
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    retry_store = SqlAlchemySubagentRetryStore(db_uri)
+    root = conv_store.create_conversation(title="root-s2")
+    child = conv_store.create_conversation(
+        title="child-s2", parent_conversation_id=root.id, kind="sub_agent"
+    )
+    assert conv_store.set_runner_id(root.id, "r-owner")
+    owner = retry_store.claim_owner(root.id, "r-owner", expected_epoch=0)
+    assert owner is not None
+    inp_id = uuid4().hex
+    ctrl = retry_store.record_input(
+        child.id,
+        input_id=inp_id,
+        turn_id="turn_s2_1",
+        expected_generation=0,
+        payload={"text": "work"},
+    )
+    assert ctrl is not None
+    term = TerminalEnvelope.from_data(
+        child.id,
+        parent_id=root.id,
+        status="failed",
+        data={"turn_id": "turn_s2_1", "input_id": inp_id, "input_generation": ctrl.generation},
+        error={"code": "transient", "message": "503"},
+    )
+    opened = retry_store.open_chain(term, owner=owner, limit=2, observed_at=100.0)
+    assert opened is not None and opened.chain is not None
+    final = retry_store.finalize(
+        opened.chain.chain_id,
+        owner=owner,
+        expected_version=opened.chain.version,
+        outcome=RetryOutcome(
+            status="failed",
+            reason="exhausted",
+            output="",
+            error={"code": "transient"},
+        ),
+        wake_payload={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "final wake"}]},
+        },
+    )
+    assert final is not None
+    assert (
+        retry_store.record_inbox(opened.chain.chain_id, owner=owner, result_id=final.result_id)
+        is not None
+    )
+    claimed = retry_store.claim_input(final.notice_id, owner=owner)
+    assert claimed is not None and claimed.claimed and claimed.receipt.state == "dispatching"
+
+    # Simulate transient failure on first append -> target must stay pending, fence stays active.
+    orig_append = conv_store.append
+    fail_once = {"failed": False}
+
+    def flaky_append(*args: Any, **kwargs: Any) -> Any:
+        if not fail_once["failed"]:
+            fail_once["failed"] = True
+            raise RuntimeError("transient db error")
+        return orig_append(*args, **kwargs)
+
+    conv_store.append = flaky_append  # type: ignore[method-assign]
+    coord = SubtreeCancelCoordinator(
+        conversation_store=conv_store,
+        runner_router=_FakeRunnerRouter({}),
+        subagent_retry_admission=SimpleNamespace(journal=retry_store),
+        wait_timeout_seconds=1.0,
+    )
+    first = await coord.request_cancel(root.id)
+    assert first["state"] == "active"
+
+    # Claimed dispatching durable wake MUST have been closed by step-3 cleanup (SP-3).
+    wake_after = retry_store.get_input(final.notice_id)
+    assert wake_after is not None and wake_after.state == "closed"
+
+    # Retry succeeds and appends the deterministic notice exactly once.
+    second = await coord.request_cancel(root.id)
+    assert second["state"] == "completed"
+    items = conv_store.list_items(child.id).data
+    notice_items = [
+        it for it in items if (it.response_id or "").startswith(f"subtree_cancel_{root.id}_")
+    ]
+    assert len(notice_items) == 1
+
+
+@pytest.mark.asyncio
+async def test_f2_orphan_reconcile_cas_loss_keeps_target_pending(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SP-1c: if runner reconnects during orphan reconcile CAS, do not confirm as no_runtime."""
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    root = conv_store.create_conversation(title="reconn-root")
+    assert conv_store.set_runner_id(root.id, "r-stale")
+    conv_store.touch_runner_liveness(["r-stale"], 1)
+    conv_store.set_session_live_status(root.id, "running")
+    _publish_status(root.id, "running", background_task_count=0)
+
+    def simulate_reconnect_cas_loss(tid: str, store: Any, *_a: Any, **_kw: Any) -> bool:
+        store.set_runner_id(tid, "r-fresh")
+        store.touch_runner_liveness(["r-fresh"], int(time.time()))
+        store.set_session_live_status(tid, "running")
+        return False
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers.reconcile_orphaned_running_status",
+        simulate_reconnect_cas_loss,
+    )
+    coord = SubtreeCancelCoordinator(
+        conversation_store=conv_store,
+        runner_router=_FakeRunnerRouter({}),
+        wait_timeout_seconds=1.0,
+    )
+    res = await coord.request_cancel(root.id)
+    assert res["state"] == "active"
+    op = conv_store.get_subtree_cancel_op(root.id, 1)
+    assert op is not None
+    assert op.targets[0].state == "pending"
+    assert op.targets[0].last_detail == "runner_reconnected"
