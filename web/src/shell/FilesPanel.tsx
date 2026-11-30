@@ -2,6 +2,7 @@ import {
   ArrowDownUpIcon,
   EyeIcon,
   EyeOffIcon,
+  FileSearchIcon,
   FilterIcon,
   MoonIcon,
   RefreshCwIcon,
@@ -16,6 +17,8 @@ import { useSandboxStarting } from "@/hooks/useSessionReconnect";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useChatStore } from "@/store/chatStore";
+import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
+import { shortcutText, useShortcutHint } from "@/components/KeyboardShortcut";
 import {
   PathUnreachableError,
   fetchWorkspaceAllFiles,
@@ -287,6 +290,8 @@ export function FilesPanel({
 }: FilesPanelProps) {
   const { conversationId: routeId } = useParams<{ conversationId: string }>();
   const conversationId = sessionId ?? routeId;
+  const fileFinderAvailable = useFileFinderAvailable(conversationId);
+  const findFileShortcut = useShortcutHint("findFile");
   // The runner went offline (e.g. its host restarted): `sessionStatus`
   // is "failed", set by `_on_runner_disconnect` server-side when the
   // runner's tunnel drops (and also client-side in chatStore when the
@@ -639,6 +644,29 @@ export function FilesPanel({
           </TooltipProvider>
         )}
         <div className="ml-auto flex items-center gap-[2px]">
+          {conversationId && fileFinderAvailable && (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Go to file"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => requestFileFinder(conversationId)}
+                  >
+                    <FileSearchIcon />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {findFileShortcut.keys.length > 0
+                    ? `Go to file (${shortcutText(findFileShortcut.keys)})`
+                    : "Go to file"}
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )}
           {!flatView && workingDir && (
             // Its own provider: the header has no TooltipProvider ancestor
             // (each control here brings one), unlike the file rows.

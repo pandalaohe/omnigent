@@ -13591,3 +13591,84 @@ async def test_host_write_timeout_preserves_comment_uncertainty(
         )
     else:
         assert response.json()["error"]["code"] == "runner_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_environment_files_index_proxies_to_runner(
+    client: httpx.AsyncClient,
+) -> None:
+    """GET /environments/{id}/files-index forwards query, limit, and refresh to runner."""
+    payload = {
+        "object": "list",
+        "data": [{"path": "web/src/shell/AppShell.tsx"}],
+        "total": 1,
+        "has_more": False,
+        "truncated": False,
+        "source": "rg",
+    }
+    fake_runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/files-index",
+        params={"q": "appsh", "limit": 200, "refresh": "true"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    assert fake_runner.calls == [
+        (
+            "GET",
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/files-index"
+            "?limit=200&q=appsh&refresh=1",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_environment_files_index_offline_host_fallback(
+    offline_env_client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the runner is asleep, /files-index falls back to the host's WorkspaceReader."""
+    from omnigent.server.routes import _host_filesystem
+    from omnigent.workspace_file_index import clear_file_index_cache
+    from omnigent.workspace_fs import WorkspaceReader
+
+    clear_file_index_cache()
+    ws = tmp_path / "offline_index_ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+    (ws / "src" / "AppShell.tsx").write_text("export {}\n", encoding="utf-8")
+    (ws / "ignored.log").write_text("skip\n", encoding="utf-8")
+    reader = WorkspaceReader(ws)
+
+    async def _fake_host_read(
+        *,
+        host_registry: Any,
+        host_conn: Any,
+        op: str,
+        workspace: str,
+        session_id: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        del host_registry, host_conn, workspace, session_id
+        assert op == "files_index"
+        raw_q = params.get("q")
+        return reader.files_index(
+            query=raw_q if isinstance(raw_q, str) else None,
+            limit=int(params.get("limit", 5000)),
+            refresh=bool(params.get("refresh", False)),
+        )
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", _fake_host_read)
+    resp = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/files-index",
+        params={"q": "appsh", "limit": 50},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["object"] == "list"
+    paths = [row["path"] for row in body["data"]]
+    assert paths == ["src/AppShell.tsx"]
+    assert body["degraded"] is False

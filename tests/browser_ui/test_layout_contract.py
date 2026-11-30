@@ -1,5 +1,6 @@
 """Sweep Settings and the session UI for text and control geometry regressions."""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -648,3 +649,98 @@ def test_session_async_question_attachments_layout(
     shot_dir = Path(output_path)
     shot_dir.mkdir(parents=True, exist_ok=True)
     card.screenshot(path=str(shot_dir / f"session-async-question-attachments-{width}.png"))
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_session_file_finder_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    chat.seed_transcript(1)
+    sid = chat.session_id
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {"id": "default", "metadata": {"root": "/opt/work/example", "home": "/opt/home/example"}},
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes",
+        list_payload([]),
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem",
+        list_payload([]),
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/files-index",
+        {
+            "object": "list",
+            "data": [
+                {"path": "README.md"},
+                {"path": "web/src/components/chat/ChatFindBar.tsx"},
+                {"path": "web/src/shell/AppShell.tsx"},
+            ],
+            "total": 3,
+            "has_more": False,
+            "truncated": False,
+            "source": "rg",
+        },
+    )
+    lines_text = "\n".join(f"// line {i}" for i in range(1, 151))
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem/web/src/components/chat/ChatFindBar.tsx",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": "web/src/components/chat/ChatFindBar.tsx",
+            "content_type": "text/typescript",
+            "encoding": "utf-8",
+            "content": lines_text,
+            "bytes": len(lines_text),
+            "truncated": False,
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/diff/web/src/components/chat/ChatFindBar.tsx",
+        {"detail": "No diff"},
+        status=404,
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/comments",
+        list_payload([]),
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    shell = page.locator(".app-shell")
+    if width < 768 and shell.get_attribute("data-sidebar-open") == "true":
+        page.get_by_test_id("sidebar-scrim").click(
+            position={"x": width - 12, "y": height // 2}, timeout=5_000
+        )
+        expect(shell).not_to_have_attribute("data-sidebar-open", "true")
+
+    trigger = page.locator("header").first.get_by_role("button", name="Go to file", exact=True)
+    expect(trigger).to_be_visible()
+    assert_layout(
+        page.locator("header").first, "session-header-with-file-finder", Path(output_path)
+    )
+
+    trigger.click()
+    dialog = page.locator("[data-quick-pick-dialog]")
+    expect(dialog).to_be_visible()
+    expect(dialog).to_be_in_viewport(ratio=1)
+    finder_input = page.get_by_test_id("file-finder-input")
+    expect(finder_input).to_be_focused()
+    expect(dialog.get_by_text("ChatFindBar.tsx")).to_be_visible()
+    finder_input.fill("cfbar:123")
+    expect(page.get_by_test_id("file-finder-line-badge")).to_have_text("Line 123")
+    assert_layout(dialog, "session-file-finder", Path(output_path))
+
+    page.keyboard.press("Enter")
+    expect(dialog).to_have_count(0)
+    expect(page).to_have_url(re.compile(r"file=web%2Fsrc%2Fcomponents%2Fchat%2FChatFindBar\.tsx"))
+    expect(page).to_have_url(re.compile(r"line=123"))

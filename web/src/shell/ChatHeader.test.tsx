@@ -12,6 +12,7 @@ import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import { setOmnigentHostConfig } from "@/lib/host";
 import type { SessionStartupHold, Session } from "@/lib/types";
 import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
+import { useFileFinderStore } from "@/store/fileFinder";
 import type { ChildSessionLike } from "./subagentRailGroups";
 import { ChatHeader } from "./ChatHeader";
 import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
@@ -1562,4 +1563,28 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     });
     expect(screen.queryByRole("button", { name: "Find in chat" })).toBeNull();
   });
+
+  it.each([false, true])(
+    "renders Go to file header trigger when files are available and requests the file finder (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      useFileFinderStore.setState({ availableSessionId: "conv-files-header", request: null });
+      try {
+        renderHeader({
+          sidebarOpen: !mobile,
+          conversationId: "conv-files-header",
+          conversationTitle: "Files header session",
+          showFilesPanel: true,
+        });
+        const btn = screen.getByRole("button", { name: "Go to file" });
+        fireEvent.click(btn);
+        expect(useFileFinderStore.getState().request).toMatchObject({
+          sessionId: "conv-files-header",
+          kind: "files",
+        });
+      } finally {
+        useFileFinderStore.setState({ availableSessionId: null, request: null });
+      }
+    },
+  );
 });

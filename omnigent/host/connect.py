@@ -5308,6 +5308,13 @@ class HostProcess:
                 exclude=cast("str | None", params.get("exclude")),
                 limit=_coerce_int(params.get("limit", 500)),
             )
+        if op == "files_index":
+            raw_q = params.get("q")
+            return r.files_index(
+                query=raw_q if isinstance(raw_q, str) else None,
+                limit=_coerce_int(params.get("limit", 5000)),
+                refresh=bool(params.get("refresh", False)),
+            )
         if op == "github_info":
             return r.github_info(session_id, cast("str | None", params.get("pr_url")))
         if op == "github_review_threads":

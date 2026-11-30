@@ -147,6 +147,11 @@ function configurableRow(row: ShortcutPageRow, context: ShortcutCatalogContext):
 export function shortcutGroupsFor(context: ShortcutCatalogContext): ShortcutGroup[] {
   const groups: ShortcutGroup[] = shortcutPageGroups(context).map((group) => {
     const items = group.items.flatMap((row) => configurableRow(row, context));
+    if (group.title === "General") {
+      const paletteIndex = items.findIndex((row) => row.label === "Open command palette");
+      const insertAt = paletteIndex === -1 ? items.length : paletteIndex + 1;
+      items.splice(insertAt, 0, { label: "Go to file", keys: shortcutKeys("findFile") });
+    }
     if (group.title === "Navigation") {
       items.splice(
         items.findIndex((row) => row.label === "Jump to pinned session (1–10)"),

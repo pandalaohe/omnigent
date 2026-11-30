@@ -696,6 +696,28 @@ class WorkspaceReader:
 
     # ── Search ─────────────────────────────────────────────────────
 
+    def files_index(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 5000,
+        refresh: bool = False,
+    ) -> _WorkspacePayload:
+        """Return a bounded, .gitignore-aware cached list of workspace files."""
+        from omnigent.workspace_file_index import (
+            build_files_index_payload,
+            default_file_index_cache,
+            list_workspace_files_local,
+        )
+
+        root_key = f"host:{self._root}"
+        entry = default_file_index_cache().get_or_build(
+            root_key,
+            lambda: list_workspace_files_local(self._root),
+            refresh=refresh,
+        )
+        return build_files_index_payload(entry, query=query, limit=limit, cache_key=root_key)
+
     def search(
         self,
         query: str,
