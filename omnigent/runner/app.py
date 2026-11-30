@@ -4462,7 +4462,11 @@ def create_runner_app(
             await _session_snapshot(session_id)
         return _session_worktree_cache.get(session_id)
 
-    async def _read_session_model_override(session_id: str) -> tuple[bool, str | None]:
+    async def _read_session_model_override(
+        session_id: str,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[bool, str | None]:
         """One-shot uncached read of the persisted ``/model`` override.
 
         Returns ``(True, override_or_None)`` on HTTP 200 and ``(False, None)``
@@ -4470,9 +4474,10 @@ def create_runner_app(
         from a transient server error.
         """
         try:
-            resp = await server_client.get(
-                f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
-            )
+            get_kwargs: dict[str, Any] = {"params": _SESSION_METADATA_PARAMS}
+            if timeout is not None:
+                get_kwargs["timeout"] = timeout
+            resp = await server_client.get(f"/v1/sessions/{session_id}", **get_kwargs)
             if resp.status_code == 200:
                 raw = resp.json().get("model_override")
                 return True, raw if isinstance(raw, str) and raw else None
@@ -16235,9 +16240,15 @@ def create_runner_app(
                         )
                     )
                 ):
-                    override_ok, catchup_model_override = await _read_session_model_override(
-                        session_id
-                    )
+                    override_ok = False
+                    for attempt in range(3):
+                        if attempt:
+                            await asyncio.sleep(0.2 * attempt)
+                        override_ok, catchup_model_override = await _read_session_model_override(
+                            session_id, timeout=10.0
+                        )
+                        if override_ok:
+                            break
                     if not override_ok:
                         continue
                 # A forward can join the queue or land directly in history during

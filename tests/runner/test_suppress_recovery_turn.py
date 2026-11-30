@@ -2043,11 +2043,11 @@ async def test_catch_up_scan_skips_turn_if_forward_starts_during_model_override_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_mode", ["http-503", "cancelled"])
+@pytest.mark.parametrize("failure_mode", ["transient-503", "exhausted-503", "cancelled"])
 async def test_catch_up_scan_keeps_cursor_when_model_override_lookup_fails_or_cancels(
     failure_mode: str,
 ) -> None:
-    """A failed or cancelled model_override GET must leave the catch-up cursor intact."""
+    """Catch-up retries transient model_override errors and preserves cursor on cancel/exhaust."""
     from omnigent.runner.app import _session_histories_ref
 
     fetch_entered = asyncio.Event()
@@ -2056,8 +2056,9 @@ async def test_catch_up_scan_keeps_cursor_when_model_override_lookup_fails_or_ca
     class _FlakyOverrideCatchUpServer(_CatchUpServerClient):
         def __init__(self) -> None:
             super().__init__()
-            self.fail_next = True
+            self.remaining_failures = 1 if failure_mode == "transient-503" else 3
             self.items_after_params: list[str | None] = []
+            self.override_timeouts: list[float | None] = []
 
         async def get(self, url: str, **kwargs: Any) -> Any:
             if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}/items"):
@@ -2067,14 +2068,15 @@ async def test_catch_up_scan_keeps_cursor_when_model_override_lookup_fails_or_ca
                     return self._Resp({"data": [], "has_more": False})
                 return await super().get(url, **kwargs)
             if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}"):
-                if self.fail_next:
-                    self.fail_next = False
-                    if failure_mode == "http-503":
-                        resp = self._Resp({"detail": "unavailable"})
-                        resp.status_code = 503
-                        return resp
-                    fetch_entered.set()
-                    await release_fetch.wait()
+                self.override_timeouts.append(kwargs.get("timeout"))
+                if self.remaining_failures > 0:
+                    self.remaining_failures -= 1
+                    if failure_mode == "cancelled":
+                        fetch_entered.set()
+                        await release_fetch.wait()
+                    resp = self._Resp({"detail": "unavailable"})
+                    resp.status_code = 503
+                    return resp
                 return self._Resp({"model_override": "model-updated"})
             return await super().get(url, **kwargs)
 
@@ -2090,26 +2092,35 @@ async def test_catch_up_scan_keeps_cursor_when_model_override_lookup_fails_or_ca
         server.items_after_params.clear()
         server.expose_item = True
         try:
-            if failure_mode == "http-503":
+            if failure_mode == "transient-503":
                 await app.state.catch_up_scan()
+                turn = app.state.active_turns.get(SESSION_ID)
+                assert turn is not None
+                await asyncio.wait_for(turn, timeout=5)
             else:
-                scan_task = asyncio.create_task(app.state.catch_up_scan())
-                await asyncio.wait_for(fetch_entered.wait(), timeout=5)
-                scan_task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await scan_task
+                if failure_mode == "exhausted-503":
+                    await app.state.catch_up_scan()
+                else:
+                    scan_task = asyncio.create_task(app.state.catch_up_scan())
+                    await asyncio.wait_for(fetch_entered.wait(), timeout=5)
+                    scan_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await scan_task
+                    server.remaining_failures = 0
 
-            assert not harness.posted_bodies
-            assert _session_histories_ref[SESSION_ID] == []
+                assert not harness.posted_bodies
+                assert _session_histories_ref[SESSION_ID] == []
 
-            await app.state.catch_up_scan()
-            turn = app.state.active_turns.get(SESSION_ID)
-            assert turn is not None
-            await asyncio.wait_for(turn, timeout=5)
+                await app.state.catch_up_scan()
+                turn = app.state.active_turns.get(SESSION_ID)
+                assert turn is not None
+                await asyncio.wait_for(turn, timeout=5)
         finally:
             release_fetch.set()
             _session_histories_ref.pop(SESSION_ID, None)
 
-    assert server.items_after_params == [None, None]
+    assert all(timeout == 10.0 for timeout in server.override_timeouts)
+    expected_item_calls = [None] if failure_mode == "transient-503" else [None, None]
+    assert server.items_after_params == expected_item_calls
     assert len(harness.posted_bodies) == 1
     assert harness.posted_bodies[0].get("model_override") == "model-updated"
