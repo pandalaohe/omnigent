@@ -39,3 +39,33 @@
 .dark .pdf-comment-active {
   background-color: rgba(250, 204, 21, 0.38);
 }
+
+/* Browser-only highlight overlays for in-document PDF find. Sits beneath the
+   comment layer (z-index: 2) and is pointer-events: none so text selection and
+   comment clicks keep working normally. */
+.pdf-find-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.pdf-find-match {
+  position: absolute;
+  background-color: rgba(250, 204, 21, 0.38);
+  border-radius: 2px;
+}
+
+.pdf-find-match-active {
+  background-color: rgba(249, 115, 22, 0.55);
+  box-shadow: 0 0 0 1.5px rgba(234, 88, 12, 0.9);
+}
+
+.dark .pdf-find-match {
+  background-color: rgba(250, 204, 21, 0.3);
+}
+
+.dark .pdf-find-match-active {
+  background-color: rgba(251, 146, 60, 0.55);
+  box-shadow: 0 0 0 1.5px rgba(251, 146, 60, 0.95);
+}

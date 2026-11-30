@@ -24,6 +24,14 @@ const pdfjsSpy = vi.hoisted(() => ({
   autoResolve: true,
   viewportHeight: 900,
   pageViewportByNumber: new Map<number, { width: number; height: number }>(),
+  pageTextByNumber: new Map<number, string>(),
+  getTextContentCalls: [] as number[],
+  textDelayMs: 0,
+  failPagesOnce: new Set<number>(),
+  deferredTextByPage: new Map<
+    number,
+    { promise: Promise<string>; resolve: (text: string) => void }
+  >(),
 }));
 
 vi.hoisted(() => {
@@ -93,6 +101,24 @@ vi.mock("react-pdf", async () => {
               getPage: async (pageNumber: number) => ({
                 getViewport: () =>
                   pdfjsSpy.pageViewportByNumber.get(pageNumber) ?? { width: 612, height: 792 },
+                getTextContent: async () => {
+                  pdfjsSpy.getTextContentCalls.push(pageNumber);
+                  if (pdfjsSpy.failPagesOnce.delete(pageNumber)) {
+                    throw new Error(`Transient read failure on page ${pageNumber}`);
+                  }
+                  const deferred = pdfjsSpy.deferredTextByPage.get(pageNumber);
+                  if (deferred) {
+                    const text = await deferred.promise;
+                    return { items: [{ str: text, hasEOL: false }] };
+                  }
+                  if (pdfjsSpy.textDelayMs > 0) {
+                    await new Promise<void>((done) => {
+                      setTimeout(done, pdfjsSpy.textDelayMs);
+                    });
+                  }
+                  const text = pdfjsSpy.pageTextByNumber.get(pageNumber) ?? `Page ${pageNumber}`;
+                  return { items: [{ str: text, hasEOL: false }] };
+                },
               }),
             });
           });
@@ -104,6 +130,8 @@ vi.mock("react-pdf", async () => {
       pageNumber,
       width,
       onLoadSuccess,
+      onGetTextSuccess,
+      onRenderTextLayerSuccess,
       children,
     }: {
       pageNumber: number;
@@ -113,8 +141,11 @@ vi.mock("react-pdf", async () => {
         originalWidth: number;
         originalHeight: number;
       }) => void;
+      onGetTextSuccess?: (textContent: { items: { str: string; hasEOL?: boolean }[] }) => void;
+      onRenderTextLayerSuccess?: () => void;
       children?: ReactNode;
     }) => {
+      const pageText = pdfjsSpy.pageTextByNumber.get(pageNumber) ?? `Page ${pageNumber}`;
       React.useEffect(() => {
         const vp = pdfjsSpy.pageViewportByNumber.get(pageNumber) ?? { width: 612, height: 792 };
         onLoadSuccess?.({
@@ -124,14 +155,18 @@ vi.mock("react-pdf", async () => {
           originalHeight: 792,
           getViewport: () => vp,
         });
-      }, [pageNumber, onLoadSuccess]);
+        onGetTextSuccess?.({ items: [{ str: pageText, hasEOL: false }] });
+        onRenderTextLayerSuccess?.();
+      }, [pageNumber, pageText, onLoadSuccess, onGetTextSuccess, onRenderTextLayerSuccess]);
       return (
         <div
           data-testid={`pdf-page-${pageNumber}`}
           data-page-number={pageNumber}
           data-width={width}
         >
-          Page {pageNumber}
+          <div className="react-pdf__Page__textContent textLayer">
+            <span role="presentation">{pageText}</span>
+          </div>
           {children}
         </div>
       );
@@ -206,6 +241,11 @@ describe("PdfViewer virtualization and range streaming", () => {
     pdfjsSpy.autoResolve = true;
     pdfjsSpy.viewportHeight = 900;
     pdfjsSpy.pageViewportByNumber.clear();
+    pdfjsSpy.pageTextByNumber.clear();
+    pdfjsSpy.getTextContentCalls = [];
+    pdfjsSpy.textDelayMs = 0;
+    pdfjsSpy.failPagesOnce.clear();
+    pdfjsSpy.deferredTextByPage.clear();
     globalThis.ResizeObserver = class {
       private cb: ResizeObserverCallback;
       constructor(cb: ResizeObserverCallback) {
@@ -587,5 +627,300 @@ describe("PdfViewer virtualization and range streaming", () => {
       screen.getByText("PDF is too large to preview (truncated by the server)."),
     ).toBeInTheDocument();
     expect(pdfjsSpy.tasks).toHaveLength(0);
+  });
+
+  it("searches virtualized unmounted pages, highlights mounted matches, and jumps across pages", async () => {
+    pdfjsSpy.numPagesToReport = 80;
+    pdfjsSpy.pageTextByNumber.set(1, "Intro: 架构设计 overview and architecture notes.");
+    pdfjsSpy.pageTextByNumber.set(42, "Chapter 42: 架构设计 deep dive with second 架构设计 hit.");
+    pdfjsSpy.pageTextByNumber.set(78, "Appendix: 架构设计 summary.");
+
+    const originalGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = function () {
+      const pageEl = this.startContainer.parentElement?.closest("[data-page-number]");
+      const pageRect = pageEl?.getBoundingClientRect() ?? {
+        left: 0,
+        top: 0,
+        width: 612,
+        height: 792,
+      };
+      return [
+        {
+          left: pageRect.left + 40,
+          top: pageRect.top + 120 + this.startOffset * 2,
+          width: 80,
+          height: 18,
+        } as DOMRect,
+      ] as unknown as DOMRectList;
+    };
+    const originalPageBcr = HTMLElement.prototype.getBoundingClientRect;
+    const bcrSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute("data-page-number")) {
+          return {
+            left: 16,
+            top: 0,
+            width: 612,
+            height: 792,
+            right: 628,
+            bottom: 792,
+            x: 16,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return originalPageBcr.call(this);
+      });
+
+    const { restore } = installScrollToMock();
+    try {
+      const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+      const { container } = render(<PdfViewer blob={blob} conversationId="conv_1" />);
+      await waitFor(() => expect(screen.getByText("80 pages")).toBeInTheDocument());
+
+      // Page 42 and 78 are NOT mounted yet (virtualized).
+      expect(screen.queryByTestId("pdf-page-42")).toBeNull();
+      expect(screen.queryByTestId("pdf-page-78")).toBeNull();
+
+      // Open via toolbar Find button.
+      fireEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      const input = screen.getByTestId("pdf-find-input") as HTMLInputElement;
+      expect(document.activeElement).toBe(input);
+
+      // Search Chinese term across all 80 pages (including unmounted pages 42 and 78).
+      fireEvent.change(input, { target: { value: "架构设计" } });
+      await waitFor(() =>
+        expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("1 of 4"),
+      );
+
+      // Mounted page 1 renders an active highlight overlay without mutating TextLayer.
+      await waitFor(() => {
+        const layer = screen.getByTestId("pdf-find-layer-1");
+        expect(layer.querySelectorAll("[data-pdf-find-match]")).toHaveLength(1);
+        expect(layer.querySelectorAll("[data-pdf-find-active='true']")).toHaveLength(1);
+      });
+
+      // Press Enter to jump to match 2 of 4 on virtualized page 42.
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("2 of 4"),
+      );
+      const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+      await waitFor(() => expect(screen.getByTestId("pdf-page-42")).toBeInTheDocument());
+      await waitFor(() => {
+        const layer42 = screen.getByTestId("pdf-find-layer-42");
+        expect(layer42.querySelectorAll("[data-pdf-find-match]")).toHaveLength(2);
+        expect(layer42.querySelectorAll("[data-pdf-find-active='true']")).toHaveLength(1);
+      });
+
+      // Step to match 3 (second hit on page 42), then match 4 (page 78).
+      fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("3 of 4");
+      fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("4 of 4");
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+      await waitFor(() => expect(screen.getByTestId("pdf-page-78")).toBeInTheDocument());
+
+      // Wrap around to 1 of 4, then Shift+Enter steps backward to 4 of 4.
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("1 of 4");
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("4 of 4");
+
+      // Invalid regex reports "Invalid pattern" without crashing.
+      fireEvent.click(screen.getByRole("button", { name: "Use regular expression" }));
+      fireEvent.change(input, { target: { value: "[unclosed" } });
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("Invalid pattern");
+
+      // Esc closes the find bar and removes highlights cleanly.
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(screen.queryByTestId("pdf-find-bar")).toBeNull();
+      expect(container.querySelectorAll("[data-pdf-find-match]")).toHaveLength(0);
+    } finally {
+      Range.prototype.getClientRects = originalGetClientRects;
+      bcrSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("deduplicates and cancels in-flight deferred page scans on retype/close and retries failed pages", async () => {
+    pdfjsSpy.numPagesToReport = 12;
+    pdfjsSpy.pageTextByNumber.set(1, "Alpha one");
+    pdfjsSpy.pageTextByNumber.set(11, "Retry target hit");
+    pdfjsSpy.failPagesOnce.add(11);
+
+    // Hold pages 6..9 in flight so we exercise real in-flight deduplication and cancellation.
+    const resolvers = new Map<number, (text: string) => void>();
+    for (const p of [6, 7, 8, 9]) {
+      let resolvePage!: (text: string) => void;
+      const promise = new Promise<string>((res) => {
+        resolvePage = res;
+      });
+      pdfjsSpy.deferredTextByPage.set(p, { promise, resolve: resolvePage });
+      resolvers.set(p, resolvePage);
+    }
+
+    const blobA = new Blob(["%PDF-1.4-A"], { type: "application/pdf" });
+    const blobB = new Blob(["%PDF-1.4-B"], { type: "application/pdf" });
+    const { rerender } = render(<PdfViewer blob={blobA} conversationId="conv_1" />);
+    await waitFor(() => expect(screen.getByText("12 pages")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    const input = screen.getByTestId("pdf-find-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Alpha" } });
+
+    // Wait until the 4 deferred pages (6..9) are genuinely in-flight.
+    await waitFor(() => {
+      expect(pdfjsSpy.getTextContentCalls.filter((p) => p >= 6 && p <= 9)).toHaveLength(4);
+    });
+
+    // Retyping while pages 6..9 are in-flight must reuse those promises (no duplicate reads).
+    fireEvent.change(input, { target: { value: "Alpha one" } });
+    await new Promise<void>((done) => {
+      setTimeout(done, 20);
+    });
+    expect(pdfjsSpy.getTextContentCalls.filter((p) => p === 6)).toHaveLength(1);
+    expect(pdfjsSpy.getTextContentCalls.filter((p) => p >= 10)).toHaveLength(0);
+
+    // Closing while pages 6..9 are in-flight stops scheduling pages 10..12 even after they resolve.
+    fireEvent.click(screen.getByRole("button", { name: "Close find" }));
+    expect(screen.queryByTestId("pdf-find-bar")).toBeNull();
+    act(() => {
+      for (const [p, resolvePage] of resolvers) resolvePage(`Deferred page ${p}`);
+    });
+    await new Promise<void>((done) => {
+      setTimeout(done, 20);
+    });
+    expect(pdfjsSpy.getTextContentCalls.filter((p) => p >= 10)).toHaveLength(0);
+
+    // Re-opening and searching hits transient failure on page 11 -> surfaces incomplete scan,
+    // does NOT cache page 11 as empty, and succeeds on the retry search.
+    pdfjsSpy.deferredTextByPage.clear();
+    fireEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    fireEvent.change(screen.getByTestId("pdf-find-input"), { target: { value: "Retry target" } });
+    await waitFor(() =>
+      expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("Scan incomplete"),
+    );
+    fireEvent.change(screen.getByTestId("pdf-find-input"), {
+      target: { value: "Retry target hit" },
+    });
+    await waitFor(() => expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("1 of 1"));
+
+    // Switching PDF resets find query and clears state.
+    rerender(<PdfViewer blob={blobB} conversationId="conv_1" />);
+    await waitFor(() =>
+      expect((screen.getByTestId("pdf-find-input") as HTMLInputElement).value).toBe(""),
+    );
+  });
+
+  it("yields Escape and omits data-escape-owner when controlled by an inactive FileViewer", async () => {
+    pdfjsSpy.numPagesToReport = 2;
+    const onSearchOpenChange = vi.fn();
+    const ownsFindShortcut = vi.fn(() => false);
+    const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+    const { container } = render(
+      <PdfViewer
+        blob={blob}
+        conversationId="conv_1"
+        searchOpen={true}
+        onSearchOpenChange={onSearchOpenChange}
+        ownsFindShortcut={ownsFindShortcut}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("pdf-find-bar")).toBeInTheDocument());
+
+    // Controlled PdfViewer relies on FileViewer's surface-aware data-escape-owner.
+    expect(container.querySelector("[data-escape-owner]")).toBeNull();
+
+    // Escape outside the find bar does NOT close PDF find while chat owns shortcuts.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onSearchOpenChange).not.toHaveBeenCalled();
+
+    // Once the file viewer owns shortcuts again, Escape closes PDF find cleanly.
+    ownsFindShortcut.mockReturnValue(true);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onSearchOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("invalidates stale highlights and pending jumps synchronously when the query changes", async () => {
+    pdfjsSpy.numPagesToReport = 4;
+    pdfjsSpy.pageTextByNumber.set(1, "Alpha line on page one");
+    pdfjsSpy.pageTextByNumber.set(2, "Beta target on page two");
+
+    const originalGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = function () {
+      const pageEl = this.startContainer.parentElement?.closest("[data-page-number]");
+      const pageRect = pageEl?.getBoundingClientRect() ?? {
+        left: 0,
+        top: 0,
+        width: 612,
+        height: 792,
+      };
+      return [
+        {
+          left: pageRect.left + 40,
+          top: pageRect.top + 120 + this.startOffset * 2,
+          width: 80,
+          height: 18,
+        } as DOMRect,
+      ] as unknown as DOMRectList;
+    };
+    const originalPageBcr = HTMLElement.prototype.getBoundingClientRect;
+    const bcrSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute("data-page-number")) {
+          return {
+            left: 16,
+            top: 0,
+            width: 612,
+            height: 792,
+            right: 628,
+            bottom: 792,
+            x: 16,
+            y: 0,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return originalPageBcr.call(this);
+      });
+
+    const { restore } = installScrollToMock();
+    try {
+      const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+      render(<PdfViewer blob={blob} conversationId="conv_1" />);
+      await waitFor(() => expect(screen.getByText("4 pages")).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      const input = screen.getByTestId("pdf-find-input") as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "Alpha" } });
+      await waitFor(() => {
+        expect(screen.getByTestId("pdf-find-layer-1")).toBeInTheDocument();
+      });
+
+      // Switch to a non-matching query: page 1 highlight layer must disappear cleanly.
+      fireEvent.change(input, { target: { value: "NonExistentTerm" } });
+      await waitFor(() => {
+        expect(screen.queryByTestId("pdf-find-layer-1")).toBeNull();
+        expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("No results");
+      });
+
+      // Switch to a page-2 query: page 1 must stay unhighlighted while page 2 highlights.
+      fireEvent.change(input, { target: { value: "Beta" } });
+      await waitFor(() => {
+        expect(screen.getByTestId("pdf-find-status")).toHaveTextContent("1 of 1");
+        expect(screen.queryByTestId("pdf-find-layer-1")).toBeNull();
+      });
+    } finally {
+      Range.prototype.getClientRects = originalGetClientRects;
+      bcrSpy.mockRestore();
+      restore();
+    }
   });
 });

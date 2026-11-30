@@ -139,7 +139,12 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
-import { FILE_FIND_OWNER_ATTRIBUTE, hasCommandModifier } from "@/lib/hotkeys";
+import {
+  FILE_FIND_OWNER_ATTRIBUTE,
+  hasCommandModifier,
+  isFocusInDialogOrMenu,
+  isKeyOwningOverlayOpen,
+} from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { CodeViewer } from "./CodeViewer";
 import type { AnnotateControl } from "./HtmlCommentViewer";
@@ -715,13 +720,14 @@ function FileViewerBody({
   // one handle serves both the framed <aside> and the frameless <div> root.
   const viewerRootRef = useRef<HTMLElement | null>(null);
   const viewerIsActiveSurfaceRef = useRef(true);
+  const canSearchInViewerRef = useRef(true);
   const findActive = open && isActiveViewport;
   const setViewerRoot = useCallback(
     (el: HTMLElement | null) => {
       viewerRootRef.current = el;
       el?.toggleAttribute(
         FILE_FIND_OWNER_ATTRIBUTE,
-        findActive && viewerIsActiveSurfaceRef.current,
+        findActive && viewerIsActiveSurfaceRef.current && canSearchInViewerRef.current,
       );
     },
     [findActive],
@@ -1112,6 +1118,7 @@ function FileViewerBody({
   const openSearch = useCallback(() => {
     setSearchOpen((prev) => {
       if (prev) return false;
+      setSearchFocusNonce((n) => n + 1);
       setTimeout(() => searchInputRef.current?.focus(), 0);
       return true;
     });
@@ -1458,6 +1465,16 @@ function FileViewerBody({
       !isVideo &&
       !isModel &&
       !isBinary);
+  const canSearchInViewer = !(isDeletedFile && !diffViewActive);
+  canSearchInViewerRef.current = canSearchInViewer;
+  const isPdfFindSurface =
+    !diffViewActive && isPdf && !isDeletedFile && !(fileQuery.data?.truncated ?? false);
+  const isFileViewerCmdFSurface = isMonacoFindSurface || isPdfFindSurface;
+  useEffect(() => {
+    if (!canSearchInViewer) {
+      setSearchOpen(false);
+    }
+  }, [canSearchInViewer]);
   // Cmd+F must open find-in-file only while the file viewer is the surface the
   // user is working in. The viewer stays mounted beside the chat, so `open`
   // alone can't tell them apart, and reading `document.activeElement` at
@@ -1466,17 +1483,29 @@ function FileViewerBody({
   // the last surface the user interacted with: seeded to the viewer (opening a
   // file makes it active) and flipped by clicks / focus moves. When the user
   // works in the chat/composer, Cmd+F falls through to the browser's find.
-  const ownsFindShortcut = useCallback(() => viewerIsActiveSurfaceRef.current, []);
+  const ownsFindShortcut = useCallback(
+    () => viewerIsActiveSurfaceRef.current && canSearchInViewerRef.current,
+    [],
+  );
   // Mirrors the ref for rendering, which marks the viewer as owning Escape and Find.
   const [viewerIsActiveSurface, setViewerIsActiveSurface] = useState(true);
   const updateViewerActiveSurface = useCallback(
     (active: boolean) => {
       viewerIsActiveSurfaceRef.current = active;
       setViewerIsActiveSurface(active);
-      viewerRootRef.current?.toggleAttribute(FILE_FIND_OWNER_ATTRIBUTE, findActive && active);
+      viewerRootRef.current?.toggleAttribute(
+        FILE_FIND_OWNER_ATTRIBUTE,
+        findActive && active && canSearchInViewerRef.current,
+      );
     },
     [findActive],
   );
+  useEffect(() => {
+    viewerRootRef.current?.toggleAttribute(
+      FILE_FIND_OWNER_ATTRIBUTE,
+      findActive && viewerIsActiveSurfaceRef.current && canSearchInViewer,
+    );
+  }, [findActive, canSearchInViewer]);
   useEffect(() => {
     // Opening the viewer (or switching files within it) makes it the active
     // surface again. Keyed on `findActive` so a closed or hidden-viewport copy
@@ -1489,6 +1518,9 @@ function FileViewerBody({
       const root = viewerRootRef.current;
       const target = e.target;
       if (root !== null && target instanceof Node) {
+        // Clicking non-focusable viewer chrome can shift focus onto an enclosing
+        // shell wrapper; let the preceding mousedown decide ownership instead.
+        if (e.type === "focusin" && target !== root && target.contains(root)) return;
         updateViewerActiveSurface(root.contains(target));
       }
     };
@@ -1500,10 +1532,15 @@ function FileViewerBody({
     };
   }, [findActive, updateViewerActiveSurface]);
   useEffect(() => {
-    if (!findActive || !isMonacoFindSurface) return;
+    if (!findActive || !isFileViewerCmdFSurface) return;
     const handler = (e: KeyboardEvent) => {
-      if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
+      if (
+        e.defaultPrevented ||
+        !(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f")
+      )
+        return;
       if (!viewerIsActiveSurfaceRef.current) return;
+      if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return;
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);
@@ -1514,7 +1551,7 @@ function FileViewerBody({
     // host page, not the file).
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [findActive, isMonacoFindSurface, setSearchOpen]);
+  }, [findActive, isFileViewerCmdFSurface, setSearchOpen]);
 
   // Reset the toggle when find is closed from inside Monaco (Escape or the
   // widget's ✕) so the next Cmd+F re-opens it instead of no-opping. Shared by
@@ -1845,17 +1882,19 @@ function FileViewerBody({
   }
   // One "⋯" menu holds Find, Download, Wrap lines (Monaco views) and the diff-only
   // whitespace toggle to save toolbar width; toggles keep the menu open.
-  const settingsMenu: ToolbarOption[] = [
-    {
-      key: "search",
-      label: "Find in file",
-      icon: <SearchIcon className="size-4" />,
-      active: false,
-      onSelect: openSearch,
-      // Cmd+F only opens find on the Monaco and code surfaces (see isMonacoFindSurface).
-      shortcut: isMonacoFindSurface ? [MOD_KEY, "F"] : undefined,
-    },
-  ];
+  const settingsMenu: ToolbarOption[] = canSearchInViewer
+    ? [
+        {
+          key: "search",
+          label: "Find in file",
+          icon: <SearchIcon className="size-4" />,
+          active: false,
+          onSelect: openSearch,
+          // Cmd+F opens find on Monaco and PDF surfaces (see isFileViewerCmdFSurface).
+          shortcut: isFileViewerCmdFSurface ? [MOD_KEY, "F"] : undefined,
+        },
+      ]
+    : [];
   if (revealTarget && !isDeletedFile) {
     settingsMenu.push({
       key: "reveal",
@@ -2700,7 +2739,7 @@ function FileViewerBody({
         ref={setViewerRoot}
         data-testid="file-viewer"
         data-escape-owner={ownsEscape ? "" : undefined}
-        data-find-owner={findActive && viewerIsActiveSurface ? "" : undefined}
+        data-find-owner={findActive && viewerIsActiveSurface && canSearchInViewer ? "" : undefined}
         style={{ paddingBottom: keyboardInset || undefined }}
         className={cn(
           "flex flex-col flex-1 min-h-0 overflow-hidden bg-card",
@@ -2717,7 +2756,7 @@ function FileViewerBody({
       ref={setFramedViewerRoot}
       data-testid="file-viewer"
       data-escape-owner={ownsEscape ? "" : undefined}
-      data-find-owner={findActive && viewerIsActiveSurface ? "" : undefined}
+      data-find-owner={findActive && viewerIsActiveSurface && canSearchInViewer ? "" : undefined}
       style={{ width: panelWidth, paddingBottom: keyboardInset || undefined }}
       className={cn(
         "flex flex-col overflow-hidden bg-card transition-[translate,border-color,border-width] duration-150 ease-out",

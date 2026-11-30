@@ -3718,17 +3718,87 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     document.body.removeChild(chatArea);
   });
 
-  it.each(["pic.png", "doc.pdf", "widget.stl", "blob.bin"])(
-    "does NOT claim Cmd+F on non-Monaco viewers (%s)",
+  it.each(["pic.png", "widget.stl", "blob.bin"])(
+    "does NOT claim Cmd+F on non-searchable binary viewers (%s)",
     (path) => {
-      // Images, PDFs, 3D models, and binary files render CodeViewer's own
-      // viewers / "preview not available" notice, not Monaco — there is no find
-      // widget, so Cmd+F must fall through to the browser's find-in-page.
+      // Images, 3D models, and opaque binary files render CodeViewer's own
+      // viewers / "preview not available" notice — there is no find widget, so
+      // Cmd+F must fall through to the browser's find-in-page.
       renderViewer({ open: true, path });
       fireEvent.keyDown(window, { key: "f", metaKey: true });
       expect(searchOpenOf("code-viewer")).toBe("false");
     },
   );
+
+  it("claims Cmd+F (macOS) and Ctrl+F (Linux) on PDF files while active, and yields when clicking into chat", () => {
+    renderViewer({ open: true, path: "docs/report.pdf" });
+    expect(searchOpenOf("code-viewer")).toBe("false");
+
+    // Ctrl+F on macOS must not open PDF find.
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("false");
+
+    // Cmd+Shift+F and Cmd+P must not open PDF find.
+    fireEvent.keyDown(window, { key: "f", metaKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { key: "p", metaKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("false");
+
+    // Cmd+F opens PDF find when the viewer is active.
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("true");
+
+    // Clicking outside into chat clears data-find-owner and yields Cmd+F.
+    const chatArea = document.createElement("div");
+    document.body.appendChild(chatArea);
+    try {
+      const viewer = screen.getByTestId("file-viewer");
+      expect(viewer).toHaveAttribute("data-find-owner");
+      // Focus landing on an enclosing shell ancestor after clicking the viewer
+      // must NOT strip data-find-owner.
+      fireEvent.mouseDown(viewer);
+      fireEvent.focusIn(viewer.parentElement!);
+      expect(viewer).toHaveAttribute("data-find-owner");
+
+      fireEvent.mouseDown(chatArea);
+      expect(viewer).not.toHaveAttribute("data-find-owner");
+    } finally {
+      chatArea.remove();
+    }
+  });
+
+  it("opens PDF find on Linux with Ctrl+F", () => {
+    platform = "Linux x86_64";
+    renderViewer({ open: true, path: "docs/report.pdf" });
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(searchOpenOf("code-viewer")).toBe("true");
+  });
+
+  it("does NOT claim Cmd+F, set data-find-owner, or offer Find in file on a deleted PDF file", () => {
+    vi.mocked(useWorkspaceChangedFiles).withImplementation(
+      () =>
+        ({
+          data: {
+            available: true,
+            data: [
+              {
+                path: "docs/deleted.pdf",
+                bytes: 0,
+                modified_at: null,
+                name: "deleted.pdf",
+                status: "deleted",
+              },
+            ],
+          },
+        }) as ReturnType<typeof useWorkspaceChangedFiles>,
+      () => {
+        renderViewer({ open: true, path: "docs/deleted.pdf" });
+        expect(screen.getByTestId("file-viewer")).not.toHaveAttribute("data-find-owner");
+        fireEvent.keyDown(window, { key: "f", metaKey: true });
+        expect(screen.queryByTestId("code-viewer")).toBeNull();
+        expect(screen.getByText("This file has been deleted.")).toBeInTheDocument();
+      },
+    );
+  });
 
   it("re-seeds the active surface when the viewer reopens the same path", () => {
     const { rerender } = renderViewer({ open: true, path: "file1.py" });

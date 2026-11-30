@@ -1089,6 +1089,10 @@ export function CodeViewer({
               activeSelection={activeSelection}
               onSetActiveSelection={onSetActiveSelection}
               onRangeStale={() => binaryQuery.refetch()}
+              searchOpen={searchOpen}
+              searchFocusNonce={searchFocusNonce}
+              onSearchOpenChange={setSearchOpen}
+              ownsFindShortcut={ownsFindShortcut}
             />
           </Suspense>
         );
@@ -1147,6 +1151,10 @@ export function CodeViewer({
           comments={previewComments}
           activeSelection={activeSelection}
           onSetActiveSelection={onSetActiveSelection}
+          searchOpen={searchOpen}
+          searchFocusNonce={searchFocusNonce}
+          onSearchOpenChange={setSearchOpen}
+          ownsFindShortcut={ownsFindShortcut}
         />
       </Suspense>
     );
