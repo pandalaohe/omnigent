@@ -11138,7 +11138,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "type": "message",
         "role": "user",
         "content": meta_content,
-        "_cancel_generation": skill_cancel_stamp,
+        **({"_cancel_generation": skill_cancel_stamp} if skill_cancel_stamp > 0 else {}),
         "agent_id": conv.agent_id,
         "agent_revision": mcp_selection_revision(agent.bundle_location, conv.labels),
         "model": agent.name,

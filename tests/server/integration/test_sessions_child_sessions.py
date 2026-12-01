@@ -2866,6 +2866,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
             "type": "message",
             "content": [{"type": "input_text", "text": "Follow up"}],
             "codex_side_thread_id": "thread-side",
+            "codex_side_session_id": child["id"],
             "model_override": "gpt-6-sol",
             **({"reasoning_effort": saved_effort} if effort is not None else {}),
         }

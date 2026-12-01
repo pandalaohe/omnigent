@@ -2136,7 +2136,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 "conversation ancestry contains a cycle"
                             )
                         for locked_ancestor_id in reversed(seen_ancestors_order):
-                            ancestor = self._load_locked_conversation(ap_sess, locked_ancestor_id)
+                            self._lock_conversation(ap_sess, locked_ancestor_id)
+                            ancestor = ap_sess.get(
+                                SqlConversation,
+                                (current_workspace_id(), locked_ancestor_id),
+                                populate_existing=True,
+                            )
                             if ancestor is None:
                                 raise ConversationNotFoundError(
                                     f"ancestor conversation {locked_ancestor_id!r} does not exist"

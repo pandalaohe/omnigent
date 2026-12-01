@@ -2932,10 +2932,10 @@ def create_runner_app(
         return known
 
     def _is_stale_for_cancel(session_id: str, body: Mapping[str, object] | None) -> bool:
+        known = _known_cancel_generation.get(session_id, 0)
         stamp = _body_cancel_stamp(body)
         if stamp is None:
-            return False
-        known = _known_cancel_generation.get(session_id, 0)
+            return known > 0
         if stamp < known:
             return True
         if stamp > known:
@@ -11211,10 +11211,12 @@ def create_runner_app(
                     ),
                 )
                 if owns_active_turn:
-                    if conv in _interrupted_sessions or _is_stale_for_cancel(conv, msg_body):
+                    if _is_stale_for_cancel(conv, msg_body):
                         _on_proxy_stream_end(
                             conv, cancelled=True, admission_refused=not handed_off[0]
                         )
+                    elif conv in _interrupted_sessions:
+                        _on_proxy_stream_end(conv, cancelled=True)
                     else:
                         _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
                 raise
@@ -14026,7 +14028,7 @@ def create_runner_app(
                 # Read-only stale check before verifying a live bridge so an unverified
                 # message cannot advance another session's known cancel generation.
                 _side_stamp = _body_cancel_stamp(body)
-                if _side_stamp is not None and _side_stamp < _known_cancel_generation.get(
+                if (_side_stamp if _side_stamp is not None else 0) < _known_cancel_generation.get(
                     _side_session_id, 0
                 ):
                     return _stale_cancel_response()
