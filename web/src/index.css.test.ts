@@ -1433,9 +1433,9 @@ describe("index.css mobile settings header", () => {
 
   it("fades the settings header into the page like the session header", () => {
     expect(headerFadeRule, "the mobile settings header rule is gone").toBeDefined();
-    expect(headerFadeRule).toContain("height: 80px");
+    expect(headerFadeRule).toContain("height: 56px");
     expect(headerFadeRule).toContain(
-      "background: linear-gradient(to bottom, var(--background) 0 48px, transparent 80px)",
+      "background: linear-gradient(to bottom, var(--background) 0 40px, transparent 56px)",
     );
   });
 });

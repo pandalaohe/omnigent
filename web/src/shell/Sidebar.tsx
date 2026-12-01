@@ -1670,8 +1670,8 @@ function SidebarImpl({
           actions, then keeps this brand row directly below it (see the
           [data-electron-mac] rules in index.css). Browsers and other platforms
           keep the standard single row. */}
-            {/* Mobile Search shares the floating chat controls' 16px edge inset. */}
-            <div className="sidebar-header-row flex shrink-0 items-center justify-between p-4 md:h-12 md:py-0 md:pr-3">
+            {/* Mobile Search shares the floating chat controls' compact header height. */}
+            <div className="sidebar-header-row flex h-11 shrink-0 items-center justify-between px-3 py-1 md:h-12 md:py-0 md:pr-3 md:pl-4">
               {unreadConversations.length > 0 && !selectionMode && (
                 <Button
                   type="button"
@@ -1679,7 +1679,7 @@ function SidebarImpl({
                   size="icon"
                   aria-label="Mark all sessions as read"
                   data-testid="mark-all-sessions-read-mobile"
-                  className="size-9 shrink-0 rounded-full p-0 md:hidden max-md:size-11 max-md:text-foreground"
+                  className="relative size-9 shrink-0 rounded-full p-0 after:pointer-events-auto after:absolute after:-inset-1 after:content-[''] md:hidden max-md:text-foreground"
                   onClick={() => markConversationsSeen(unreadConversations)}
                 >
                   <MessageCircleCheckIcon className="size-4" />

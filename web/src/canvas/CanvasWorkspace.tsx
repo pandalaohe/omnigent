@@ -168,7 +168,7 @@ export function CanvasWorkspace({
         >
           {/* Keep navigation available while the board is loading. */}
           {onOpenSidebar && (
-            <div className="chat-header pointer-events-none absolute inset-x-0 top-0 z-30 flex h-[76px] items-center px-4 py-4 md:h-12 md:py-0">
+            <div className="chat-header pointer-events-none absolute inset-x-0 top-0 z-30 flex h-11 items-center px-2.5 py-1 md:h-12 md:px-4 md:py-0">
               <SidebarOpenButton componentId="canvas.open_sidebar" onOpenSidebar={onOpenSidebar} />
             </div>
           )}

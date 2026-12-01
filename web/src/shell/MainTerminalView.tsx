@@ -26,6 +26,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { subscribeTerminalLaunches, terminalLaunchMode } from "@/lib/terminals";
 import { cn } from "@/lib/utils";
@@ -35,8 +36,10 @@ import {
   isAgentTerminalKey,
   terminalTabKey,
   useTerminals,
+  type TerminalInfo,
 } from "@/hooks/useTerminals";
 import { isFeatureEnabled } from "@/lib/capabilities";
+import type { ConnectionState } from "@/lib/terminalCloseCodes";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhone } from "@/hooks/useIsPhone";
@@ -54,8 +57,93 @@ import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanes
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { STATUS_CONFIG, TerminalStatusBadge } from "./terminalStatus";
 import { useTerminalStatuses } from "./useTerminalStatuses";
-import { hasTerminalAgentAccess, TerminalAgentAccess } from "./TerminalAgentAccess";
+import {
+  hasTerminalAgentAccess,
+  TerminalAgentAccess,
+  useTerminalPasteBarControl,
+} from "./TerminalAgentAccess";
+import { usePhoneShellHeaderSlot } from "./MobileHeaderControlsSlot";
 import { BELOW_SESSION_HEADER } from "./sessionHeaderInset";
+
+function MainTerminalPaneBody({
+  conversationId,
+  terminal,
+  readOnly,
+  active,
+  showKeyRows,
+  showDesktopAccess,
+  showDesktopPaste,
+  onResume,
+  resumeTarget,
+  resumePending,
+  resumeGeneration,
+  onStateChange,
+  onActivity,
+}: {
+  conversationId: string;
+  terminal: TerminalInfo;
+  readOnly: boolean;
+  active: boolean;
+  showKeyRows: boolean;
+  showDesktopAccess: boolean;
+  showDesktopPaste: boolean;
+  onResume?: () => void;
+  resumeTarget: "session" | "sandbox";
+  resumePending: boolean;
+  resumeGeneration?: number;
+  onStateChange: (state: ConnectionState | null) => void;
+  onActivity: () => void;
+}) {
+  const {
+    control: pasteControl,
+    onPasteReady,
+    onPasteOutcome,
+    onConnectionState,
+  } = useTerminalPasteBarControl({
+    readOnly,
+    running: terminal.running,
+    active,
+    resetKey: `${conversationId}:${terminal.id}:${terminal.instanceId ?? ""}`,
+  });
+
+  return (
+    <>
+      {showDesktopAccess && (
+        <TerminalAgentAccess
+          conversationId={conversationId}
+          terminal={terminal}
+          pasteControl={showDesktopPaste ? pasteControl : undefined}
+        />
+      )}
+      <Suspense fallback={null}>
+        <TerminalView
+          keySurface={TERMINAL_KEY_SURFACE.mainTerminal}
+          {...(terminal.hostId
+            ? { hostId: terminal.hostId }
+            : {
+                sessionId: conversationId,
+                directAttachUrl: terminal.directAttachUrl,
+              })}
+          terminalId={terminal.hostTerminalId ?? terminal.id}
+          readOnly={readOnly}
+          active={active}
+          showKeyRows={showKeyRows}
+          onPasteReady={onPasteReady}
+          onPasteOutcome={onPasteOutcome}
+          onResume={onResume}
+          resumeTarget={resumeTarget}
+          resumePending={resumePending}
+          resumeGeneration={resumeGeneration}
+          onStateChange={(state) => {
+            onConnectionState(state);
+            onStateChange(state);
+          }}
+          onActivity={onActivity}
+        />
+      </Suspense>
+    </>
+  );
+}
 
 const TerminalView = lazy(() =>
   import("@/components/blocks/TerminalView").then((m) => ({ default: m.TerminalView })),
@@ -300,6 +388,9 @@ export function MainTerminalView({
   const isPhone = useIsPhone();
   // Narrow Electron windows disable the mobile layout policy; keep desktop chrome there.
   const isPhoneHeader = isMobile && isPhone;
+  // Match ChatHeader's requested shell view so Back stays rendered while the shell starts or recovers.
+  const isPhoneShellMode = isPhoneHeader && (isShellView || Boolean(terminalFirstCtx?.isShellView));
+  const shellHeaderSlot = usePhoneShellHeaderSlot(conversationId);
   // Splits are managed only by desktop owners, so only they see them.
   const splitEnabled =
     splittable &&
@@ -431,15 +522,53 @@ export function MainTerminalView({
       // Distinguishes the revealed surface from the hidden pre-warmed
       // mount for tests — both are in the DOM.
       data-visible={visible}
-      data-phone-shell-header={isShellView && isPhoneHeader ? "" : undefined}
+      data-phone-shell-header={isPhoneShellMode ? "" : undefined}
       className={cn(
         "main-terminal-view flex min-h-0 flex-1 flex-col",
-        isShellView && isPhoneHeader
-          ? "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))] md:pt-12"
+        isPhoneShellMode
+          ? "pt-[calc(48px+var(--omnigent-inset-top))] md:pt-12"
           : BELOW_SESSION_HEADER,
         className,
       )}
     >
+      {isPhoneShellMode && !isShellView
+        ? (() => {
+            const pendingShellBar = (
+              <div
+                data-testid="phone-shell-header"
+                className={cn(
+                  "flex items-center gap-1 text-xs",
+                  shellHeaderSlot
+                    ? "min-w-0 flex-1"
+                    : "h-12 shrink-0 border-b border-border/80 bg-background px-1.5",
+                )}
+              >
+                <button
+                  type="button"
+                  aria-label="Back to chat"
+                  title="Back to chat"
+                  onClick={() => terminalFirstCtx?.setView("chat")}
+                  className="relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground after:pointer-events-auto after:absolute after:-inset-1.5 after:content-['']"
+                >
+                  <ArrowLeftIcon className="size-4" aria-hidden="true" />
+                </button>
+                <span className="min-w-0 flex-1 leading-tight">
+                  <span className="block truncate text-[13px] font-medium leading-4 text-foreground">
+                    Terminal
+                  </span>
+                  {shellHeaderSlot?.sessionTitle && (
+                    <span className="block truncate text-[10px] leading-3 text-muted-foreground">
+                      {shellHeaderSlot.sessionTitle}
+                    </span>
+                  )}
+                </span>
+              </div>
+            );
+            return shellHeaderSlot
+              ? createPortal(pendingShellBar, shellHeaderSlot.element)
+              : pendingShellBar;
+          })()
+        : null}
       <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
         {!showPanes ? (
           showLoading ? (
@@ -552,31 +681,48 @@ export function MainTerminalView({
                         aria-label="Back to chat"
                         title="Back to chat"
                         onClick={() => terminalFirstCtx?.setView("chat")}
-                        className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                        className="relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground after:pointer-events-auto after:absolute after:-inset-1.5 after:content-['']"
                       >
                         <ArrowLeftIcon className="size-4" aria-hidden="true" />
                       </button>
-                      <span
-                        title={shellTitle}
-                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm bg-muted/75 px-2 py-1 text-xs text-foreground"
-                      >
-                        <span
-                          aria-label={statusConfig.label}
-                          className={cn(
-                            "inline-block size-1.5 shrink-0 rounded-full",
-                            statusConfig.className,
+                      <span title={shellTitle} className="min-w-0 flex-1 leading-tight">
+                        <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium leading-4 text-foreground">
+                          <span
+                            aria-label={statusConfig.label}
+                            className={cn(
+                              "inline-block size-1.5 shrink-0 rounded-full",
+                              statusConfig.className,
+                            )}
+                          />
+                          <span className="truncate">{shellLabel}</span>
+                          {activeTerminal.hostName && (
+                            <span className="max-w-[4rem] shrink-0 truncate rounded border px-1 text-[10px] font-normal text-muted-foreground">
+                              {activeTerminal.hostName}
+                            </span>
                           )}
-                        />
-                        <span className="truncate font-medium">{shellLabel}</span>
-                        {activeTerminal.hostName && (
-                          <span className="max-w-[4.5rem] shrink-0 truncate rounded border px-1 text-[10px] text-muted-foreground">
-                            {activeTerminal.hostName}
+                        </span>
+                        {shellHeaderSlot?.sessionTitle && (
+                          <span className="block truncate text-[10px] leading-3 text-muted-foreground">
+                            {shellHeaderSlot.sessionTitle}
                           </span>
                         )}
                       </span>
                     </>
                   );
                   const terminalKey = `${conversationId}:${activeTerminal.id}:${activeTerminal.instanceId ?? ""}`;
+                  const fallbackShellBar = (
+                    <div
+                      data-testid="phone-shell-header"
+                      className={cn(
+                        "flex items-center gap-1 text-xs",
+                        shellHeaderSlot
+                          ? "min-w-0 flex-1"
+                          : "h-12 shrink-0 border-b border-border/80 bg-background px-1.5",
+                      )}
+                    >
+                      {phoneShellLeading}
+                    </div>
+                  );
                   return hasTerminalAgentAccess(activeTerminal) ? (
                     <TerminalAgentAccess
                       key={terminalKey}
@@ -584,14 +730,12 @@ export function MainTerminalView({
                       terminal={activeTerminal}
                       compact
                       leading={phoneShellLeading}
+                      portalTarget={shellHeaderSlot?.element}
                     />
+                  ) : shellHeaderSlot ? (
+                    createPortal(fallbackShellBar, shellHeaderSlot.element)
                   ) : (
-                    <div
-                      data-testid="phone-shell-header"
-                      className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-2 text-xs"
-                    >
-                      {phoneShellLeading}
-                    </div>
+                    fallbackShellBar
                   );
                 })()
               ) : (
@@ -645,47 +789,33 @@ export function MainTerminalView({
                     onFocusCapture={split ? () => focusPane(pane.key) : undefined}
                   >
                     {terminal ? (
-                      <>
-                        {!(isShellView && isPhoneHeader) && (
-                          <TerminalAgentAccess
-                            conversationId={conversationId}
-                            terminal={terminal}
-                          />
-                        )}
-                        <Suspense fallback={null}>
-                          <TerminalView
-                            keySurface={TERMINAL_KEY_SURFACE.mainTerminal}
-                            {...(terminal.hostId
-                              ? { hostId: terminal.hostId }
-                              : {
-                                  sessionId: conversationId,
-                                  directAttachUrl: terminal.directAttachUrl,
-                                })}
-                            terminalId={terminal.hostTerminalId ?? terminal.id}
-                            readOnly={readOnly}
-                            active={visible && active && focused}
-                            showKeyRows={!split || focused}
-                            onResume={
-                              !terminal.hostId &&
-                              runnerOffline &&
-                              onResume &&
-                              !showLoading &&
-                              !showResumeError
-                                ? () => handleResume()
-                                : undefined
-                            }
-                            resumeTarget={resumeTarget}
-                            resumePending={resumePending}
-                            resumeGeneration={
-                              AGENT_TERMINAL_IDS.has(terminal.id) ? resumeGeneration : undefined
-                            }
-                            onStateChange={(state) => {
-                              setTerminalConnectionState(terminal.id, state);
-                            }}
-                            onActivity={() => markTerminalActive(terminal.id)}
-                          />
-                        </Suspense>
-                      </>
+                      <MainTerminalPaneBody
+                        conversationId={conversationId}
+                        terminal={terminal}
+                        readOnly={readOnly}
+                        active={visible && active && focused}
+                        showKeyRows={!split || focused}
+                        showDesktopAccess={!(isShellView && isPhoneHeader)}
+                        showDesktopPaste={!isMobile}
+                        onResume={
+                          !terminal.hostId &&
+                          runnerOffline &&
+                          onResume &&
+                          !showLoading &&
+                          !showResumeError
+                            ? () => handleResume()
+                            : undefined
+                        }
+                        resumeTarget={resumeTarget}
+                        resumePending={resumePending}
+                        resumeGeneration={
+                          AGENT_TERMINAL_IDS.has(terminal.id) ? resumeGeneration : undefined
+                        }
+                        onStateChange={(state) => {
+                          setTerminalConnectionState(terminal.id, state);
+                        }}
+                        onActivity={() => markTerminalActive(terminal.id)}
+                      />
                     ) : (
                       <div className="flex flex-1 items-center justify-center text-muted-foreground text-ui">
                         Terminal unavailable.

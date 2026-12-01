@@ -28,6 +28,7 @@ import { TerminalIcon, XIcon } from "lucide-react";
 import type { CSSProperties } from "react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { terminalTabKey } from "@/hooks/useTerminals";
@@ -35,7 +36,7 @@ import { cn } from "@/lib/utils";
 import { NewTerminalButton } from "./NewTerminalButton";
 import { TerminalStatusBadge } from "./terminalStatus";
 import { useTerminalSplit } from "./useTerminalSplit";
-import { TerminalAgentAccess } from "./TerminalAgentAccess";
+import { TerminalAgentAccess, useTerminalPasteBarControl } from "./TerminalAgentAccess";
 
 const TerminalView = lazy(() =>
   import("@/components/blocks/TerminalView").then((m) => ({ default: m.TerminalView })),
@@ -150,6 +151,22 @@ export function TerminalsPanel({
     }
   }, [open]);
 
+  const isMobile = useIsMobileViewport();
+  const activeScopeKey = activeTerminal
+    ? `${conversationId}:${activeTerminal.id}:${activeTerminal.instanceId ?? ""}`
+    : "";
+  const {
+    control: pasteControl,
+    onPasteReady,
+    onPasteOutcome,
+    onConnectionState,
+  } = useTerminalPasteBarControl({
+    readOnly,
+    running: Boolean(activeTerminal?.running),
+    active: open && expanded,
+    resetKey: activeScopeKey,
+  });
+
   return (
     <aside
       ref={ref}
@@ -256,7 +273,11 @@ export function TerminalsPanel({
               key={`${conversationId}:${activeTerminal.id}:${activeTerminal.instanceId ?? ""}`}
               className="flex h-full flex-col"
             >
-              <TerminalAgentAccess conversationId={conversationId} terminal={activeTerminal} />
+              <TerminalAgentAccess
+                conversationId={conversationId}
+                terminal={activeTerminal}
+                pasteControl={!isMobile ? pasteControl : undefined}
+              />
               <Suspense fallback={null}>
                 <TerminalView
                   keySurface={TERMINAL_KEY_SURFACE.terminalsPanel}
@@ -268,7 +289,10 @@ export function TerminalsPanel({
                       })}
                   terminalId={activeTerminal.hostTerminalId ?? activeTerminal.id}
                   readOnly={readOnly}
+                  onPasteReady={onPasteReady}
+                  onPasteOutcome={onPasteOutcome}
                   onStateChange={(state) => {
+                    onConnectionState(state);
                     setTerminalConnectionState(activeTerminal.id, state);
                   }}
                   onActivity={() => markTerminalActive(activeTerminal.id)}

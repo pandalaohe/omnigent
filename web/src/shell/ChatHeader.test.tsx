@@ -30,14 +30,19 @@ vi.mock("@/lib/clipboard", () => ({
   copyText: vi.fn().mockResolvedValue(undefined),
 }));
 
-const { isIOSShellMock, isAndroidShellMock, isMobileMock } = vi.hoisted(() => ({
+const { isIOSShellMock, isAndroidShellMock, isMobileMock, isPhoneMock } = vi.hoisted(() => ({
   isIOSShellMock: vi.fn(() => false),
   isAndroidShellMock: vi.fn(() => false),
   isMobileMock: vi.fn(() => false),
+  isPhoneMock: vi.fn(() => false),
 }));
 
 vi.mock("@/hooks/useIsMobileViewport", () => ({
   useIsMobileViewport: () => isMobileMock(),
+}));
+
+vi.mock("@/hooks/useIsPhone", () => ({
+  useIsPhone: () => isPhoneMock(),
 }));
 
 vi.mock("@/lib/nativeBridge", async (importOriginal) => {
@@ -175,6 +180,7 @@ afterEach(() => {
   isIOSShellMock.mockReturnValue(false);
   isAndroidShellMock.mockReturnValue(false);
   isMobileMock.mockReturnValue(false);
+  isPhoneMock.mockReturnValue(false);
 });
 
 beforeEach(() => localStorage.clear());
@@ -258,7 +264,7 @@ describe("ChatHeader — workspace pane alignment", () => {
 
     expect(header).not.toBeNull();
     expect(header).toHaveClass("inset-x-0", "md:right-[var(--workspace-panel-offset,0px)]");
-    expect(header).toHaveClass("h-[76px]", "px-4", "py-4", "md:h-12", "md:py-3");
+    expect(header).toHaveClass("h-11", "px-2.5", "py-1", "md:h-12", "md:px-4", "md:py-3");
   });
 
   it.each([false, true])("adds the backdrop only on desktop sessions (mobile=%s)", (mobile) => {
@@ -925,16 +931,19 @@ describe("ChatHeader — floating mobile controls", () => {
         "stdDeviation",
         "4.4",
       );
-      // On a session the menu button shares the title pill, so both read the group glass.
-      expect(surface).toHaveStyle({ borderRadius: "20px" });
+      // On a session the menu button shares the compact 36px title pill, so both read the group glass.
+      expect(surface).toHaveStyle({ borderRadius: "18px" });
       expect(button).toHaveClass(
-        "size-11",
+        "h-8!",
+        "w-11!",
+        "after:-inset-y-1.5",
+        "after:inset-x-0",
         "rounded-full",
         "bg-transparent",
         "p-0",
         "shadow-none",
         "active:transform-none!",
-        "[--icon-container-default:20px]",
+        "[--icon-container-default:18px]",
       );
       expect(button).toHaveAttribute("data-size", "icon");
     }
@@ -965,7 +974,13 @@ describe("ChatHeader — floating mobile controls", () => {
     const trigger = screen.getByRole("button", { name: "Conversation actions" });
     expect(trigger.parentElement).not.toHaveClass("max-md:px-1", "max-md:py-1");
     for (const button of [toggle, trigger]) {
-      expect(button).toHaveClass("size-11", "max-md:size-11", "rounded-full");
+      expect(button).toHaveClass(
+        "h-8!",
+        "w-11!",
+        "after:-inset-y-1.5",
+        "after:inset-x-0",
+        "rounded-full",
+      );
       expect(button).toHaveAttribute("data-size", "icon");
       expect(button).toHaveClass(
         "p-0",
@@ -983,7 +998,7 @@ describe("ChatHeader — floating mobile controls", () => {
     expect(trigger.querySelector(".glass-surface")).toBeNull();
     const group = trigger.closest("[data-mobile-header-group]")!;
     const menuSurface = group.querySelector<HTMLElement>(".glass-surface")!;
-    expect(group).toHaveClass("rounded-[20px]");
+    expect(group).toHaveClass("h-9", "rounded-[18px]");
     expect(group.querySelectorAll(".glass-surface")).toHaveLength(1);
     expect(menuSurface.className).toBe(sidebarSurface.className);
     for (const property of [
@@ -1004,6 +1019,78 @@ describe("ChatHeader — floating mobile controls", () => {
     const view = renderHeader({ sidebarOpen: false, conversationId: "conv-1", canShare: true });
     expect(view.container.querySelector(".glass-surface")).toBeNull();
     expect(screen.getByRole("button", { name: "Open sidebar" })).toHaveClass("size-6");
+  });
+
+  it("switches between a 48px flat shell bar and 44px glass bubbles on phone, while keeping tablet in bubble mode", () => {
+    isMobileMock.mockReturnValue(true);
+    isPhoneMock.mockReturnValue(true);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const renderMode = (isShellView: boolean) => (
+      <MemoryRouter initialEntries={["/c/sess-1"]}>
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <TerminalFirstContextProvider value={makeTerminalFirstCtx({ isShellView })}>
+              <ChatHeader
+                sidebarOpen={false}
+                onOpenSidebar={() => {}}
+                isChildSession={false}
+                conversationId="sess-1"
+                conversationTitle="Debug session"
+                projectName={null}
+                boundAgent={undefined}
+                wrapperLabel={null}
+                canShare={true}
+                canFork={false}
+                onShare={() => {}}
+                onFork={() => {}}
+                hasAgentInfo={false}
+                onAgentInfo={() => {}}
+                hasHeaderMenu={false}
+                showFilesPanel={false}
+                hasRailContent={false}
+                rightPanelOpen={false}
+                onToggleRightPanel={() => {}}
+                mobileMenu={mobileMenu}
+              />
+            </TerminalFirstContextProvider>
+          </TooltipProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const view = render(renderMode(false));
+    const header = view.container.querySelector("header")!;
+    expect(header).not.toHaveAttribute("data-phone-header-mode");
+    expect(header).toHaveClass("h-11", "px-2.5", "py-1");
+    expect(screen.getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-shell-header-slot")).toBeNull();
+    expect(view.container.querySelectorAll(".glass-surface").length).toBeGreaterThan(0);
+
+    // Entering shell view flattens the header into one 48px bar with a portal slot on the left.
+    view.rerender(renderMode(true));
+    expect(header).toHaveAttribute("data-phone-header-mode", "shell");
+    expect(header).toHaveClass("h-12", "border-b", "bg-background", "px-1.5", "py-0");
+    expect(screen.getByTestId("phone-shell-header-slot")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open sidebar" })).toBeNull();
+    expect(view.container.querySelector('[data-mobile-header-surface="flat"]')).toBeInTheDocument();
+    expect(view.container.querySelector(".glass-surface")).toBeNull();
+
+    // Returning to chat restores the 44px glass bubble header.
+    view.rerender(renderMode(false));
+    expect(header).not.toHaveAttribute("data-phone-header-mode");
+    expect(header).toHaveClass("h-11", "px-2.5", "py-1");
+    expect(screen.getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-shell-header-slot")).toBeNull();
+    expect(view.container.querySelectorAll(".glass-surface").length).toBeGreaterThan(0);
+
+    // Tablet widths (isMobile=true, isPhone=false) keep the normal bubble header even in shell view.
+    isPhoneMock.mockReturnValue(false);
+    view.rerender(renderMode(true));
+    expect(header).not.toHaveAttribute("data-phone-header-mode");
+    expect(screen.queryByTestId("phone-shell-header-slot")).toBeNull();
+    expect(screen.getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
+
+    qc.clear();
   });
 
   it("folds the Chat/Terminal switch into the header kebab on mobile", () => {
@@ -1654,6 +1741,7 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
 
   it("exposes Find in chat (and not Go to file) in the desktop fallback menu even when Fork is unavailable", () => {
     isMobileMock.mockReturnValue(false);
+    isPhoneMock.mockReturnValue(false);
     const onFind = vi.fn();
     window.addEventListener("omnigent:chat-find", onFind);
     try {

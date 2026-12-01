@@ -121,7 +121,7 @@ import { PullRequestPanel } from "./PullRequestPanel";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { useTerminalStatuses } from "./useTerminalStatuses";
-import { TerminalAgentAccess } from "./TerminalAgentAccess";
+import { TerminalAgentAccess, useTerminalPasteBarControl } from "./TerminalAgentAccess";
 import type { RightRailTab } from "./railTabs";
 import {
   WORKSPACE_PANEL_TABS,
@@ -664,7 +664,19 @@ export function RailTerminalView({
 }) {
   const { terminals } = useTerminals(conversationId);
   const { setTerminalConnectionState, markTerminalActive } = useTerminalStatuses(terminals);
+  const isMobile = useIsMobileViewport();
   const terminal = terminals.find((t) => terminalTabKey(t) === terminalKey) ?? null;
+  const terminalScopeKey = terminal ? `${terminal.id}:${terminal.instanceId ?? ""}` : "";
+  const {
+    control: pasteControl,
+    onPasteReady,
+    onPasteOutcome,
+    onConnectionState,
+  } = useTerminalPasteBarControl({
+    readOnly,
+    running: Boolean(terminal?.running),
+    resetKey: terminalScopeKey,
+  });
   if (!terminal) {
     return (
       <div className="flex flex-1 items-center justify-center text-muted-foreground text-ui">
@@ -673,11 +685,12 @@ export function RailTerminalView({
     );
   }
   return (
-    <div
-      key={`${terminal.id}:${terminal.instanceId ?? ""}`}
-      className="flex h-full min-h-0 flex-col"
-    >
-      <TerminalAgentAccess conversationId={conversationId} terminal={terminal} />
+    <div key={terminalScopeKey} className="flex h-full min-h-0 flex-col">
+      <TerminalAgentAccess
+        conversationId={conversationId}
+        terminal={terminal}
+        pasteControl={!isMobile ? pasteControl : undefined}
+      />
       <Suspense fallback={null}>
         <TerminalView
           {...(terminal.hostId
@@ -687,7 +700,12 @@ export function RailTerminalView({
           readOnly={readOnly}
           showKeyRows={false}
           focusOnConnect={autoFocus}
-          onStateChange={(state) => setTerminalConnectionState(terminal.id, state)}
+          onPasteReady={onPasteReady}
+          onPasteOutcome={onPasteOutcome}
+          onStateChange={(state) => {
+            onConnectionState(state);
+            setTerminalConnectionState(terminal.id, state);
+          }}
           onActivity={() => markTerminalActive(terminal.id)}
         />
       </Suspense>

@@ -1,5 +1,6 @@
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -269,5 +270,67 @@ describe("TerminalsPanel navigation", () => {
       "data-terminal-id",
       "terminal_main",
     );
+  });
+
+  it("shows the desktop Paste button only on desktop layouts and hides it in the phone drawer", () => {
+    const shell: TerminalInfo = {
+      id: "terminal_zsh_s1",
+      name: "zsh",
+      session: "s1",
+      running: true,
+      agentTier: "read_write",
+      instanceId: "inst-1",
+    };
+    const stubViewport = (mobile: boolean) => {
+      vi.stubGlobal("matchMedia", (query: string) => {
+        const maxWidth = query.match(/max-width:\s*(\d+(?:\.\d+)?)px/);
+        const matches = maxWidth ? mobile : false;
+        return {
+          matches,
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        };
+      });
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mockTerminalList([shell]);
+    try {
+      stubViewport(false);
+      render(
+        <QueryClientProvider client={client}>
+          <TerminalsPanel
+            open
+            conversationId="conv_test"
+            initialTerminalKey="terminal:terminal_zsh_s1"
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(180);
+      });
+      expect(screen.getByTestId("terminal-paste-button")).toBeInTheDocument();
+
+      cleanup();
+      stubViewport(true);
+      render(
+        <QueryClientProvider client={client}>
+          <TerminalsPanel
+            open
+            conversationId="conv_test"
+            initialTerminalKey="terminal:terminal_zsh_s1"
+            onClose={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(180);
+      });
+      expect(screen.queryByTestId("terminal-paste-button")).toBeNull();
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 });

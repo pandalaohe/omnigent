@@ -20,6 +20,7 @@ import { terminalResourceId } from "@/lib/terminals";
 import type { Session } from "@/lib/types";
 import { updateTerminalSplit } from "./terminalSplitPanesStore";
 import { MainTerminalView } from "./MainTerminalView";
+import { MobileHeaderControlsProvider, PhoneShellHeaderSlot } from "./MobileHeaderControlsSlot";
 import type { TerminalFirstContextValue } from "./TerminalFirstContext";
 import { TerminalFirstContextProvider } from "./TerminalFirstContext";
 
@@ -39,6 +40,9 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     resumeTarget,
     resumePending,
     resumeGeneration,
+    onPasteReady,
+    onPasteOutcome,
+    onStateChange,
   }: {
     sessionId: string;
     terminalId: string;
@@ -49,12 +53,30 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     resumeTarget?: string;
     resumePending?: boolean;
     resumeGeneration?: number;
+    onPasteReady?: (controller: { paste: () => Promise<void> } | null) => void;
+    onPasteOutcome?: (
+      outcome: { status: "pasted" } | { status: "pending" } | { status: "error"; message: string },
+    ) => void;
+    onStateChange?: (state: { kind: string } | null) => void;
   }) => {
     // Assign once per mount (useRef(arg) evaluates arg every render but keeps
     // the first value), so the id is stable across re-renders and only changes
     // on a remount.
     const instance = useRef<number | null>(null);
     if (instance.current === null) instance.current = ++terminalMountSeq;
+    const pasteRef = useRef({ onPasteReady, onPasteOutcome, onStateChange });
+    pasteRef.current = { onPasteReady, onPasteOutcome, onStateChange };
+    useLayoutEffect(() => {
+      pasteRef.current.onStateChange?.({ kind: "connected" });
+      pasteRef.current.onPasteReady?.({
+        paste: async () => {
+          pasteRef.current.onPasteOutcome?.({ status: "pasted" });
+        },
+      });
+      return () => {
+        pasteRef.current.onPasteReady?.(null);
+      };
+    }, []);
     return (
       <div
         data-testid="terminal-view"
@@ -662,17 +684,18 @@ describe("MainTerminalView — terminal-first SDK sessions", () => {
 
       const view = screen.getByTestId("main-terminal-view");
       expect(view).toHaveAttribute("data-phone-shell-header", "");
-      expect(view.className).toContain(
-        "pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))]",
-      );
+      expect(view.className).toContain("pt-[calc(48px+var(--omnigent-inset-top))]");
       const header = screen.getByTestId("phone-shell-header");
-      expect(header.className).toContain("h-11");
-      expect(header).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
+      expect(header.className).toContain("h-12");
+      const backBtn = screen.getByRole("button", { name: "Back to chat" });
+      expect(header).toContainElement(backBtn);
+      expect(backBtn.className).toContain("after:-inset-1.5");
       expect(header).toContainElement(screen.getByText("zsh"));
-      expect(header).toContainElement(screen.getByRole("radiogroup", { name: "Agent access" }));
-      expect(screen.getAllByRole("radiogroup", { name: "Agent access" })).toHaveLength(1);
+      expect(header).toContainElement(screen.getByTestId("phone-agent-access-trigger"));
+      expect(screen.getAllByTestId("phone-agent-access-trigger")).toHaveLength(1);
+      expect(screen.queryByRole("radiogroup", { name: "Agent access" })).toBeNull();
 
-      fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+      fireEvent.click(backBtn);
       expect(setView).toHaveBeenCalledWith("chat");
 
       // Narrow Electron windows disable the mobile layout policy and keep desktop chrome.
@@ -691,6 +714,175 @@ describe("MainTerminalView — terminal-first SDK sessions", () => {
       expect(screen.getByTestId("main-terminal-view")).not.toHaveAttribute(
         "data-phone-shell-header",
       );
+      expect(screen.getByTestId("terminal-paste-button")).toBeInTheDocument();
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("portals the merged phone shell controls and session title into PhoneShellHeaderSlot", () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    vi.stubGlobal("matchMedia", (query: string) => {
+      const maxWidth = query.match(/max-width:\s*(\d+(?:\.\d+)?)px/);
+      const matches = maxWidth ? 390 <= Number(maxWidth[1]) : false;
+      return {
+        matches,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const setView = vi.fn();
+    const zshShell: TerminalInfo = {
+      id: "terminal_zsh_u2",
+      name: "zsh",
+      session: "u-22222222",
+      running: true,
+      agentTier: "read",
+      instanceId: "inst-2",
+    };
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <MobileHeaderControlsProvider>
+            <header data-testid="test-merged-header">
+              <PhoneShellHeaderSlot sessionId="conv_sdk" sessionTitle="Release checklist" />
+            </header>
+            {viewTree({
+              terminals: [REPL_TERMINAL, zshShell],
+              initialTerminalKey: "terminal:terminal_zsh_u2",
+              setView,
+            })}
+          </MobileHeaderControlsProvider>
+        </QueryClientProvider>,
+      );
+
+      const slot = screen.getByTestId("phone-shell-header-slot");
+      const portaledBar = screen.getByTestId("phone-shell-header");
+      expect(slot).toContainElement(portaledBar);
+      expect(portaledBar).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
+      expect(portaledBar).toContainElement(screen.getByText("zsh"));
+      expect(portaledBar).toContainElement(screen.getByText("Release checklist"));
+      const trigger = screen.getByTestId("phone-agent-access-trigger");
+      expect(portaledBar).toContainElement(trigger);
+      expect(trigger).toHaveAttribute("aria-label", "Agent access: Read");
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+      expect(setView).toHaveBeenCalledWith("chat");
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps Back to chat portaled into PhoneShellHeaderSlot while a phone shell is still launching", () => {
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    vi.stubGlobal("matchMedia", (query: string) => {
+      const maxWidth = query.match(/max-width:\s*(\d+(?:\.\d+)?)px/);
+      const matches = maxWidth ? 390 <= Number(maxWidth[1]) : false;
+      return {
+        matches,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const setView = vi.fn();
+    try {
+      useTerminalsMock.mockReturnValue({
+        terminals: [],
+        isLoading: true,
+        isFetching: true,
+        error: null,
+      });
+      render(
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+            <TerminalFirstContextProvider value={makeCtx(false, setView, { isShellView: true })}>
+              <MobileHeaderControlsProvider>
+                <header>
+                  <PhoneShellHeaderSlot sessionId="conv_sdk" sessionTitle="Launching shell" />
+                </header>
+                <MainTerminalView
+                  conversationId="conv_sdk"
+                  initialTerminalKey="terminal:terminal_zsh_pending"
+                  visible
+                />
+              </MobileHeaderControlsProvider>
+            </TerminalFirstContextProvider>
+          </CapabilitiesProvider>
+        </QueryClientProvider>,
+      );
+
+      const view = screen.getByTestId("main-terminal-view");
+      expect(view).toHaveAttribute("data-phone-shell-header", "");
+      expect(view.className).toContain("pt-[calc(48px+var(--omnigent-inset-top))]");
+      const slot = screen.getByTestId("phone-shell-header-slot");
+      const portaled = screen.getByTestId("phone-shell-header");
+      expect(slot).toContainElement(portaled);
+      expect(portaled).toContainElement(screen.getByText("Launching shell"));
+      fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
+      expect(setView).toHaveBeenCalledWith("chat");
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears desktop Paste feedback when a terminal instance is replaced", async () => {
+    vi.stubGlobal("innerWidth", 1280);
+    vi.stubGlobal("innerHeight", 800);
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      media: "",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const shellV1: TerminalInfo = {
+      id: "terminal_zsh_u1",
+      name: "zsh",
+      session: "u-1",
+      running: true,
+      agentTier: "read_write",
+      instanceId: "inst-1",
+    };
+    const shellV2: TerminalInfo = { ...shellV1, instanceId: "inst-2" };
+    try {
+      const rendered = render(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, shellV1],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+          })}
+        </QueryClientProvider>,
+      );
+
+      const pasteBtn = screen.getByTestId("terminal-paste-button");
+      await waitFor(() => {
+        expect(pasteBtn).toBeEnabled();
+      });
+      fireEvent.click(pasteBtn);
+      expect(await screen.findByTestId("terminal-paste-label")).toHaveTextContent("Pasted");
+
+      // Replacing the terminal instance remounts the pane body and retires the old Pasted feedback.
+      rendered.rerender(
+        <QueryClientProvider client={client}>
+          {viewTree({
+            terminals: [REPL_TERMINAL, shellV2],
+            initialTerminalKey: "terminal:terminal_zsh_u1",
+          })}
+        </QueryClientProvider>,
+      );
+      expect(screen.getByTestId("terminal-paste-label")).toHaveTextContent("Paste");
+      await waitFor(() => {
+        expect(screen.getByTestId("terminal-paste-button")).toBeEnabled();
+      });
     } finally {
       client.clear();
       vi.unstubAllGlobals();

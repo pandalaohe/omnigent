@@ -119,12 +119,17 @@ interface PasteRequest extends TerminalPasteOptions {
   session: TerminalSession;
   controller: AbortController;
   source: "paste" | "pasteHost" | "pasteBox";
+  awaitingRead?: boolean;
 }
 
 interface PasteReview {
   request: PasteRequest;
   text: string;
+  enter: boolean;
 }
+
+export type TerminalPasteOutcome =
+  { status: "pasted" } | { status: "pending" } | { status: "error"; message: string };
 
 /** Use the same normalization and confirmation for every clipboard source. */
 export function useTerminalPaste(
@@ -132,20 +137,32 @@ export function useTerminalPaste(
   scope: string,
   active: boolean,
   readOnly: boolean,
+  onOutcome?: (outcome: TerminalPasteOutcome) => void,
 ) {
+  const onOutcomeRef = useRef(onOutcome);
+  onOutcomeRef.current = onOutcome;
   const requestRef = useRef<PasteRequest | null>(null);
   const reviewRef = useRef<PasteReview | null>(null);
   const [review, setReview] = useState<PasteReview | null>(null);
   const [pasteBoxText, setPasteBoxText] = useState<string | null>(null);
+  const [pasteBoxEnter, setPasteBoxEnter] = useState(true);
+  const openPasteBox = useCallback((initialText: string) => {
+    setPasteBoxEnter(true);
+    setPasteBoxText(initialText);
+  }, []);
   const cancel = useCallback((notifyDisconnect = false) => {
     const request = requestRef.current;
-    const readingHost = request?.source === "pasteHost" && !reviewRef.current;
+    const awaitingRead = Boolean(request?.awaitingRead) && !reviewRef.current;
     request?.controller.abort();
     requestRef.current = null;
     reviewRef.current = null;
     setReview(null);
     setPasteBoxText(null);
-    if (notifyDisconnect && readingHost) toast.error(NOT_CONNECTED);
+    setPasteBoxEnter(true);
+    if (notifyDisconnect && awaitingRead) {
+      toast.error(NOT_CONNECTED);
+      onOutcomeRef.current?.({ status: "error", message: NOT_CONNECTED });
+    }
   }, []);
 
   useLayoutEffect(() => {
@@ -153,16 +170,28 @@ export function useTerminalPaste(
     return () => requestRef.current?.controller.abort();
   }, [scope, active, readOnly, cancel]);
 
-  const isCurrent = (request: PasteRequest) =>
+  const isSameRequest = (request: PasteRequest) =>
     requestRef.current === request &&
     !request.controller.signal.aborted &&
-    request.session === sessionRef.current &&
-    request.session.canPaste();
+    request.session === sessionRef.current;
 
-  const showReview = (request: PasteRequest, text: string) => {
-    const next = { request, text };
+  const isCurrent = (request: PasteRequest) => isSameRequest(request) && request.session.canPaste();
+
+  const ensureConnectedAfterRead = (request: PasteRequest): boolean => {
+    request.awaitingRead = false;
+    if (!isSameRequest(request)) return false;
+    if (request.session.canPaste()) return true;
+    cancel();
+    toast.error(NOT_CONNECTED);
+    onOutcomeRef.current?.({ status: "error", message: NOT_CONNECTED });
+    return false;
+  };
+
+  const showReview = (request: PasteRequest, text: string, enter: boolean) => {
+    const next = { request, text, enter };
     reviewRef.current = next;
     setReview(next);
+    onOutcomeRef.current?.({ status: "pending" });
   };
 
   const send = (request: PasteRequest, text: string, enter: boolean, reviewOnRefusal = false) => {
@@ -171,35 +200,43 @@ export function useTerminalPaste(
     if (!sent && isCurrent(request)) {
       if (request.source === "pasteBox" && !reviewRef.current) {
         toast.info("Finish composing before pasting");
+        onOutcomeRef.current?.({ status: "error", message: "Finish composing before pasting" });
         return;
       }
       if (reviewOnRefusal) {
         setPasteBoxText(null);
-        showReview(request, text);
+        showReview(request, text, enter);
         return;
       }
     }
     cancel();
     if (!sent) {
       toast.error(NOT_CONNECTED);
+      onOutcomeRef.current?.({ status: "error", message: NOT_CONNECTED });
       return;
     }
+    onOutcomeRef.current?.({ status: "pasted" });
     request.session.focus();
   };
 
-  const offerText = (request: PasteRequest, raw: string) => {
+  const offerText = (request: PasteRequest, raw: string, enterOverride?: boolean) => {
     if (!isCurrent(request)) return;
     if (request.source !== "pasteBox") setPasteBoxText(null);
-    const text = stripPasteControlCharacters(raw).replace(/\n+$/, "");
+    const cleaned = stripPasteControlCharacters(raw);
+    const text = enterOverride === false ? cleaned : cleaned.replace(/\n+$/, "");
     const hasLineBreakOrTab = /[\n\t]/.test(text);
+    const sendEnter =
+      enterOverride !== undefined ? enterOverride : request.enter && !hasLineBreakOrTab;
     if (!text) {
       cancel();
-      toast.info(request.source === "pasteBox" ? "Nothing to paste" : "Clipboard is empty");
+      const message = request.source === "pasteBox" ? "Nothing to paste" : "Clipboard is empty";
+      toast.info(message);
+      onOutcomeRef.current?.({ status: "error", message });
     } else if (hasLineBreakOrTab && !request.session.pastesBracketed()) {
       setPasteBoxText(null);
-      showReview(request, text);
+      showReview(request, text, sendEnter);
     } else {
-      send(request, text, request.enter && !hasLineBreakOrTab, hasLineBreakOrTab);
+      send(request, text, sendEnter, hasLineBreakOrTab);
     }
   };
 
@@ -212,10 +249,12 @@ export function useTerminalPaste(
     if (!active) return;
     if (readOnly) {
       toast.error("Read-only terminal");
+      onOutcomeRef.current?.({ status: "error", message: "Read-only terminal" });
       return;
     }
     if (!session?.canPaste()) {
       toast.error(NOT_CONNECTED);
+      onOutcomeRef.current?.({ status: "error", message: NOT_CONNECTED });
       return;
     }
     const pending = reviewRef.current;
@@ -231,22 +270,30 @@ export function useTerminalPaste(
     }
 
     cancel();
-    const request = { ...options, source, session, controller: new AbortController() };
+    const request: PasteRequest = {
+      ...options,
+      source,
+      session,
+      controller: new AbortController(),
+    };
     requestRef.current = request;
     if (nativeText !== undefined) {
       offerText(request, nativeText);
       return;
     }
     if (source === "pasteBox") {
-      setPasteBoxText("");
+      openPasteBox("");
+      onOutcomeRef.current?.({ status: "pending" });
       return;
     }
     if (source === "pasteHost") {
+      request.awaitingRead = true;
       const result = await session.readHostClipboard(request.controller.signal);
-      if (!isCurrent(request)) return;
+      if (!ensureConnectedAfterRead(request)) return;
       if ("error" in result) {
         cancel();
         toast.error(result.error);
+        onOutcomeRef.current?.({ status: "error", message: result.error });
       } else {
         offerText(request, result.text);
       }
@@ -254,21 +301,26 @@ export function useTerminalPaste(
     }
     const pasteBoxMode = terminalPasteBoxModeFor(readTerminalKeyboardPreferences());
     let text: string;
+    request.awaitingRead = true;
     try {
       text = await navigator.clipboard.readText();
     } catch {
-      if (!isCurrent(request)) return;
+      if (!ensureConnectedAfterRead(request)) return;
       if (pasteBoxMode === "never") {
         cancel();
-        toast.error("Couldn't read the clipboard. Use your browser's Paste command.");
+        const message = "Couldn't read the clipboard. Use your browser's Paste command.";
+        toast.error(message);
+        onOutcomeRef.current?.({ status: "error", message });
       } else {
-        setPasteBoxText("");
+        openPasteBox("");
+        onOutcomeRef.current?.({ status: "pending" });
       }
       return;
     }
-    if (!isCurrent(request)) return;
+    if (!ensureConnectedAfterRead(request)) return;
     if (pasteBoxMode === "always") {
-      setPasteBoxText(text);
+      openPasteBox(text);
+      onOutcomeRef.current?.({ status: "pending" });
     } else {
       offerText(request, text);
     }
@@ -279,13 +331,17 @@ export function useTerminalPaste(
     cancel,
     pasteBoxText,
     setPasteBoxText,
+    pasteBoxEnter,
+    setPasteBoxEnter,
     pasteFromBox: () => {
-      if (requestRef.current && pasteBoxText !== null) offerText(requestRef.current, pasteBoxText);
+      if (requestRef.current && pasteBoxText !== null) {
+        offerText(requestRef.current, pasteBoxText, pasteBoxEnter);
+      }
     },
     review,
     confirm: () => {
       const current = reviewRef.current;
-      if (current) send(current.request, current.text, false);
+      if (current) send(current.request, current.text, current.enter);
     },
   };
 }

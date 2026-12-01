@@ -956,10 +956,10 @@ describe("Composer status line (branch + context ring)", () => {
         expect(bar).toContainElement(screen.getByTestId("auto-rotation-chip-stub"));
         expect(group).not.toContainElement(screen.getByTestId("standing-approval-chip-stub"));
         expect(group.querySelectorAll(".glass-surface")).toHaveLength(1);
-        expect(group).toHaveClass("rounded-[20px]");
+        expect(group).toHaveClass("rounded-[18px]");
         expect(screen.getByTestId("composer-host-icon")).toHaveClass("size-5");
-        expect(host).toHaveClass("[--icon-container-default:20px]");
-        expect(harness).toHaveClass("[--icon-container-default:20px]");
+        expect(host).toHaveClass("[--icon-container-default:18px]");
+        expect(harness).toHaveClass("[--icon-container-default:18px]");
         expect(harness.querySelector("img, svg")).toHaveClass("size-5");
         expect(
           host.compareDocumentPosition(
