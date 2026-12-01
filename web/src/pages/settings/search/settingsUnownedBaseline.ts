@@ -444,10 +444,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › Switch": {
     count: 3,
     reason: FORK_CONTROL_REASON,

@@ -553,14 +553,19 @@ afterEach(() => {
 });
 
 describe("Keyboard shortcuts", () => {
-  it("offers a search field, and lets Settings search reveal every row", () => {
+  it("offers one merged search field, avoids duplicate rows, and lets Settings search reveal every row", () => {
     renderPage("/settings/shortcuts");
 
     expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeTruthy();
     expect(screen.getAllByRole("searchbox", { name: "Search shortcuts" })).toHaveLength(1);
+    expect(screen.queryAllByRole("textbox", { name: "Search shortcuts" })).toHaveLength(0);
+    expect(screen.getAllByText("Open command palette")).toHaveLength(1);
     expect(
       document.querySelector('[data-settings-item="shortcut.palette.commands"]'),
     ).toHaveTextContent("Open command palette");
+    expect(
+      screen.getByRole("button", { name: "Record common shortcut for Open command palette" }),
+    ).toBeVisible();
     expect(
       document.querySelector('[data-settings-item="shortcut.response.stop"]'),
     ).toHaveTextContent("Stop response");
@@ -2540,7 +2545,7 @@ describe("SettingsPage", () => {
     expect(screen.queryByLabelText("Polling window")).toBeNull();
     general.unmount();
     renderPage("/settings/shortcuts");
-    fireEvent.change(screen.getByRole("textbox", { name: "Search shortcuts" }), {
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search shortcuts" }), {
       target: { value: "Poll sessions" },
     });
     expect(

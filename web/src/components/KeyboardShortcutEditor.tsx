@@ -1,8 +1,12 @@
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useEffect, useId, useMemo, useState } from "react";
-import { PlusIcon, RotateCcwIcon, Trash2Icon } from "lucide-react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { PlusIcon, RotateCcwIcon, SearchIcon, Trash2Icon } from "lucide-react";
 
 import { Kbd, useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
+import {
+  useShortcutPageContext,
+  useShortcutPageGroups,
+} from "@/components/KeyboardShortcutsDialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -11,10 +15,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
-import { Input } from "@/components/ui/input";
 import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
+import { useLocation } from "@/lib/routing";
+import { currentShortcutEnvironment } from "@/lib/shortcuts/registry";
 import {
   DEFAULT_TERMINAL_PASTE_BOX_MODE,
   defaultTerminalModifierMap,
@@ -30,7 +36,6 @@ import {
 import type { TerminalKeyboardChange } from "@/lib/terminalKeyboardChanges";
 import {
   DEFAULT_SHORTCUT_DEFINITIONS,
-  SHORTCUT_ACTION_IDS,
   currentShortcutPlatform,
   defaultShortcutBindings,
   deleteShortcutPlatformOverride,
@@ -41,7 +46,6 @@ import {
   macWindowsKeyPositionNotes,
   readKeyboardShortcutPreferences,
   readMacWindowsKeyPositions,
-  resolveShortcutBindings,
   resetShortcutPreference,
   shortcutAriaKeys,
   shortcutBindingLabels,
@@ -56,27 +60,22 @@ import {
   type ModifierMap,
   type ModifierRole,
   type ShortcutChord,
-  type ShortcutGroupId,
   type ShortcutPlatform,
 } from "@/lib/keyboardShortcutPreferences";
-import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
-import { isNativeShell } from "@/lib/nativeBridge";
 import { USER_PREFERENCES_PATCH_REJECTED_EVENT } from "@/lib/userPreferencesSync";
-
-const GROUPS: { id: ShortcutGroupId; label: string; note?: string }[] = [
-  { id: "general", label: "General" },
-  { id: "chats", label: "In chats" },
-  { id: "navigation", label: "Navigation" },
-  { id: "view", label: "View" },
-  { id: "slash", label: "Slash commands", note: "suggestions open" },
-  { id: "questionCard", label: "Question cards", note: "card focused" },
-];
-
-const PLATFORMS: { id: ShortcutPlatform; label: string }[] = [
-  { id: "macos", label: "macOS" },
-  { id: "windows", label: "Windows" },
-  { id: "linux", label: "Linux" },
-];
+import {
+  DEFAULT_OPEN_SHORTCUT_GROUPS,
+  SHORTCUT_PLATFORMS,
+  buildMergedShortcutGroups,
+  filterMergedShortcutGroups,
+  findGroupIdForSettingsItem,
+  isShortcutActionChanged,
+} from "@/pages/settings/mergedShortcuts";
+import { SHORTCUTS_SEARCH_ENTRY } from "@/pages/settings/search/catalog/shortcuts";
+import { parseChordQuery } from "@/pages/settings/search/chordQuery";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { parseSettingsHash, settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
 
 const TERMINAL_PHYSICAL_MODIFIERS = [
   ["ctrl", "Physical Ctrl"],
@@ -177,7 +176,7 @@ function ShortcutBindingButton({
 }) {
   const displayPlatform = platform ?? currentShortcutPlatform();
   const targetLabel = platform
-    ? `${PLATFORMS.find((entry) => entry.id === platform)?.label} shortcut`
+    ? `${SHORTCUT_PLATFORMS.find((entry) => entry.id === platform)?.label} shortcut`
     : "common shortcut";
   return (
     <button
@@ -205,7 +204,7 @@ function ShortcutBindingButton({
 }
 
 function platformLabel(platform: ShortcutPlatform): string {
-  return PLATFORMS.find((entry) => entry.id === platform)?.label ?? platform;
+  return SHORTCUT_PLATFORMS.find((entry) => entry.id === platform)?.label ?? platform;
 }
 
 export function KeyboardShortcutEditor() {
@@ -219,6 +218,35 @@ export function KeyboardShortcutEditor() {
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
+
+  const pageContext = useShortcutPageContext();
+  const pageGroups = useShortcutPageGroups();
+  const mergedGroups = useMemo(() => buildMergedShortcutGroups(pageGroups), [pageGroups]);
+
+  const detailsRefs = useRef(new Map<string, HTMLDetailsElement>());
+  const initializedDetailsRef = useRef(new WeakSet<HTMLDetailsElement>());
+  const detailsCallbacksRef = useRef(
+    new Map<string, (element: HTMLDetailsElement | null) => void>(),
+  );
+  const userOpenGroupsRef = useRef(new Map<string, boolean>());
+  const previousForceOpenRef = useRef(false);
+  const forceOpenRef = useRef(false);
+
+  // A link to one shortcut, such as a Settings search result, clears filters and opens its group.
+  const location = useLocation();
+  useLayoutEffect(() => {
+    const target = parseSettingsHash(location.hash);
+    if (!target) return;
+    setSearch("");
+    setChangedOnly(false);
+    const groupId = findGroupIdForSettingsItem(mergedGroups, target.id);
+    if (groupId) {
+      userOpenGroupsRef.current.set(groupId, true);
+      const element = detailsRefs.current.get(groupId);
+      if (element) element.open = true;
+    }
+  }, [location, mergedGroups]);
+
   useEffect(() => {
     const onRejected = (event: Event) => {
       const rejection = (event as CustomEvent<{ terminalKeyboard?: boolean; detail?: string }>)
@@ -230,13 +258,14 @@ export function KeyboardShortcutEditor() {
     window.addEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, onRejected);
     return () => window.removeEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, onRejected);
   }, []);
+
   const preferences = readKeyboardShortcutPreferences();
   const defaultContext = useMemo(
     () => ({
-      submitWithModEnter: readSubmitWithModEnter(),
-      nativeShell: isNativeShell(),
+      submitWithModEnter: pageContext.submitWithModEnter,
+      nativeShell: pageContext.native,
     }),
-    [],
+    [pageContext.submitWithModEnter, pageContext.native],
   );
   const defaultsFor = (
     actionId: ShortcutActionId,
@@ -247,6 +276,61 @@ export function KeyboardShortcutEditor() {
     setShortcutRecordingActive(false);
     setRecording(null);
   };
+
+  const trimmedSearch = search.trim();
+  const forceOpen = trimmedSearch !== "" || changedOnly;
+  forceOpenRef.current = forceOpen;
+
+  useLayoutEffect(() => {
+    const wasForceOpen = previousForceOpenRef.current;
+    previousForceOpenRef.current = forceOpen;
+    if (forceOpen === wasForceOpen) return;
+    if (forceOpen) {
+      for (const [id, element] of detailsRefs.current) {
+        userOpenGroupsRef.current.set(id, element.open);
+        element.open = true;
+      }
+    } else {
+      for (const [id, element] of detailsRefs.current) {
+        element.open = userOpenGroupsRef.current.get(id) ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(id);
+      }
+    }
+  }, [forceOpen]);
+
+  const registerDetails = (groupId: string) => {
+    let callback = detailsCallbacksRef.current.get(groupId);
+    if (!callback) {
+      callback = (element: HTMLDetailsElement | null) => {
+        if (!element) {
+          detailsRefs.current.delete(groupId);
+          return;
+        }
+        detailsRefs.current.set(groupId, element);
+        if (!initializedDetailsRef.current.has(element)) {
+          initializedDetailsRef.current.add(element);
+          element.open = forceOpenRef.current
+            ? true
+            : (userOpenGroupsRef.current.get(groupId) ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(groupId));
+        }
+      };
+      detailsCallbacksRef.current.set(groupId, callback);
+    }
+    return callback;
+  };
+
+  const shortcutEnvironment = currentShortcutEnvironment({
+    native: pageContext.native,
+    desktopMenu: pageContext.desktopCommands,
+    submitWithModEnter: pageContext.submitWithModEnter,
+  });
+  const visibleGroups = filterMergedShortcutGroups(mergedGroups, {
+    query: search,
+    changedOnly,
+    environment: shortcutEnvironment,
+    defaultContext,
+    preferences,
+  });
+
   const normalizeSearch = (value: string) =>
     value
       .toLowerCase()
@@ -255,7 +339,15 @@ export function KeyboardShortcutEditor() {
       .replace(/⇧/g, "shift")
       .replace(/⌥|option/g, "alt")
       .replace(/[\s+]+/g, "");
-  const query = normalizeSearch(search.trim());
+  const query = normalizeSearch(trimmedSearch);
+  const queryParts = trimmedSearch.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const matchesText = (values: readonly string[]) => {
+    if (!query) return true;
+    if (values.some((value) => normalizeSearch(value).includes(query))) return true;
+    const joined = values.join(" ").toLocaleLowerCase();
+    return queryParts.length > 0 && queryParts.every((part) => joined.includes(part));
+  };
+
   const terminalMap =
     terminalPreferences.modifierMap?.[terminalPlatform] ??
     defaultTerminalModifierMap(terminalPlatform);
@@ -274,36 +366,56 @@ export function KeyboardShortcutEditor() {
     terminalPreset !== terminalModifierPreset(defaultTerminalModifierMap(terminalPlatform));
   const matchesTerminalMap =
     (!changedOnly || mapChanged) &&
-    (!query ||
-      [
-        "Terminal hardware modifier mapping",
-        "By name",
-        "Alt as Cmd",
-        "Swap Alt and Cmd",
-        "Custom",
-      ].some((value) => normalizeSearch(value).includes(query)));
+    matchesText([
+      "Terminal",
+      "Terminal hardware modifier mapping",
+      "By name",
+      "Alt as Cmd",
+      "Swap Alt and Cmd",
+      "Custom",
+    ]);
   const pasteBoxMode = terminalPasteBoxModeFor(terminalPreferences, terminalPlatform);
   const matchesPasteBox =
     (!changedOnly || pasteBoxMode !== DEFAULT_TERMINAL_PASTE_BOX_MODE) &&
-    (!query ||
-      ["Terminal paste box", ...Object.values(TERMINAL_PASTE_BOX_LABELS)].some((value) =>
-        normalizeSearch(value).includes(query),
-      ));
+    matchesText(["Terminal", "Terminal paste box", ...Object.values(TERMINAL_PASTE_BOX_LABELS)]);
+  const terminalParsedChord = trimmedSearch
+    ? parseChordQuery(trimmedSearch, terminalPlatform === "macos")
+    : null;
   const terminalRows = TERMINAL_BINDING_IDS.filter((id) => {
     const binding = terminalPreferences.bindings?.[id];
     if (changedOnly && !binding?.common && !binding?.platformOverrides?.[terminalPlatform])
       return false;
-    return (
-      !query ||
-      [
-        "Terminal",
-        TERMINAL_BINDINGS[id].label,
-        ...terminalBindingsFor(terminalPreferences, id, terminalPlatform).map((chord) =>
-          shortcutAriaKeys(chord, terminalPlatform),
+    const chords = terminalBindingsFor(terminalPreferences, id, terminalPlatform);
+    if (
+      terminalParsedChord &&
+      chords.some((chord) =>
+        eventMatchesShortcut(
+          {
+            key: terminalParsedChord.key,
+            code: terminalParsedChord.code ?? "",
+            metaKey: terminalParsedChord.metaKey,
+            ctrlKey: terminalParsedChord.ctrlKey,
+            altKey: terminalParsedChord.altKey,
+            shiftKey: terminalParsedChord.shiftKey,
+          } as KeyboardEvent,
+          chord,
+          terminalPlatform,
         ),
-      ].some((value) => normalizeSearch(value).includes(query))
-    );
+      )
+    ) {
+      return true;
+    }
+    return matchesText([
+      "Terminal",
+      TERMINAL_BINDINGS[id].label,
+      ...chords.flatMap((chord) => [
+        shortcutBindingLabels(chord, terminalPlatform).join(" "),
+        shortcutAriaKeys(chord, terminalPlatform),
+      ]),
+    ]);
   });
+  const showTerminalGroup = matchesTerminalMap || matchesPasteBox || terminalRows.length > 0;
+
   const saveTerminalChange = (change: TerminalKeyboardChange) => {
     setError(terminalSaveError(writeTerminalKeyboardChange(change)));
   };
@@ -311,31 +423,7 @@ export function KeyboardShortcutEditor() {
     stopRecording();
     saveTerminalChange({ platform: terminalPlatform, field: "modifierMap", value: map });
   };
-  const isChanged = (actionId: ShortcutActionId) => {
-    const preference = preferences.actions[actionId];
-    return (
-      preference?.enabled === false ||
-      preference?.common !== undefined ||
-      Object.keys(preference?.platformOverrides ?? {}).length > 0
-    );
-  };
-  const matches = (actionId: ShortcutActionId) => {
-    if (changedOnly && !isChanged(actionId)) return false;
-    const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
-    return (
-      !query ||
-      [
-        definition.label,
-        definition.note ?? "",
-        ...PLATFORMS.flatMap(({ id }) =>
-          resolveShortcutBindings(actionId, id, defaultContext).flatMap((binding) => [
-            shortcutBindingLabels(binding, id).join(" "),
-            shortcutAriaKeys(binding, id),
-          ]),
-        ),
-      ].some((value) => normalizeSearch(value).includes(query))
-    );
-  };
+  const isChanged = (actionId: ShortcutActionId) => isShortcutActionChanged(preferences, actionId);
 
   const startRecording = (target: RecordingTarget) => {
     setError(null);
@@ -472,19 +560,6 @@ export function KeyboardShortcutEditor() {
     };
   }, [defaultContext, recording]);
 
-  const definitionsByGroup = useMemo(
-    () =>
-      new Map(
-        GROUPS.map((group) => [
-          group.id,
-          SHORTCUT_ACTION_IDS.map((actionId) => DEFAULT_SHORTCUT_DEFINITIONS[actionId]).filter(
-            (definition) => definition.group === group.id,
-          ),
-        ]),
-      ),
-    [],
-  );
-
   const addPlatformOverride = (actionId: ShortcutActionId, platform: ShortcutPlatform) => {
     const current = readKeyboardShortcutPreferences().actions[actionId] ?? {};
     writeShortcutPreference(actionId, {
@@ -518,18 +593,34 @@ export function KeyboardShortcutEditor() {
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-3">
-        <Input
-          aria-label="Search shortcuts"
-          onFocus={stopRecording}
-          placeholder="Search actions or keys"
-          value={search}
-          className="h-9 min-w-0 flex-1"
-          onChange={(event) => {
-            stopRecording();
-            setSearch(event.target.value);
-          }}
-        />
-        <label className="flex items-center gap-2 text-ui">
+        <SettingsItem entry={SHORTCUTS_SEARCH_ENTRY} className="min-w-44 flex-1">
+          <span className="sr-only">{SHORTCUTS_SEARCH_ENTRY.label}</span>
+          <div className="flex h-9 items-center gap-2 rounded-lg border border-border px-2.5">
+            <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+            <input
+              type="search"
+              value={search}
+              onFocus={stopRecording}
+              onChange={(event) => {
+                stopRecording();
+                setSearch(event.target.value);
+              }}
+              onKeyDown={(event) => {
+                // An IME's Escape cancels its composition, not the committed query.
+                if (event.key === "Escape" && search !== "" && !isImeCompositionKeyEvent(event)) {
+                  event.preventDefault();
+                  stopRecording();
+                  setSearch("");
+                }
+              }}
+              {...settingsControlProps(SHORTCUTS_SEARCH_ENTRY, "search")}
+              placeholder="Search shortcuts by name or keys"
+              data-testid="shortcuts-search"
+              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted-foreground/50"
+            />
+          </div>
+        </SettingsItem>
+        <label className="flex shrink-0 items-center gap-2 text-ui">
           <Switch
             aria-label="Changed only"
             checked={changedOnly}
@@ -564,16 +655,16 @@ export function KeyboardShortcutEditor() {
           </SettingRow>
         </div>
       ) : null}
-      {GROUPS.filter((group) =>
-        (definitionsByGroup.get(group.id) ?? []).some((definition) => matches(definition.id)),
-      ).map((group) => (
+      {visibleGroups.map((group) => (
         <details
           key={group.id}
-          open={query || changedOnly ? true : undefined}
+          ref={registerDetails(group.id)}
           className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
           onToggle={(event) => {
+            const isOpen = event.currentTarget.open;
+            if (!forceOpen) userOpenGroupsRef.current.set(group.id, isOpen);
             if (
-              !event.currentTarget.open &&
+              !isOpen &&
               recording &&
               "actionId" in recording &&
               DEFAULT_SHORTCUT_DEFINITIONS[recording.actionId].group === group.id
@@ -588,169 +679,213 @@ export function KeyboardShortcutEditor() {
             ) : null}
           </summary>
           <ul className="mt-1">
-            {(definitionsByGroup.get(group.id) ?? [])
-              .filter((definition) => matches(definition.id))
-              .map((definition) => {
-                const actionPreference = preferences.actions[definition.id];
-                const platformOverrides = actionPreference?.platformOverrides ?? {};
-                const missingPlatforms = PLATFORMS.filter(
-                  (platform) => platformOverrides[platform.id] === undefined,
-                );
-                const enabled = isShortcutActionEnabled(definition.id);
+            {group.items.map((item) => {
+              if (item.kind === "readonly") {
                 return (
-                  <li
-                    key={definition.id}
-                    data-testid={`shortcut-editor-row-${definition.id}`}
-                    className="border-b border-border/60 py-1.5 last:border-b-0 last:pb-0"
+                  <ShortcutSettingsRow
+                    key={item.key}
+                    row={item.row}
+                    group={{ title: group.label }}
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-2 last:border-b-0 last:pb-0"
                   >
-                    <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
-                      <span className="min-w-32 flex-1">
-                        <span className="block text-ui text-foreground">{definition.label}</span>
-                        {definition.note ? (
-                          <span className="block text-xs text-muted-foreground">
-                            {definition.note}
+                    <span className="min-w-32 flex-1 text-ui text-foreground">
+                      {item.row.label}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {item.row.keys.map((key) => (
+                        <Fragment key={`${item.key}-${key}`}>
+                          <Kbd>{key}</Kbd>
+                        </Fragment>
+                      ))}
+                      {item.row.alternateKeys ? (
+                        <>
+                          <span className="px-0.5 text-sm text-muted-foreground/70">or</span>
+                          {item.row.alternateKeys.map((key) => (
+                            <Kbd key={`${item.key}-alternate-${key}`}>{key}</Kbd>
+                          ))}
+                        </>
+                      ) : null}
+                    </span>
+                  </ShortcutSettingsRow>
+                );
+              }
+
+              const definition = DEFAULT_SHORTCUT_DEFINITIONS[item.actionId];
+              const actionPreference = preferences.actions[definition.id];
+              const platformOverrides = actionPreference?.platformOverrides ?? {};
+              const missingPlatforms = SHORTCUT_PLATFORMS.filter(
+                (platform) => platformOverrides[platform.id] === undefined,
+              );
+              const enabled = isShortcutActionEnabled(definition.id);
+              const rowClassName = "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0";
+              const rowContent = (
+                <>
+                  <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
+                    <span className="min-w-32 flex-1">
+                      <span className="block text-ui text-foreground">{definition.label}</span>
+                      {definition.note ? (
+                        <span className="block text-xs text-muted-foreground">
+                          {definition.note}
+                        </span>
+                      ) : null}
+                      {!actionPreference?.common && !platformOverrides.macos
+                        ? macWindowsKeyPositionNotes(definition.id, defaultContext).map((note) => (
+                            <span key={note} className="block text-xs text-muted-foreground">
+                              {note}
+                            </span>
+                          ))
+                        : null}
+                    </span>
+                    <Switch
+                      checked={enabled}
+                      onCheckedChange={(checked) => setEnabled(definition.id, checked)}
+                      aria-label={`${enabled ? "Disable" : "Enable"} ${definition.label} shortcut`}
+                      className="scale-90 phone:after:min-h-[calc(44px/0.9)] phone:after:min-w-[calc(44px/0.9)]"
+                    />
+                    <ShortcutBindingButton
+                      label={definition.label}
+                      platform={null}
+                      bindings={actionPreference?.common ?? defaultsFor(definition.id)}
+                      recording={
+                        recording !== null &&
+                        "actionId" in recording &&
+                        recording.actionId === definition.id &&
+                        recording.platform === null
+                      }
+                      onRecord={() => startRecording({ actionId: definition.id, platform: null })}
+                    />
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`Restore default shortcut for ${definition.label}`}
+                              disabled={!isChanged(definition.id)}
+                              onClick={() => {
+                                stopRecording();
+                                resetShortcutPreference(definition.id);
+                                setError(null);
+                              }}
+                            >
+                              <RotateCcwIcon />
+                            </Button>
                           </span>
-                        ) : null}
-                        {!actionPreference?.common && !platformOverrides.macos
-                          ? macWindowsKeyPositionNotes(definition.id, defaultContext).map(
-                              (note) => (
-                                <span key={note} className="block text-xs text-muted-foreground">
-                                  {note}
-                                </span>
-                              ),
-                            )
-                          : null}
+                        </TooltipTrigger>
+                        <TooltipContent>{`Restore default shortcut for ${definition.label}`}</TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={missingPlatforms.length === 0}
+                          aria-label={`Add system override for ${definition.label}`}
+                        >
+                          <PlusIcon />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        {missingPlatforms.map((platform) => (
+                          <DropdownMenuItem
+                            key={platform.id}
+                            onSelect={(event) => {
+                              event.preventDefault();
+                              addPlatformOverride(definition.id, platform.id);
+                            }}
+                          >
+                            {platform.label}
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                  {SHORTCUT_PLATFORMS.filter(
+                    (platform) => platformOverrides[platform.id] !== undefined,
+                  ).map((platform) => (
+                    <div
+                      key={platform.id}
+                      data-testid={`shortcut-platform-${definition.id}-${platform.id}`}
+                      className="mt-1 ml-4 flex flex-wrap items-center gap-2 border-l border-border/60 pl-3 phone:mt-3 phone:min-h-11 phone:gap-5"
+                    >
+                      <span className="min-w-20 flex-1 text-sm text-muted-foreground">
+                        {platform.label}
                       </span>
-                      <Switch
-                        checked={enabled}
-                        onCheckedChange={(checked) => setEnabled(definition.id, checked)}
-                        aria-label={`${enabled ? "Disable" : "Enable"} ${definition.label} shortcut`}
-                        className="scale-90 phone:after:min-h-[calc(44px/0.9)] phone:after:min-w-[calc(44px/0.9)]"
-                      />
                       <ShortcutBindingButton
                         label={definition.label}
-                        platform={null}
-                        bindings={actionPreference?.common ?? defaultsFor(definition.id)}
+                        platform={platform.id}
+                        bindings={
+                          platformOverrides[platform.id] ?? defaultsFor(definition.id, platform.id)
+                        }
                         recording={
                           recording !== null &&
                           "actionId" in recording &&
                           recording.actionId === definition.id &&
-                          recording.platform === null
+                          recording.platform === platform.id
                         }
-                        onRecord={() => startRecording({ actionId: definition.id, platform: null })}
+                        onRecord={() =>
+                          startRecording({ actionId: definition.id, platform: platform.id })
+                        }
                       />
-                      <TooltipProvider>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label={`Restore default shortcut for ${definition.label}`}
-                                disabled={!isChanged(definition.id)}
-                                onClick={() => {
-                                  stopRecording();
-                                  resetShortcutPreference(definition.id);
-                                  setError(null);
-                                }}
-                              >
-                                <RotateCcwIcon />
-                              </Button>
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent>{`Restore default shortcut for ${definition.label}`}</TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            disabled={missingPlatforms.length === 0}
-                            aria-label={`Add system override for ${definition.label}`}
-                          >
-                            <PlusIcon />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          {missingPlatforms.map((platform) => (
-                            <DropdownMenuItem
-                              key={platform.id}
-                              onSelect={(event) => {
-                                event.preventDefault();
-                                addPlatformOverride(definition.id, platform.id);
-                              }}
-                            >
-                              {platform.label}
-                            </DropdownMenuItem>
-                          ))}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
-                    {PLATFORMS.filter(
-                      (platform) => platformOverrides[platform.id] !== undefined,
-                    ).map((platform) => (
-                      <div
-                        key={platform.id}
-                        data-testid={`shortcut-platform-${definition.id}-${platform.id}`}
-                        className="mt-1 ml-4 flex flex-wrap items-center gap-2 border-l border-border/60 pl-3 phone:mt-3 phone:min-h-11 phone:gap-5"
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Restore ${platform.label} shortcut for ${definition.label}`}
+                        onClick={() => resetPlatform(definition.id, platform.id)}
                       >
-                        <span className="min-w-20 flex-1 text-sm text-muted-foreground">
-                          {platform.label}
-                        </span>
-                        <ShortcutBindingButton
-                          label={definition.label}
-                          platform={platform.id}
-                          bindings={
-                            platformOverrides[platform.id] ??
-                            defaultsFor(definition.id, platform.id)
-                          }
-                          recording={
-                            recording !== null &&
-                            "actionId" in recording &&
-                            recording.actionId === definition.id &&
-                            recording.platform === platform.id
-                          }
-                          onRecord={() =>
-                            startRecording({ actionId: definition.id, platform: platform.id })
-                          }
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`Restore ${platform.label} shortcut for ${definition.label}`}
-                          onClick={() => resetPlatform(definition.id, platform.id)}
-                        >
-                          <RotateCcwIcon />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`Delete ${platform.label} override for ${definition.label}`}
-                          onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
-                        >
-                          <Trash2Icon />
-                        </Button>
-                      </div>
-                    ))}
-                    {definition.id === "pollSessions" && <SessionNavigationSettings />}
-                  </li>
-                );
-              })}
+                        <RotateCcwIcon />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Delete ${platform.label} override for ${definition.label}`}
+                        onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
+                      >
+                        <Trash2Icon />
+                      </Button>
+                    </div>
+                  ))}
+                  {definition.id === "pollSessions" && <SessionNavigationSettings />}
+                </>
+              );
+
+              return item.anchorRow ? (
+                <ShortcutSettingsRow
+                  key={item.key}
+                  row={item.anchorRow}
+                  group={{ title: group.label }}
+                  data-testid={`shortcut-editor-row-${definition.id}`}
+                  className={rowClassName}
+                >
+                  {rowContent}
+                </ShortcutSettingsRow>
+              ) : (
+                <li
+                  key={item.key}
+                  data-testid={`shortcut-editor-row-${definition.id}`}
+                  className={rowClassName}
+                >
+                  {rowContent}
+                </li>
+              );
+            })}
           </ul>
         </details>
       ))}
-      {(matchesTerminalMap || matchesPasteBox || terminalRows.length > 0) && (
+      {showTerminalGroup && (
         <details
-          open={query || changedOnly ? true : undefined}
+          ref={registerDetails("terminal")}
           className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
           onToggle={(event) => {
-            if (!event.currentTarget.open && recording && "terminalId" in recording)
-              stopRecording();
+            const isOpen = event.currentTarget.open;
+            if (!forceOpen) userOpenGroupsRef.current.set("terminal", isOpen);
+            if (!isOpen && recording && "terminalId" in recording) stopRecording();
           }}
         >
           <summary className="cursor-pointer select-none text-ui font-medium">Terminal</summary>
@@ -771,7 +906,7 @@ export function KeyboardShortcutEditor() {
                 setTerminalPlatform(event.target.value as ShortcutPlatform);
               }}
             >
-              {PLATFORMS.map(({ id, label }) => (
+              {SHORTCUT_PLATFORMS.map(({ id, label }) => (
                 <option key={id} value={id}>
                   {label}
                 </option>
@@ -916,9 +1051,9 @@ export function KeyboardShortcutEditor() {
           )}
         </details>
       )}
-      {!SHORTCUT_ACTION_IDS.some(matches) && !matchesTerminalMap && terminalRows.length === 0 && (
-        <p role="status" className="py-3 text-sm text-muted-foreground">
-          No matching shortcuts.
+      {visibleGroups.length === 0 && !showTerminalGroup && (
+        <p role="status" className="py-6 text-center text-ui text-muted-foreground">
+          {trimmedSearch ? `No shortcuts match “${trimmedSearch}”` : "No matching shortcuts."}
         </p>
       )}
       <span className="sr-only">
