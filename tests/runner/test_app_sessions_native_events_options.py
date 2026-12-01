@@ -6636,12 +6636,16 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
             cancel_mode: str,
             phase: dict[str, Any],
             app_holder: list[Any],
+            confirm_entered: asyncio.Event | None = None,
+            confirm_release: asyncio.Event | None = None,
         ) -> None:
             super().__init__()
             self._target_sid = target_sid
             self._cancel_mode = cancel_mode
             self._phase = phase
             self._app_holder = app_holder
+            self._confirm_entered = confirm_entered
+            self._confirm_release = confirm_release
 
         async def get(self, url: str, **kwargs: Any) -> httpx.Response:
             del kwargs
@@ -6665,6 +6669,11 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
                 # Simulate cancel arriving during the awaited server confirmation.
                 if self._cancel_mode == "same_gen_hold":
                     self._app_holder[0].state.cancel_hold[self._target_sid] = (0, [])
+                elif self._cancel_mode == "same_gen_settled":
+                    assert self._confirm_entered is not None
+                    assert self._confirm_release is not None
+                    self._confirm_entered.set()
+                    await self._confirm_release.wait()
                 else:
                     self._app_holder[0].state.known_cancel_generation[self._target_sid] = 1
                 labels = ConfirmedPermissionState(
@@ -6676,10 +6685,16 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
                 return httpx.Response(200, json={"id": self._target_sid, "labels": labels})
             return await super().get(url)
 
-    for mode, sid_suffix in (("same_gen_hold", "0009"), ("newer_gen", "000a")):
+    for mode, sid_suffix in (
+        ("same_gen_hold", "0009"),
+        ("newer_gen", "000a"),
+        ("same_gen_settled", "000b"),
+    ):
         sid_perm = f"a1b2c3d4e5f64789a0b1c2d3e4f5{sid_suffix}"
         perm_phase: dict[str, Any] = {"stage": "initial", "confirm_calls": 0}
         app_ref: list[Any] = []
+        confirm_entered = asyncio.Event()
+        confirm_release = asyncio.Event()
 
         hc_perm = _TurnScriptedHarnessClient(
             [_completed_frames("pm1", context_tokens=450_000, limit=400_000)],
@@ -6698,6 +6713,8 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
                 cancel_mode=mode,
                 phase=perm_phase,
                 app_holder=app_ref,
+                confirm_entered=confirm_entered,
+                confirm_release=confirm_release,
             ),
         )
         app_ref.append(app_perm)
@@ -6728,14 +6745,15 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
                     },
                 )
             ).status_code == 201
-            await client.post(
-                f"/v1/sessions/{sid_perm}/events",
-                json={
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "cross before perm confirm"}],
-                },
-            )
+            turn_body: dict[str, Any] = {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "cross before perm confirm"}],
+            }
+            if mode == "same_gen_settled":
+                app_perm.state.known_cancel_generation[sid_perm] = 1
+                turn_body["_cancel_generation"] = 1
+            await client.post(f"/v1/sessions/{sid_perm}/events", json=turn_body)
             await asyncio.wait_for(hc_perm.commands_started.wait(), timeout=2.0)
             # Install a committed live permission switch while auto-compact waits on commands.
             perm_phase["stage"] = "switching"
@@ -6763,6 +6781,17 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
             perm_phase["stage"] = "ready"
             _drain_session_event_queue(_session_event_queues_ref.get(sid_perm))
             hc_perm.release_commands.set()
+            if mode == "same_gen_settled":
+                await asyncio.wait_for(confirm_entered.wait(), timeout=2.0)
+                cancel_resp = await client.post(
+                    f"/v1/sessions/{sid_perm}/events",
+                    json={"type": "subtree_cancel", "generation": 1},
+                )
+                assert cancel_resp.status_code == 200, cancel_resp.text
+                assert cancel_resp.json()["confirmed"] is True
+                assert sid_perm not in app_perm.state.cancel_hold
+                assert app_perm.state.known_cancel_generation[sid_perm] == 1
+                confirm_release.set()
             await _settle_auto_compact(app_perm)
             assert perm_phase["confirm_calls"] == 1
             assert len(hc_perm.posted_bodies) == 1

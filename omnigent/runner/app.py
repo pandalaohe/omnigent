@@ -3023,6 +3023,8 @@ def create_runner_app(
             existing_gen, existing_items = existing
             existing_items.extend(buffered)
             _cancel_hold[session_id] = (max(existing_gen, generation), existing_items)
+        if (auto_compact_state := _acp_auto_compact_states.get(session_id)) is not None:
+            auto_compact_state.pending = False
 
     def _collect_held_pending_ids(held_items: Sequence[Mapping[str, object]]) -> list[str]:
         seen: set[str] = set()
