@@ -12,8 +12,6 @@ export interface FileFinderOptions {
   query?: string;
   /** Close the finder instead when it's already open, as its shortcut does. */
   toggle?: boolean;
-  /** Persistent element to restore focus to when the finder closes (e.g. a menu trigger). */
-  returnFocusTo?: HTMLElement | null;
 }
 
 /** A request to open the finder, waiting for the shell to show it. */

@@ -153,21 +153,18 @@ export function WorkspaceFileFinder({
   const shortcutsVersion = useKeyboardShortcutsVersion();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [returnFocusTo, setReturnFocusTo] = useState<HTMLElement | null>(null);
 
   // Close cleanly if the user navigates away from the session.
   useEffect(() => {
     setOpen(false);
     setQuery("");
-    setReturnFocusTo(null);
   }, [effectiveSessionId]);
 
   const openFinder = useCallback(
-    (initialQuery?: string, nextReturnFocusTo?: HTMLElement | null) => {
+    (initialQuery?: string) => {
       onBeforeOpen?.();
       if (initialQuery !== undefined) setQuery(initialQuery);
       else setQuery("");
-      setReturnFocusTo(nextReturnFocusTo ?? null);
       setOpen(true);
     },
     [onBeforeOpen],
@@ -175,32 +172,26 @@ export function WorkspaceFileFinder({
 
   const toggleFinder = useCallback(() => {
     setOpen((current) => {
-      if (current) {
-        setReturnFocusTo(null);
-        return false;
-      }
+      if (current) return false;
       onBeforeOpen?.();
       setQuery("");
-      setReturnFocusTo(null);
       return true;
     });
   }, [onBeforeOpen]);
 
-  // Register as the shared file-finder host for this session (ChatHeader, FilesPanel, etc.).
+  // Register as the shared file-finder host for this session (FilesPanel, etc.).
   useFileFinderHost(effectiveSessionId, (request) => {
     if (request.kind === "text") {
       setOpen(false);
-      setReturnFocusTo(null);
       onBeforeOpen?.();
       onTextSearch?.();
       return;
     }
     if (request.toggle && open && request.query === undefined) {
       setOpen(false);
-      setReturnFocusTo(null);
       return;
     }
-    openFinder(request.query, request.returnFocusTo);
+    openFinder(request.query);
   });
 
   // Bind Cmd+P (Ctrl+P on Windows/Linux) anywhere inside the app so it never opens
@@ -472,13 +463,9 @@ export function WorkspaceFileFinder({
   return (
     <QuickPickDialog<FinderSelection>
       open={open}
-      returnFocusTo={returnFocusTo}
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);
-        if (!nextOpen) {
-          setQuery("");
-          setReturnFocusTo(null);
-        }
+        if (!nextOpen) setQuery("");
       }}
       title="Go to File"
       label="Go to File"
@@ -521,7 +508,6 @@ export function WorkspaceFileFinder({
               onClick={() => {
                 setOpen(false);
                 setQuery("");
-                setReturnFocusTo(null);
               }}
               aria-label="Close file finder"
             >

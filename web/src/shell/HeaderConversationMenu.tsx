@@ -10,7 +10,6 @@ import {
   CopyIcon,
   ClockPlusIcon,
   DownloadIcon,
-  FileSearchIcon,
   FileTextIcon,
   EllipsisIcon,
   FolderInputIcon,
@@ -39,7 +38,6 @@ import {
   MOD_KEY,
   CompactShortcutKeys,
   PIN_SESSION_KEYS,
-  useShortcutHint,
 } from "@/components/KeyboardShortcut";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import {
@@ -134,8 +132,6 @@ interface HeaderConversationMenuProps {
   shareDisabledReason?: string;
   onShare: () => void;
   onFork: () => void;
-  /** Open the workspace fuzzy file finder for the active session. */
-  onFindFile?: (returnFocusTo?: HTMLElement | null) => void;
   /** Open the in-conversation find bar for the active session. */
   onFindInChat?: (returnFocusTo?: HTMLElement | null) => void;
   hasAgentInfo?: boolean;
@@ -176,7 +172,6 @@ export function HeaderConversationMenu({
   shareDisabledReason,
   onShare,
   onFork,
-  onFindFile,
   onFindInChat,
   hasAgentInfo = false,
   onAgentInfo,
@@ -194,9 +189,8 @@ export function HeaderConversationMenu({
   const info = useServerInfo();
   const queryClient = useQueryClient();
   const isMobile = useIsMobileViewport();
-  const findFileShortcut = useShortcutHint("findFile");
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const pendingCloseActionRef = useRef<"file-finder" | "find-in-chat" | null>(null);
+  const pendingFindInChatRef = useRef(false);
   const openSessionWindow = useOpenSessionWindow();
   const mobileMenuPins = useMobileMenuPins();
   const { trackClick } = useOmnigentAnalytics();
@@ -595,28 +589,6 @@ export function HeaderConversationMenu({
           )),
         ]
       : []),
-    ...(onFindFile
-      ? [
-          menuRow("file-finder", "Go to file", () => (
-            <DropdownMenuItem
-              data-testid="header-file-finder"
-              className={itemClass}
-              aria-keyshortcuts={findFileShortcut.aria}
-              onSelect={() => {
-                pendingCloseActionRef.current = "file-finder";
-                trackClick("chat.header.file_finder", "button");
-                onFindFile(triggerRef.current);
-              }}
-            >
-              <FileSearchIcon className="size-3.5" />
-              Go to file
-              {!isMobile && findFileShortcut.keys.length > 0 && (
-                <CompactShortcutKeys keys={findFileShortcut.keys} className="ml-auto pl-4" />
-              )}
-            </DropdownMenuItem>
-          )),
-        ]
-      : []),
     ...(onFindInChat
       ? [
           menuRow("find-in-chat", "Find in chat", () => (
@@ -625,7 +597,7 @@ export function HeaderConversationMenu({
               className={itemClass}
               aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
               onSelect={() => {
-                pendingCloseActionRef.current = "find-in-chat";
+                pendingFindInChatRef.current = true;
                 trackClick("chat.header.find", "button");
                 onFindInChat(triggerRef.current);
               }}
@@ -1003,7 +975,7 @@ export function HeaderConversationMenu({
         // and dismisses the menu.
         modal={!isMobile}
         onOpenChange={(open) => {
-          if (open) pendingCloseActionRef.current = null;
+          if (open) pendingFindInChatRef.current = false;
           setMenuOpen(open);
           if (!open) setProjectPickerOpen(false);
         }}
@@ -1027,20 +999,17 @@ export function HeaderConversationMenu({
           align={isMobile ? "end" : "start"}
           collisionPadding={isMobile ? 16 : undefined}
           onCloseAutoFocus={(event) => {
-            const action = pendingCloseActionRef.current;
-            if (!action) return;
-            pendingCloseActionRef.current = null;
-            // Keep focus in the opened finder/find bar instead of restoring the trigger;
+            if (!pendingFindInChatRef.current) return;
+            pendingFindInChatRef.current = false;
+            // Keep focus in the opened find bar instead of restoring the trigger;
             // desktop modal menus also trap focus during onSelect, so focus the find input
             // once the menu's focus scope tears down.
             event.preventDefault();
-            if (action === "find-in-chat") {
-              const findInput = document.querySelector<HTMLInputElement>(
-                '[data-testid="chat-find-bar"] input',
-              );
-              findInput?.focus();
-              findInput?.select();
-            }
+            const findInput = document.querySelector<HTMLInputElement>(
+              '[data-testid="chat-find-bar"] input',
+            );
+            findInput?.focus();
+            findInput?.select();
           }}
           className={cn(
             "min-w-56",

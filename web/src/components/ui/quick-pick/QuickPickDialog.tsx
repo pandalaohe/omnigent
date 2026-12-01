@@ -99,8 +99,6 @@ export interface QuickPickDialogProps<Value> extends Omit<
   onCancel?: () => void;
   /** The name an accept hands off to, for a picker that opens in another's place. */
   successorName?: string;
-  /** Explicit return-focus target when opened from a transient control such as a menu item. */
-  returnFocusTo?: HTMLElement | null;
 }
 
 // The iOS app's dialogs center on the keyboard-aware viewport inline; a picker hangs from near its
@@ -126,7 +124,6 @@ export function QuickPickDialog<Value>({
   onAlternate,
   onCancel,
   successorName,
-  returnFocusTo,
   ...quickPickProps
 }: QuickPickDialogProps<Value>) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -179,14 +176,12 @@ export function QuickPickDialog<Value>({
     returnFocusRef.current =
       handoff && successorName !== undefined && handoff.successor === successorName
         ? handoff.target
-        : returnFocusTo != null
-          ? returnFocusTo
-          : replaced
-            ? (returnFocusTargets.get(replaced) ?? null)
-            : active instanceof HTMLElement
-              ? active
-              : null;
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the name and explicit return target are read as it opens.
+        : replaced
+          ? (returnFocusTargets.get(replaced) ?? null)
+          : active instanceof HTMLElement
+            ? active
+            : null;
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the name is read as it opens.
   }, [open, ownership]);
   // Reopened during its exit animation, the content survived, so Radix won't autofocus it again.
   useEffect(() => {

@@ -740,39 +740,44 @@ def test_session_file_finder_layout(
     menu_trigger.click()
     menu = page.get_by_role("menu")
     expect(menu).to_be_visible()
-    file_item = menu.get_by_role("menuitem", name="Go to file")
+    expect(menu.get_by_role("menuitem", name="Go to file")).to_have_count(0)
     find_item = menu.get_by_role("menuitem", name="Find in chat")
-    expect(file_item).to_be_visible()
     expect(find_item).to_be_visible()
     if width < 768:
-        pin_file = menu.get_by_test_id("pin-menu-item-file-finder")
+        expect(menu.get_by_test_id("pin-menu-item-file-finder")).to_have_count(0)
         pin_find = menu.get_by_test_id("pin-menu-item-find-in-chat")
-        expect(pin_file).to_have_attribute("aria-label", "Pin Go to file")
         expect(pin_find).to_have_attribute("aria-label", "Pin Find in chat")
-        expect(file_item).to_be_in_viewport(ratio=1)
         expect(find_item).to_be_in_viewport(ratio=1)
-        expect(pin_file).to_be_in_viewport(ratio=1)
         expect(pin_find).to_be_in_viewport(ratio=1)
         assert menu.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        menu.get_by_role("menuitem", name="Files").click()
     else:
-        expect(menu.get_by_test_id("pin-menu-item-file-finder")).to_have_count(0)
         expect(menu.get_by_test_id("pin-menu-item-find-in-chat")).to_have_count(0)
         assert_layout(menu, "session-header-actions-menu", Path(output_path))
+        page.keyboard.press("Escape")
+        expect(menu).to_have_count(0)
+        page.get_by_role("button", name="Expand right panel", exact=True).click()
 
-    file_item.click()
+    files_finder_btn = page.get_by_role("button", name="Go to file", exact=True)
+    expect(files_finder_btn).to_be_visible()
+    files_finder_btn.click()
     dialog = page.locator("[data-quick-pick-dialog]")
     expect(dialog).to_be_visible()
     expect(dialog).to_be_in_viewport(ratio=1)
     finder_input = page.get_by_test_id("file-finder-input")
     expect(finder_input).to_be_focused()
-    # Dismissing with Escape returns focus to the persistent menu trigger instead of body.
+    # Escape closes the finder; on desktop the Files panel stays open and regains focus.
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
-    expect(menu_trigger).to_be_focused()
-
-    # Reopen from the menu and verify fuzzy jump + line target still work end to end.
-    menu_trigger.click()
-    page.get_by_role("menu").get_by_role("menuitem", name="Go to file").click()
+    if width >= 768:
+        expect(files_finder_btn).to_be_focused()
+        files_finder_btn.click()
+    else:
+        # On phone, opening the finder closes the mobile Files drawer; reopen from it.
+        menu_trigger.click()
+        page.get_by_role("menu").get_by_role("menuitem", name="Files").click()
+        expect(files_finder_btn).to_be_visible()
+        files_finder_btn.click()
     expect(dialog).to_be_visible()
     expect(finder_input).to_be_focused()
     expect(dialog.get_by_text("ChatFindBar.tsx")).to_be_visible()
