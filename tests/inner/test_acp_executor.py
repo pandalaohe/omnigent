@@ -9097,7 +9097,7 @@ for line in sys.stdin:
 
 
 def test_turn_usage_falls_back_to_result_usage_when_usage_update_used_absent() -> None:
-    """When usage_update carries only size, context_tokens falls back to result.usage."""
+    """Fallback to result.usage only before usage_update.used is ever observed."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     ex._active_model = "gemini-4-neon"
     ex._handle_session_update({"sessionUpdate": "usage_update", "size": 200000})
@@ -9108,6 +9108,16 @@ def test_turn_usage_falls_back_to_result_usage_when_usage_update_used_absent() -
     assert usage["context_tokens"] == 4200
     assert usage["context_window"] == 200000
     assert usage["context_model"] == "gemini-4-neon"
+
+    # Once usage_update.used has been observed, a subsequent turn without a fresh
+    # usage_update keeps the last authoritative window fill over cumulative result.usage.
+    ex._handle_session_update({"sessionUpdate": "usage_update", "used": 25000, "size": 200000})
+    ex._turn_context_tokens = None
+    later = ex._turn_usage(
+        {"usage": {"inputTokens": 40000, "outputTokens": 2000, "totalTokens": 42000}}
+    )
+    assert later is not None
+    assert later["context_tokens"] == 25000
 
 
 @pytest.mark.asyncio
@@ -9492,6 +9502,19 @@ for line in sys.stdin:
                     },
                 },
             })
+            # Trailing pre-compaction usage_update after completion must not clobber tokensAfter.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 500000,
+                        "size": 1048576,
+                    },
+                },
+            })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 """
     )
@@ -9523,6 +9546,8 @@ for line in sys.stdin:
         turn_complete = next(ev for ev in events if isinstance(ev, TurnComplete))
         assert turn_complete.usage is not None
         assert turn_complete.usage["context_tokens"] == 4500
+        assert turn_complete.usage["context_window"] == 1048576
+        assert ex._context_tokens == 4500
     finally:
         await ex.close()
 
@@ -10057,6 +10082,9 @@ async def test_acp_harness_available_commands_endpoint_exposes_executor_commands
         ("550G", 1_048_576, None),
         ("550K extra", 1_048_576, None),
         ("1.5", 1_048_576, None),
+        ("9" * 5000, 1_048_576, None),
+        ("9" * 5000 + "K", 1_048_576, None),
+        ("9" * 5000 + "%", 1_048_576, None),
         (550000, 1_048_576, None),
     ],
 )

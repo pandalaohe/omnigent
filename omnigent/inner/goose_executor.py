@@ -1105,6 +1105,8 @@ class GooseExecutor(Executor):
         """Build ``TurnComplete.usage`` with context fill and window readings."""
         base = self._usage_from_result(result)
         context_tokens = self._turn_context_tokens
+        if context_tokens is None:
+            context_tokens = self._context_tokens
         if context_tokens is None and base is not None:
             total = base.get("total_tokens")
             if type(total) is int and total >= 0:
@@ -1113,8 +1115,6 @@ class GooseExecutor(Executor):
                 input_tok = base.get("input_tokens")
                 if type(input_tok) is int and input_tok >= 0:
                     context_tokens = input_tok
-        if context_tokens is None:
-            context_tokens = self._context_tokens
         out: dict[str, int] = dict(base) if base else {}
         if context_tokens is not None:
             out["context_tokens"] = context_tokens

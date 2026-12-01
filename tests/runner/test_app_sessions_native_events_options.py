@@ -6045,11 +6045,13 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
             *,
             commands_payload: dict[str, Any],
             gate_turn_index: int | None = None,
+            on_commands_get: Any = None,
         ) -> None:
             super().__init__([])
             self._turn_frames = list(turn_frames)
             self._commands_payload = commands_payload
             self._gate_turn_index = gate_turn_index
+            self._on_commands_get = on_commands_get
             self.turn_started = asyncio.Event()
             self.release_gate = asyncio.Event()
             self.turn_done_events: list[asyncio.Event] = [asyncio.Event() for _ in turn_frames]
@@ -6057,6 +6059,8 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
         async def get(self, url: str, **kwargs: Any) -> httpx.Response:
             del kwargs
             if url == "/v1/available-commands":
+                if self._on_commands_get is not None:
+                    self._on_commands_get()
                 return httpx.Response(200, json=self._commands_payload)
             return httpx.Response(404)
 
@@ -6372,3 +6376,197 @@ async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() ->
         )
         await _wait_for_turns(hc4, app4, 1)
         assert len(hc4.posted_bodies) == 1
+
+    # 4. Transient /v1/available-commands error preserves pending until commands are ready.
+    hc5 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("t1", context_tokens=450_000, limit=400_000),
+            _completed_frames("t2", context_tokens=460_000, limit=400_000),
+            _completed_frames("t3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={"commands": [], "known": False, "ready": False},
+    )
+    app5 = create_runner_app(
+        process_manager=_FakeProcessManager(hc5),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid5 = "a1b2c3d4e5f64789a0b1c2d3e4f50005"
+    async with _runner_client(app5) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid5, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid5}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "transient cmd 1"}],
+            },
+        )
+        await _wait_for_turns(hc5, app5, 1)
+        assert len(hc5.posted_bodies) == 1
+
+        hc5._commands_payload = {
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        }
+        await client.post(
+            f"/v1/sessions/{sid5}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "transient cmd 2"}],
+            },
+        )
+        await _wait_for_turns(hc5, app5, 3)
+        assert _last_user_text(hc5.posted_bodies[2]) == "/compact"
+
+    # 5. Active permission switch defers auto-compact without dropping pending; fires when clear.
+    from types import SimpleNamespace
+
+    hc6 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("p1", context_tokens=450_000, limit=400_000),
+            _completed_frames("p2", context_tokens=460_000, limit=400_000),
+            _completed_frames("p3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    app6 = create_runner_app(
+        process_manager=_FakeProcessManager(hc6),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid6 = "a1b2c3d4e5f64789a0b1c2d3e4f50006"
+    switching_active = True
+    orig_perm_state = app6.state.permission_tiers.state
+
+    def _patched_perm_state(session_id: str) -> Any:
+        if session_id == sid6 and switching_active:
+            return SimpleNamespace(status="switching", transaction_id="live-perm-1")
+        return orig_perm_state(session_id)
+
+    app6.state.permission_tiers.state = _patched_perm_state  # type: ignore[method-assign]
+    async with _runner_client(app6) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid6, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        switching_active = False
+        # Start turn 1 while permission switch is inactive, then flip switching on during
+        # the available-commands check so auto-compact hits _permission_turn_refusal.
+        hc6._on_commands_get = lambda: None
+        first_cmd_check = True
+
+        def _flip_switching_once() -> None:
+            nonlocal switching_active, first_cmd_check
+            if first_cmd_check:
+                first_cmd_check = False
+                switching_active = True
+
+        hc6._on_commands_get = _flip_switching_once
+        await client.post(
+            f"/v1/sessions/{sid6}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "perm turn 1"}],
+            },
+        )
+        await _wait_for_turns(hc6, app6, 1)
+        assert len(hc6.posted_bodies) == 1
+
+        switching_active = False
+        await client.post(
+            f"/v1/sessions/{sid6}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "perm turn 2"}],
+            },
+        )
+        await _wait_for_turns(hc6, app6, 3)
+        assert _last_user_text(hc6.posted_bodies[2]) == "/compact"
+
+    # 6. Subtree cancel invalidates stale crossing; later crossing at nonzero generation fires.
+    sid7 = "a1b2c3d4e5f64789a0b1c2d3e4f50007"
+    bump_cancel_once = True
+    app7_ref: list[Any] = []
+
+    def _bump_cancel_gen() -> None:
+        nonlocal bump_cancel_once
+        if bump_cancel_once and app7_ref:
+            bump_cancel_once = False
+            app7_ref[0].state.known_cancel_generation[sid7] = 1
+
+    hc7 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("c1", context_tokens=450_000, limit=400_000),
+            _completed_frames("c2", context_tokens=15_000, limit=400_000),
+            _completed_frames("c3", context_tokens=450_000, limit=400_000),
+            _completed_frames("c4", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+        on_commands_get=_bump_cancel_gen,
+    )
+    app7 = create_runner_app(
+        process_manager=_FakeProcessManager(hc7),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app7_ref.append(app7)
+    async with _runner_client(app7) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid7, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "gen0 turn"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 1)
+        assert len(hc7.posted_bodies) == 1
+
+        # Re-arm below threshold at generation 1, then cross at generation 1 -> fires /compact.
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "_cancel_generation": 1,
+                "content": [{"type": "input_text", "text": "gen1 rearm"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 2)
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "_cancel_generation": 1,
+                "content": [{"type": "input_text", "text": "gen1 cross"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 4)
+        assert _last_user_text(hc7.posted_bodies[3]) == "/compact"

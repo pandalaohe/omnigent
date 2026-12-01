@@ -1232,6 +1232,7 @@ def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
     event_body = dict(body)
     event_body.pop("permission_tier", None)
     event_body.pop("host_permission_full", None)
+    event_body.pop("_cancel_generation", None)
     event_body["type"] = "message"
     event_body["role"] = "user"
     if "input" in event_body:
@@ -2880,7 +2881,14 @@ def create_runner_app(
     # point reached on every exit path (clean end, setup error, cancel).
     _sdk_compact_inprogress: set[str] = set()
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
-    _acp_auto_compact_states: dict[str, dict[str, bool]] = {}
+
+    @dataclasses.dataclass
+    class _AcpAutoCompactState:
+        above_threshold: bool = False
+        pending: bool = False
+        cancel_generation: int = 0
+
+    _acp_auto_compact_states: dict[str, _AcpAutoCompactState] = {}
     _acp_auto_compact_tasks: dict[str, asyncio.Task[None]] = {}
     _acp_auto_compact_active: set[str] = set()
     _acp_auto_compact_history_entries: dict[str, list[_JsonObject]] = {}
@@ -8064,20 +8072,19 @@ def create_runner_app(
         tokens = raw_tokens if type(raw_tokens) is int and raw_tokens >= 0 else None
         if tokens is None:
             return
-        state = _acp_auto_compact_states.setdefault(
-            session_id, {"above_threshold": False, "pending": False}
-        )
+        state = _acp_auto_compact_states.setdefault(session_id, _AcpAutoCompactState())
         if tokens < limit:
-            state["above_threshold"] = False
-            state["pending"] = False
+            state.above_threshold = False
+            state.pending = False
             return
         if _is_compact_turn_body(turn_body) or compacted_in_turn:
-            state["above_threshold"] = True
-            state["pending"] = False
+            state.above_threshold = True
+            state.pending = False
             return
-        if not state["above_threshold"]:
-            state["above_threshold"] = True
-            state["pending"] = True
+        if not state.above_threshold:
+            state.above_threshold = True
+            state.pending = True
+            state.cancel_generation = _known_cancel_generation.get(session_id, 0)
 
     def _retire_acp_auto_compact_ticket(
         session_id: str, seq: int, cond: asyncio.Condition
@@ -8100,10 +8107,13 @@ def create_runner_app(
         """Send one bare ``/compact`` when an ACP session is idle after crossing threshold."""
         try:
             state = _acp_auto_compact_states.get(session_id)
-            if state is None or not state.get("pending"):
+            if state is None or not state.pending:
                 return
-            if session_id in _cancel_hold:
-                state["pending"] = False
+            if (
+                session_id in _cancel_hold
+                or state.cancel_generation < _known_cancel_generation.get(session_id, 0)
+            ):
+                state.pending = False
                 return
             if (
                 session_id in _active_turns
@@ -8114,15 +8124,14 @@ def create_runner_app(
             ready, commands_known, live_commands = await _runtime_available_commands_status(
                 session_id
             )
-            advertised = (
-                ready
-                and commands_known
-                and any(cmd.get("name") == "compact" for cmd in live_commands)
-            )
-            if not advertised:
+            if not ready or not commands_known:
+                # Transient lookup failure or startup commands not yet received: keep the
+                # crossing pending so the next eligible idle edge retries.
+                return
+            if not any(cmd.get("name") == "compact" for cmd in live_commands):
                 state = _acp_auto_compact_states.get(session_id)
                 if state is not None:
-                    state["pending"] = False
+                    state.pending = False
                 return
 
             seq = _ingest_next_seq.get(session_id, 0)
@@ -8139,10 +8148,18 @@ def create_runner_app(
                 raise
             try:
                 state = _acp_auto_compact_states.get(session_id)
-                if state is None or not state.get("pending"):
+                if state is None or not state.pending:
                     return
-                if session_id in _cancel_hold:
-                    state["pending"] = False
+                compact_body: _JsonObject = {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "/compact"}],
+                    "conversation_id": session_id,
+                    "_cancel_generation": state.cancel_generation,
+                    "_acp_auto_compact": True,
+                }
+                if session_id in _cancel_hold or _is_stale_for_cancel(session_id, compact_body):
+                    state.pending = False
                     return
                 if (
                     session_id in _active_turns
@@ -8150,14 +8167,6 @@ def create_runner_app(
                     or session_id in _subagent_wake_pending
                 ):
                     return
-                state["pending"] = False
-                compact_body: _JsonObject = {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "/compact"}],
-                    "conversation_id": session_id,
-                    "_acp_auto_compact": True,
-                }
                 new_item: _JsonObject = {
                     "type": "message",
                     "role": "user",
@@ -8166,29 +8175,43 @@ def create_runner_app(
                 loaded_history: list[_JsonObject] | None = None
                 if session_id not in _session_histories:
                     loaded_history = await _load_history_as_input(session_id)
-                if session_id in _cancel_hold:
-                    return
-                if loaded_history is not None:
-                    loaded_history.append(new_item)
-                    _session_histories[session_id] = loaded_history
-                else:
-                    _session_histories[session_id].append(new_item)
-                _acp_auto_compact_history_entries[session_id] = [new_item]
-                _acp_auto_compact_active.add(session_id)
+                async with _cli_runtime_lock(session_id).shared():
+                    state = _acp_auto_compact_states.get(session_id)
+                    if state is None or not state.pending:
+                        return
+                    if session_id in _cancel_hold or _is_stale_for_cancel(
+                        session_id, compact_body
+                    ):
+                        state.pending = False
+                        return
+                    if await _permission_turn_refusal(session_id) is not None:
+                        return
+                    if (
+                        session_id in _active_turns
+                        or bool(_session_message_buffers.get(session_id))
+                        or session_id in _subagent_wake_pending
+                    ):
+                        return
+                    state.pending = False
+                    _turn_stamp[session_id] = _record_input_stamp(session_id, compact_body)
+                    if loaded_history is not None:
+                        loaded_history.append(new_item)
+                        _session_histories[session_id] = loaded_history
+                    else:
+                        _session_histories[session_id].append(new_item)
+                    _acp_auto_compact_history_entries[session_id] = [new_item]
+                    _acp_auto_compact_active.add(session_id)
+                    _begin_turn_slot(session_id, compact_body)
+                    turn_token = _cli_runtime_lifecycle.turn_token(session_id)
                 try:
                     _publish_event(
                         session_id,
                         {"type": "response.compaction.in_progress", "task_id": session_id},
                     )
                     _sdk_compact_inprogress.add(session_id)
-                    _begin_turn_slot(session_id, compact_body)
                     _publish_turn_status(session_id, "running")
                     turn_task = asyncio.create_task(
-                        _run_turn_bg(
-                            compact_body,
-                            session_id,
-                            _cli_runtime_lifecycle.turn_token(session_id),
-                        ),
+                        _run_turn_bg(compact_body, session_id, turn_token),
                         name=f"acp-auto-compact-{session_id}",
                     )
                     _active_turns[session_id] = turn_task
@@ -8197,9 +8220,12 @@ def create_runner_app(
                 except Exception:
                     _acp_auto_compact_active.discard(session_id)
                     _acp_auto_compact_history_entries.pop(session_id, None)
+                    _active_turns.pop(session_id, None)
                     history = _session_histories.get(session_id)
                     if history is not None:
-                        history[:] = [item for item in history if id(item) != id(new_item)]
+                        _session_histories[session_id] = [
+                            item for item in history if id(item) != id(new_item)
+                        ]
                     if session_id in _sdk_compact_inprogress:
                         _sdk_compact_inprogress.discard(session_id)
                         _publish_event(
@@ -8229,7 +8255,7 @@ def create_runner_app(
     def _schedule_acp_auto_compact(session_id: str) -> bool:
         """Schedule idle ACP auto-compact once for a pending threshold crossing."""
         state = _acp_auto_compact_states.get(session_id)
-        if state is None or not state.get("pending"):
+        if state is None or not state.pending:
             return False
         existing = _acp_auto_compact_tasks.get(session_id)
         if existing is not None and not existing.done():
@@ -11784,6 +11810,8 @@ def create_runner_app(
             harness_body["persisted_item_id"] = msg_body["persisted_item_id"]
         if msg_body.get("input_generation") is not None:
             harness_body["input_generation"] = msg_body["input_generation"]
+        if (cancel_gen := _body_cancel_stamp(msg_body)) is not None:
+            harness_body["_cancel_generation"] = cancel_gen
         for admission_field in (
             "input_admission_required",
             "pending_input_claim_required",

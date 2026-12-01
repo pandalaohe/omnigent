@@ -1465,14 +1465,15 @@ async def test_run_turn_goose_context_usage_precedence_and_reset() -> None:
         "context_window": 256000,
     }
 
-    # Turn 2 has no usage_update: falls back to result.usage total_tokens while keeping window.
+    # Turn 2 has no usage_update: preserves last authoritative usage_update.used over
+    # cumulative result.usage.totalTokens while keeping the context window.
     events_2 = [e async for e in executor.run_turn([{"role": "user", "content": "two"}], [], "")]
     tc_2 = next(ev for ev in events_2 if isinstance(ev, TurnComplete))
     assert tc_2.usage == {
         "input_tokens": 2000,
         "output_tokens": 100,
         "total_tokens": 2100,
-        "context_tokens": 2100,
+        "context_tokens": 14500,
         "context_window": 256000,
     }
 
@@ -1480,6 +1481,19 @@ async def test_run_turn_goose_context_usage_precedence_and_reset() -> None:
     assert executor.max_context_tokens() is None
     assert executor._context_tokens is None
     assert executor._turn_context_tokens is None
+
+    # Fresh session that never received usage_update.used falls back to result.usage total_tokens.
+    fresh = GooseExecutor()
+    fresh._context_window = 256000
+    assert fresh._turn_usage(
+        {"usage": {"inputTokens": 2000, "outputTokens": 100, "totalTokens": 2100}}
+    ) == {
+        "input_tokens": 2000,
+        "output_tokens": 100,
+        "total_tokens": 2100,
+        "context_tokens": 2100,
+        "context_window": 256000,
+    }
 
 
 # ---------------------------------------------------------------------------
