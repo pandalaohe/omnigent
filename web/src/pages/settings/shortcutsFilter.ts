@@ -2,14 +2,27 @@
 
 import type { KeyChordInput } from "@/lib/shortcuts/chord";
 import type { ShortcutEnvironment, ShortcutId } from "@/lib/shortcuts/registry";
-import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
+import type { ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
 
 import { parseChordQuery, rowsForChord } from "./search/chordQuery";
+
+/** A page row whose registry id is optional (for editable rows without a registry counterpart). */
+export interface FilterableShortcutRow extends Omit<ShortcutPageRow, "shortcutId"> {
+  shortcutId?: ShortcutId;
+}
+
+export interface FilterableShortcutGroup<
+  Row extends FilterableShortcutRow = FilterableShortcutRow,
+> {
+  title: string;
+  note?: string;
+  items: Row[];
+}
 
 const words = (text: string) => text.toLocaleLowerCase().split(/\s+/).filter(Boolean);
 
 /** The text a row is found by: its name, its group, and its keys as the page draws them. */
-function rowText(row: ShortcutPageRow, group: ShortcutPageGroup): string {
+function rowText(row: FilterableShortcutRow, group: FilterableShortcutGroup): string {
   return [row.label, group.title, group.note ?? "", ...row.keys, ...(row.alternateKeys ?? [])]
     .join(" ")
     .toLocaleLowerCase();
@@ -27,7 +40,7 @@ function sameChord(left: KeyChordInput, right: KeyChordInput): boolean {
 }
 
 /** Whether the row shows `chord` as its keys or their alternative, as the page draws them. */
-function displaysChord(row: ShortcutPageRow, chord: KeyChordInput, mac: boolean): boolean {
+function displaysChord(row: FilterableShortcutRow, chord: KeyChordInput, mac: boolean): boolean {
   return [row.keys, row.alternateKeys ?? []].some((keys) => {
     const shown = keys.length > 0 ? parseChordQuery(keys.join(" "), mac) : null;
     return shown !== null && sameChord(shown, chord);
@@ -38,11 +51,11 @@ function displaysChord(row: ShortcutPageRow, chord: KeyChordInput, mac: boolean)
  * The groups and rows that match `query`: a row whose name, group or keys contain every word of
  * it, or one the typed chord presses or shows (such as "⌘K" or "cmd+k"). Empty groups are left out.
  */
-export function filterShortcutPage(
-  groups: readonly ShortcutPageGroup[],
+export function filterShortcutPage<Row extends FilterableShortcutRow>(
+  groups: readonly FilterableShortcutGroup<Row>[],
   query: string,
   environment: ShortcutEnvironment,
-): ShortcutPageGroup[] {
+): FilterableShortcutGroup<Row>[] {
   const parts = words(query);
   if (parts.length === 0) return [...groups];
   const chord = parseChordQuery(query, environment.mac);

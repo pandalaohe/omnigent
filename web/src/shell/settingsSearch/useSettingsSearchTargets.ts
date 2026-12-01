@@ -1,16 +1,18 @@
 import { useMemo } from "react";
 
+import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { effectiveShortcutPageRow, mergedChordMatcher } from "@/pages/settings/mergedShortcuts";
 import { SETTINGS_ENTRIES } from "@/pages/settings/search/catalog";
 import { harnessOfSettingsEntry } from "@/pages/settings/search/catalog/harnesses";
 import {
   type SettingsSearchMatcher,
   type SettingsSearchTarget,
   settingsSearchTargets,
+  textMatcher,
 } from "@/pages/settings/search/settingsSearchIndex";
-import { settingsSearchMatchers } from "@/pages/settings/search/settingsSearchMatchers";
 import { shortcutSettingsEntries } from "@/pages/settings/search/shortcutEntries";
 import { useSettingsAvailability } from "@/pages/settings/search/useSettingsAvailability";
 import { currentShortcutEnvironment, type ShortcutId } from "@/lib/shortcuts/registry";
@@ -37,6 +39,7 @@ export interface SettingsSearchTargets {
  * the deployment curates out has no rows, as Settings shows it no page.
  */
 export function useSettingsSearchTargets(): SettingsSearchTargets {
+  const shortcutsVersion = useKeyboardShortcutsVersion();
   const curatedOut = useCuratedOutHarnesses();
   const groups = useSettingsNavGroups(offersAnyHarness(curatedOut));
   const mobile = useIsMobileViewport();
@@ -49,6 +52,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
   const desktopMenu = environment.desktopMenu;
   const submitWithModEnter = environment.submitWithModEnter;
   return useMemo(() => {
+    void shortcutsVersion;
     const sections = new Map(
       groups
         .flatMap((group) => group.items)
@@ -59,20 +63,31 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
       const harness = harnessOfSettingsEntry(entry);
       return harness === undefined || !curatedOut.has(harness);
     });
+    const resolvedEnvironment = { mac, native, desktopMenu, submitWithModEnter };
+    const defaultContext = { submitWithModEnter, nativeShell: native };
     const targets = settingsSearchTargets(
       [...entries, ...shortcutSettingsEntries(shortcutGroups)],
       [...sections.values()].map((item) => ({ id: item.id, label: item.label })),
       availability,
     );
     const shortcutRows = new Map(
-      shortcutGroups.flatMap((group) => group.items.map((row) => [row.shortcutId, row] as const)),
+      shortcutGroups.flatMap((group) =>
+        group.items.map(
+          (row) =>
+            [
+              row.shortcutId,
+              effectiveShortcutPageRow(row, { environment: resolvedEnvironment, defaultContext }),
+            ] as const,
+        ),
+      ),
     );
-    const matchers = settingsSearchMatchers(
-      { mac, native, desktopMenu, submitWithModEnter },
-      new Set(shortcutRows.keys()),
-    );
+    const matchers: readonly SettingsSearchMatcher[] = [
+      mergedChordMatcher(resolvedEnvironment, new Set(shortcutRows.keys()), defaultContext),
+      textMatcher,
+    ];
     return { targets, sections, shortcutRows, matchers };
   }, [
+    shortcutsVersion,
     curatedOut,
     groups,
     mobile,

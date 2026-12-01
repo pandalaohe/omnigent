@@ -19,8 +19,9 @@ import {
   type ShortcutGroupId,
   type ShortcutPlatform,
 } from "@/lib/keyboardShortcutPreferences";
-import type { KeyChordInput } from "@/lib/shortcuts/chord";
+import { chordMatches, type KeyChordInput } from "@/lib/shortcuts/chord";
 import {
+  menuShortcutChords,
   shortcutBinding,
   type ShortcutEnvironment,
   type ShortcutGroupId as RegistryGroupId,
@@ -28,9 +29,14 @@ import {
 } from "@/lib/shortcuts/registry";
 import type { ShortcutPageGroup, ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
 
-import { parseChordQuery } from "./search/chordQuery";
+import { BARE_KEY_TIER, CHORD_TIER, parseChordQuery, rowsForChord } from "./search/chordQuery";
+import type { SettingsSearchMatcher } from "./search/settingsSearchIndex";
 import { shortcutSettingsEntryId } from "./search/shortcutEntries";
-import { filterShortcutPage } from "./shortcutsFilter";
+import {
+  filterShortcutPage,
+  type FilterableShortcutGroup,
+  type FilterableShortcutRow,
+} from "./shortcutsFilter";
 
 export interface ShortcutEditorGroupMeta {
   id: ShortcutGroupId;
@@ -131,6 +137,22 @@ const REGISTRY_GROUP_TO_EDITOR_GROUP: Readonly<Partial<Record<RegistryGroupId, S
 /** Upstream read-only shortcuts that belong under Question cards alongside our editable card controls. */
 const QUESTION_CARD_READONLY_IDS: ReadonlySet<ShortcutId> = new Set(["question.pickOption"]);
 
+export type EditableKeyEvent = Pick<
+  KeyboardEvent,
+  "code" | "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"
+>;
+
+export function toEditableKeyEvent(chord: KeyChordInput): EditableKeyEvent {
+  return {
+    key: chord.key,
+    code: chord.code ?? "",
+    metaKey: chord.metaKey,
+    ctrlKey: chord.ctrlKey,
+    altKey: chord.altKey,
+    shiftKey: chord.shiftKey,
+  };
+}
+
 export type MergedShortcutItem =
   | {
       kind: "editable";
@@ -138,11 +160,15 @@ export type MergedShortcutItem =
       actionId: ShortcutActionId;
       shortcutId?: ShortcutId;
       anchorRow?: ShortcutPageRow;
+      upstreamGroupTitle?: string;
+      upstreamGroupNote?: string;
     }
   | {
       kind: "readonly";
       key: string;
       row: ShortcutPageRow;
+      upstreamGroupTitle?: string;
+      upstreamGroupNote?: string;
     };
 
 export interface MergedShortcutGroup {
@@ -164,6 +190,118 @@ export function isShortcutActionChanged(
   );
 }
 
+/** Whether an editable action's live binding diverges from the upstream registry chord. */
+function actionOverridesRegistryChord(
+  actionId: ShortcutActionId,
+  platform: ShortcutPlatform,
+  defaultContext: ShortcutDefaultContext,
+): boolean {
+  const useMacWinPositions = platform === "macos" && readMacWindowsKeyPositions();
+  return (
+    !isShortcutActionEnabled(actionId) ||
+    hasCustomShortcutBindings(actionId) ||
+    useMacWinPositions ||
+    DIVERGENT_DEFAULT_ACTIONS.has(actionId) ||
+    (actionId === "newSession" && defaultContext.nativeShell === true)
+  );
+}
+
+function platformForEnvironment(
+  environment: Pick<ShortcutEnvironment, "mac">,
+  platform?: ShortcutPlatform,
+): ShortcutPlatform {
+  if (platform) return platform;
+  if (environment.mac) return "macos";
+  const detected = currentShortcutPlatform();
+  return detected === "macos" ? "windows" : detected;
+}
+
+/**
+ * Returns the live preview row for global Settings search: reflects custom bindings, disabled
+ * state, and Windows-key-positions while keeping unmodified upstream range labels intact.
+ */
+export function effectiveShortcutPageRow(
+  row: ShortcutPageRow,
+  options: {
+    environment: Pick<ShortcutEnvironment, "mac">;
+    defaultContext: ShortcutDefaultContext;
+    platform?: ShortcutPlatform;
+  },
+): ShortcutPageRow {
+  const actionId = SHORTCUT_ID_TO_ACTION.get(row.shortcutId);
+  if (!actionId) return row;
+  const platform = platformForEnvironment(options.environment, options.platform);
+  if (!actionOverridesRegistryChord(actionId, platform, options.defaultContext)) {
+    return row;
+  }
+  if (!isShortcutActionEnabled(actionId)) {
+    return { ...row, keys: [], alternateKeys: undefined };
+  }
+  const effective = resolveShortcutBindings(actionId, platform, options.defaultContext);
+  const keys = effective[0] ? shortcutBindingLabels(effective[0], platform) : [];
+  const alternateKeys = effective[1] ? shortcutBindingLabels(effective[1], platform) : undefined;
+  return {
+    ...row,
+    keys,
+    alternateKeys,
+  };
+}
+
+function matchesMenuAccelerator(
+  shortcutId: ShortcutId | undefined,
+  parsed: KeyChordInput | null,
+  environment: ShortcutEnvironment,
+): boolean {
+  if (!shortcutId || !parsed) return false;
+  return menuShortcutChords(shortcutId, environment).some((chord) =>
+    chordMatches(chord, parsed, environment.mac),
+  );
+}
+
+/**
+ * Chord matcher for global Settings search: delegates registry bindings to upstream `rowsForChord`
+ * and preserves `CHORD_TIER` / `BARE_KEY_TIER`, while honoring edited/disabled bindings and
+ * independent desktop menu accelerators.
+ */
+export function mergedChordMatcher(
+  environment: ShortcutEnvironment,
+  listedRows: ReadonlySet<ShortcutId>,
+  defaultContext: ShortcutDefaultContext,
+  platform?: ShortcutPlatform,
+): SettingsSearchMatcher {
+  const resolvedPlatform = platformForEnvironment(environment, platform);
+  return (query) => {
+    const input = parseChordQuery(query, environment.mac);
+    if (!input) return null;
+    const rows = rowsForChord(input, environment, listedRows);
+    const keyEvent = toEditableKeyEvent(input);
+    for (const shortcutId of listedRows) {
+      const actionId = SHORTCUT_ID_TO_ACTION.get(shortcutId);
+      if (!actionId) continue;
+      if (!actionOverridesRegistryChord(actionId, resolvedPlatform, defaultContext)) continue;
+      rows.delete(shortcutId);
+      const enabled = isShortcutActionEnabled(actionId);
+      const matchesEdited =
+        enabled &&
+        resolveShortcutBindings(actionId, resolvedPlatform, defaultContext).some((binding) =>
+          eventMatchesShortcut(keyEvent, binding, resolvedPlatform),
+        );
+      if (matchesEdited || matchesMenuAccelerator(shortcutId, input, environment)) {
+        rows.add(shortcutId);
+      }
+    }
+    if (rows.size === 0) return null;
+    const bare = !input.metaKey && !input.ctrlKey && !input.altKey && !input.shiftKey;
+    const tier = bare ? BARE_KEY_TIER : CHORD_TIER;
+    return (target) =>
+      target.part === undefined &&
+      target.entry.shortcutId !== undefined &&
+      rows.has(target.entry.shortcutId)
+        ? { tier }
+        : null;
+  };
+}
+
 /**
  * Builds one deduplicated list of groups combining our editable actions and any upstream
  * read-only registry rows from `pageGroups`. Preserves upstream's row ordering where mapped
@@ -173,10 +311,17 @@ export function isShortcutActionChanged(
 export function buildMergedShortcutGroups(
   pageGroups: readonly ShortcutPageGroup[],
 ): MergedShortcutGroup[] {
-  const upstreamById = new Map<ShortcutId, ShortcutPageRow>();
+  const upstreamById = new Map<
+    ShortcutId,
+    { row: ShortcutPageRow; groupTitle: string; groupNote?: string }
+  >();
   for (const group of pageGroups) {
     for (const row of group.items) {
-      upstreamById.set(row.shortcutId, row);
+      upstreamById.set(row.shortcutId, {
+        row,
+        groupTitle: group.title,
+        groupNote: group.note,
+      });
     }
   }
 
@@ -189,7 +334,7 @@ export function buildMergedShortcutGroups(
 
   const makeEditableItem = (actionId: ShortcutActionId): MergedShortcutItem => {
     const shortcutId = ACTION_TO_SHORTCUT_ID[actionId];
-    const upstreamRow = shortcutId ? upstreamById.get(shortcutId) : undefined;
+    const upstream = shortcutId ? upstreamById.get(shortcutId) : undefined;
     const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
     return {
       kind: "editable",
@@ -198,8 +343,14 @@ export function buildMergedShortcutGroups(
       shortcutId,
       anchorRow:
         shortcutId !== undefined
-          ? (upstreamRow ?? { label: definition.label, keys: [], shortcutId })
+          ? (upstream?.row ?? { label: definition.label, keys: [], shortcutId })
           : undefined,
+      ...(upstream
+        ? {
+            upstreamGroupTitle: upstream.groupTitle,
+            ...(upstream.groupNote ? { upstreamGroupNote: upstream.groupNote } : {}),
+          }
+        : {}),
     };
   };
 
@@ -219,6 +370,8 @@ export function buildMergedShortcutGroups(
         kind: "readonly",
         key: `readonly:${row.shortcutId}`,
         row,
+        upstreamGroupTitle: upstreamGroup.title,
+        ...(upstreamGroup.note ? { upstreamGroupNote: upstreamGroup.note } : {}),
       };
       const registryGroup = shortcutBinding(row.shortcutId)?.group;
       const targetGroupId = QUESTION_CARD_READONLY_IDS.has(row.shortcutId)
@@ -252,17 +405,53 @@ export function buildMergedShortcutGroups(
     const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
     const bucket = itemsByGroup.get(definition.group);
     if (!bucket) continue;
-    // Place "Go to file" right after "Open command palette" in General.
-    if (actionId === "findFile") {
-      const paletteIndex = bucket.findIndex(
-        (item) => item.kind === "editable" && item.actionId === "commandPalette",
+    // Keep paired fork actions adjacent to their natural neighbors.
+    const insertAfter: Partial<Record<ShortcutActionId, ShortcutActionId>> = {
+      findFile: "commandPalette",
+      nextSuggestion: "previousSuggestion",
+    };
+    const neighbor = insertAfter[actionId];
+    if (neighbor) {
+      const neighborIndex = bucket.findIndex(
+        (item) => item.kind === "editable" && item.actionId === neighbor,
       );
-      if (paletteIndex !== -1) {
-        bucket.splice(paletteIndex + 1, 0, makeEditableItem(actionId));
+      if (neighborIndex !== -1) {
+        bucket.splice(neighborIndex + 1, 0, makeEditableItem(actionId));
         continue;
       }
     }
     bucket.push(makeEditableItem(actionId));
+  }
+
+  // Order Question cards in the editor's logical flow (with upstream's number-pick row beside Select option).
+  const questionItems = itemsByGroup.get("questionCard");
+  if (questionItems && questionItems.length > 0) {
+    const editableByAction = new Map<ShortcutActionId, MergedShortcutItem>();
+    const readonlyItems: MergedShortcutItem[] = [];
+    for (const item of questionItems) {
+      if (item.kind === "editable") editableByAction.set(item.actionId, item);
+      else readonlyItems.push(item);
+    }
+    const ordered: MergedShortcutItem[] = [];
+    const placedReadonly = new Set<string>();
+    for (const actionId of SHORTCUT_ACTION_IDS) {
+      if (DEFAULT_SHORTCUT_DEFINITIONS[actionId].group !== "questionCard") continue;
+      const editable = editableByAction.get(actionId);
+      if (editable) ordered.push(editable);
+      if (actionId === "questionCardSelectOption") {
+        const pickOption = readonlyItems.find(
+          (item) => item.kind === "readonly" && item.row.shortcutId === "question.pickOption",
+        );
+        if (pickOption) {
+          ordered.push(pickOption);
+          placedReadonly.add(pickOption.key);
+        }
+      }
+    }
+    for (const item of readonlyItems) {
+      if (!placedReadonly.has(item.key)) ordered.push(item);
+    }
+    itemsByGroup.set("questionCard", ordered);
   }
 
   const baseGroups: MergedShortcutGroup[] = SHORTCUT_EDITOR_GROUPS.flatMap((group) => {
@@ -299,26 +488,22 @@ export function findGroupIdForSettingsItem(
 
 const queryWords = (text: string) => text.toLocaleLowerCase().split(/\s+/).filter(Boolean);
 
-function toEditableKeyboardEvent(chord: KeyChordInput): KeyboardEvent {
-  return {
-    key: chord.key,
-    code: chord.code ?? "",
-    metaKey: chord.metaKey,
-    ctrlKey: chord.ctrlKey,
-    altKey: chord.altKey,
-    shiftKey: chord.shiftKey,
-  } as KeyboardEvent;
-}
-
 function editableRowMatchesExtra(
-  actionId: ShortcutActionId,
+  item: Extract<MergedShortcutItem, { kind: "editable" }>,
   group: MergedShortcutGroup,
   parts: readonly string[],
+  environment: ShortcutEnvironment,
   defaultContext: ShortcutDefaultContext,
   query: string,
 ): boolean {
-  const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
-  const enabled = isShortcutActionEnabled(actionId);
+  const definition = DEFAULT_SHORTCUT_DEFINITIONS[item.actionId];
+  const enabled = isShortcutActionEnabled(item.actionId);
+
+  // Preserve independent desktop menu accelerators (e.g. ⌘T, ⌘⇧A) even when the in-page row differs.
+  const envParsed = parseChordQuery(query, environment.mac);
+  if (matchesMenuAccelerator(item.shortcutId, envParsed, environment)) {
+    return true;
+  }
 
   // Match any platform's effective binding when a typed chord is queried (e.g. a custom or
   // platform-specific binding, or a digit chord against a Digit* pinned-session binding).
@@ -326,26 +511,49 @@ function editableRowMatchesExtra(
     for (const { id: platform } of SHORTCUT_PLATFORMS) {
       const parsed = parseChordQuery(query, platform === "macos");
       if (!parsed) continue;
-      const event = toEditableKeyboardEvent(parsed);
-      const bindings = resolveShortcutBindings(actionId, platform, defaultContext);
+      const event = toEditableKeyEvent(parsed);
+      const bindings = resolveShortcutBindings(item.actionId, platform, defaultContext);
       if (bindings.some((binding) => eventMatchesShortcut(event, binding, platform))) {
         return true;
       }
     }
   }
 
-  // Match multi-word queries across label, note, group title/note, and effective keys on any platform.
+  // Match multi-word queries across label, upstream aliases/group text, note, and effective keys.
   const haystack = [
     definition.label,
     definition.note ?? "",
+    item.anchorRow?.label ?? "",
     group.label,
     group.note ?? "",
+    item.upstreamGroupTitle ?? "",
+    item.upstreamGroupNote ?? "",
     ...SHORTCUT_PLATFORMS.flatMap(({ id: platform }) =>
-      resolveShortcutBindings(actionId, platform, defaultContext).flatMap((binding) => [
+      resolveShortcutBindings(item.actionId, platform, defaultContext).flatMap((binding) => [
         shortcutBindingLabels(binding, platform).join(" "),
         shortcutAriaKeys(binding, platform),
       ]),
     ),
+  ]
+    .join(" ")
+    .toLocaleLowerCase();
+  return parts.every((part) => haystack.includes(part));
+}
+
+function readonlyRowMatchesUpstreamGroup(
+  item: Extract<MergedShortcutItem, { kind: "readonly" }>,
+  group: MergedShortcutGroup,
+  parts: readonly string[],
+): boolean {
+  if (!item.upstreamGroupTitle && !item.upstreamGroupNote) return false;
+  const haystack = [
+    item.row.label,
+    group.label,
+    group.note ?? "",
+    item.upstreamGroupTitle ?? "",
+    item.upstreamGroupNote ?? "",
+    ...item.row.keys,
+    ...(item.row.alternateKeys ?? []),
   ]
     .join(" ")
     .toLocaleLowerCase();
@@ -364,15 +572,15 @@ export interface FilterMergedShortcutsOptions {
 /**
  * Filters the merged shortcut groups using upstream's `filterShortcutPage` for name, group,
  * displayed-key and registry-chord matching, plus fork-specific support for custom bindings,
- * cross-platform overrides, row notes, and the `Changed only` switch.
+ * desktop menu accelerators, upstream group/label aliases, cross-platform overrides, row notes,
+ * and the `Changed only` switch.
  */
 export function filterMergedShortcutGroups(
   groups: readonly MergedShortcutGroup[],
   options: FilterMergedShortcutsOptions,
 ): MergedShortcutGroup[] {
   const { query, changedOnly, environment, defaultContext, preferences } = options;
-  const platform = options.platform ?? currentShortcutPlatform();
-  const useMacWinPositions = platform === "macos" && readMacWindowsKeyPositions();
+  const platform = platformForEnvironment(environment, options.platform);
 
   const candidateGroups = groups
     .map((group) => ({
@@ -389,16 +597,15 @@ export function filterMergedShortcutGroups(
   const parts = queryWords(query);
   if (parts.length === 0) return candidateGroups;
 
-  // Map every candidate item to a ShortcutPageRow so upstream's filterShortcutPage runs directly.
-  const syntheticRowToKey = new WeakMap<ShortcutPageRow, string>();
-  const pageGroups: ShortcutPageGroup[] = candidateGroups.map((group) => ({
+  // Map every candidate item to a FilterableShortcutRow so upstream's filterShortcutPage runs directly.
+  const rowToKey = new WeakMap<FilterableShortcutRow, string>();
+  const pageGroups: FilterableShortcutGroup[] = candidateGroups.map((group) => ({
     title: group.label,
     ...(group.note ? { note: group.note } : {}),
-    items: group.items.map((item) => {
+    items: group.items.map((item): FilterableShortcutRow => {
       if (item.kind === "readonly") {
-        const clone: ShortcutPageRow = { ...item.row };
-        syntheticRowToKey.set(clone, item.key);
-        return clone;
+        rowToKey.set(item.row, item.key);
+        return item.row;
       }
       const definition = DEFAULT_SHORTCUT_DEFINITIONS[item.actionId];
       const enabled = isShortcutActionEnabled(item.actionId);
@@ -411,18 +618,14 @@ export function filterMergedShortcutGroups(
         : undefined;
       const canUseRegistryChord =
         item.shortcutId !== undefined &&
-        enabled &&
-        !hasCustomShortcutBindings(item.actionId) &&
-        !useMacWinPositions &&
-        !DIVERGENT_DEFAULT_ACTIONS.has(item.actionId) &&
-        !(item.actionId === "newSession" && defaultContext.nativeShell);
-      const row = {
+        !actionOverridesRegistryChord(item.actionId, platform, defaultContext);
+      const row: FilterableShortcutRow = {
         label: definition.label,
         keys,
         ...(alternateKeys ? { alternateKeys } : {}),
-        shortcutId: (canUseRegistryChord ? item.shortcutId : undefined) as ShortcutId,
+        ...(canUseRegistryChord ? { shortcutId: item.shortcutId } : {}),
       };
-      syntheticRowToKey.set(row, item.key);
+      rowToKey.set(row, item.key);
       return row;
     }),
   }));
@@ -430,7 +633,7 @@ export function filterMergedShortcutGroups(
   const upstreamMatchedKeys = new Set<string>();
   for (const matchedGroup of filterShortcutPage(pageGroups, query, environment)) {
     for (const matchedRow of matchedGroup.items) {
-      const key = syntheticRowToKey.get(matchedRow);
+      const key = rowToKey.get(matchedRow);
       if (key) upstreamMatchedKeys.add(key);
     }
   }
@@ -439,9 +642,9 @@ export function filterMergedShortcutGroups(
     const items = group.items.filter((item) => {
       if (upstreamMatchedKeys.has(item.key)) return true;
       if (item.kind === "editable") {
-        return editableRowMatchesExtra(item.actionId, group, parts, defaultContext, query);
+        return editableRowMatchesExtra(item, group, parts, environment, defaultContext, query);
       }
-      return false;
+      return readonlyRowMatchesUpstreamGroup(item, group, parts);
     });
     return items.length > 0 ? [{ ...group, items }] : [];
   });

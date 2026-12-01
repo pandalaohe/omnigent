@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,10 @@ import type * as CuratedOutHarnessesModule from "@/hooks/useCuratedOutHarnesses"
 import type { ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { shortcutPageGroups } from "@/lib/shortcuts/shortcutPage";
 import { searchSettings } from "@/pages/settings/search/settingsSearchIndex";
@@ -108,6 +112,34 @@ describe("useSettingsSearchTargets and the Keyboard shortcuts page", () => {
       writeSubmitWithModEnter(true);
       hook.rerender();
       expect(firstForModEnter()).toBe("composer.send");
+    });
+  });
+
+  describe("when a shortcut is rebound while Settings is open", () => {
+    afterEach(() => resetShortcutPreference("commandPalette"));
+
+    it("updates shortcut key caps and chord ranking to the new binding", () => {
+      Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+      const hook = renderHook(() => useSettingsSearchTargets(), {
+        wrapper: settingsWrapper("loading"),
+      });
+
+      act(() => {
+        writeShortcutPreference("commandPalette", {
+          common: [{ code: "KeyJ", modifiers: ["primary"] }],
+        });
+      });
+
+      const { targets, shortcutRows, matchers } = hook.result.current;
+      expect(shortcutRows.get("palette.commands")?.keys).toEqual(["⌘", "J"]);
+      expect(searchSettings("cmd+j", targets, matchers)[0]?.target.entry.shortcutId).toBe(
+        "palette.commands",
+      );
+      expect(
+        searchSettings("cmd+k", targets, matchers).some(
+          (result) => result.target.entry.shortcutId === "palette.commands",
+        ),
+      ).toBe(false);
     });
   });
 });

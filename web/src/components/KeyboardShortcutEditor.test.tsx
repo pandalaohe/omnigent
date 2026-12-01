@@ -1,9 +1,12 @@
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KeyboardShortcutEditor } from "./KeyboardShortcutEditor";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import {
   isShortcutRecordingActive,
   readKeyboardShortcutPreferences,
@@ -551,5 +554,78 @@ describe("KeyboardShortcutEditor", () => {
     renderExpandedEditor();
 
     expect(screen.queryByRole("switch", { name: "Use Windows key positions" })).toBeNull();
+  });
+
+  it("re-opens a group folded during search when the query is refined, and keeps Terminal open after a filter round-trip", () => {
+    renderEditor();
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    const summaryFor = (text: string) =>
+      screen.getByText(text, { selector: "summary" }).closest("details") as HTMLDetailsElement;
+
+    // Open Terminal manually, filter it out, then clear search: Terminal stays open.
+    fireEvent.click(screen.getByText("Terminal", { selector: "summary" }));
+    expect(summaryFor("Terminal").open).toBe(true);
+    fireEvent.change(search, { target: { value: "command palette" } });
+    expect(screen.queryByText("Terminal", { selector: "summary" })).toBeNull();
+    fireEvent.change(search, { target: { value: "" } });
+    expect(summaryFor("Terminal").open).toBe(true);
+
+    // Search opens Slash commands; folding it then refining the query re-opens it.
+    fireEvent.change(search, { target: { value: "tab" } });
+    expect(summaryFor("Slash commands").open).toBe(true);
+    fireEvent.click(screen.getByText("Slash commands", { selector: "summary" }));
+    expect(summaryFor("Slash commands").open).toBe(false);
+    fireEvent.change(search, { target: { value: "apply" } });
+    expect(summaryFor("Slash commands").open).toBe(true);
+  });
+
+  it("keeps a query entered after a deep-link reveal when capabilities update", () => {
+    let updateCapabilities: (info: ServerInfo | "loading") => void = () => {};
+    function Harness() {
+      const [info, setInfo] = useState<ServerInfo | "loading">("loading");
+      updateCapabilities = setInfo;
+      return (
+        <CapabilitiesContext.Provider value={info}>
+          <MemoryRouter initialEntries={["/settings/shortcuts#shortcut.slash.apply"]}>
+            <KeyboardShortcutEditor />
+          </MemoryRouter>
+        </CapabilitiesContext.Provider>
+      );
+    }
+
+    render(<Harness />);
+    const slashDetails = screen
+      .getByText("Slash commands", { selector: "summary" })
+      .closest("details") as HTMLDetailsElement;
+    expect(slashDetails.open).toBe(true);
+
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    fireEvent.change(search, { target: { value: "palette" } });
+    expect(search).toHaveValue("palette");
+
+    act(() => {
+      updateCapabilities({
+        ...FALLBACK_SERVER_INFO,
+        sibling_sessions: true,
+        features: {
+          workspace_content_search: true,
+          grid_sessions_display_ui: true,
+          splittable_terminal_view_ui: true,
+        },
+      });
+    });
+    expect(search).toHaveValue("palette");
+  });
+
+  it("finds Windows terminal bindings by their displayed physical chord", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    renderEditor();
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+
+    fireEvent.change(search, { target: { value: "Alt+←" } });
+    expect(screen.getByText("Press Alt+←")).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "alt+left" } });
+    expect(screen.getByText("Press Alt+←")).toBeVisible();
   });
 });

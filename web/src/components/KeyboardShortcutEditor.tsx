@@ -70,6 +70,7 @@ import {
   filterMergedShortcutGroups,
   findGroupIdForSettingsItem,
   isShortcutActionChanged,
+  toEditableKeyEvent,
 } from "@/pages/settings/mergedShortcuts";
 import { SHORTCUTS_SEARCH_ENTRY } from "@/pages/settings/search/catalog/shortcuts";
 import { parseChordQuery } from "@/pages/settings/search/chordQuery";
@@ -77,6 +78,16 @@ import { SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { parseSettingsHash, settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
 
+const EMPTY_FOLDED_GROUPS: ReadonlySet<string> = new Set();
+const TERMINAL_GROUP_LABEL = "Terminal";
+const TERMINAL_MODIFIER_MAP_LABEL = "Hardware modifier mapping";
+const TERMINAL_PASTE_BOX_LABEL = "Paste box";
+const TERMINAL_MODIFIER_PRESET_LABELS = {
+  byName: "By name",
+  altAsCmd: "Alt as Cmd",
+  swapAltCmd: "Swap Alt and Cmd",
+  custom: "Custom",
+} as const;
 const TERMINAL_PHYSICAL_MODIFIERS = [
   ["ctrl", "Physical Ctrl"],
   ["alt", "Physical Alt / Option"],
@@ -223,27 +234,35 @@ export function KeyboardShortcutEditor() {
   const pageGroups = useShortcutPageGroups();
   const mergedGroups = useMemo(() => buildMergedShortcutGroups(pageGroups), [pageGroups]);
 
-  const detailsRefs = useRef(new Map<string, HTMLDetailsElement>());
-  const initializedDetailsRef = useRef(new WeakSet<HTMLDetailsElement>());
-  const detailsCallbacksRef = useRef(
-    new Map<string, (element: HTMLDetailsElement | null) => void>(),
-  );
-  const userOpenGroupsRef = useRef(new Map<string, boolean>());
-  const previousForceOpenRef = useRef(false);
-  const forceOpenRef = useRef(false);
+  const [userOpenGroups, setUserOpenGroups] = useState<Record<string, boolean>>({});
+  const [searchFoldState, setSearchFoldState] = useState<{
+    filterKey: string;
+    folded: ReadonlySet<string>;
+  }>({ filterKey: "", folded: EMPTY_FOLDED_GROUPS });
 
-  // A link to one shortcut, such as a Settings search result, clears filters and opens its group.
+  // A link to one shortcut, such as a Settings search result, clears filters on navigation and opens its group.
   const location = useLocation();
+  const revealedLocationRef = useRef<{ location: typeof location; opened: boolean } | null>(null);
   useLayoutEffect(() => {
     const target = parseSettingsHash(location.hash);
-    if (!target) return;
-    setSearch("");
-    setChangedOnly(false);
-    const groupId = findGroupIdForSettingsItem(mergedGroups, target.id);
-    if (groupId) {
-      userOpenGroupsRef.current.set(groupId, true);
-      const element = detailsRefs.current.get(groupId);
-      if (element) element.open = true;
+    if (!target) {
+      revealedLocationRef.current = null;
+      return;
+    }
+    const isNewNavigation = revealedLocationRef.current?.location !== location;
+    if (isNewNavigation) {
+      setSearch("");
+      setChangedOnly(false);
+      revealedLocationRef.current = { location, opened: false };
+    }
+    if (revealedLocationRef.current && !revealedLocationRef.current.opened) {
+      const groupId = findGroupIdForSettingsItem(mergedGroups, target.id);
+      if (groupId) {
+        revealedLocationRef.current.opened = true;
+        setUserOpenGroups((previous) =>
+          previous[groupId] === true ? previous : { ...previous, [groupId]: true },
+        );
+      }
     }
   }, [location, mergedGroups]);
 
@@ -279,43 +298,40 @@ export function KeyboardShortcutEditor() {
 
   const trimmedSearch = search.trim();
   const forceOpen = trimmedSearch !== "" || changedOnly;
-  forceOpenRef.current = forceOpen;
+  const filterKey = `${trimmedSearch}\u0000${changedOnly ? "1" : "0"}`;
+  const activeSearchFolded =
+    searchFoldState.filterKey === filterKey ? searchFoldState.folded : EMPTY_FOLDED_GROUPS;
 
-  useLayoutEffect(() => {
-    const wasForceOpen = previousForceOpenRef.current;
-    previousForceOpenRef.current = forceOpen;
-    if (forceOpen === wasForceOpen) return;
+  const isGroupOpen = (groupId: string) =>
+    forceOpen
+      ? !activeSearchFolded.has(groupId)
+      : (userOpenGroups[groupId] ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(groupId));
+
+  const toggleGroup = (groupId: string) => {
+    const nextOpen = !isGroupOpen(groupId);
+    if (!nextOpen) {
+      if (groupId === "terminal" && recording !== null && "terminalId" in recording) {
+        stopRecording();
+      } else if (
+        recording !== null &&
+        "actionId" in recording &&
+        DEFAULT_SHORTCUT_DEFINITIONS[recording.actionId].group === groupId
+      ) {
+        stopRecording();
+      }
+    }
     if (forceOpen) {
-      for (const [id, element] of detailsRefs.current) {
-        userOpenGroupsRef.current.set(id, element.open);
-        element.open = true;
-      }
+      setSearchFoldState((previous) => {
+        const currentFolded =
+          previous.filterKey === filterKey ? previous.folded : EMPTY_FOLDED_GROUPS;
+        const nextFolded = new Set(currentFolded);
+        if (nextOpen) nextFolded.delete(groupId);
+        else nextFolded.add(groupId);
+        return { filterKey, folded: nextFolded };
+      });
     } else {
-      for (const [id, element] of detailsRefs.current) {
-        element.open = userOpenGroupsRef.current.get(id) ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(id);
-      }
+      setUserOpenGroups((previous) => ({ ...previous, [groupId]: nextOpen }));
     }
-  }, [forceOpen]);
-
-  const registerDetails = (groupId: string) => {
-    let callback = detailsCallbacksRef.current.get(groupId);
-    if (!callback) {
-      callback = (element: HTMLDetailsElement | null) => {
-        if (!element) {
-          detailsRefs.current.delete(groupId);
-          return;
-        }
-        detailsRefs.current.set(groupId, element);
-        if (!initializedDetailsRef.current.has(element)) {
-          initializedDetailsRef.current.add(element);
-          element.open = forceOpenRef.current
-            ? true
-            : (userOpenGroupsRef.current.get(groupId) ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(groupId));
-        }
-      };
-      detailsCallbacksRef.current.set(groupId, callback);
-    }
-    return callback;
   };
 
   const shortcutEnvironment = currentShortcutEnvironment({
@@ -367,47 +383,57 @@ export function KeyboardShortcutEditor() {
   const matchesTerminalMap =
     (!changedOnly || mapChanged) &&
     matchesText([
-      "Terminal",
-      "Terminal hardware modifier mapping",
-      "By name",
-      "Alt as Cmd",
-      "Swap Alt and Cmd",
-      "Custom",
+      TERMINAL_GROUP_LABEL,
+      TERMINAL_MODIFIER_MAP_LABEL,
+      ...Object.values(TERMINAL_MODIFIER_PRESET_LABELS),
+      ...terminalMapHints,
     ]);
   const pasteBoxMode = terminalPasteBoxModeFor(terminalPreferences, terminalPlatform);
   const matchesPasteBox =
     (!changedOnly || pasteBoxMode !== DEFAULT_TERMINAL_PASTE_BOX_MODE) &&
-    matchesText(["Terminal", "Terminal paste box", ...Object.values(TERMINAL_PASTE_BOX_LABELS)]);
+    matchesText([
+      TERMINAL_GROUP_LABEL,
+      TERMINAL_PASTE_BOX_LABEL,
+      ...Object.values(TERMINAL_PASTE_BOX_LABELS),
+    ]);
   const terminalParsedChord = trimmedSearch
     ? parseChordQuery(trimmedSearch, terminalPlatform === "macos")
     : null;
+  const terminalParsedEvent = terminalParsedChord ? toEditableKeyEvent(terminalParsedChord) : null;
   const terminalRows = TERMINAL_BINDING_IDS.filter((id) => {
     const binding = terminalPreferences.bindings?.[id];
     if (changedOnly && !binding?.common && !binding?.platformOverrides?.[terminalPlatform])
       return false;
     const chords = terminalBindingsFor(terminalPreferences, id, terminalPlatform);
+    const physicalBindings = chords.flatMap((chord) =>
+      remappedTerminalBindingLabels(chord, terminalMap, terminalPlatform),
+    );
+    if (
+      terminalParsedEvent &&
+      chords.some((chord) => eventMatchesShortcut(terminalParsedEvent, chord, terminalPlatform))
+    ) {
+      return true;
+    }
     if (
       terminalParsedChord &&
-      chords.some((chord) =>
-        eventMatchesShortcut(
-          {
-            key: terminalParsedChord.key,
-            code: terminalParsedChord.code ?? "",
-            metaKey: terminalParsedChord.metaKey,
-            ctrlKey: terminalParsedChord.ctrlKey,
-            altKey: terminalParsedChord.altKey,
-            shiftKey: terminalParsedChord.shiftKey,
-          } as KeyboardEvent,
-          chord,
-          terminalPlatform,
-        ),
-      )
+      physicalBindings.some((physical) => {
+        const parsedPhysical = parseChordQuery(physical, terminalPlatform === "macos");
+        return (
+          parsedPhysical !== null &&
+          parsedPhysical.key.toLocaleLowerCase() === terminalParsedChord.key.toLocaleLowerCase() &&
+          parsedPhysical.metaKey === terminalParsedChord.metaKey &&
+          parsedPhysical.ctrlKey === terminalParsedChord.ctrlKey &&
+          parsedPhysical.altKey === terminalParsedChord.altKey &&
+          parsedPhysical.shiftKey === terminalParsedChord.shiftKey
+        );
+      })
     ) {
       return true;
     }
     return matchesText([
-      "Terminal",
+      TERMINAL_GROUP_LABEL,
       TERMINAL_BINDINGS[id].label,
+      ...physicalBindings,
       ...chords.flatMap((chord) => [
         shortcutBindingLabels(chord, terminalPlatform).join(" "),
         shortcutAriaKeys(chord, terminalPlatform),
@@ -658,21 +684,16 @@ export function KeyboardShortcutEditor() {
       {visibleGroups.map((group) => (
         <details
           key={group.id}
-          ref={registerDetails(group.id)}
+          open={isGroupOpen(group.id)}
           className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
-          onToggle={(event) => {
-            const isOpen = event.currentTarget.open;
-            if (!forceOpen) userOpenGroupsRef.current.set(group.id, isOpen);
-            if (
-              !isOpen &&
-              recording &&
-              "actionId" in recording &&
-              DEFAULT_SHORTCUT_DEFINITIONS[recording.actionId].group === group.id
-            )
-              stopRecording();
-          }}
         >
-          <summary className="cursor-pointer select-none text-ui font-medium">
+          <summary
+            className="cursor-pointer select-none text-ui font-medium"
+            onClick={(event) => {
+              event.preventDefault();
+              toggleGroup(group.id);
+            }}
+          >
             {group.label}
             {group.note ? (
               <span className="ml-1.5 font-normal text-muted-foreground/70">· {group.note}</span>
@@ -880,15 +901,18 @@ export function KeyboardShortcutEditor() {
       ))}
       {showTerminalGroup && (
         <details
-          ref={registerDetails("terminal")}
+          open={isGroupOpen("terminal")}
           className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
-          onToggle={(event) => {
-            const isOpen = event.currentTarget.open;
-            if (!forceOpen) userOpenGroupsRef.current.set("terminal", isOpen);
-            if (!isOpen && recording && "terminalId" in recording) stopRecording();
-          }}
         >
-          <summary className="cursor-pointer select-none text-ui font-medium">Terminal</summary>
+          <summary
+            className="cursor-pointer select-none text-ui font-medium"
+            onClick={(event) => {
+              event.preventDefault();
+              toggleGroup("terminal");
+            }}
+          >
+            {TERMINAL_GROUP_LABEL}
+          </summary>
           <p className="mt-2 text-sm text-muted-foreground">
             Applies to hardware keys while the terminal has focus. Physical Cmd+C, Cmd+K and Cmd+R
             keep their usual behavior with By name. The browser or system can reserve shortcuts such
@@ -916,7 +940,7 @@ export function KeyboardShortcutEditor() {
           {matchesTerminalMap && (
             <div className="border-b border-border/60 py-2">
               <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
-                Hardware modifier mapping
+                {TERMINAL_MODIFIER_MAP_LABEL}
                 <select
                   className={TERMINAL_SELECT_CLASS}
                   value={editingCustomMap ? "custom" : (terminalPreset ?? "custom")}
@@ -927,10 +951,10 @@ export function KeyboardShortcutEditor() {
                     if (preset !== "custom") saveTerminalMap(TERMINAL_MODIFIER_PRESETS[preset]);
                   }}
                 >
-                  <option value="byName">By name</option>
-                  <option value="altAsCmd">Alt as Cmd</option>
-                  <option value="swapAltCmd">Swap Alt and Cmd</option>
-                  <option value="custom">Custom</option>
+                  <option value="byName">{TERMINAL_MODIFIER_PRESET_LABELS.byName}</option>
+                  <option value="altAsCmd">{TERMINAL_MODIFIER_PRESET_LABELS.altAsCmd}</option>
+                  <option value="swapAltCmd">{TERMINAL_MODIFIER_PRESET_LABELS.swapAltCmd}</option>
+                  <option value="custom">{TERMINAL_MODIFIER_PRESET_LABELS.custom}</option>
                 </select>
               </label>
               {terminalMapHints.length > 0 && (
@@ -967,7 +991,7 @@ export function KeyboardShortcutEditor() {
           {matchesPasteBox && (
             <div className="border-b border-border/60 py-2">
               <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
-                Paste box
+                {TERMINAL_PASTE_BOX_LABEL}
                 <select
                   aria-describedby={pasteBoxDescriptionId}
                   className={TERMINAL_SELECT_CLASS}
@@ -1039,7 +1063,11 @@ export function KeyboardShortcutEditor() {
                       aria-label={`Restore ${platformLabel(terminalPlatform)} shortcut for ${label}`}
                       onClick={() => {
                         stopRecording();
-                        saveTerminalChange({ platform: terminalPlatform, field: id, value: null });
+                        saveTerminalChange({
+                          platform: terminalPlatform,
+                          field: id,
+                          value: null,
+                        });
                       }}
                     >
                       <RotateCcwIcon />

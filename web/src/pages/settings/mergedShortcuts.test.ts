@@ -9,9 +9,33 @@ import { type ShortcutPageContext, shortcutPageGroups } from "@/lib/shortcuts/sh
 
 import {
   buildMergedShortcutGroups,
+  effectiveShortcutPageRow,
   filterMergedShortcutGroups,
   findGroupIdForSettingsItem,
+  mergedChordMatcher,
 } from "./mergedShortcuts";
+import { BARE_KEY_TIER, CHORD_TIER } from "./search/chordQuery";
+import type { SettingsAvailability } from "./search/catalog/types";
+import { searchSettings, settingsSearchTargets, textMatcher } from "./search/settingsSearchIndex";
+import { shortcutSettingsEntries } from "./search/shortcutEntries";
+
+const SHOWN_AVAILABILITY: SettingsAvailability = {
+  globalShortcut: true,
+  floatingComposerShortcut: true,
+  widenWindowForRightSidebar: true,
+  inAppBrowser: true,
+  desktopAppHandoff: true,
+  adminView: true,
+  accountsEnabled: true,
+  customAgentControls: true,
+  archiveWorktreeCleanup: true,
+  mcpServices: true,
+  integrationProviders: { github: true, databricks: true },
+  projectKanban: true,
+  sessionTitleInstructions: true,
+  floatingPanes: true,
+  proactiveAgent: true,
+};
 
 const MAC_ENV: ShortcutEnvironment = {
   mac: true,
@@ -187,5 +211,103 @@ describe("mergedShortcuts", () => {
     expect(filtered.flatMap((group) => group.items.map((item) => item.key))).toEqual([
       "action:commandPalette",
     ]);
+  });
+
+  it("preserves upstream group aliases, row aliases, and desktop menu accelerators", () => {
+    const desktopEnv: ShortcutEnvironment = {
+      mac: true,
+      native: true,
+      desktopMenu: true,
+      submitWithModEnter: false,
+    };
+    const desktopContext: ShortcutPageContext = {
+      ...CONTEXT,
+      native: true,
+      electron: true,
+      desktopCommands: true,
+    };
+    const groups = buildMergedShortcutGroups(shortcutPageGroups(desktopContext, true));
+    const keysFor = (query: string) =>
+      filterMergedShortcutGroups(groups, {
+        query,
+        changedOnly: false,
+        environment: desktopEnv,
+        defaultContext: { submitWithModEnter: false, nativeShell: true },
+        preferences: readKeyboardShortcutPreferences(),
+        platform: "macos",
+      }).flatMap((group) => group.items.map((item) => item.key));
+
+    expect(keysFor("cmd+t")).toContain("action:newBrowserTab");
+    expect(keysFor("cmd+shift+a")).toContain("action:archiveSession");
+    expect(keysFor("panes")).toEqual(
+      expect.arrayContaining([
+        "action:previousPane",
+        "action:nextPane",
+        "action:splitTerminalColumns",
+        "action:splitTerminalRows",
+      ]),
+    );
+    expect(keysFor("Focus previous pane")).toContain("action:previousPane");
+    expect(keysFor("Navigate suggestions")).toContain("action:previousSuggestion");
+  });
+
+  it("orders Slash commands and Question cards in logical sequence", () => {
+    const merged = buildMergedShortcutGroups(shortcutPageGroups(CONTEXT, true));
+    const slashKeys = merged.find((group) => group.id === "slash")!.items.map((item) => item.key);
+    expect(slashKeys).toEqual([
+      "action:previousSuggestion",
+      "action:nextSuggestion",
+      "action:applySuggestion",
+      "action:dismissSuggestions",
+    ]);
+
+    const questionKeys = merged
+      .find((group) => group.id === "questionCard")!
+      .items.map((item) => item.key);
+    expect(questionKeys.slice(0, 6)).toEqual([
+      "action:focusQuestionCard",
+      "action:questionCardPreviousOption",
+      "action:questionCardNextOption",
+      "action:questionCardSelectOption",
+      "readonly:question.pickOption",
+      "action:questionCardNextOrSubmit",
+    ]);
+  });
+
+  it("updates global Settings search previews and #14979 chord ranking for edited bindings", () => {
+    const pageGroups = shortcutPageGroups(CONTEXT, true);
+    const listedRows = new Set(
+      pageGroups.flatMap((group) => group.items.map((row) => row.shortcutId)),
+    );
+    const targets = settingsSearchTargets(
+      shortcutSettingsEntries(pageGroups),
+      [{ id: "shortcuts", label: "Keyboard shortcuts" }],
+      SHOWN_AVAILABILITY,
+    );
+
+    writeShortcutPreference("commandPalette", {
+      common: [{ code: "KeyJ", modifiers: ["primary"] }],
+    });
+    const defaultContext = { submitWithModEnter: false, nativeShell: false };
+    const paletteRow = pageGroups
+      .flatMap((group) => group.items)
+      .find((row) => row.shortcutId === "palette.commands")!;
+    expect(
+      effectiveShortcutPageRow(paletteRow, {
+        environment: MAC_ENV,
+        defaultContext,
+        platform: "macos",
+      }).keys,
+    ).toEqual(["⌘", "J"]);
+
+    const matcher = mergedChordMatcher(MAC_ENV, listedRows, defaultContext, "macos");
+    const cmdJResults = searchSettings("cmd+j", targets, [matcher, textMatcher]);
+    expect(cmdJResults[0]?.target.entry.shortcutId).toBe("palette.commands");
+    expect(matcher("cmd+j")?.(cmdJResults[0]!.target)).toEqual({ tier: CHORD_TIER });
+    expect(searchSettings("cmd+k", targets, [matcher])).toEqual([]);
+
+    const tabMatch = matcher("tab");
+    const applyTarget = targets.find((target) => target.entry.shortcutId === "slash.apply")!;
+    expect(tabMatch?.(applyTarget)).toEqual({ tier: BARE_KEY_TIER });
   });
 });
