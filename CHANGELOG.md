@@ -8,6 +8,7 @@ under `/releases`.
 ## Unreleased
 
 - Windows Git upgrades use the target version’s detached upgrade helper, retain a local rollback snapshot, and report progress and the last result.
+- [Bug fix / Breaking change] Improve local agent config reads and bundle validation; local config uploads require safe directory traversal support. ([#15462](https://github.com/omnigent-ai/omnigent/pull/15462), [@dhruv0811](https://github.com/dhruv0811))
 
 ## [v0.23.0] — 2026-11-18
 
