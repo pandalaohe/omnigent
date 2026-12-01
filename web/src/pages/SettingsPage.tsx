@@ -508,7 +508,6 @@ import {
 import { SettingsAgentsSection } from "./settings/SettingsAgentsSection";
 import { ApiKeysSettings } from "@/components/ApiKeysSettings";
 import { ConnectedAppsSettings } from "@/components/ConnectedAppsSettings";
-import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
@@ -3484,7 +3483,6 @@ function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts">
       <div className="flex flex-col gap-8">
-        <SearchableShortcutsList />
         <KeyboardShortcutEditor />
         <div className="border-t border-border pt-6">
           <h2 className="text-ui font-medium">Mobile controls</h2>
