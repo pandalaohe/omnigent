@@ -2852,6 +2852,7 @@ def test_keep_warm_convert_live_shape_preserves_every_route(db_uri: str) -> None
     preview = store.convert_keep_warm("alice", identities, ["h1", "h2"], dry_run=True)
     assert store.get("alice") == before
     expected = {
+        "harness:ag-acp": {"main": True, "child": True},
         "harness:claude-native": {"main": True, "child": True},
         "harness:codex-native": {"intervalSeconds": 1680},
         "harness:pi-native": {"main": True, "child": True},
@@ -3170,7 +3171,7 @@ def test_keep_warm_convert_size_refusal_is_atomic(db_uri: str) -> None:
     ]
     for dry_run in (True, False):
         with pytest.raises(
-            UserPreferencesValidationError, match="31 hosts, 206 columns, 6386 cells"
+            UserPreferencesValidationError, match="31 hosts, 207 columns, 6417 cells"
         ):
             store.convert_keep_warm(
                 "alice", identities, [f"host_{number}" for number in range(30)], dry_run=dry_run

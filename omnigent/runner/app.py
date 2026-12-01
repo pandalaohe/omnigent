@@ -212,6 +212,7 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.resource_routes import register_resource_routes
 from omnigent.runner.session_history import (
     _HISTORY_INPUT_ITEM_TYPES,
+    IN_PLACE_CLEAR_HARNESSES,
     build_session_history,
     is_cancellation_marker,
 )
@@ -8102,6 +8103,13 @@ def create_runner_app(
             policy_name=policy_name if isinstance(policy_name, str) and policy_name else None,
         )
 
+    def _get_cached_session_labels(session_id: str) -> Mapping[str, object] | None:
+        snap = _session_snapshot_cache.get(session_id)
+        return snap.labels if snap is not None and snap.ok else None
+
+    def _supports_in_place_clear(session_id: str) -> bool:
+        return _session_harness_name(session_id) in IN_PLACE_CLEAR_HARNESSES
+
     _session_history = build_session_history(
         _background_tasks=_background_tasks,
         _last_server_item_id=_last_server_item_id,
@@ -8109,6 +8117,8 @@ def create_runner_app(
         _session_histories=_session_histories,
         _session_spec_cache=_session_spec_cache,
         server_client=server_client,
+        _get_cached_session_labels=_get_cached_session_labels,
+        _supports_in_place_clear=_supports_in_place_clear,
     )
     _append_cancellation_items = _session_history.append_cancellation_items
     _convert_raw_items_to_input = _session_history.convert_raw_items_to_input
@@ -17674,6 +17684,18 @@ def create_runner_app(
             # the exact same cutoff before any new message is admitted.
             await _seed_last_server_item_id(conv_id)
             clear_after_item_id = _last_server_item_id.get(conv_id)
+            if clear_after_item_id:
+                cached_snap = _session_snapshot_cache.get(conv_id)
+                if cached_snap is not None and cached_snap.ok:
+                    from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
+
+                    _session_snapshot_cache[conv_id] = dataclasses.replace(
+                        cached_snap,
+                        labels={
+                            **(cached_snap.labels or {}),
+                            HISTORY_CLEAR_AFTER_LABEL_KEY: clear_after_item_id,
+                        },
+                    )
             # Keep an explicit empty list so the next turn sends only the new
             # prompt rather than replaying pre-clear items from the server.
             _session_histories[conv_id] = []
@@ -18226,7 +18248,7 @@ def create_runner_app(
             catchup_turn_token = _cli_runtime_lifecycle.turn_token(session_id)
             try:
                 after_id = _last_server_item_id.get(session_id)
-                if after_id is None:
+                if after_id is None and _supports_in_place_clear(session_id):
                     meta_ok, clear_after = await _session_history.fetch_clear_after_cursor(
                         session_id
                     )

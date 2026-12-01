@@ -7,7 +7,7 @@ import asyncio
 import dataclasses
 import logging
 import urllib.parse
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, Protocol, cast
 
 import httpx
@@ -38,6 +38,10 @@ _HISTORY_INPUT_ITEM_TYPES = (
     "function_call_output",
     "error",
 )
+
+# Harnesses that support in-place /clear in the same Omnigent session and
+# therefore persist HISTORY_CLEAR_AFTER_LABEL_KEY cutoffs.
+IN_PLACE_CLEAR_HARNESSES = frozenset({"ag-acp", "pi"})
 
 
 class _LoadHistoryAsInputFn(Protocol):
@@ -89,6 +93,8 @@ def build_session_history(
     _session_histories: dict[str, list[_JsonObject]],
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
+    _get_cached_session_labels: Callable[[str], Mapping[str, object] | None] | None = None,
+    _supports_in_place_clear: Callable[[str], bool] | None = None,
 ) -> SessionHistory:
     """Build the session-history helpers over the runner app's session state.
 
@@ -179,9 +185,22 @@ def build_session_history(
 
     async def _fetch_history_items(session_id: str) -> list[_JsonObject]:
         all_items: list[_JsonObject] = []
-        meta_ok, after_cursor = await _fetch_clear_after_cursor(session_id)
-        if not meta_ok:
-            return []
+        cached_labels = (
+            _get_cached_session_labels(session_id)
+            if _get_cached_session_labels is not None
+            else None
+        )
+        if cached_labels is not None:
+            raw_clear_after = cached_labels.get(HISTORY_CLEAR_AFTER_LABEL_KEY)
+            after_cursor: str | None = (
+                raw_clear_after if isinstance(raw_clear_after, str) and raw_clear_after else None
+            )
+        elif _supports_in_place_clear is not None and _supports_in_place_clear(session_id):
+            meta_ok, after_cursor = await _fetch_clear_after_cursor(session_id)
+            if not meta_ok:
+                return []
+        else:
+            after_cursor = None
         if after_cursor is not None:
             _last_server_item_id[session_id] = after_cursor
         while True:

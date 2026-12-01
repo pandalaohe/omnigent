@@ -1247,3 +1247,81 @@ async def test_cold_history_load_fails_closed_when_clear_metadata_unavailable() 
             assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["only new turn"]
     finally:
         runner_app._session_histories_ref.pop(CONV_ID, None)
+
+
+@pytest.mark.asyncio
+async def test_envelope_clear_boundary_skips_session_metadata_callback() -> None:
+    """When session_init supplies labels, cold history load reads clear cutoff without GET."""
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.stores.conversation_store import HISTORY_CLEAR_AFTER_LABEL_KEY
+    from tests.runner.conftest import _ordered_user_texts, _sse
+
+    class _NoMetaGetClearServerClient(_RotationServerClient):
+        def __init__(self) -> None:
+            super().__init__(harness="ag-acp", rotate_label=None)
+            self.item_queries: list[dict[str, Any]] = []
+            self.session_gets = 0
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            path = url.split("?")[0]
+            if path == f"/v1/sessions/{CONV_ID}":
+                self.session_gets += 1
+                raise AssertionError("envelope cold history load must not GET session metadata")
+            if path.endswith("/items"):
+                params = kwargs.get("params") or {}
+                self.item_queries.append(dict(params))
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", f"http://test{url}"),
+                    json={"data": [], "has_more": False},
+                )
+            return await super().get(url, **kwargs)
+
+    server = _NoMetaGetClearServerClient()
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_env_clear"}}),
+            _sse({"type": "response.output_text.delta", "delta": "clean"}),
+            _sse({"type": "response.completed", "response": {"id": "resp_env_clear"}}),
+        ]
+    )
+    app = _build_app(server, _FakeProcessManager(harness_client))
+    conv = Conversation(
+        id=CONV_ID,
+        agent_id="ag_rotation",
+        runner_id="runner_rotation",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=CONV_ID,
+        labels={HISTORY_CLEAR_AFTER_LABEL_KEY: "item_pre_2"},
+    )
+    init_payload = build_runner_session_init_payload(
+        conv,
+        server_version="0.0.0-test",
+        suppress_recovery_turn=True,
+    )
+    runner_app._session_histories_ref.pop(CONV_ID, None)
+    try:
+        async with _runner_client(app, permission_harness="ag-acp") as client:
+            init_resp = await client.post("/v1/sessions", json=init_payload)
+            assert init_resp.status_code == 201, init_resp.text
+            resp = await client.post(
+                f"/v1/sessions/{CONV_ID}/events",
+                json={
+                    "type": "message",
+                    "persisted_item_id": "item_post_3",
+                    "content": [{"type": "input_text", "text": "after envelope"}],
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                not harness_client.posted_bodies or CONV_ID in app.state.active_turns
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert server.session_gets == 0
+            assert server.item_queries and server.item_queries[0].get("after") == "item_pre_2"
+            assert _ordered_user_texts(harness_client.posted_bodies[-1]) == ["after envelope"]
+    finally:
+        runner_app._session_histories_ref.pop(CONV_ID, None)

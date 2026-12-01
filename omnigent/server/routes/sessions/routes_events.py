@@ -4332,7 +4332,6 @@ def register_events_routes(
                     )
                     from omnigent.stores.conversation_store import (
                         HISTORY_CLEAR_AFTER_LABEL_KEY,
-                        LabelGroupChange,
                     )
 
                     runner_has_cutoff = False
