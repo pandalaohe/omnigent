@@ -355,6 +355,7 @@ def test_runner_env_preserves_claude_tool_search_flags() -> None:
 # gcloud's CLOUDSDK_AUTH_* vars carry live tokens and must stay stripped.
 _GCLOUD_ADC_ENV: Final = {
     "AGY_ADC_AUTH": "true",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE": "550K",
     "GOOGLE_APPLICATION_CREDENTIALS": "/home/alice/.config/gcloud/adc.json",
     "GOOGLE_CLOUD_PROJECT": "acme-dev",
     "GOOGLE_CLOUD_QUOTA_PROJECT": "acme-quota",

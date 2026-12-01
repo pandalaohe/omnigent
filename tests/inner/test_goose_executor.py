@@ -900,7 +900,12 @@ async def test_run_turn_streams_text_and_usage() -> None:
     assert [c.text for c in text_chunks] == ["Done"]
     assert len(completes) == 1
     assert completes[0].response == "Done"
-    assert completes[0].usage == {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
+    assert completes[0].usage == {
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "total_tokens": 10,
+        "context_tokens": 10,
+    }
 
 
 def test_history_prefix_serializes_prior_turns() -> None:
@@ -1353,8 +1358,128 @@ async def test_run_turn_tracks_context_window_from_usage_update() -> None:
             )
 
     executor._send = fake_send  # type: ignore[method-assign]
-    [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
     assert executor.max_context_tokens() == 200000
+    turn_complete = next(ev for ev in events if isinstance(ev, TurnComplete))
+    assert turn_complete.usage == {"context_tokens": 5, "context_window": 200000}
+
+
+@pytest.mark.asyncio
+async def test_run_turn_goose_context_usage_precedence_and_reset() -> None:
+    """Goose prefers latest usage_update.used, ignores foreign sessions, and resets on drop."""
+    executor = GooseExecutor()
+    executor._initialized = True
+    executor._session_id = "s-goose"
+    executor._proc = MagicMock()
+    executor._proc.returncode = None
+    loop = asyncio.get_event_loop()
+
+    # Startup usage_update queued before the first turn is retained during stale drain.
+    await executor._queue.put(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-goose",
+                "update": {"sessionUpdate": "usage_update", "used": 100, "size": 256000},
+            },
+        }
+    )
+
+    turn_num = 0
+
+    async def fake_send(msg: dict) -> None:
+        nonlocal turn_num
+        if msg.get("method") == "session/prompt":
+            turn_num += 1
+            rid = msg["id"]
+            if turn_num == 1:
+                await executor._queue.put(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "other-session",
+                            "update": {
+                                "sessionUpdate": "usage_update",
+                                "used": 999999,
+                                "size": 123,
+                            },
+                        },
+                    }
+                )
+                await executor._queue.put(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s-goose",
+                            "update": {
+                                "sessionUpdate": "usage_update",
+                                "used": 14500,
+                                "size": 256000,
+                            },
+                        },
+                    }
+                )
+                loop.call_soon(
+                    lambda: executor._pending[rid].set_result(
+                        {
+                            "id": rid,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "inputTokens": 12000,
+                                    "outputTokens": 500,
+                                    "totalTokens": 18000,
+                                },
+                            },
+                        }
+                    )
+                )
+            else:
+                loop.call_soon(
+                    lambda: executor._pending[rid].set_result(
+                        {
+                            "id": rid,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "inputTokens": 2000,
+                                    "outputTokens": 100,
+                                    "totalTokens": 2100,
+                                },
+                            },
+                        }
+                    )
+                )
+
+    executor._send = fake_send  # type: ignore[method-assign]
+    events_1 = [e async for e in executor.run_turn([{"role": "user", "content": "one"}], [], "")]
+    tc_1 = next(ev for ev in events_1 if isinstance(ev, TurnComplete))
+    assert tc_1.usage == {
+        "input_tokens": 12000,
+        "output_tokens": 500,
+        "total_tokens": 18000,
+        "context_tokens": 14500,
+        "context_window": 256000,
+    }
+
+    # Turn 2 has no usage_update: falls back to result.usage total_tokens while keeping window.
+    events_2 = [e async for e in executor.run_turn([{"role": "user", "content": "two"}], [], "")]
+    tc_2 = next(ev for ev in events_2 if isinstance(ev, TurnComplete))
+    assert tc_2.usage == {
+        "input_tokens": 2000,
+        "output_tokens": 100,
+        "total_tokens": 2100,
+        "context_tokens": 2100,
+        "context_window": 256000,
+    }
+
+    executor._reset_process_state()
+    assert executor.max_context_tokens() is None
+    assert executor._context_tokens is None
+    assert executor._turn_context_tokens is None
 
 
 # ---------------------------------------------------------------------------

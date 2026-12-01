@@ -2880,6 +2880,12 @@ def create_runner_app(
     # point reached on every exit path (clean end, setup error, cancel).
     _sdk_compact_inprogress: set[str] = set()
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
+    _acp_auto_compact_states: dict[str, dict[str, bool]] = {}
+    _acp_auto_compact_tasks: dict[str, asyncio.Task[None]] = {}
+    _acp_auto_compact_active: set[str] = set()
+    _acp_auto_compact_history_entries: dict[str, list[_JsonObject]] = {}
+    app.state.acp_auto_compact_states = _acp_auto_compact_states
+    app.state.acp_auto_compact_tasks = _acp_auto_compact_tasks
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     permission_tiers = PermissionTierRuntime(runner_workspace=runner_workspace)
@@ -6919,6 +6925,7 @@ def create_runner_app(
             _resp_to_conv.pop(rid, None)
 
         rotations_started.pop(session_id, None)
+        _reset_acp_auto_compact(session_id)
 
         return JSONResponse(
             status_code=200,
@@ -7996,17 +8003,249 @@ def create_runner_app(
             )
         }
 
-    def _schedule_pending_rotation(session_id: str) -> None:
+    def _schedule_pending_rotation(session_id: str) -> bool:
         """Consume an armed rotation at the session's native idle edge."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return False
         if not pop_pending_rotation(session_id):
-            return
+            return False
         task = loop.create_task(_run_pending_rotation(session_id))
         task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(task)
+        return True
+
+    def _is_acp_auto_compact_body(body: Mapping[str, object] | None) -> bool:
+        return isinstance(body, Mapping) and body.get("_acp_auto_compact") is True
+
+    def _is_compact_turn_body(body: Mapping[str, object] | None) -> bool:
+        if not isinstance(body, Mapping):
+            return False
+        if _is_acp_auto_compact_body(body) or _is_sdk_compact_body(dict(body)):
+            return True
+        content = body.get("content")
+        text: str | None = None
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+            part = content[0]
+            if part.get("type") == "input_text" and isinstance(part.get("text"), str):
+                text = part["text"]
+        if text is None:
+            return False
+        stripped = text.strip()
+        return bool(stripped) and stripped.split(None, 1)[0].lower() == "/compact"
+
+    def _reset_acp_auto_compact(session_id: str) -> None:
+        _acp_auto_compact_states.pop(session_id, None)
+        _acp_auto_compact_active.discard(session_id)
+        _acp_auto_compact_history_entries.pop(session_id, None)
+        task = _acp_auto_compact_tasks.pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _observe_acp_auto_compact_usage(
+        session_id: str,
+        usage: object,
+        *,
+        turn_body: Mapping[str, object] | None,
+        compacted_in_turn: bool,
+    ) -> None:
+        """Track threshold crossings for ACP sessions with a user-set compact limit."""
+        if not is_acp_harness(_session_harness_name(session_id)) or not isinstance(usage, Mapping):
+            return
+        raw_limit = usage.get("auto_compact_token_limit")
+        limit = raw_limit if type(raw_limit) is int and raw_limit > 0 else None
+        if limit is None:
+            _acp_auto_compact_states.pop(session_id, None)
+            return
+        raw_tokens = usage.get("context_tokens")
+        tokens = raw_tokens if type(raw_tokens) is int and raw_tokens >= 0 else None
+        if tokens is None:
+            return
+        state = _acp_auto_compact_states.setdefault(
+            session_id, {"above_threshold": False, "pending": False}
+        )
+        if tokens < limit:
+            state["above_threshold"] = False
+            state["pending"] = False
+            return
+        if _is_compact_turn_body(turn_body) or compacted_in_turn:
+            state["above_threshold"] = True
+            state["pending"] = False
+            return
+        if not state["above_threshold"]:
+            state["above_threshold"] = True
+            state["pending"] = True
+
+    def _retire_acp_auto_compact_ticket(
+        session_id: str, seq: int, cond: asyncio.Condition
+    ) -> None:
+        async def _retire() -> None:
+            async with cond:
+                while _ingest_now_serving.get(session_id, 0) < seq:
+                    if _ingest_cond.get(session_id) is not cond:
+                        return
+                    await cond.wait()
+                if _ingest_now_serving.get(session_id, 0) == seq:
+                    _ingest_now_serving[session_id] = seq + 1
+                    cond.notify_all()
+
+        task = asyncio.create_task(_retire(), name=f"retire-acp-compact-{session_id}")
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    async def _run_acp_auto_compact(session_id: str) -> None:
+        """Send one bare ``/compact`` when an ACP session is idle after crossing threshold."""
+        try:
+            state = _acp_auto_compact_states.get(session_id)
+            if state is None or not state.get("pending"):
+                return
+            if session_id in _cancel_hold:
+                state["pending"] = False
+                return
+            if (
+                session_id in _active_turns
+                or bool(_session_message_buffers.get(session_id))
+                or session_id in _subagent_wake_pending
+            ):
+                return
+            ready, commands_known, live_commands = await _runtime_available_commands_status(
+                session_id
+            )
+            advertised = (
+                ready
+                and commands_known
+                and any(cmd.get("name") == "compact" for cmd in live_commands)
+            )
+            if not advertised:
+                state = _acp_auto_compact_states.get(session_id)
+                if state is not None:
+                    state["pending"] = False
+                return
+
+            seq = _ingest_next_seq.get(session_id, 0)
+            _ingest_next_seq[session_id] = seq + 1
+            cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+            try:
+                async with cond:
+                    while _ingest_now_serving.get(session_id, 0) != seq:
+                        if _ingest_cond.get(session_id) is not cond:
+                            return
+                        await cond.wait()
+            except asyncio.CancelledError:
+                _retire_acp_auto_compact_ticket(session_id, seq, cond)
+                raise
+            try:
+                state = _acp_auto_compact_states.get(session_id)
+                if state is None or not state.get("pending"):
+                    return
+                if session_id in _cancel_hold:
+                    state["pending"] = False
+                    return
+                if (
+                    session_id in _active_turns
+                    or bool(_session_message_buffers.get(session_id))
+                    or session_id in _subagent_wake_pending
+                ):
+                    return
+                state["pending"] = False
+                compact_body: _JsonObject = {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "/compact"}],
+                    "conversation_id": session_id,
+                    "_acp_auto_compact": True,
+                }
+                new_item: _JsonObject = {
+                    "type": "message",
+                    "role": "user",
+                    "content": compact_body["content"],
+                }
+                loaded_history: list[_JsonObject] | None = None
+                if session_id not in _session_histories:
+                    loaded_history = await _load_history_as_input(session_id)
+                if session_id in _cancel_hold:
+                    return
+                if loaded_history is not None:
+                    loaded_history.append(new_item)
+                    _session_histories[session_id] = loaded_history
+                else:
+                    _session_histories[session_id].append(new_item)
+                _acp_auto_compact_history_entries[session_id] = [new_item]
+                _acp_auto_compact_active.add(session_id)
+                try:
+                    _publish_event(
+                        session_id,
+                        {"type": "response.compaction.in_progress", "task_id": session_id},
+                    )
+                    _sdk_compact_inprogress.add(session_id)
+                    _begin_turn_slot(session_id, compact_body)
+                    _publish_turn_status(session_id, "running")
+                    turn_task = asyncio.create_task(
+                        _run_turn_bg(
+                            compact_body,
+                            session_id,
+                            _cli_runtime_lifecycle.turn_token(session_id),
+                        ),
+                        name=f"acp-auto-compact-{session_id}",
+                    )
+                    _active_turns[session_id] = turn_task
+                    turn_task.add_done_callback(_background_tasks.discard)
+                    _background_tasks.add(turn_task)
+                except Exception:
+                    _acp_auto_compact_active.discard(session_id)
+                    _acp_auto_compact_history_entries.pop(session_id, None)
+                    history = _session_histories.get(session_id)
+                    if history is not None:
+                        history[:] = [item for item in history if id(item) != id(new_item)]
+                    if session_id in _sdk_compact_inprogress:
+                        _sdk_compact_inprogress.discard(session_id)
+                        _publish_event(
+                            session_id,
+                            {"type": "response.compaction.failed", "task_id": session_id},
+                        )
+                    raise
+            finally:
+                async with cond:
+                    if _ingest_cond.get(session_id) is cond:
+                        _ingest_now_serving[session_id] = seq + 1
+                        cond.notify_all()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _logger.warning(
+                "ACP auto-compact failed to start for %s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+        finally:
+            current = asyncio.current_task()
+            if current is not None and _acp_auto_compact_tasks.get(session_id) is current:
+                _acp_auto_compact_tasks.pop(session_id, None)
+
+    def _schedule_acp_auto_compact(session_id: str) -> bool:
+        """Schedule idle ACP auto-compact once for a pending threshold crossing."""
+        state = _acp_auto_compact_states.get(session_id)
+        if state is None or not state.get("pending"):
+            return False
+        existing = _acp_auto_compact_tasks.get(session_id)
+        if existing is not None and not existing.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        task = loop.create_task(
+            _run_acp_auto_compact(session_id),
+            name=f"schedule-acp-auto-compact-{session_id}",
+        )
+        _acp_auto_compact_tasks[session_id] = task
+        task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(task)
+        return True
 
     async def _native_cost_popup_config_file(conv_id: str, harness: str) -> Path:
         from omnigent.cli_auth import databricks_request_headers
@@ -8645,6 +8884,19 @@ def create_runner_app(
             if history is not None:
                 skipped_ids = {id(entry) for entry in entries}
                 history[:] = [item for item in history if id(item) not in skipped_ids]
+        _was_acp_auto_compact = conv_id in _acp_auto_compact_active or _is_acp_auto_compact_body(
+            _turn_message_bodies.get(conv_id)
+        )
+        _acp_auto_compact_active.discard(conv_id)
+        if _was_acp_auto_compact and (
+            compact_entries := _acp_auto_compact_history_entries.pop(conv_id, None)
+        ):
+            history = _session_histories.get(conv_id)
+            if history is not None:
+                compact_ids = {id(entry) for entry in compact_entries}
+                _session_histories[conv_id] = [
+                    item for item in history if id(item) not in compact_ids
+                ]
         _unknown_sdk_peers(conv_id, "runner_turn_ended")
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
@@ -8731,7 +8983,9 @@ def create_runner_app(
                 waiting = has_running_children or conv_id in _subagent_wake_pending
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
         pi_peer_turn = _pi_peer_turns.pop(conv_id, None)
-        if input_unrun:
+        if _was_acp_auto_compact:
+            pass
+        elif input_unrun:
             # Child identity alone cannot attribute an admission outcome to a
             # parent's dispatch. An SDK peer has its own attempt receipt.
             _logger.info("Admission ended its turn before execution for %s", conv_id)
@@ -8807,15 +9061,29 @@ def create_runner_app(
         # external_session_status path); this stream end only proves the prompt
         # was typed, so it must not treat the work as finished.
         if not was_interrupted and not _is_native_harness(conv_id):
-            if not input_unrun:
+            if not input_unrun and not _was_acp_auto_compact:
                 _handle_member_turn_end(conv_id)
+            rotation_scheduled = False
             if (
                 (admission_refused or error is None)
                 and not cancelled
                 and not has_buffered
                 and _session_harness_name(conv_id) in {"pi", "ag-acp"}
             ):
-                _schedule_pending_rotation(conv_id)
+                rotation_scheduled = _schedule_pending_rotation(conv_id)
+            if (
+                not _was_acp_auto_compact
+                and not rotation_scheduled
+                and error is None
+                and not cancelled
+                and not input_unrun
+                and not has_buffered
+                and not _suppress_status
+                and conv_id not in _cancel_hold
+                and conv_id not in _subagent_wake_pending
+                and is_acp_harness(_session_harness_name(conv_id))
+            ):
+                _schedule_acp_auto_compact(conv_id)
         if inbox_recovery_checked:
             return
         if sign_in_hold:
@@ -12811,6 +13079,7 @@ def create_runner_app(
                     # Parts of _text_acc the server stored before the last completed tool
                     # call, so a later compaction snapshot already covers them.
                     _text_acc_before_tool = 0
+                    _turn_compaction_completed = False
                     async for chunk in harness_resp.aiter_text():
                         _buffer += chunk
                         while "\n\n" in _buffer:
@@ -13018,6 +13287,13 @@ def create_runner_app(
                                         _text_acc.append(delta)
                                 elif _evt_type == "response.completed":
                                     _stream_failed_error = None
+                                    if isinstance(event.get("response"), Mapping):
+                                        _observe_acp_auto_compact_usage(
+                                            conv_id,
+                                            event["response"].get("usage"),
+                                            turn_body=_turn_message_bodies.get(conv_id) or body,
+                                            compacted_in_turn=_turn_compaction_completed,
+                                        )
                                     if _text_acc:
                                         _session_histories.setdefault(conv_id, []).append(
                                             {
@@ -13136,6 +13412,7 @@ def create_runner_app(
                                     # stream-end does not emit `failed`. Persist a replay
                                     # boundary and replace cached history only when the
                                     # harness supplied an actual replacement summary.
+                                    _turn_compaction_completed = True
                                     _sdk_compact_inprogress.discard(conv_id)
                                     if (
                                         event.get("summary") or event.get("compacted_messages")
@@ -17252,6 +17529,7 @@ def create_runner_app(
         first_call = _succeeded_parents.get(session_id) != target_session_id
         _succeeded_parents[session_id] = target_session_id
         rotations_started.pop(session_id, None)
+        _reset_acp_auto_compact(session_id)
         _rekey_subagent_work_for_succession(session_id, target_session_id)
         if first_call and target_session_id in _session_inboxes:
             # Hold the successor's delivery until the server posts the opening
@@ -17677,6 +17955,7 @@ def create_runner_app(
             # Keep an explicit empty list so the next turn sends only the new
             # prompt rather than replaying pre-clear items from the server.
             _session_histories[conv_id] = []
+            _reset_acp_auto_compact(conv_id)
             return JSONResponse(
                 status_code=200,
                 content={"clear_after_item_id": clear_after_item_id},
@@ -19072,6 +19351,7 @@ def create_runner_app(
         _cli_runtime_lifecycle.finish_reclaim(session_id)
         if body["reason"] == "archive":
             rotations_started.pop(session_id, None)
+            _reset_acp_auto_compact(session_id)
         return JSONResponse(
             status_code=200,
             content={"session_id": session_id, "status": "released"},

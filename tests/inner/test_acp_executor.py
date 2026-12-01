@@ -6446,6 +6446,7 @@ async def test_agy_post_prompt_background_work_reports_before_turn_settles() -> 
         "total_tokens": 12,
         "context_tokens": 12,
         "context_window": 128000,
+        "auto_compact_token_limit": None,
     }
 
 
@@ -9236,9 +9237,17 @@ for line in sys.stdin:
         assert len(completed) == 1
         assert completed[0].summary == ""
         assert completed[0].token_count is None
-        assert any(isinstance(ev, TurnComplete) for ev in events)
+        compact_turn = next(ev for ev in events if isinstance(ev, TurnComplete))
+        # Post-/compact usage drops the stale pre-compaction summarization total.
+        assert compact_turn.usage is not None
+        assert compact_turn.usage["context_tokens"] == 0
+        assert compact_turn.usage["context_window"] == 1048576
+        assert ex._context_tokens is None
+        assert ex._turn_context_tokens is None
 
-        # Non-end_turn stopReason (e.g. refusal) must NOT emit synthetic CompactionComplete.
+        # Non-end_turn stopReason (e.g. refusal) must NOT emit synthetic CompactionComplete
+        # and must not clear previously recorded context_tokens.
+        ex._context_tokens = 29694
         refusal_events = [
             ev
             async for ev in ex.run_turn(
@@ -9249,6 +9258,7 @@ for line in sys.stdin:
             )
         ]
         assert not any(isinstance(ev, CompactionComplete) for ev in refusal_events)
+        assert ex._context_tokens == 29694
     finally:
         await ex.close()
 
@@ -10015,3 +10025,102 @@ async def test_acp_harness_available_commands_endpoint_exposes_executor_commands
         {"name": "compact", "description": "Compact context"},
         {"name": "plan", "description": "Plan work"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "window", "expected"),
+    [
+        ("550000", 1_048_576, 550_000),
+        ("700000", None, 700_000),
+        ("550K", 1_048_576, 550_000),
+        ("550k", 1_048_576, 550_000),
+        ("800K", 1_000_000, 800_000),
+        ("0.5M", 1_048_576, 500_000),
+        ("0.55m", 1_048_576, 550_000),
+        ("2M", 1_048_576, 1_048_576),
+        ("80%", 1_000_000, 800_000),
+        ("55%", 1_000_000, 550_000),
+        ("50%", 1_048_576, 524_288),
+        ("52.5%", 1_000_000, 525_000),
+        ("100%", 1_048_576, 1_048_576),
+        (" 550K ", 1_048_576, 550_000),
+        (None, 1_048_576, None),
+        ("", 1_048_576, None),
+        ("   ", 1_048_576, None),
+        ("0", 1_048_576, None),
+        ("-500K", 1_048_576, None),
+        ("0%", 1_048_576, None),
+        ("101%", 1_048_576, None),
+        ("80%", None, None),
+        ("80%", 0, None),
+        ("NaN", 1_048_576, None),
+        ("550G", 1_048_576, None),
+        ("550K extra", 1_048_576, None),
+        ("1.5", 1_048_576, None),
+        (550000, 1_048_576, None),
+    ],
+)
+def test_parse_agy_auto_compact_override(
+    raw: object, window: int | None, expected: int | None
+) -> None:
+    """AGY_CLI_AUTO_COMPACT_OVERRIDE parses N, NK, NM, N% fail-soft and rejects malformed input."""
+    from omnigent.inner.acp_executor import parse_agy_auto_compact_override
+
+    assert parse_agy_auto_compact_override(raw, context_window=window) == expected
+
+
+def test_acp_executor_agy_threshold_reporting_and_spawn_env_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agy ACP reads and forwards AGY_CLI_AUTO_COMPACT_OVERRIDE; non-agy ACP agents ignore it."""
+    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "550K")
+
+    agy_ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False))
+    agy_ex._active_model = "gemini-4-neon"
+    agy_ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "used": 250_000, "size": 1_048_576}
+    )
+    agy_usage = agy_ex._turn_usage({})
+    assert agy_usage == {
+        "model": "gemini-4-neon",
+        "context_tokens": 250_000,
+        "context_window": 1_048_576,
+        "context_model": "gemini-4-neon",
+        "auto_compact_token_limit": 550_000,
+    }
+    assert agy_ex._build_spawn_env().get("AGY_CLI_AUTO_COMPACT_OVERRIDE") == "550K"
+
+    # env_unset suppresses both forwarding and threshold reporting.
+    denied_ex = AcpExecutor(
+        AcpAgentConfig(
+            command="agy acp --stdio",
+            omnigent_mcp=False,
+            env_unset=("AGY_CLI_AUTO_COMPACT_OVERRIDE",),
+        )
+    )
+    denied_ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "used": 250_000, "size": 1_048_576}
+    )
+    denied_usage = denied_ex._turn_usage({})
+    assert denied_usage is not None
+    assert denied_usage["auto_compact_token_limit"] is None
+    assert "AGY_CLI_AUTO_COMPACT_OVERRIDE" not in denied_ex._build_spawn_env()
+
+    # Non-agy ACP agents never read or forward AGY_CLI_AUTO_COMPACT_OVERRIDE.
+    other_ex = AcpExecutor(AcpAgentConfig(command="grok agent stdio", omnigent_mcp=False))
+    other_ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "used": 250_000, "size": 1_048_576}
+    )
+    other_usage = other_ex._turn_usage({})
+    assert other_usage == {"context_tokens": 250_000, "context_window": 1_048_576}
+    assert "AGY_CLI_AUTO_COMPACT_OVERRIDE" not in other_ex._build_spawn_env()
+
+    # Unset or malformed on agy ACP reports None (never invents ~512K).
+    for bad in (None, "bogus"):
+        if bad is None:
+            monkeypatch.delenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", raising=False)
+        else:
+            monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", bad)
+        usage = agy_ex._turn_usage({})
+        assert usage is not None
+        assert usage["auto_compact_token_limit"] is None

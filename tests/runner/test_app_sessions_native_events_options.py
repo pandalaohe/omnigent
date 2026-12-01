@@ -6032,3 +6032,343 @@ async def test_codex_helper_stop_ownership_and_finalization(tmp_path, monkeypatc
             if case in {"replacement-report", "spawn-during-report"}:
                 assert "new_thread" in bridge.read_active_child_turns(tmp_path)
         assert len(reports) == (0 if case == "total-deadline" else 1)
+
+
+@pytest.mark.asyncio
+async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() -> None:
+    """ACP auto-/compact fires bare /compact idle, once per crossing, after queued input."""
+
+    class _TurnScriptedHarnessClient(_ScriptedHarnessClient):
+        def __init__(
+            self,
+            turn_frames: list[list[str]],
+            *,
+            commands_payload: dict[str, Any],
+            gate_turn_index: int | None = None,
+        ) -> None:
+            super().__init__([])
+            self._turn_frames = list(turn_frames)
+            self._commands_payload = commands_payload
+            self._gate_turn_index = gate_turn_index
+            self.turn_started = asyncio.Event()
+            self.release_gate = asyncio.Event()
+            self.turn_done_events: list[asyncio.Event] = [asyncio.Event() for _ in turn_frames]
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            del kwargs
+            if url == "/v1/available-commands":
+                return httpx.Response(200, json=self._commands_payload)
+            return httpx.Response(404)
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            import copy
+
+            del method, url, timeout
+            idx = len(self.posted_bodies)
+            self.posted_bodies.append(copy.deepcopy(json))
+            frames = self._turn_frames[idx] if idx < len(self._turn_frames) else []
+            done_evt = self.turn_done_events[idx] if idx < len(self.turn_done_events) else None
+            gated = self._gate_turn_index == idx
+            client = self
+
+            class _Ctx:
+                status_code = 200
+
+                async def __aenter__(self) -> _Handle:
+                    return _Handle()
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+            class _Handle:
+                status_code = 200
+
+                async def aiter_text(self) -> Any:
+                    if gated:
+                        client.turn_started.set()
+                        await client.release_gate.wait()
+                    for frame in frames:
+                        yield frame
+                    if done_evt is not None:
+                        done_evt.set()
+
+            return _Ctx()
+
+    def _completed_frames(
+        resp_id: str,
+        *,
+        context_tokens: int,
+        limit: int | None,
+        compaction: bool = False,
+    ) -> list[str]:
+        usage: dict[str, Any] = {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "total_tokens": 120,
+            "context_tokens": context_tokens,
+            "context_window": 1_048_576,
+        }
+        if limit is not None:
+            usage["auto_compact_token_limit"] = limit
+        out = [_sse({"type": "response.created", "response": {"id": resp_id}})]
+        if compaction:
+            out.append(_sse({"type": "response.compaction.completed", "summary": ""}))
+        out.append(
+            _sse(
+                {
+                    "type": "response.completed",
+                    "response": {"id": resp_id, "status": "completed", "usage": usage},
+                }
+            )
+        )
+        return out
+
+    def _last_user_text(body: dict[str, Any]) -> str:
+        items = body.get("content") or []
+        for item in reversed(items):
+            if isinstance(item, dict) and item.get("role") == "user":
+                content = item.get("content")
+                if isinstance(content, list) and content:
+                    text = content[-1].get("text")
+                    if isinstance(text, str):
+                        return text
+        return ""
+
+    async def _settle_auto_compact(runner_app: Any) -> None:
+        for _ in range(5):
+            tasks = list(runner_app.state.acp_auto_compact_tasks.values())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+
+    async def _wait_for_turns(hc: _TurnScriptedHarnessClient, runner_app: Any, count: int) -> None:
+        from tests._helpers.polling import poll_until_async
+
+        await poll_until_async(
+            lambda: len(hc.posted_bodies) >= count and hc.turn_done_events[count - 1].is_set(),
+            timeout_s=5.0,
+        )
+        await _settle_auto_compact(runner_app)
+
+    # 1. Idle crossing fires bare /compact once; staying above threshold does not loop;
+    #    dropping below threshold re-arms for a second crossing.
+    hc1 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("r1", context_tokens=300_000, limit=400_000),
+            _completed_frames("r2", context_tokens=420_000, limit=400_000),
+            # Auto-compact stays >= limit (no drop): must NOT loop.
+            _completed_frames("r3", context_tokens=410_000, limit=400_000, compaction=True),
+            # Another user turn still >= limit: still same crossing, must NOT re-fire.
+            _completed_frames("r4", context_tokens=430_000, limit=400_000),
+            # Drops below threshold -> re-arms.
+            _completed_frames("r5", context_tokens=15_000, limit=400_000),
+            # Second crossing -> fires a second bare /compact.
+            _completed_frames("r6", context_tokens=405_000, limit=400_000),
+            _completed_frames("r7", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    spec_ag = _harness_spec("ag-acp")
+
+    async def _resolve_ag(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec_ag
+
+    app1 = create_runner_app(
+        process_manager=_FakeProcessManager(hc1),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid1 = "a1b2c3d4e5f64789a0b1c2d3e4f50001"
+    async with _runner_client(app1) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid1, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 1"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 1)
+        assert len(hc1.posted_bodies) == 1
+
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 2"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 3)
+        assert len(hc1.posted_bodies) == 3
+        assert _last_user_text(hc1.posted_bodies[2]) == "/compact"
+
+        # Turn 4 still >= limit: must not re-fire auto-compact.
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 4"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 4)
+        assert len(hc1.posted_bodies) == 4
+        assert not _body_carries_text(hc1.posted_bodies[3], "/compact")
+
+        # Turn 5 drops below threshold, then Turn 6 crosses again -> fires second /compact.
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 5"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 5)
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 6"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 7)
+        assert _last_user_text(hc1.posted_bodies[6]) == "/compact"
+
+    # 2. Queued user input runs BEFORE auto-/compact; /compact fires only at the next idle point.
+    hc2 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("q1", context_tokens=450_000, limit=400_000),
+            _completed_frames("q2", context_tokens=460_000, limit=400_000),
+            _completed_frames("q3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+        gate_turn_index=0,
+    )
+    app2 = create_runner_app(
+        process_manager=_FakeProcessManager(hc2),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid2 = "a1b2c3d4e5f64789a0b1c2d3e4f50002"
+    async with _runner_client(app2) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid2, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid2}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first"}],
+            },
+        )
+        await asyncio.wait_for(hc2.turn_started.wait(), timeout=2.0)
+        # Queue user input while turn 1 is still active.
+        await client.post(
+            f"/v1/sessions/{sid2}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "delivery_mode": "queue",
+                "content": [{"type": "input_text", "text": "queued second"}],
+            },
+        )
+        hc2.release_gate.set()
+        await _wait_for_turns(hc2, app2, 3)
+        assert [_last_user_text(body) for body in hc2.posted_bodies] == [
+            "first",
+            "queued second",
+            "/compact",
+        ]
+
+    # 3. Unadvertised /compact never fires; non-agy ACP without threshold never fires.
+    hc3 = _TurnScriptedHarnessClient(
+        [_completed_frames("u1", context_tokens=450_000, limit=400_000)],
+        commands_payload={
+            "commands": [{"name": "plan", "description": "Plan"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    app3 = create_runner_app(
+        process_manager=_FakeProcessManager(hc3),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid3 = "a1b2c3d4e5f64789a0b1c2d3e4f50003"
+    async with _runner_client(app3) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid3, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid3}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "no compact cmd"}],
+            },
+        )
+        await _wait_for_turns(hc3, app3, 1)
+        assert len(hc3.posted_bodies) == 1
+
+    hc4 = _TurnScriptedHarnessClient(
+        [_completed_frames("g1", context_tokens=450_000, limit=None)],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    spec_grok = _harness_spec("grok")
+
+    async def _resolve_grok(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec_grok
+
+    app4 = create_runner_app(
+        process_manager=_FakeProcessManager(hc4),  # type: ignore[arg-type]
+        spec_resolver=_resolve_grok,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid4 = "a1b2c3d4e5f64789a0b1c2d3e4f50004"
+    async with _runner_client(app4) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid4, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid4}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "non-agy turn"}],
+            },
+        )
+        await _wait_for_turns(hc4, app4, 1)
+        assert len(hc4.posted_bodies) == 1
