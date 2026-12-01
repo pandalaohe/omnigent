@@ -2474,6 +2474,36 @@ describe("Chat-mode terminal panel layout", () => {
     expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_b");
   });
 
+  it.each([
+    ["subagents", /Agents/i],
+    ["files", /^Files$/i],
+  ] as const)("returns to %s after closing the last shell tab", async (page, pageLabel) => {
+    writeSessionWorkspaceState("conv_close_shell", { open: true, rightRailTab: page });
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_close_shell", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "zsh", session: "main", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    deleteTerminalMutate.mockImplementation(async () => {
+      useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    });
+    renderShell("/c/conv_close_shell");
+
+    fireEvent.click(screen.getByTitle("zsh · main"));
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent("terminal_main");
+    fireEvent.click(screen.getByRole("button", { name: "Close zsh · main" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+
+    await waitFor(() => expect(screen.queryByTitle("zsh · main")).toBeNull());
+    expect(screen.getByRole("tab", { name: pageLabel })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+  });
+
   it("greys every shell a bulk close is killing", async () => {
     writeSessionWorkspaceState("conv_abc", {
       open: true,
@@ -2515,40 +2545,6 @@ describe("Chat-mode terminal panel layout", () => {
     await act(async () => kills.terminal_a());
     expect(screen.getByTitle("a · u-1")).toHaveAttribute("aria-busy", "false");
     expect(screen.getByTitle("b · u-1")).toHaveAttribute("aria-busy", "true");
-  });
-
-  it("shows the rail again when a shell closed while launching is still running", async () => {
-    writeSessionWorkspaceState("conv_abc", {
-      open: true,
-      selectedTerminalKey: "terminal:terminal_main",
-    });
-    useEnvironmentMock.mockReturnValue({
-      data: { available: true, root: null },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
-    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
-    const shell = { id: "terminal_main", name: "main", session: "u-1", running: true };
-    const listShells = (terminals: (typeof shell)[]) =>
-      useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
-    listShells([shell]);
-    // A shell still launching has nothing to kill yet: the close resolves at once and the
-    // shell leaves the list, with its kill deferred until the launch returns.
-    deleteTerminalMutate.mockImplementation(() => {
-      listShells([]);
-      return Promise.resolve();
-    });
-    renderShell("/c/conv_abc", undefined, { rerenderable: true });
-
-    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
-    // Its tab was the last open one, so the rail hides.
-    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
-
-    // The deferred kill failed: the shell is listed again, still running.
-    listShells([shell]);
-    fireEvent.click(screen.getByTestId("rerender-shell"));
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
-    expect(screen.getByTitle("main · u-1")).toBeInTheDocument();
   });
 
   it("greys out and freezes a shell tab while its close (kill) is in flight", () => {
@@ -5250,11 +5246,11 @@ describe("Right workspace card visibility", () => {
       fireEvent.click(screen.getByRole("tab", { name: "Browser 1" }));
       expect(readLastExplicitRightRailTab()).toBe("subagents");
 
-      // Closing the last browser triggers the automatic fallback redirect to
-      // Files — that redirect must not overwrite the explicit pick either.
+      // Closing the last browser returns to the last fixed page. The automatic
+      // return must not change the last explicit pick.
       fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
       await waitFor(() =>
-        expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute(
+        expect(screen.getByRole("tab", { name: /Agents/i })).toHaveAttribute(
           "aria-selected",
           "true",
         ),
@@ -6327,6 +6323,38 @@ describe("Mobile session menu", () => {
     // its header (title + Close) renders under the status bar / dynamic
     // island and the panel can't be dismissed.
     expect(drawer).toHaveClass("mobile-panel-drawer");
+  });
+
+  it("shows Files on mobile after the last shell leaves the Shells drawer", () => {
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...baseMatchMedia(query),
+      matches: query.includes("max-width"),
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_mobile_shell", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [{ id: "terminal_main", name: "zsh", session: "main", running: true }],
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_mobile_shell", undefined, { rerenderable: true });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+    expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "open");
+
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    fireEvent.click(screen.getByTestId("rerender-shell"));
+
+    expect(screen.getByTestId("shells-panel-drawer")).toHaveAttribute("data-state", "closed");
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
   });
 
   it("opens the Agents drawer and mounts the subagents panel", () => {
