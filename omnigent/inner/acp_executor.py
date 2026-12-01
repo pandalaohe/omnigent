@@ -374,9 +374,10 @@ _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
 _ACP_IDLE_TRACE_LIMIT = 20
 _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
-# Upper bound for keeping an Antigravity turn open after ``session/prompt``
-# returns while non-daemon background tools or subagents are still running.
+# Upper bound for Antigravity background notification and post-prompt waits.
 _AGY_BACKGROUND_WAIT_SECONDS = 30.0 * 60.0
+# agy needs time to resume after its notification timer expires.
+_AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
 # reply can arrive before the turn settles.
 _AGY_BACKGROUND_SETTLE_GRACE_SECONDS = 3.0
@@ -546,6 +547,42 @@ def _is_daemon_tool_input(raw_input: object) -> bool:
         return False
     flag = raw_input.get("IsDaemon")
     return flag is True or (isinstance(flag, str) and flag.strip().lower() == "true")
+
+
+def _agy_background_notification_window(
+    update: _AcpJsonObject, title: str, raw_input: _AcpJsonObject, session_id: str
+) -> float:
+    """Bound the silent notification wait after agy closes a tool card."""
+    if isinstance(update.get("rawInput"), dict):
+        raw_input = update["rawInput"]
+    if isinstance(raw_input.get("CommandLine"), str) and not _is_daemon_tool_input(raw_input):
+        async_after = raw_input.get("WaitMsBeforeAsync")
+        notify_after = raw_input.get("NotificationTimeoutSeconds")
+        if (
+            type(async_after) is int
+            and async_after > 0
+            and type(notify_after) is int
+            and notify_after >= _PROMPT_TIMEOUT_SECONDS
+        ):
+            # Let agy resume after its notification timer, even if the shell already returned.
+            return min(
+                _AGY_BACKGROUND_WAIT_SECONDS,
+                min(notify_after, _AGY_BACKGROUND_WAIT_SECONDS)
+                + _AGY_NOTIFICATION_RESUME_GRACE_SECONDS,
+            )
+    if (
+        title == "Run manage_task"
+        and raw_input.get("Action") == "status"
+        and not update.get("rawOutput")
+        and not update.get("content")
+    ):
+        task_id = raw_input.get("TaskId")
+        if isinstance(task_id, str) and re.fullmatch(
+            r"task-[0-9]+", task_id.removeprefix(f"{session_id}/")
+        ):
+            # ACP omits the task state on this reply.
+            return _AGY_BACKGROUND_WAIT_SECONDS
+    return 0.0
 
 
 def _format_wait_bound(seconds: float) -> str:
@@ -7461,6 +7498,10 @@ class AcpExecutor(Executor):
             opening_settled()
             tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)
             deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+            notification_deadline = deadline
+            prompt_tool_calls: set[str] = set()
+            unreported_subagent_launches: dict[str, float] = {}
+            reported_root_children: set[str] = set()
             running_tool_deadlines: dict[str, float] = {}
             accumulated_text: list[str] = []
             if mode_notice:
@@ -7493,6 +7534,9 @@ class AcpExecutor(Executor):
                     prompt_marker_seen = False
                     prompt_wait_declined = False
                     deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
+                    notification_deadline = deadline
+                    prompt_tool_calls.clear()
+                    unreported_subagent_launches.clear()
                 # Enter AG background wait in wire order at the prompt marker so burst
                 # post-prompt frames are not dropped; ordinary turns still drain the queue
                 # completely before emitting TurnComplete or ExecutorError.
@@ -7646,10 +7690,11 @@ class AcpExecutor(Executor):
                             )
                             return
                         now = self._now()
-                        effective_deadline = (
-                            max(deadline, max(running_tool_deadlines.values()))
-                            if running_tool_deadlines
-                            else deadline
+                        effective_deadline = max(
+                            deadline,
+                            notification_deadline,
+                            max(unreported_subagent_launches.values(), default=deadline),
+                            max(running_tool_deadlines.values(), default=deadline),
                         )
                         remaining = effective_deadline - now
                         if permission_requests:
@@ -7721,6 +7766,15 @@ class AcpExecutor(Executor):
                         ):
                             call_id, status = update.get("toolCallId"), update.get("status")
                             if isinstance(call_id, str) and call_id:
+                                if (
+                                    is_agy
+                                    and update_type == _UPDATE_TOOL_CALL
+                                    and call_id not in self._observed_terminal_calls
+                                ):
+                                    prompt_tool_calls.add(call_id)
+                                    if update.get("title") == "Run invoke_subagent":
+                                        # An in-flight launch has the ordinary active-tool window.
+                                        unreported_subagent_launches[call_id] = 0.0
                                 if status == _TOOL_STATUS_IN_PROGRESS or (
                                     status is None and call_id in running_tool_deadlines
                                 ):
@@ -7728,6 +7782,30 @@ class AcpExecutor(Executor):
                                     _notify_turn_progress()
                                 elif status in _INACTIVE_TOOL_STATUSES:
                                     running_tool_deadlines.pop(call_id, None)
+                                    started_in_prompt = call_id in prompt_tool_calls
+                                    prompt_tool_calls.discard(call_id)
+                                    if started_in_prompt and status == _TOOL_STATUS_COMPLETED:
+                                        title = update.get("title") or self._tool_names.get(
+                                            call_id, ""
+                                        )
+                                        wait_window = _agy_background_notification_window(
+                                            update,
+                                            title,
+                                            self._tool_inputs.get(call_id, {}),
+                                            session_id,
+                                        )
+                                        if wait_window:
+                                            notification_deadline = max(
+                                                notification_deadline, self._now() + wait_window
+                                            )
+                                            _notify_turn_progress()
+                                        if call_id in unreported_subagent_launches:
+                                            unreported_subagent_launches[call_id] = (
+                                                self._now() + _AGY_BACKGROUND_WAIT_SECONDS
+                                            )
+                                            _notify_turn_progress()
+                                    elif status != _TOOL_STATUS_COMPLETED:
+                                        unreported_subagent_launches.pop(call_id, None)
                         elif (
                             bg_work is not None
                             and bg_work.is_known_session(notif_session_id)
@@ -7737,7 +7815,17 @@ class AcpExecutor(Executor):
                         ):
                             state = update.get("state")
                             if isinstance(state, dict) and isinstance(state.get("state"), str):
-                                sub_key = f"subagent:{update['sessionId']}"
+                                child_id = update["sessionId"]
+                                if (
+                                    notif_session_id == session_id
+                                    and child_id != session_id
+                                    and child_id not in reported_root_children
+                                ):
+                                    reported_root_children.add(child_id)
+                                    # The lifecycle frame has no launch call id to disambiguate.
+                                    if len(unreported_subagent_launches) == 1:
+                                        unreported_subagent_launches.clear()
+                                sub_key = f"subagent:{child_id}"
                                 if state["state"] in _INACTIVE_SUBAGENT_STATES:
                                     running_tool_deadlines.pop(sub_key, None)
                                 else:
@@ -7852,6 +7940,8 @@ class AcpExecutor(Executor):
                         )
                         for denied_id in self._denied_turn_tools:
                             running_tool_deadlines.pop(denied_id, None)
+                            prompt_tool_calls.discard(denied_id)
+                            unreported_subagent_launches.pop(denied_id, None)
                             if bg_work is not None:
                                 bg_work.drop_tool(req_session_id, denied_id)
                             if reader_bg_work is not None:

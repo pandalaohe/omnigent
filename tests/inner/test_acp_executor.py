@@ -6118,6 +6118,193 @@ async def test_acp_idle_timer_cancelled_tool_and_slow_approval(scenario: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "outcome"),
+    [
+        ("shell", "notification"),
+        ("shell_at_idle_limit", "notification"),
+        ("shell_at_idle_limit", "shell_cap"),
+        ("shell_short_notification", "idle"),
+        ("shell_previous_prompt", "idle"),
+        ("manage_task", "notification"),
+        ("invoke_subagent", "notification"),
+        ("invoke_after_other_child", "notification"),
+        ("invoke_subagent", "child_finished"),
+        ("list", "idle"),
+        ("foreign_task", "idle"),
+        ("generic", "idle"),
+        ("task_with_result", "idle"),
+        ("manage_task", "cap"),
+        ("manage_task", "cancel"),
+        ("manage_task", "eof"),
+        ("manage_task", "exit"),
+    ],
+)
+async def test_acp_prompt_idle_during_background_notification_wait(
+    monkeypatch: pytest.MonkeyPatch, tool: str, outcome: str
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(acp_executor_module, "_AGY_BACKGROUND_WAIT_SECONDS", 30.0)
+    clock = _FakeAcpClock()
+    command = "gemini --experimental-acp" if tool == "generic" else "agy acp"
+    executor = AcpExecutor(AcpAgentConfig(command=command, omnigent_mcp=False), clock=clock)
+    clock.bind(executor)
+    stdout = asyncio.StreamReader()
+    stdin = Mock(drain=AsyncMock())
+    proc = Mock(returncode=None, stdout=stdout, stdin=stdin)
+    executor._proc = proc
+    executor._initialized = True
+    executor._session_id = "s1"
+    executor._stdout_eof_event = asyncio.Event()
+    reader = asyncio.create_task(executor._read_stdout())
+    executor._reader_task = reader
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode())
+
+    task = asyncio.create_task(
+        _collect_events(executor.run_turn([{"role": "user", "content": "Run the work"}], [], ""))
+    )
+    try:
+        await clock.settle()
+        (prompt,) = (json.loads(call.args[0]) for call in stdin.write.call_args_list)
+        common: dict[str, object] = {
+            "toolCallId": "call-1",
+            "kind": "other",
+            "title": "Run manage_task",
+            "rawInput": {"Action": "status", "TaskId": "s1/task-8"},
+        }
+        if tool.startswith("shell"):
+            common.update(
+                kind="execute",
+                title="sleep 10",
+                rawInput={
+                    "CommandLine": "sleep 10",
+                    "WaitMsBeforeAsync": 200,
+                    "NotificationTimeoutSeconds": {
+                        "shell": 20,
+                        "shell_at_idle_limit": 5,
+                        "shell_short_notification": 2,
+                        "shell_previous_prompt": 20,
+                    }[tool],
+                },
+            )
+        elif tool.startswith("invoke"):
+            common.update(title="Run invoke_subagent", rawInput={"Prompt": "Check the result"})
+        elif tool == "list":
+            common.update(rawInput={"Action": "list"})
+        elif tool == "foreign_task":
+            common.update(rawInput={"Action": "status", "TaskId": "other/task-8"})
+        finished_child = _acp_update_frame(
+            "s1",
+            {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "prior-child",
+                "state": {"state": "completed"},
+            },
+        )
+        if tool == "invoke_after_other_child":
+            feed(finished_child)
+        if tool == "shell_previous_prompt":
+            executor._tool_names["call-1"] = "sleep 10"
+        else:
+            feed(
+                _acp_update_frame(
+                    "s1", {**common, "sessionUpdate": "tool_call", "status": "in_progress"}
+                )
+            )
+        completed = _acp_update_frame(
+            "s1",
+            {
+                **common,
+                "sessionUpdate": "tool_call_update",
+                "status": "completed",
+                **(
+                    {"rawOutput": {"output": "Command exited with code 0.", "exit_code": 0}}
+                    if tool.startswith("shell")
+                    else {"rawOutput": "task completed"}
+                    if tool == "task_with_result"
+                    else {}
+                ),
+            },
+        )
+        feed(completed)
+        if tool == "invoke_after_other_child":
+            feed(finished_child)
+        await clock.advance(6)
+        if outcome != "idle":
+            assert not task.done()
+
+        if outcome == "notification":
+            await clock.advance(3 if tool == "shell_at_idle_limit" else 13)
+            assert not task.done()
+            feed(
+                _acp_update_frame(
+                    "s1",
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Background work finished."},
+                    },
+                )
+            )
+            feed({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}})
+        elif outcome == "cap":
+            await clock.advance(10)
+            feed(completed)  # A repeated terminal frame cannot renew the cap.
+            await clock.advance(15)
+        elif outcome == "shell_cap":
+            await clock.advance(8)
+            assert not task.done()
+            await clock.advance(1)
+        elif outcome == "child_finished":
+            for state in ("running", "completed"):
+                feed(
+                    _acp_update_frame(
+                        "s1",
+                        {
+                            "sessionUpdate": "subagent_update",
+                            "sessionId": "child-1",
+                            "state": {"state": state},
+                        },
+                    )
+                )
+                await clock.advance(6)
+                if state == "running":
+                    assert not task.done()
+        elif outcome == "cancel":
+            assert await executor.interrupt_session("s1")
+            assert json.loads(stdin.write.call_args.args[0])["method"] == "session/cancel"
+            await clock.settle()
+            assert not task.done()
+            feed({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "cancelled"}})
+        elif outcome == "eof":
+            stdout.feed_eof()
+        elif outcome == "exit":
+            proc.returncode = 1
+            await clock.advance(0)
+
+        events = await asyncio.wait_for(task, timeout=2)
+        if outcome == "notification":
+            assert isinstance(events[-1], TurnComplete)
+            assert events[-1].response == "Background work finished."
+        elif outcome == "cancel":
+            assert isinstance(events[-1], TurnComplete)
+        else:
+            assert isinstance(events[-1], ExecutorError)
+            assert events[-1].retryable
+            if outcome in {"eof", "exit"}:
+                assert "ACP subprocess closed stdout" in events[-1].message
+            else:
+                assert events[-1].message == "Timeout waiting for ACP response"
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        stdout.feed_eof()
+        await reader
+
+
+@pytest.mark.asyncio
 async def test_acp_idle_timeout_logs_bounded_wire_metadata(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
