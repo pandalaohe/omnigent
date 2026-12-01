@@ -974,7 +974,7 @@ interface PolicyDeniedBannerProps {
  */
 export function PolicyDeniedBanner({ reason, phase }: PolicyDeniedBannerProps) {
   return (
-    <Alert>
+    <Alert data-policy-notice="denied">
       <ShieldXIcon />
       <AlertTitle>Blocked by policy{phase ? ` · ${phase}` : ""}</AlertTitle>
       <AlertDescription>{reason}</AlertDescription>

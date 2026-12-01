@@ -8,7 +8,7 @@ import { retryFailedAttachmentSend, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
-import { ErrorBanner, RoutingDecisionCard } from "./StatusBlocks";
+import { ErrorBanner, PolicyDeniedBanner, RoutingDecisionCard } from "./StatusBlocks";
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
@@ -17,6 +17,18 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 }));
 
 afterEach(cleanup);
+
+describe("PolicyDeniedBanner", () => {
+  it("identifies the policy notice while keeping its alert semantics", () => {
+    render(<PolicyDeniedBanner reason="The operation is restricted." phase="pre_tool_use" />);
+
+    const notice = screen.getByRole("alert");
+    expect(notice).toHaveClass("bg-card");
+    expect(notice).toHaveAttribute("data-slot", "alert");
+    expect(notice).toHaveAttribute("data-policy-notice", "denied");
+    expect(notice).toHaveTextContent("The operation is restricted.");
+  });
+});
 
 const TERMINAL_ERROR = [
   "Required terminal exited unexpectedly; the session runtime is no longer available.",
