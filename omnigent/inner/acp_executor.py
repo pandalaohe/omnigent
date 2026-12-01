@@ -6048,8 +6048,8 @@ class AcpExecutor(Executor):
                         "succeeded",
                     ) or (not status_str and (summary_from_frame or track.summary_parts)):
                         track.completed = True
+                        self._turn_compaction_post_tokens = post_tokens
                         if post_tokens is not None:
-                            self._turn_compaction_post_tokens = post_tokens
                             self._context_tokens = post_tokens
                             self._turn_context_tokens = post_tokens
                         summary_text = summary_from_frame or "".join(track.summary_parts).strip()

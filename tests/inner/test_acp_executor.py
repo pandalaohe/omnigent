@@ -9516,6 +9516,35 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif turn == 3:
+            # Two successful compactionIds: a later completion without tokensAfter clears the
+            # earlier count so the ring takes the missing-count zero reset.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-a",
+                        "status": "completed",
+                        "tokensAfter": 4500,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s-cu",
+                    "update": {
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp-b",
+                        "status": "completed",
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 """
     )
     ex = AcpExecutor(
@@ -9548,6 +9577,19 @@ for line in sys.stdin:
         assert turn_complete.usage["context_tokens"] == 4500
         assert turn_complete.usage["context_window"] == 1048576
         assert ex._context_tokens == 4500
+
+        # Turn 3: a second successful compactionId without tokensAfter overrides the earlier
+        # 4500 and emits the zero reset.
+        events_3 = [
+            ev
+            async for ev in ex.run_turn(
+                [{"role": "user", "content": "/compact"}], [], "", ExecutorConfig()
+            )
+        ]
+        tc_3 = next(ev for ev in events_3 if isinstance(ev, TurnComplete))
+        assert tc_3.usage is not None
+        assert tc_3.usage["context_tokens"] == 0
+        assert ex._context_tokens is None
     finally:
         await ex.close()
 

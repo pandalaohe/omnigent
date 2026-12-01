@@ -8082,9 +8082,15 @@ def create_runner_app(
             state.pending = False
             return
         if not state.above_threshold:
+            turn_gen = _body_cancel_stamp(turn_body)
+            if turn_gen is None:
+                turn_gen = _turn_stamp.get(session_id, _known_cancel_generation.get(session_id, 0))
             state.above_threshold = True
-            state.pending = True
-            state.cancel_generation = _known_cancel_generation.get(session_id, 0)
+            state.cancel_generation = turn_gen
+            state.pending = (
+                session_id not in _cancel_hold
+                and turn_gen >= _known_cancel_generation.get(session_id, 0)
+            )
 
     def _retire_acp_auto_compact_ticket(
         session_id: str, seq: int, cond: asyncio.Condition
@@ -8185,6 +8191,16 @@ def create_runner_app(
                         state.pending = False
                         return
                     if await _permission_turn_refusal(session_id) is not None:
+                        return
+                    # Recheck state, cancel hold, and staleness immediately after awaiting
+                    # permission confirmation so no cancel/hold interleaving can slip through.
+                    state = _acp_auto_compact_states.get(session_id)
+                    if state is None or not state.pending:
+                        return
+                    if session_id in _cancel_hold or _is_stale_for_cancel(
+                        session_id, compact_body
+                    ):
+                        state.pending = False
                         return
                     if (
                         session_id in _active_turns
