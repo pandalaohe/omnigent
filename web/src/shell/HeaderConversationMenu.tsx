@@ -25,6 +25,7 @@ import {
   PanelRightOpenIcon,
   PlayIcon,
   PlusIcon,
+  SearchIcon,
   ShareIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import {
   ARIA_MOD_KEY,
   ARCHIVE_SESSION_KEYS,
   FORK_SESSION_KEYS,
+  MOD_KEY,
   CompactShortcutKeys,
   PIN_SESSION_KEYS,
 } from "@/components/KeyboardShortcut";
@@ -130,6 +132,8 @@ interface HeaderConversationMenuProps {
   shareDisabledReason?: string;
   onShare: () => void;
   onFork: () => void;
+  /** Open the in-conversation find bar for the active session. */
+  onFindInChat?: (returnFocusTo?: HTMLElement | null) => void;
   hasAgentInfo?: boolean;
   onAgentInfo?: () => void;
   /**
@@ -168,6 +172,7 @@ export function HeaderConversationMenu({
   shareDisabledReason,
   onShare,
   onFork,
+  onFindInChat,
   hasAgentInfo = false,
   onAgentInfo,
   showPeerMessages = false,
@@ -184,6 +189,8 @@ export function HeaderConversationMenu({
   const info = useServerInfo();
   const queryClient = useQueryClient();
   const isMobile = useIsMobileViewport();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFindInChatRef = useRef(false);
   const openSessionWindow = useOpenSessionWindow();
   const mobileMenuPins = useMobileMenuPins();
   const { trackClick } = useOmnigentAnalytics();
@@ -582,6 +589,26 @@ export function HeaderConversationMenu({
           )),
         ]
       : []),
+    ...(onFindInChat
+      ? [
+          menuRow("find-in-chat", "Find in chat", () => (
+            <DropdownMenuItem
+              data-testid="header-find-in-chat"
+              className={itemClass}
+              aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+              onSelect={() => {
+                pendingFindInChatRef.current = true;
+                trackClick("chat.header.find", "button");
+                onFindInChat(triggerRef.current);
+              }}
+            >
+              <SearchIcon className="size-3.5" />
+              Find in chat
+              {!isMobile && <CompactShortcutKeys keys={[MOD_KEY, "F"]} className="ml-auto pl-4" />}
+            </DropdownMenuItem>
+          )),
+        ]
+      : []),
     menuRow("export", "Export", () => (
       <DropdownMenuItem
         data-testid="header-export-conversation"
@@ -948,6 +975,7 @@ export function HeaderConversationMenu({
         // and dismisses the menu.
         modal={!isMobile}
         onOpenChange={(open) => {
+          if (open) pendingFindInChatRef.current = false;
           setMenuOpen(open);
           if (!open) setProjectPickerOpen(false);
         }}
@@ -955,6 +983,7 @@ export function HeaderConversationMenu({
         <DropdownMenuTrigger asChild>
           {trigger ?? (
             <MobileHeaderButton
+              ref={triggerRef}
               type="button"
               variant="ghost"
               size={isMobile ? "icon" : "icon-xs"}
@@ -969,6 +998,19 @@ export function HeaderConversationMenu({
         <DropdownMenuContent
           align={isMobile ? "end" : "start"}
           collisionPadding={isMobile ? 16 : undefined}
+          onCloseAutoFocus={(event) => {
+            if (!pendingFindInChatRef.current) return;
+            pendingFindInChatRef.current = false;
+            // Keep focus in the opened find bar instead of restoring the trigger;
+            // desktop modal menus also trap focus during onSelect, so focus the find input
+            // once the menu's focus scope tears down.
+            event.preventDefault();
+            const findInput = document.querySelector<HTMLInputElement>(
+              '[data-testid="chat-find-bar"] input',
+            );
+            findInput?.focus();
+            findInput?.select();
+          }}
           className={cn(
             "min-w-56",
             MOBILE_GLASS_SURFACE,

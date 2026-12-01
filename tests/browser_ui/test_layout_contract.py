@@ -433,11 +433,17 @@ def test_session_chat_layout(
         ).to_have_count(0)
         assert_layout(shell, "session-chat-workspace-closed", Path(output_path))
 
-    # Open Find in chat via the header trigger (works identically on 390px phone and desktop)
-    # and verify the floating find bar clears the header without horizontal overflow.
-    find_trigger = page.get_by_role("button", name="Find in chat")
-    expect(find_trigger).to_be_visible()
-    find_trigger.click()
+    # Find in chat lives inside the "…" menu (never as a standalone header button by default);
+    # opening it from the menu focuses the input and clears the header without overflow.
+    header = page.locator("header").first
+    expect(header.get_by_role("button", name="Find in chat")).to_have_count(0)
+    expect(header.get_by_role("button", name="Go to file")).to_have_count(0)
+    menu_trigger = header.get_by_role("button", name="Conversation actions", exact=True)
+    expect(menu_trigger).to_be_visible()
+    menu_trigger.click()
+    find_item = page.get_by_role("menuitem", name="Find in chat")
+    expect(find_item).to_be_visible()
+    find_item.click()
     find_bar = page.get_by_test_id("chat-find-bar")
     expect(find_bar).to_be_visible()
     expect(find_bar).to_be_in_viewport(ratio=1)
@@ -447,13 +453,14 @@ def test_session_chat_layout(
     expect(page.get_by_test_id("chat-find-count")).not_to_have_text("")
     assert_layout(find_bar, "session-chat-find-bar", Path(output_path))
     find_box = find_bar.bounding_box()
-    header_box = find_trigger.bounding_box()
+    header_box = menu_trigger.bounding_box()
     assert find_box is not None and header_box is not None
     assert find_box["x"] >= 0
     assert find_box["x"] + find_box["width"] <= width
     assert find_box["y"] >= header_box["y"] + header_box["height"] - 2
     page.keyboard.press("Escape")
     expect(find_bar).to_have_count(0)
+    expect(menu_trigger).to_be_focused()
 
 
 _APPROVAL_OFFER = (
@@ -725,17 +732,55 @@ def test_session_file_finder_layout(
         )
         expect(shell).not_to_have_attribute("data-sidebar-open", "true")
 
-    trigger = page.locator("header").first.get_by_role("button", name="Go to file", exact=True)
-    expect(trigger).to_be_visible()
-    assert_layout(
-        page.locator("header").first, "session-header-with-file-finder", Path(output_path)
-    )
+    header = page.locator("header").first
+    expect(header.get_by_role("button", name="Go to file", exact=True)).to_have_count(0)
+    expect(header.get_by_role("button", name="Find in chat", exact=True)).to_have_count(0)
+    assert_layout(header, "session-header-compact", Path(output_path))
 
-    trigger.click()
+    menu_trigger = header.get_by_role("button", name="Conversation actions", exact=True)
+    expect(menu_trigger).to_be_visible()
+    menu_trigger.click()
+    menu = page.get_by_role("menu")
+    expect(menu).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Go to file")).to_have_count(0)
+    find_item = menu.get_by_role("menuitem", name="Find in chat")
+    expect(find_item).to_be_visible()
+    if width < 768:
+        expect(menu.get_by_test_id("pin-menu-item-file-finder")).to_have_count(0)
+        pin_find = menu.get_by_test_id("pin-menu-item-find-in-chat")
+        expect(pin_find).to_have_attribute("aria-label", "Pin Find in chat")
+        expect(find_item).to_be_in_viewport(ratio=1)
+        expect(pin_find).to_be_in_viewport(ratio=1)
+        assert menu.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        menu.get_by_role("menuitem", name="Files").click()
+    else:
+        expect(menu.get_by_test_id("pin-menu-item-find-in-chat")).to_have_count(0)
+        assert_layout(menu, "session-header-actions-menu", Path(output_path))
+        page.keyboard.press("Escape")
+        expect(menu).to_have_count(0)
+        page.get_by_role("button", name="Expand right panel", exact=True).click()
+
+    files_finder_btn = page.get_by_role("button", name="Go to file", exact=True)
+    expect(files_finder_btn).to_be_visible()
+    files_finder_btn.click()
     dialog = page.locator("[data-quick-pick-dialog]")
     expect(dialog).to_be_visible()
     expect(dialog).to_be_in_viewport(ratio=1)
     finder_input = page.get_by_test_id("file-finder-input")
+    expect(finder_input).to_be_focused()
+    # Escape closes the finder; on desktop the Files panel stays open and regains focus.
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    if width >= 768:
+        expect(files_finder_btn).to_be_focused()
+        files_finder_btn.click()
+    else:
+        # On phone, opening the finder closes the mobile Files drawer; reopen from it.
+        menu_trigger.click()
+        page.get_by_role("menu").get_by_role("menuitem", name="Files").click()
+        expect(files_finder_btn).to_be_visible()
+        files_finder_btn.click()
+    expect(dialog).to_be_visible()
     expect(finder_input).to_be_focused()
     expect(dialog.get_by_text("ChatFindBar.tsx")).to_be_visible()
     finder_input.fill("cfbar:123")

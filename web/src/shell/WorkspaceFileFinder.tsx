@@ -179,7 +179,7 @@ export function WorkspaceFileFinder({
     });
   }, [onBeforeOpen]);
 
-  // Register as the shared file-finder host for this session (ChatHeader, FilesPanel, etc.).
+  // Register as the shared file-finder host for this session (FilesPanel, etc.).
   useFileFinderHost(effectiveSessionId, (request) => {
     if (request.kind === "text") {
       setOpen(false);

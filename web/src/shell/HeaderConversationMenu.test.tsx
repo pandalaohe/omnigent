@@ -1368,6 +1368,61 @@ describe("HeaderConversationMenu", () => {
     expect(menuItemLabels()[0]).toBe("Files");
   });
 
+  it("lists Find in chat unpinned by default with a pin toggle on mobile, omits Go to file, and preserves stored pins", () => {
+    mocks.isMobile = true;
+    const onFindInChat = vi.fn();
+    const view = renderMenu({ onFindInChat, workspaceItems: [shellsRailRow] });
+    openMenu();
+
+    // Unpinned by default: Shells leads the pinned group; Find in chat sits unpinned below it.
+    const defaultLabels = menuItemLabels();
+    expect(defaultLabels[0]).toBe("Shells");
+    expect(defaultLabels).not.toContain("Go to file");
+    expect(defaultLabels.indexOf("Find in chat")).toBeGreaterThan(0);
+    expect(screen.queryByTestId("pin-menu-item-file-finder")).toBeNull();
+    expect(screen.getByTestId("pin-menu-item-find-in-chat")).toHaveAttribute(
+      "aria-label",
+      "Pin Find in chat",
+    );
+
+    // Pinning moves it into the pinned group and persists the choice.
+    fireEvent.click(screen.getByTestId("pin-menu-item-find-in-chat"));
+    expect(onFindInChat).not.toHaveBeenCalled();
+    expect(storedPins()).toEqual(["shells", "find-in-chat"]);
+    expect(menuItemLabels().slice(0, 2)).toEqual(["Shells", "Find in chat"]);
+
+    // Remounting keeps an explicit stored pin state intact.
+    view.unmount();
+    renderMenu({ onFindInChat, workspaceItems: [shellsRailRow] });
+    openMenu();
+    expect(menuItemLabels().slice(0, 2)).toEqual(["Shells", "Find in chat"]);
+    expect(screen.getByTestId("pin-menu-item-find-in-chat")).toHaveAttribute(
+      "aria-label",
+      "Unpin Find in chat",
+    );
+
+    const trigger = screen.getByTestId("header-conversation-actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
+    expect(onFindInChat).toHaveBeenCalledOnce();
+    expect(onFindInChat.mock.calls[0]?.[0]).toBe(trigger);
+  });
+
+  it("renders Find in chat with shortcut and no pin toggles on desktop while omitting Go to file", () => {
+    storePins(["find-in-chat"]);
+    const onFindInChat = vi.fn();
+    renderMenu({ onFindInChat });
+    openMenu();
+
+    expect(screen.queryByRole("menuitem", { name: "Go to file" })).toBeNull();
+    expect(screen.queryByTestId("pin-menu-item-file-finder")).toBeNull();
+    expect(screen.queryByTestId("pin-menu-item-find-in-chat")).toBeNull();
+    const findItem = screen.getByRole("menuitem", { name: "Find in chat" });
+    expect(findItem.querySelector('[data-slot="shortcut-keys"]')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Find in chat" }));
+    expect(onFindInChat).toHaveBeenCalledOnce();
+  });
+
   it("renders no workspace section when there are no entries", () => {
     const view = renderMenu();
     openMenu();

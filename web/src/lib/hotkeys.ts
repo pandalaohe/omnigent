@@ -11,12 +11,21 @@
 /** Set on the file viewer's root while it owns ⌘F (the user last clicked or focused it). */
 export const FILE_FIND_OWNER_ATTRIBUTE = "data-find-owner";
 
-/** Window event asking the open chat to show its find bar (the header's find button). */
+/** Window event asking the open chat to show its find bar (from the session menu). */
 export const CHAT_FIND_REQUEST_EVENT = "omnigent:chat-find";
 
+export interface ChatFindRequestOptions {
+  /** Persistent element to restore focus to when the find bar closes (e.g. a menu trigger). */
+  returnFocusTo?: HTMLElement | null;
+}
+
 /** Ask the open chat to show its find bar, as ⌘F / Ctrl+F does. */
-export function requestChatFind(): void {
-  window.dispatchEvent(new Event(CHAT_FIND_REQUEST_EVENT));
+export function requestChatFind(options?: ChatFindRequestOptions): void {
+  window.dispatchEvent(
+    new CustomEvent<ChatFindRequestOptions>(CHAT_FIND_REQUEST_EVENT, {
+      detail: options ?? {},
+    }),
+  );
 }
 
 /** True while an open file viewer owns ⌘F / Ctrl+F rather than the chat. */
