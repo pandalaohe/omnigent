@@ -17,6 +17,7 @@ from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    PERMISSION_MODE_CONCEPTS,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
@@ -52,6 +53,10 @@ def unattended_permission_mode_allowed(mode: str | None) -> bool:
     except OmnigentError:
         return False
     return True
+
+
+# Native harnesses with no tool approval of their own: they never ask a person.
+_HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
 
 def _permission_mode_choices(harness: str | None) -> str:
@@ -291,13 +296,15 @@ def _inheritable_permission_mode(session: Conversation, harness: str) -> str | N
 def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
     """Whether *session* may change scheduled tasks without Omnigent's review.
 
-    A session a person started, in a mode that skips approval or in Claude Code's auto
-    mode, may: it runs its other tools without asking a person either. A session that
-    another session or an automation started keeps the review, since the agent that
-    started it picked its mode. The mode comes from the launch settings, which only the
-    owner or runner set, and where a confirmed switch is pinned. A reported mode, which
-    editors can write too, can only keep the review: one that keeps approval wins over
-    stale launch flags, as :func:`session_permission_mode` reads it.
+    A session a person started may when its harness doesn't ask a person either: in a
+    mode that skips approval, in an automatic mode, where the harness's own reviewer
+    decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
+    in a harness with no tool approval of its own, such as Pi. A session that another
+    session or an automation started keeps the review, since the agent that started it
+    picked its mode. The mode comes from the launch settings, which only the owner or
+    runner set, and where a confirmed switch is pinned. A reported mode, which editors
+    can write too, can only keep the review: one that keeps approval wins over stale
+    launch flags, as :func:`session_permission_mode` reads it.
 
     :param session: The calling session, freshly read.
     :param harness: The harness it runs, e.g. ``"claude-native"``.
@@ -314,11 +321,14 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     harness = canonicalize_harness(harness)
     if started_by_an_agent or harness is None:
         return False
+    if harness in _HARNESSES_WITHOUT_APPROVAL:
+        return True
     mode = _launch_permission_mode(session, harness)
-    if session_permission_mode(session, harness) != mode:
+    if mode is None or session_permission_mode(session, harness) != mode:
         return False
-    return mode in APPROVAL_SKIPPING_PERMISSION_MODES or (
-        harness == "claude-native" and mode == "auto"
+    return (
+        mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
     )
 
 
