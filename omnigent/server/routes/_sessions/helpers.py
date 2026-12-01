@@ -10902,6 +10902,100 @@ async def _resolve_skill_meta_text_via_runner(
     return meta_text
 
 
+_server_allow_terminals_resolver: Callable[..., bool | Awaitable[bool]] | None = None
+
+
+def set_server_allow_terminals_resolver(
+    resolver: Callable[..., bool | Awaitable[bool]] | None,
+) -> None:
+    """Register the server-level per-agent terminal tools resolver for shared dispatch."""
+    global _server_allow_terminals_resolver
+    _server_allow_terminals_resolver = resolver
+
+
+async def resolve_server_session_allow_terminals(
+    conv: Conversation,
+    *,
+    harness_override: str | None = None,
+) -> bool | None:
+    """Resolve *conv*'s live ``allow_terminals`` flag via the registered server resolver."""
+    import inspect
+
+    resolver = _server_allow_terminals_resolver
+    if resolver is None:
+        return None
+    accepts_override = False
+    if harness_override is not None:
+        try:
+            params = inspect.signature(resolver).parameters
+            accepts_override = "harness_override" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_override = False
+    target_conv = conv
+    kwargs: dict[str, object] = {}
+    if harness_override is not None:
+        if accepts_override:
+            kwargs["harness_override"] = harness_override
+        else:
+            import dataclasses
+
+            if dataclasses.is_dataclass(conv) and not isinstance(conv, type):
+                target_conv = dataclasses.replace(conv, harness_override=harness_override)
+    if inspect.iscoroutinefunction(resolver):
+        return bool(await resolver(target_conv, **kwargs))
+    result = await asyncio.to_thread(resolver, target_conv, **kwargs)
+    if inspect.isawaitable(result):
+        return bool(await result)
+    return bool(result)
+
+
+def resolve_session_allow_terminals(
+    conv: Conversation | None,
+    *,
+    conversation_store: ConversationStore | None = None,
+    permission_store: PermissionStore | None = None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+    user_preferences_store: Any | None = None,
+    fallback_owner: str | None = None,
+    harness_override: str | None = None,
+) -> bool:
+    """Resolve whether *conv*'s bound agent may use Omnigent terminal tools."""
+    if conv is None or user_preferences_store is None:
+        return True
+    from omnigent.agent_controls import allow_terminals_for_agent
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    owner: str | None = None
+    if conversation_store is not None:
+        from omnigent.server.session_collab import collab_owner_for
+
+        owner = collab_owner_for(conv, conversation_store, permission_store)
+    effective_owner = owner or fallback_owner or RESERVED_USER_LOCAL
+    read_controls = getattr(user_preferences_store, "read_agent_controls", None)
+    if not callable(read_controls):
+        return True
+    loaded = read_controls(effective_owner)
+    if not isinstance(loaded, tuple) or len(loaded) != 2:
+        return True
+    document, unreadable = loaded
+    if unreadable or not isinstance(document, Mapping):
+        return True
+    harness = (
+        harness_override.strip()
+        if isinstance(harness_override, str) and harness_override.strip()
+        else _resolve_harness(
+            conv,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            preserve_acp_namespace=True,
+        )
+    )
+    return allow_terminals_for_agent(harness, document)
+
+
 async def _dispatch_skill_slash_command_to_runner(
     session_id: str,
     conv: Conversation,
@@ -10914,6 +11008,7 @@ async def _dispatch_skill_slash_command_to_runner(
     created_by: str | None,
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
+    allow_terminals: bool = True,
 ) -> _SessionEventDispatchResult:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -11051,6 +11146,7 @@ async def _dispatch_skill_slash_command_to_runner(
         # Live-renderer hint: the runner drops ``browser_*`` schemas for
         # the turn when no renderer is subscribed to the session stream.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
+        "allow_terminals": allow_terminals,
         **browser_agent_tools_turn_flag(conv.labels),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.

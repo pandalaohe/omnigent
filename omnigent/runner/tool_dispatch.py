@@ -773,16 +773,27 @@ def filter_workflow_tool_schemas(
     return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
 
 
+def filter_terminal_tool_schemas(
+    schemas: list[_JsonObject], *, enabled: bool
+) -> list[_JsonObject]:
+    """Hide Omnigent terminal tools when disabled for the session's agent."""
+    return schemas if enabled else _strip_tool_schemas(schemas, _TERMINAL_TOOLS)
+
+
 def _strip_tool_schemas(
     schemas: list[_JsonObject], names: set[str] | frozenset[str]
 ) -> list[_JsonObject]:
     kept: list[_JsonObject] = []
     for schema in schemas:
-        name: object = schema.get("name")
-        if not isinstance(name, str):
-            function = _string_object_dict(schema.get("function"))
-            name = function.get("name") if function is not None else None
-        if isinstance(name, str) and name in names:
+        if not isinstance(schema, dict):
+            kept.append(schema)
+            continue
+        top_name: object = schema.get("name")
+        function = _string_object_dict(schema.get("function"))
+        fn_name: object = function.get("name") if function is not None else None
+        if (isinstance(top_name, str) and top_name in names) or (
+            isinstance(fn_name, str) and fn_name in names
+        ):
             continue
         kept.append(schema)
     return kept
@@ -3438,6 +3449,21 @@ class _PeerSendOpts:
     wait_seconds: int = 0
     wait_for_reply_seconds: int = 0
     present: bool = False
+
+
+def _allow_terminals_for(conversation_id: str | None) -> bool:
+    """Return the session's cached allow-terminals flag, defaulting on."""
+    if not conversation_id:
+        return True
+    try:
+        import omnigent.runner.app as _runner_app_mod
+
+        get_flag = getattr(_runner_app_mod, "get_session_allow_terminals", None)
+        if callable(get_flag):
+            return bool(get_flag(conversation_id))
+    except ImportError:  # pragma: no cover — runner always present in prod
+        return True
+    return True
 
 
 def _peer_messaging_enabled_for(conversation_id: str | None) -> bool:
@@ -13534,6 +13560,14 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if (
+        mcp_manager is None
+        and tool_name in _TERMINAL_TOOLS
+        and not _allow_terminals_for(conversation_id)
+    ):
+        from omnigent.agent_controls import terminal_tools_disabled_message
+
+        return json.dumps({"error": terminal_tools_disabled_message(effective_harness)})
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:

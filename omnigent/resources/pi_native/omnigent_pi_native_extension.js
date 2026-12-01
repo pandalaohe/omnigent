@@ -266,14 +266,43 @@ function permissionExtensionOrderProven() {
   }
 }
 
+const TERMINAL_TOOL_NAMES = new Set([
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_terminal_read",
+  "sys_terminal_list",
+  "sys_terminal_close",
+  "sys_terminal_request_access",
+]);
+
+function readAllowTerminals(config) {
+  if (config && typeof config.bridgeDir === "string" && config.bridgeDir) {
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(path.join(config.bridgeDir, "terminal_access.json"), "utf8"),
+      );
+      if (parsed && typeof parsed.allow_terminals === "boolean") {
+        return parsed.allow_terminals;
+      }
+    } catch (_err) {
+      // Fall back to startup config when the live state file is absent.
+    }
+  }
+  return !(config && config.allowTerminals === false);
+}
+
 function activeToolsForTier(pi, config, baselineTools, tier) {
   if (typeof pi.setActiveTools !== "function" ||
       typeof pi.getActiveTools !== "function" || !Array.isArray(baselineTools)) return null;
   const planTools = Array.isArray(config.planVisibleTools) ? config.planVisibleTools : null;
   if (!planTools || !planTools.every((name) => typeof name === "string")) return null;
-  const desired = tier === "plan"
+  const allowTerminals = readAllowTerminals(config);
+  const tierTools = tier === "plan"
     ? baselineTools.filter((name) => planTools.includes(name))
     : baselineTools;
+  const desired = allowTerminals
+    ? tierTools
+    : tierTools.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
   try {
     pi.setActiveTools(desired);
     const actual = pi.getActiveTools();
@@ -2530,6 +2559,7 @@ module.exports = function (pi) {
   const bridgedTools = new Set();
   const piNativeTools = new Set(["read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search"]);
   let baselineActiveTools = null;
+  let lastAppliedAllowTerminals = null;
   if (config && Array.isArray(config.tools)) {
     for (const tool of config.tools) {
       if (!tool || typeof tool !== "object") continue;
@@ -3236,7 +3266,41 @@ module.exports = function (pi) {
     },
   });
 
+  function syncTerminalAccessActiveTools(force = false) {
+    if (!Array.isArray(baselineActiveTools)) return;
+    const allowTerminals = readAllowTerminals(config);
+    if (!force && lastAppliedAllowTerminals === allowTerminals) return;
+    if (typeof pi.setActiveTools !== "function") return;
+    const liveCurrent = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+    const current = Array.isArray(liveCurrent) && liveCurrent.every((name) => typeof name === "string")
+      ? liveCurrent
+      : baselineActiveTools;
+    let desired;
+    if (!allowTerminals) {
+      desired = current.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
+    } else {
+      const permissionState = readPermissionState(config);
+      const planTools = Array.isArray(config && config.planVisibleTools)
+        ? config.planVisibleTools
+        : null;
+      const tierAllows = (name) =>
+        !(permissionState && permissionState.tier === "plan" && planTools) || planTools.includes(name);
+      const currentSet = new Set(current);
+      const restored = baselineActiveTools.filter(
+        (name) => TERMINAL_TOOL_NAMES.has(name) && tierAllows(name) && !currentSet.has(name),
+      );
+      desired = restored.length ? [...current, ...restored] : current;
+    }
+    try {
+      pi.setActiveTools(desired);
+      lastAppliedAllowTerminals = allowTerminals;
+    } catch (_err) {
+      // Best-effort refresh; server MCP proxy still enforces allow_terminals.
+    }
+  }
+
   pi.on("before_agent_start", (event) => {
+    syncTerminalAccessActiveTools();
     const instructions = config && config.startupInstructions;
     if (typeof instructions !== "string" || !instructions.trim()) return;
     const nativePrompt = event && typeof event.systemPrompt === "string"
@@ -3312,12 +3376,17 @@ module.exports = function (pi) {
     wrapExtensionUi(ctx, config);
     registerTaskToolIfMissing();
     const permissionState = readPermissionState(config);
-    if (permissionState && typeof pi.getActiveTools === "function") {
+    if (typeof pi.getActiveTools === "function") {
       const currentTools = pi.getActiveTools();
       if (Array.isArray(currentTools) && currentTools.every((name) => typeof name === "string")) {
         baselineActiveTools = currentTools;
-        const active = activeToolsForTier(pi, config, baselineActiveTools, permissionState.tier);
-        markPermissionInstallation(pi, config, permissionState, active);
+        if (permissionState) {
+          const active = activeToolsForTier(pi, config, baselineActiveTools, permissionState.tier);
+          lastAppliedAllowTerminals = readAllowTerminals(config);
+          markPermissionInstallation(pi, config, permissionState, active);
+        } else {
+          syncTerminalAccessActiveTools(true);
+        }
       }
     }
     restoreTaskList(ctx);
@@ -3387,6 +3456,7 @@ module.exports = function (pi) {
         const active = valid
           ? activeToolsForTier(pi, config, baselineActiveTools, target)
           : null;
+        if (active) lastAppliedAllowTerminals = readAllowTerminals(config);
         const revision = valid ? state.revision + (target === state.tier ? 0 : 1) : null;
         if (active) markPermissionInstallation(pi, config, { ...state, tier: target, revision }, active);
         try {

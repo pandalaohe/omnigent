@@ -541,10 +541,8 @@ export function AgentPermissionEditorSheet({
     setSheetError(null);
     try {
       await enqueueDocumentUpdate((next) => {
-        if (next.agents) {
-          next.agents = Object.fromEntries(
-            Object.entries(next.agents).filter(([k]) => k !== harness),
-          );
+        if (next.agents?.[harness]) {
+          delete next.agents[harness].permission;
         }
         if (next.failures) {
           next.failures = Object.fromEntries(

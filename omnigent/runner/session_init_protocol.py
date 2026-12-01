@@ -80,6 +80,7 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     archive_states: list[RunnerArchiveState] = Field(default_factory=list)
     cancel_generation: int = Field(default=0, ge=0)
     peer_messaging_enabled: bool = False
+    allow_terminals: bool = True
     global_instructions: str | None = None
     instructions_override: str | None = None
     project_code: list[ProjectCodeLocation] | None = None
@@ -148,6 +149,7 @@ def build_runner_session_init_payload(
     suppress_recovery_turn: bool = False,
     archive_states: list[RunnerArchiveState] | None = None,
     peer_messaging_enabled: bool = False,
+    allow_terminals: bool | None = True,
     global_instructions: str | None = None,
     instructions_override: str | None = None,
     project_code: list[ProjectCodeLocation] | None = None,
@@ -224,6 +226,7 @@ def build_runner_session_init_payload(
             archive_states=effective_archive_states,
             cancel_generation=conversation.cancel_generation,
             peer_messaging_enabled=peer_messaging_enabled,
+            allow_terminals=True if allow_terminals is None else allow_terminals,
             global_instructions=global_instructions,
             instructions_override=instructions_override,
             project_code=project_code,
@@ -231,13 +234,18 @@ def build_runner_session_init_payload(
             own_cost_usd=_own_cost_usd(conversation),
         ),
     )
+    excluded_snapshot_fields: set[str] = set()
+    if project_code is None:
+        excluded_snapshot_fields.add("project_code")
+    if allow_terminals is None:
+        excluded_snapshot_fields.add("allow_terminals")
     return {
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
             mode="json",
-            exclude={"snapshot": {"project_code"}} if project_code is None else None,
+            exclude={"snapshot": excluded_snapshot_fields} if excluded_snapshot_fields else None,
         ),
     }
 

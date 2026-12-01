@@ -1717,7 +1717,7 @@ it("requests a host update instead of guessing installed MCP identity", () => {
 it("keeps old-host and unsupported harness rows without a switch", () => {
   hosts = [ONLINE];
   renderHarnesses("claude-native");
-  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.queryByRole("switch", { name: /^Enable MCP server:/ })).toBeNull();
 });
 
 it.each([false, true])("renders MCP enabled=%s and suppresses off probes", (enabled) => {

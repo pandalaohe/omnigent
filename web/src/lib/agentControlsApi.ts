@@ -43,6 +43,7 @@ export interface CompositeTierSpec {
 export interface AgentControlsAgent {
   harness: string;
   customized: boolean;
+  allow_terminals?: boolean;
   supports_composite: boolean;
   composite_relabel_only: boolean;
   known_modes: { value: string; label: string }[];
@@ -62,6 +63,7 @@ export interface AgentControlsDocument {
   agents?: Record<
     string,
     {
+      allow_terminals?: boolean;
       permission?: {
         entries?: Record<
           string,
@@ -123,7 +125,10 @@ function isAgentControlsSnapshot(data: unknown): data is AgentControlsSnapshot {
 }
 
 export async function fetchAgentControls(): Promise<AgentControlsSnapshot | null> {
-  const response = await authenticatedFetch("/v1/agent-controls", { method: "GET" });
+  const response = await authenticatedFetch("/v1/agent-controls", {
+    method: "GET",
+    cache: "no-store",
+  });
   if (response.status === 404 || response.status === 405 || response.status === 501) {
     return null;
   }
@@ -277,6 +282,20 @@ export function sessionActivePermissionEntry(
   return null;
 }
 
+export function agentAllowTerminals(
+  harness: string | null | undefined,
+  snapshot: AgentControlsSnapshot | null | undefined,
+): boolean {
+  if (!harness || !snapshot || snapshot.unreadable) return true;
+  const canonical = harness.startsWith("acp:") ? harness : canonicalNativeHarness(harness);
+  const agentEntry = snapshot.agents?.[canonical] ?? snapshot.agents?.[harness];
+  if (typeof agentEntry?.allow_terminals === "boolean") {
+    return agentEntry.allow_terminals;
+  }
+  const docEntry = snapshot.document?.agents?.[canonical] ?? snapshot.document?.agents?.[harness];
+  return docEntry?.allow_terminals !== false;
+}
+
 export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentControlsDocument {
   const next: AgentControlsDocument = { version: 1 };
   if (doc.tiers && Object.keys(doc.tiers).length > 0) {
@@ -285,17 +304,24 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
   if (doc.agents) {
     const cleanedAgents: NonNullable<AgentControlsDocument["agents"]> = {};
     for (const [harness, cfg] of Object.entries(doc.agents)) {
-      const perm = cfg?.permission;
-      if (!perm) continue;
-      const entries = perm.entries ? { ...perm.entries } : undefined;
-      const hidden = perm.hidden?.length ? [...perm.hidden] : undefined;
-      if ((entries && Object.keys(entries).length > 0) || hidden) {
-        cleanedAgents[harness] = {
-          permission: {
+      if (!cfg) continue;
+      const cleanedAgent: NonNullable<AgentControlsDocument["agents"]>[string] = {};
+      if (cfg.allow_terminals === false) {
+        cleanedAgent.allow_terminals = false;
+      }
+      const perm = cfg.permission;
+      if (perm) {
+        const entries = perm.entries ? { ...perm.entries } : undefined;
+        const hidden = perm.hidden?.length ? [...perm.hidden] : undefined;
+        if ((entries && Object.keys(entries).length > 0) || hidden) {
+          cleanedAgent.permission = {
             ...(entries && Object.keys(entries).length > 0 ? { entries } : {}),
             ...(hidden ? { hidden } : {}),
-          },
-        };
+          };
+        }
+      }
+      if (Object.keys(cleanedAgent).length > 0) {
+        cleanedAgents[harness] = cleanedAgent;
       }
     }
     if (Object.keys(cleanedAgents).length > 0) {

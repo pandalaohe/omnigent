@@ -626,6 +626,7 @@ class OmnigentAcpMcp:
         self._published_tools_json: str | None = None
         self._published_tool_names: frozenset[str] | None = None
         self._notification_pending: bool = False
+        self._notification_seq: int = 0
 
     @property
     def advertised_tool_names(self) -> frozenset[str] | None:
@@ -702,6 +703,7 @@ class OmnigentAcpMcp:
                 name for spec in prepared if isinstance((name := spec.get("name")), str) and name
             )
             self._notification_pending = False
+            self._notification_seq += 1
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
             logger.info(
                 "acp[%s] Omnigent MCP relay ready (%d builtin tools bridged)",
@@ -779,6 +781,8 @@ class OmnigentAcpMcp:
                 self._notification_pending = True
             if not self._notification_pending:
                 return
+            self._notification_seq += 1
+            notify_seq = self._notification_seq
             bridge_dir = self._bridge_dir
             try:
                 delivered = await asyncio.wait_for(
@@ -792,7 +796,7 @@ class OmnigentAcpMcp:
                     _TOOLS_CHANGED_AWAIT_TIMEOUT_S,
                 )
                 delivered = False
-            if delivered:
+            if delivered and self._notification_seq == notify_seq:
                 self._notification_pending = False
             if tools_changed:
                 logger.info(
@@ -801,6 +805,8 @@ class OmnigentAcpMcp:
                     len(self._published_tool_names or ()),
                 )
         except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
+            self._notification_pending = True
+            self._notification_seq += 1
             logger.warning(
                 "acp[%s] Omnigent MCP relay refresh failed: %s",
                 self._label,
@@ -823,3 +829,4 @@ class OmnigentAcpMcp:
         self._published_tools_json = None
         self._published_tool_names = None
         self._notification_pending = False
+        self._notification_seq += 1

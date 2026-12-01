@@ -210,6 +210,7 @@ class RunnerSessionInitializer:
         server_version: str,
         peer_messaging_enabled: bool = False,
         peer_messaging_resolver: Callable[[Conversation], bool] | None = None,
+        allow_terminals_resolver: Callable[[Conversation], bool] | None = None,
         startup_control_resolver: (
             Callable[[Conversation], tuple[bool, StartupAttemptRef | None]] | None
         ) = None,
@@ -232,6 +233,7 @@ class RunnerSessionInitializer:
         self._server_version = server_version
         self._peer_messaging_enabled = peer_messaging_enabled
         self._peer_messaging_resolver = peer_messaging_resolver
+        self._allow_terminals_resolver = allow_terminals_resolver
         self._startup_control_resolver = startup_control_resolver
         self._startup_recovery_resolver = startup_recovery_resolver
         self._quota_resolver = quota_resolver
@@ -258,9 +260,14 @@ class RunnerSessionInitializer:
         # What each successful post carried, per (runner, generation, session):
         # a resolved value that differs means the init must be re-posted.
         self._applied_peer: dict[tuple[str, int, str], bool] = {}
+        self._applied_allow_terminals: dict[tuple[str, int, str], bool] = {}
         # (task, value) for each in-flight post, keyed like ``_applied_peer``.
         # The task identity lets a finished post clear only its own entry.
         self._pending_peer: dict[
+            tuple[str, int, str],
+            tuple[asyncio.Task[httpx.Response], bool],
+        ] = {}
+        self._pending_allow_terminals: dict[
             tuple[str, int, str],
             tuple[asyncio.Task[httpx.Response], bool],
         ] = {}
@@ -286,6 +293,12 @@ class RunnerSessionInitializer:
         if self._peer_messaging_resolver is None:
             return self._peer_messaging_enabled
         return await asyncio.to_thread(self._peer_messaging_resolver, conversation)
+
+    async def resolve_allow_terminals(self, conversation: Conversation) -> bool:
+        """Resolve whether *conversation*'s agent may use Omnigent terminal tools."""
+        if self._allow_terminals_resolver is None:
+            return True
+        return await asyncio.to_thread(self._allow_terminals_resolver, conversation)
 
     async def resolve_instructions_override(self, conversation: Conversation) -> str | None:
         """Resolve the owner's current saved prompt for every init entry point."""
@@ -517,6 +530,7 @@ class RunnerSessionInitializer:
         startup_control = self._startup_control(conversation)
         async with store_slots or nullcontext():
             peer = await self.resolve_peer_messaging(conversation)
+            allow_terminals = await self.resolve_allow_terminals(conversation)
         pkey = (runner_id, generation, conversation.id)
         effective_archive_states = archive_states or [runner_archive_state(conversation)]
         archive_key = tuple(
@@ -571,11 +585,16 @@ class RunnerSessionInitializer:
             and task.done()
             and not task.cancelled()
             and task.exception() is None
-            and self._applied_peer.get(pkey) is not None
-            and self._applied_peer[pkey] != peer
+            and (
+                (self._applied_peer.get(pkey) is not None and self._applied_peer[pkey] != peer)
+                or (
+                    self._applied_allow_terminals.get(pkey) is not None
+                    and self._applied_allow_terminals[pkey] != allow_terminals
+                )
+            )
         ):
-            # A flipped collaboration switch invalidates the cached success:
-            # drop it so this call posts a fresh envelope.
+            # A flipped collaboration or terminal-tools switch invalidates the
+            # cached success: drop it so this call posts a fresh envelope.
             self._tasks.pop(key, None)
             task = None
         if task is None and self._agent_store is not None:
@@ -614,6 +633,7 @@ class RunnerSessionInitializer:
                 pkey=pkey,
                 runner_id=runner_id,
                 peer=peer,
+                allow_terminals=allow_terminals,
                 timeout=timeout,
                 suppress_recovery_turn=suppress_recovery_turn,
                 archive_states=effective_archive_states,
@@ -640,6 +660,13 @@ class RunnerSessionInitializer:
             carried = pending[1]
         else:
             carried = self._applied_peer.get(pkey, peer)
+        pending_terms = self._pending_allow_terminals.get(pkey)
+        if created:
+            carried_allow_terminals = allow_terminals
+        elif pending_terms is not None and pending_terms[0] is task:
+            carried_allow_terminals = pending_terms[1]
+        else:
+            carried_allow_terminals = self._applied_allow_terminals.get(pkey, allow_terminals)
         response = await self._await_initialized(
             conversation,
             task,
@@ -648,7 +675,10 @@ class RunnerSessionInitializer:
             runner_client=runner_client,
             generation=generation,
         )
-        if not (200 <= response.status_code < 300 and carried != peer):
+        if not (
+            200 <= response.status_code < 300
+            and (carried != peer or carried_allow_terminals != allow_terminals)
+        ):
             return response
         # The awaited post carried a stale value: post this call's value,
         # reusing a retry another joined caller already started, and never
@@ -663,6 +693,7 @@ class RunnerSessionInitializer:
                 pkey=pkey,
                 runner_id=runner_id,
                 peer=peer,
+                allow_terminals=allow_terminals,
                 timeout=timeout,
                 suppress_recovery_turn=suppress_recovery_turn,
                 archive_states=effective_archive_states,
@@ -673,7 +704,11 @@ class RunnerSessionInitializer:
                 recovery_id=recovery_id,
                 recovery_prompt=recovery_prompt,
             )
-        elif current is not None and self._pending_peer.get(pkey) == (current, peer):
+        elif (
+            current is not None
+            and self._pending_peer.get(pkey) == (current, peer)
+            and self._pending_allow_terminals.get(pkey) == (current, allow_terminals)
+        ):
             retry = current
         else:
             return response
@@ -823,6 +858,7 @@ class RunnerSessionInitializer:
         pkey: tuple[str, int, str],
         runner_id: str,
         peer: bool,
+        allow_terminals: bool = True,
         timeout: float,
         suppress_recovery_turn: bool,
         archive_states: list[RunnerArchiveState],
@@ -859,6 +895,7 @@ class RunnerSessionInitializer:
                 suppress_recovery_turn=suppress_recovery_turn,
                 archive_states=archive_states,
                 peer_messaging_enabled=peer,
+                allow_terminals=allow_terminals,
                 global_instructions=global_instructions,
                 instructions_override=instructions_override,
                 project_code=project_code,
@@ -915,6 +952,7 @@ class RunnerSessionInitializer:
                     suppress_recovery_turn=suppress_recovery_turn,
                     archive_states=archive_states,
                     peer_messaging_enabled=peer,
+                    allow_terminals=allow_terminals,
                     global_instructions=global_instructions,
                     instructions_override=instructions_override,
                     project_code=project_code,
@@ -961,6 +999,7 @@ class RunnerSessionInitializer:
                     ]
             if 200 <= response.status_code < 300:
                 self._applied_peer[pkey] = peer
+                self._applied_allow_terminals[pkey] = allow_terminals
                 response.extensions[_CONFIRMED_PERMISSION_LABELS] = {
                     name: conversation.labels[name]
                     for name in (
@@ -978,11 +1017,15 @@ class RunnerSessionInitializer:
         )
         self._tasks[key] = task
         self._pending_peer[pkey] = (task, peer)
+        self._pending_allow_terminals[pkey] = (task, allow_terminals)
 
         def _drop_finished(done: asyncio.Task[httpx.Response]) -> None:
             pending = self._pending_peer.get(pkey)
             if pending is not None and pending[0] is done:
                 self._pending_peer.pop(pkey, None)
+            pending_terms = self._pending_allow_terminals.get(pkey)
+            if pending_terms is not None and pending_terms[0] is done:
+                self._pending_allow_terminals.pop(pkey, None)
             failed = done.cancelled() or done.exception() is not None
             if self._tasks.get(key) is not done:
                 return
@@ -1083,6 +1126,23 @@ class RunnerSessionInitializer:
             return False
         return current != await self.resolve_peer_messaging(conversation)
 
+    async def allow_terminals_flag_stale(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+    ) -> bool:
+        """Whether the current tunnel generation carries an outdated allow_terminals flag."""
+        runner_id = conversation.runner_id
+        if runner_id is None:
+            return False
+        generation = self.generation_for(runner_id, runner_client)
+        pkey = (runner_id, generation, conversation.id)
+        pending = self._pending_allow_terminals.get(pkey)
+        current = pending[1] if pending is not None else self._applied_allow_terminals.get(pkey)
+        if current is None:
+            return False
+        return current != await self.resolve_allow_terminals(conversation)
+
     def invalidate_session(
         self, session_id: str, *, runner_id: str | None = None
     ) -> list[asyncio.Task[httpx.Response]]:
@@ -1095,10 +1155,17 @@ class RunnerSessionInitializer:
                     task.cancel()
                     cancelled.append(task)
                 self._recovery_ids.pop(key, None)
-        for pkey in list(self._applied_peer.keys() | self._pending_peer.keys()):
+        for pkey in list(
+            self._applied_peer.keys()
+            | self._pending_peer.keys()
+            | self._applied_allow_terminals.keys()
+            | self._pending_allow_terminals.keys()
+        ):
             if pkey[2] == session_id and (runner_id is None or pkey[0] == runner_id):
                 self._applied_peer.pop(pkey, None)
                 self._pending_peer.pop(pkey, None)
+                self._applied_allow_terminals.pop(pkey, None)
+                self._pending_allow_terminals.pop(pkey, None)
         return cancelled
 
     async def _post_initialize(
@@ -1249,8 +1316,15 @@ class RunnerSessionInitializer:
             if not task.done():
                 task.cancel()
                 cancelled.append(task)
-        for pkey in list(self._applied_peer.keys() | self._pending_peer.keys()):
+        for pkey in list(
+            self._applied_peer.keys()
+            | self._pending_peer.keys()
+            | self._applied_allow_terminals.keys()
+            | self._pending_allow_terminals.keys()
+        ):
             if pkey[0] == runner_id and (generation is None or pkey[1] == generation):
                 self._applied_peer.pop(pkey, None)
                 self._pending_peer.pop(pkey, None)
+                self._applied_allow_terminals.pop(pkey, None)
+                self._pending_allow_terminals.pop(pkey, None)
         return cancelled

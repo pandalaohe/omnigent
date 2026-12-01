@@ -2352,6 +2352,13 @@ _session_peer_messaging_enabled_ref: dict[str, bool] = {}
 # from the init snapshot. A child shares its parent's runner, so this is
 # what hides sys_session_open from children on the runner surface.
 _session_open_enabled_ref: dict[str, bool] = {}
+# session_id → whether this session's agent may use Omnigent terminal tools (default on).
+_session_allow_terminals_ref: dict[str, bool] = {}
+
+
+def get_session_allow_terminals(session_id: str) -> bool:
+    """Return whether *session_id*'s agent may use terminal tools, defaulting on."""
+    return _session_allow_terminals_ref.get(session_id, True)
 
 
 def get_session_peer_messaging_enabled(session_id: str) -> bool:
@@ -2616,6 +2623,8 @@ def create_runner_app(
     # session_id → session-open flag (peer messaging on and top-level),
     # seeded from the same snapshot and cleared with the session.
     _session_open_enabled = _session_open_enabled_ref
+    # session_id → per-agent terminal tools switch from init snapshot / turn body (default on).
+    _session_allow_terminals = _session_allow_terminals_ref
     # Flows: MCP steps use this process's MCP manager; a running flow holds its children's wakes.
     from omnigent.runner.flows import hold_child_wake, set_runner_mcp_manager
 
@@ -4817,6 +4826,15 @@ def create_runner_app(
         _session_open_enabled[session_id] = (
             snapshot.peer_messaging_enabled and snapshot.parent_session_id is None
         )
+        if (
+            "allow_terminals" in snapshot.model_fields_set
+            or session_id not in _session_allow_terminals
+        ):
+            _session_allow_terminals[session_id] = snapshot.allow_terminals
+            from omnigent.harnesses.pi_native.bridge import sync_terminal_access_state
+
+            sync_terminal_access_state(session_id, allow_terminals=snapshot.allow_terminals)
+        _effective_allow_terminals = _session_allow_terminals[session_id]
         _session_project_code.setdefault(session_id, snapshot.project_code)
         _session_has_parent[session_id] = snapshot.parent_session_id is not None
         _session_global_instructions[session_id] = (
@@ -4840,6 +4858,7 @@ def create_runner_app(
         if _stale_relay is not None and (
             _stale_relay.peer_messaging_enabled != snapshot.peer_messaging_enabled
             or _stale_relay.session_open_enabled != _session_open_enabled[session_id]
+            or _stale_relay.allow_terminals != _effective_allow_terminals
         ):
             await _ensure_comment_relay_started(
                 session_id, explicit_bridge_dir=_stale_relay.bridge_dir
@@ -6844,6 +6863,7 @@ def create_runner_app(
         _session_reasoning_effort.pop(session_id, None)
         _session_peer_messaging_enabled.pop(session_id, None)
         _session_open_enabled.pop(session_id, None)
+        _session_allow_terminals.pop(session_id, None)
         _session_global_instructions.pop(session_id, None)
         _session_has_parent.pop(session_id, None)
         _session_instructions_overrides.pop(session_id, None)
@@ -10628,6 +10648,7 @@ def create_runner_app(
         # startup paths — all pass a bridge hint and take the branch below.
         peer_for_relay = _session_peer_messaging_enabled.get(session_id, False)
         open_for_relay = _session_open_enabled.get(session_id, False)
+        allow_terminals_for_relay = _session_allow_terminals.get(session_id, True)
         pi_scoped_relay = False
         relay_spec = _unwrap_spec_entry(spec_entry)
         scoped_only_tool_names: frozenset[str] = frozenset()
@@ -10637,6 +10658,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
+            and current.allow_terminals == allow_terminals_for_relay
             and (current.pi_scope_relay is not None) == pi_scoped_relay
             and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and current.workflows_enabled == workflows_enabled
@@ -10678,6 +10700,7 @@ def create_runner_app(
             and current.bridge_dir == bridge_dir
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
+            and current.allow_terminals == allow_terminals_for_relay
             and (current.pi_scope_relay is not None) == pi_scoped_relay
             and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and not (retry_mcp_discovery and current.mcp_discovery_failed)
@@ -10686,6 +10709,7 @@ def create_runner_app(
 
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
+            filter_terminal_tool_schemas,
             filter_workflow_tool_schemas,
         )
 
@@ -10714,6 +10738,9 @@ def create_runner_app(
                     }
                 )
         relay_schemas = filter_workflow_tool_schemas(relay_schemas, enabled=workflows_enabled)
+        relay_schemas = filter_terminal_tool_schemas(
+            relay_schemas, enabled=allow_terminals_for_relay
+        )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
         relay_schemas = await filter_native_relay_browser_tools(
@@ -10744,6 +10771,7 @@ def create_runner_app(
                 and current.bridge_dir == bridge_dir
                 and current.peer_messaging_enabled == peer_for_relay
                 and current.session_open_enabled == open_for_relay
+                and current.allow_terminals == allow_terminals_for_relay
                 and (current.pi_scope_relay is not None) == pi_scoped_relay
                 and current.relay.scoped_only_tool_names == scoped_only_tool_names
                 and not (retry_mcp_discovery and current.mcp_discovery_failed)
@@ -10998,6 +11026,7 @@ def create_runner_app(
             bridge_dir=bridge_dir,
             peer_messaging_enabled=peer_for_relay,
             session_open_enabled=open_for_relay,
+            allow_terminals=allow_terminals_for_relay,
             pi_scope_relay=pi_scope_relay,
             mcp_discovery_failed=mcp_discovery_failed,
             workflows_enabled=workflows_enabled,
@@ -11709,11 +11738,25 @@ def create_runner_app(
             else:
                 mcp_tools = list(_session_mcp_tool_schemas.get(conv, ()))
 
-        from omnigent.runner.tool_dispatch import filter_workflow_tool_schemas
+        if isinstance(msg_body.get("allow_terminals"), bool):
+            _session_allow_terminals[conv] = bool(msg_body["allow_terminals"])
+            from omnigent.harnesses.pi_native.bridge import sync_terminal_access_state
 
+            sync_terminal_access_state(conv, allow_terminals=_session_allow_terminals[conv])
+
+        from omnigent.runner.tool_dispatch import (
+            filter_terminal_tool_schemas,
+            filter_workflow_tool_schemas,
+        )
+
+        _turn_allow_terminals = _session_allow_terminals.get(conv, True)
         _spec_tools = filter_workflow_tool_schemas(
             builtin_tools + mcp_tools,
             enabled=await server_workflows_enabled(server_client),
+        )
+        _spec_tools = filter_terminal_tool_schemas(
+            _spec_tools,
+            enabled=_turn_allow_terminals,
         )
         # Request-driven harnesses should not advertise browser tools when no
         # renderer is subscribed. Native harnesses ignore this per-turn list
@@ -11729,6 +11772,8 @@ def create_runner_app(
 
         _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
+        if not _turn_allow_terminals:
+            _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
         if merged_tools:
             harness_body["tools"] = merged_tools
@@ -12485,6 +12530,19 @@ def create_runner_app(
                 else:
                     event_body["host_permission_full"] = False
             _inject_mcp_schemas(event_body, _mcp_schemas)
+            if not _session_allow_terminals.get(conv_id, True) and isinstance(
+                event_body.get("tools"), list
+            ):
+                from omnigent.runner.tool_dispatch import filter_terminal_tool_schemas
+
+                _filtered_event_tools = filter_terminal_tool_schemas(
+                    cast(list[_JsonObject], event_body["tools"]),
+                    enabled=False,
+                )
+                if _filtered_event_tools:
+                    event_body["tools"] = _filtered_event_tools
+                else:
+                    event_body.pop("tools", None)
             _dispatch_tasks: list[_asyncio.Task[object]] = []
             _dispatch_cancelled = (
                 conv_id in _interrupted_sessions and _turn_bind_epoch.get(conv_id) == stream_epoch
@@ -14428,6 +14486,22 @@ def create_runner_app(
                 return permission_refusal
             message_body = _TurnMessage(body, current_scheduled_run())
             message_body["conversation_id"] = conversation_id
+            _incoming_allow_terminals = message_body.pop("allow_terminals", None)
+            if isinstance(_incoming_allow_terminals, bool):
+                _session_allow_terminals[conversation_id] = _incoming_allow_terminals
+                from omnigent.harnesses.pi_native.bridge import sync_terminal_access_state
+
+                sync_terminal_access_state(
+                    conversation_id, allow_terminals=_incoming_allow_terminals
+                )
+                _incoming_relay = _session_comment_relays.get(conversation_id)
+                if (
+                    _incoming_relay is not None
+                    and _incoming_relay.allow_terminals != _incoming_allow_terminals
+                ):
+                    await _ensure_comment_relay_started(
+                        conversation_id, explicit_bridge_dir=_incoming_relay.bridge_dir
+                    )
             execution_claim = None
             if message_body.get("input_admission_required") is True:
                 from omnigent.entities.subagent_retry import RetryExecutionGuard

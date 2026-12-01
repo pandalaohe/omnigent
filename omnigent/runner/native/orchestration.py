@@ -3940,6 +3940,9 @@ async def _auto_create_pi_terminal(
         auth_headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     # Pi registers Omnigent tools at extension startup. Full-tier calls use
     # the session MCP proxy; scoped tiers use the authenticated Pi relay.
+    from omnigent.runner.app import get_session_allow_terminals
+
+    pi_allow_terminals = get_session_allow_terminals(session_id)
     pi_tools: list[_JsonObject] = []
     try:
         from omnigent.runner.journal_tools import server_workflows_enabled
@@ -3964,15 +3967,15 @@ async def _auto_create_pi_terminal(
             if pi_spec is not None
             else None
         )
-        pi_tools = build_native_relay_tool_schemas(
+        built_tools = build_native_relay_tool_schemas(
             pi_spec,
             peer_messaging_enabled=peer_messaging_enabled,
             session_open_enabled=session_open_enabled,
             skill_registry=skill_registry,
         )
-        pi_tools = filter_workflow_tool_schemas(pi_tools, enabled=workflows_enabled)
-        pi_tools = await filter_native_relay_browser_tools(
-            pi_tools, session_id=session_id, server_client=server_client
+        built_tools = filter_workflow_tool_schemas(built_tools, enabled=workflows_enabled)
+        built_tools = await filter_native_relay_browser_tools(
+            built_tools, session_id=session_id, server_client=server_client
         )
         if server_client is not None and pi_spec is not None:
             registry_servers = [
@@ -3981,7 +3984,8 @@ async def _auto_create_pi_terminal(
             if registry_servers:
                 registry_spec = dataclasses.replace(pi_spec, mcp_servers=registry_servers)
                 mcp = await ProxyMcpManager(session_id, server_client).schemas_for(registry_spec)
-                pi_tools.extend(mcp.schemas)
+                built_tools.extend(mcp.schemas)
+        pi_tools = built_tools
     except Exception:  # tool registration is additive
         _logger.warning(
             "Failed to build pi-native tool schemas for session %s",
@@ -4004,6 +4008,7 @@ async def _auto_create_pi_terminal(
         tools=pi_tools,
         startup_instructions=startup_instructions,
         usage_baseline=launch_config.native_usage_baseline,
+        allow_terminals=pi_allow_terminals,
     )
     pi_command = resolve_pi_executable()
     # One ``pi --version`` probe feeds both the floor gate and the --approve

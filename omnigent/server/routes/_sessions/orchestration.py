@@ -10223,9 +10223,13 @@ async def _ensure_runner_session_initialized(
             )
         else:
             from omnigent.server.feature_flags import Feature, resolve_feature_flags
+            from omnigent.server.routes._sessions.helpers import (
+                resolve_server_session_allow_terminals,
+            )
             from omnigent.version import VERSION
 
             global_instructions = await session_instructions_text(conv)
+            resolved_allow_terminals = await resolve_server_session_allow_terminals(conv)
             resp = await runner_client.post(
                 "/v1/sessions",
                 json=build_runner_session_init_payload(
@@ -10237,6 +10241,7 @@ async def _ensure_runner_session_initialized(
                     peer_messaging_enabled=resolve_feature_flags().enabled(
                         Feature.SESSION_PEER_MESSAGING
                     ),
+                    allow_terminals=resolved_allow_terminals,
                     global_instructions=global_instructions,
                 ),
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
@@ -11577,6 +11582,7 @@ async def _forward_event_to_runner(
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
+    allow_terminals: bool | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11806,6 +11812,8 @@ async def _forward_event_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
     }
+    if allow_terminals is not None:
+        runner_body["allow_terminals"] = allow_terminals
     runner_body.pop("workflow_run_id", None)
     if body.workflow_run_id is not None:
         runner_body["workflow_run_id"] = body.workflow_run_id
@@ -12201,6 +12209,16 @@ async def _forward_event_to_runner(
     _effective_harness = _routed_harness or conv.harness_override
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
+    if _routed_harness is not None and _routed_harness != "auto":
+        from omnigent.server.routes._sessions.helpers import (
+            resolve_server_session_allow_terminals,
+        )
+
+        _routed_allow_terminals = await resolve_server_session_allow_terminals(
+            conv, harness_override=_routed_harness
+        )
+        if _routed_allow_terminals is not None:
+            runner_body["allow_terminals"] = _routed_allow_terminals
 
     if persisted_items is None and not strict_steer:
         from omnigent.server.session_journal import require_current_workflow_run
@@ -12917,6 +12935,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
+    allow_terminals: bool | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13550,6 +13569,13 @@ async def _dispatch_session_event_to_runner_impl(
             if (current.runner_id, current.host_id) != (conv.runner_id, conv.host_id):
                 raise HTTPException(409, "Session binding changed; retry the message")
             conv = current
+        resolved_allow_terminals = allow_terminals
+        if resolved_allow_terminals is None:
+            from omnigent.server.routes._sessions.helpers import (
+                resolve_server_session_allow_terminals,
+            )
+
+            resolved_allow_terminals = await resolve_server_session_allow_terminals(conv)
         try:
             item_id = await _forward_event_to_runner(
                 session_id,
@@ -13572,6 +13598,7 @@ async def _dispatch_session_event_to_runner_impl(
                 startup_context=startup_input,
                 before_forward=before_forward,
                 delivery_outcome_out=sdk_delivery_outcomes,
+                allow_terminals=resolved_allow_terminals,
             )
         except _RunnerSubtreeCancelled as exc:
             return _SessionEventDispatchResult(
@@ -20166,6 +20193,38 @@ async def _handle_mcp_tools_call(
     from omnigent.server.registry_gateway import resolve_selected_registry_tool
 
     permission_harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
+    from omnigent.runner.tool_dispatch import _TERMINAL_TOOLS
+
+    if namespaced_name in _TERMINAL_TOOLS and request is not None:
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_store is not None:
+            from omnigent.agent_controls import (
+                allow_terminals_for_agent,
+                terminal_tools_disabled_message,
+            )
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+            from omnigent.server.session_collab import collab_owner_for
+
+            perm_store = getattr(request.app.state, "permission_store", None)
+            owner_id = await asyncio.to_thread(
+                collab_owner_for, conv, conversation_store, perm_store
+            )
+            owner_doc, unreadable = await asyncio.to_thread(
+                prefs_store.read_agent_controls,
+                owner_id or credential_user or RESERVED_USER_LOCAL,
+            )
+            terminal_harness = await asyncio.to_thread(
+                _resolve_harness,
+                conv,
+                agent_store=agent_store,
+                preserve_acp_namespace=True,
+            )
+            if not unreadable and not allow_terminals_for_agent(terminal_harness, owner_doc):
+                return _mcp_error_response(
+                    rpc_id,
+                    -32000,
+                    terminal_tools_disabled_message(terminal_harness),
+                )
     permission_call_id = params.get("_omnigent_permission_call_id") or operation_id
     if permission_call_id is None:
         permission_call_id = "mcp:" + uuid.uuid4().hex

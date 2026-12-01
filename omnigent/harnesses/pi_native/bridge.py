@@ -80,6 +80,7 @@ PERMISSION_EXPECTED_FILE = "permission_expected.json"
 PERMISSION_ACK_FILE = "permission_ack.json"
 PERMISSION_SWITCH_ACK_TIMEOUT_S = 5.0
 PERMISSION_TOOLS_FILE = "permission_tools.json"
+TERMINAL_ACCESS_FILE = "terminal_access.json"
 PI_PERMISSION_INSTALLATION_FIELDS = frozenset(
     {
         HOST_PERMISSION_STATE_FILE,
@@ -605,6 +606,24 @@ def _enqueue_payload(bridge_dir: Path, item_id: str, payload: _JsonObject) -> Pa
     return final_path
 
 
+def write_terminal_access_state(bridge_dir: Path, *, allow_terminals: bool) -> None:
+    """Atomically write the per-agent terminal access flag for a native Pi session."""
+    if not bridge_dir.is_dir():
+        return
+    _atomic_json(
+        bridge_dir / TERMINAL_ACCESS_FILE,
+        {"allow_terminals": bool(allow_terminals)},
+    )
+
+
+def sync_terminal_access_state(session_id: str, *, allow_terminals: bool) -> None:
+    """Update a live Pi session's bridge terminal-access flag if its bridge dir exists."""
+    write_terminal_access_state(
+        bridge_dir_for_session_id(session_id),
+        allow_terminals=allow_terminals,
+    )
+
+
 def write_extension_files(
     bridge_dir: Path,
     *,
@@ -615,6 +634,7 @@ def write_extension_files(
     tools: list[_JsonObject] | None = None,
     startup_instructions: str | None = None,
     usage_baseline: dict[str, int | float] | None = None,
+    allow_terminals: bool = True,
 ) -> tuple[Path, Path]:
     """
     Write the Pi extension and config used by a native Pi terminal.
@@ -648,6 +668,7 @@ def write_extension_files(
         "inboxDir": str(bridge_dir / _INBOX_DIR),
         "authHeaders": auth_headers or {},
         "tools": tools or [],
+        "allowTerminals": bool(allow_terminals),
         "planVisibleTools": list(
             plan_visible_tool_names(
                 [
@@ -693,6 +714,7 @@ def write_extension_files(
         extension=extension_path(bridge_dir),
     )
     _atomic_json(config_path(bridge_dir), payload)
+    write_terminal_access_state(bridge_dir, allow_terminals=allow_terminals)
     return extension_path(bridge_dir), config_path(bridge_dir)
 
 

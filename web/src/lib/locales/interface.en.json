@@ -75,5 +75,11 @@
   "agentControlsAllSupportedAgents": "All supported agents",
   "agentControlsAddTier": "Add tier",
   "agentControlsDeleteTier": "Delete tier",
-  "agentControlsClose": "Close"
+  "agentControlsClose": "Close",
+  "agentControlsAllowTerminals": "Allow terminal use",
+  "agentControlsAllowTerminalsScope": "All hosts",
+  "agentControlsAllowTerminalsDescription": "Applies on all hosts. Turning this off removes terminal launch, send, and access-request tools from this agent's sessions and refuses direct calls; existing per-terminal grants stay intact.",
+  "agentControlsAllowTerminalsEnabledStatus": "Saved · Terminal tools enabled",
+  "agentControlsAllowTerminalsDisabledStatus": "Saved · Terminal tools disabled",
+  "agentControlsRefreshFailed": "Could not refresh current agent settings before saving; retry."
 }

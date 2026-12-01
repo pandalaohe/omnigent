@@ -2753,6 +2753,21 @@ def create_app(
             preferences=user_preferences_store,
         )
 
+    def _allow_terminals(
+        conversation: Conversation, *, harness_override: str | None = None
+    ) -> bool:
+        from omnigent.server.routes._sessions.helpers import resolve_session_allow_terminals
+
+        return resolve_session_allow_terminals(
+            conversation,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            user_preferences_store=user_preferences_store,
+            harness_override=harness_override,
+        )
+
     from omnigent.server.model_resolution import resolve_session_model
 
     runner_session_initializer = RunnerSessionInitializer(
@@ -2779,6 +2794,7 @@ def create_app(
             permission_store=permission_store,
             prefs_store=user_preferences_store,
         ),
+        allow_terminals_resolver=_allow_terminals,
         startup_control_resolver=lambda conversation: (
             startup_policy is not None,
             active_startup_attempt(conversation.id) if startup_policy is not None else None,
@@ -4000,8 +4016,10 @@ def create_app(
     # tasks with no request in scope.
     set_server_host_registry(host_registry)
     from omnigent.server.routes._sessions.common import set_server_auth_provider
+    from omnigent.server.routes._sessions.helpers import set_server_allow_terminals_resolver
 
     set_server_auth_provider(auth_provider)
+    set_server_allow_terminals_resolver(_allow_terminals)
     # Mirror per-session live state (turn status, pending-approval count,
     # runner liveness) onto the conversations row so replicas that don't
     # hold a session's runner tunnel serve the same sidebar fields. The

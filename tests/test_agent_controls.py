@@ -625,3 +625,72 @@ def test_replace_claude_permission_args() -> None:
         ["--dangerously-skip-permissions", "--permission-mode=plan", "--print"],
         [],
     ) == ["--print"]
+
+
+def test_allow_terminals_validation_lenient_parse_and_snapshot() -> None:
+    from omnigent.agent_controls import (
+        agent_controls_snapshot,
+        allow_terminals_for_agent,
+        parse_agent_controls_lenient,
+        validate_agent_controls,
+    )
+
+    # Default is on for every harness when absent or unreadable.
+    assert allow_terminals_for_agent("pi-native", None) is True
+    assert allow_terminals_for_agent("claude-native", {"version": 1}) is True
+
+    # Sparse validation: False persists even without permission overrides; True is omitted.
+    off_doc = validate_agent_controls(
+        {
+            "version": 1,
+            "agents": {
+                "pi-native": {"allow_terminals": False},
+                "claude-native": {"allow_terminals": True},
+                "acp:custom-agent": {"allow_terminals": False},
+            },
+        }
+    )
+    assert off_doc == {
+        "version": 1,
+        "agents": {
+            "pi-native": {"allow_terminals": False},
+            "acp:custom-agent": {"allow_terminals": False},
+        },
+    }
+
+    assert allow_terminals_for_agent("pi-native", off_doc) is False
+    assert allow_terminals_for_agent("native-pi", off_doc) is False
+    assert allow_terminals_for_agent("pi", off_doc) is True
+    assert allow_terminals_for_agent("claude-native", off_doc) is True
+    assert allow_terminals_for_agent("acp:custom-agent", off_doc) is False
+    assert allow_terminals_for_agent("acp:other-agent", off_doc) is True
+
+    # Reject non-boolean values strictly (including ints 0/1).
+    for bad in ("false", 0, 1, None):
+        with pytest.raises(ValueError, match="allow_terminals must be a boolean"):
+            validate_agent_controls(
+                {"version": 1, "agents": {"pi-native": {"allow_terminals": bad}}}
+            )
+
+    # Lenient parse keeps allow_terminals: False without permission and ignores malformed values.
+    parsed, warnings = parse_agent_controls_lenient(
+        {
+            "version": 1,
+            "agents": {
+                "pi-native": {"allow_terminals": False},
+                "codex-native": {"allow_terminals": "no"},
+            },
+        }
+    )
+    assert parsed["agents"] == {"pi-native": {"allow_terminals": False}}
+    assert any("allow_terminals" in w for w in warnings)
+
+    # Snapshot exposes allow_terminals per agent without falsely marking permission customized.
+    snap = agent_controls_snapshot(off_doc)
+    assert snap["agents"]["pi-native"]["allow_terminals"] is False
+    assert snap["agents"]["pi-native"]["customized"] is False
+    assert snap["agents"]["claude-native"]["allow_terminals"] is True
+    assert snap["agents"]["acp:custom-agent"]["allow_terminals"] is False
+
+    unreadable_snap = agent_controls_snapshot(off_doc, unreadable=True)
+    assert unreadable_snap["agents"]["pi-native"]["allow_terminals"] is True
