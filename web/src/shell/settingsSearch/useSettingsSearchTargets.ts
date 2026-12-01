@@ -4,7 +4,7 @@ import { useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
 import { useShortcutPageGroups } from "@/components/KeyboardShortcutsDialog";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { effectiveShortcutPageRow, mergedChordMatcher } from "@/pages/settings/mergedShortcuts";
+import { effectiveShortcutPageGroups, mergedChordMatcher } from "@/pages/settings/mergedShortcuts";
 import { SETTINGS_ENTRIES } from "@/pages/settings/search/catalog";
 import { harnessOfSettingsEntry } from "@/pages/settings/search/catalog/harnesses";
 import {
@@ -65,21 +65,17 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
     });
     const resolvedEnvironment = { mac, native, desktopMenu, submitWithModEnter };
     const defaultContext = { submitWithModEnter, nativeShell: native };
+    const mergedPageGroups = effectiveShortcutPageGroups(shortcutGroups, {
+      environment: resolvedEnvironment,
+      defaultContext,
+    });
     const targets = settingsSearchTargets(
-      [...entries, ...shortcutSettingsEntries(shortcutGroups)],
+      [...entries, ...shortcutSettingsEntries(mergedPageGroups)],
       [...sections.values()].map((item) => ({ id: item.id, label: item.label })),
       availability,
     );
     const shortcutRows = new Map(
-      shortcutGroups.flatMap((group) =>
-        group.items.map(
-          (row) =>
-            [
-              row.shortcutId,
-              effectiveShortcutPageRow(row, { environment: resolvedEnvironment, defaultContext }),
-            ] as const,
-        ),
-      ),
+      mergedPageGroups.flatMap((group) => group.items.map((row) => [row.shortcutId, row] as const)),
     );
     const matchers: readonly SettingsSearchMatcher[] = [
       mergedChordMatcher(resolvedEnvironment, new Set(shortcutRows.keys()), defaultContext),

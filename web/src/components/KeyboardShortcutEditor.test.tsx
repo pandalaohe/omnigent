@@ -570,12 +570,14 @@ describe("KeyboardShortcutEditor", () => {
     fireEvent.change(search, { target: { value: "" } });
     expect(summaryFor("Terminal").open).toBe(true);
 
-    // Search opens Slash commands; folding it then refining the query re-opens it.
+    // Search opens Slash commands; folding it then refining or returning to the query re-opens it.
     fireEvent.change(search, { target: { value: "tab" } });
     expect(summaryFor("Slash commands").open).toBe(true);
     fireEvent.click(screen.getByText("Slash commands", { selector: "summary" }));
     expect(summaryFor("Slash commands").open).toBe(false);
     fireEvent.change(search, { target: { value: "apply" } });
+    expect(summaryFor("Slash commands").open).toBe(true);
+    fireEvent.change(search, { target: { value: "tab" } });
     expect(summaryFor("Slash commands").open).toBe(true);
   });
 

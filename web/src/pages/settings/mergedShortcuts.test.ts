@@ -9,6 +9,7 @@ import { type ShortcutPageContext, shortcutPageGroups } from "@/lib/shortcuts/sh
 
 import {
   buildMergedShortcutGroups,
+  effectiveShortcutPageGroups,
   effectiveShortcutPageRow,
   filterMergedShortcutGroups,
   findGroupIdForSettingsItem,
@@ -309,5 +310,24 @@ describe("mergedShortcuts", () => {
     const tabMatch = matcher("tab");
     const applyTarget = targets.find((target) => target.entry.shortcutId === "slash.apply")!;
     expect(tabMatch?.(applyTarget)).toEqual({ tier: BARE_KEY_TIER });
+
+    // Split Next suggestion (slash.next) is projected into global Settings search and matches Down Arrow.
+    const mergedGroups = effectiveShortcutPageGroups(pageGroups, {
+      environment: MAC_ENV,
+      defaultContext,
+      platform: "macos",
+    });
+    const mergedListed = new Set(
+      mergedGroups.flatMap((group) => group.items.map((row) => row.shortcutId)),
+    );
+    const mergedTargets = settingsSearchTargets(
+      shortcutSettingsEntries(mergedGroups),
+      [{ id: "shortcuts", label: "Keyboard shortcuts" }],
+      SHOWN_AVAILABILITY,
+    );
+    const mergedMatcher = mergedChordMatcher(MAC_ENV, mergedListed, defaultContext, "macos");
+    const nextTarget = mergedTargets.find((target) => target.entry.shortcutId === "slash.next")!;
+    expect(nextTarget).toBeDefined();
+    expect(mergedMatcher("down")?.(nextTarget)).toEqual({ tier: BARE_KEY_TIER });
   });
 });

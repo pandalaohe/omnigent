@@ -101,6 +101,7 @@ export const ACTION_TO_SHORTCUT_ID: Readonly<Partial<Record<ShortcutActionId, Sh
   splitTerminalColumns: "terminal.splitRight",
   splitTerminalRows: "terminal.splitDown",
   previousSuggestion: "slash.previous",
+  nextSuggestion: "slash.next",
   applySuggestion: "slash.apply",
   dismissSuggestions: "slash.dismiss",
   questionCardNextOrSubmit: "question.next",
@@ -119,6 +120,7 @@ const DIVERGENT_DEFAULT_ACTIONS: ReadonlySet<ShortcutActionId> = new Set([
   "archiveSession",
   "newBrowserTab",
   "previousSuggestion",
+  "nextSuggestion",
   "questionCardNextOrSubmit",
   "questionCardCancel",
 ]);
@@ -234,17 +236,50 @@ export function effectiveShortcutPageRow(
   if (!actionOverridesRegistryChord(actionId, platform, options.defaultContext)) {
     return row;
   }
+  const definition = DEFAULT_SHORTCUT_DEFINITIONS[actionId];
+  const label =
+    actionId === "previousSuggestion" || actionId === "nextSuggestion"
+      ? definition.label
+      : row.label;
   if (!isShortcutActionEnabled(actionId)) {
-    return { ...row, keys: [], alternateKeys: undefined };
+    return { ...row, label, keys: [], alternateKeys: undefined };
   }
   const effective = resolveShortcutBindings(actionId, platform, options.defaultContext);
   const keys = effective[0] ? shortcutBindingLabels(effective[0], platform) : [];
   const alternateKeys = effective[1] ? shortcutBindingLabels(effective[1], platform) : undefined;
   return {
     ...row,
+    label,
     keys,
     alternateKeys,
   };
+}
+
+/**
+ * Projects the merged Keyboard shortcuts groups into `ShortcutPageGroup[]` for global Settings
+ * search, so every anchored row (including split `slash.next` / Next suggestion) uses its live
+ * merged label, group, and key caps.
+ */
+export function effectiveShortcutPageGroups(
+  pageGroups: readonly ShortcutPageGroup[],
+  options: {
+    environment: Pick<ShortcutEnvironment, "mac">;
+    defaultContext: ShortcutDefaultContext;
+    platform?: ShortcutPlatform;
+  },
+): ShortcutPageGroup[] {
+  return buildMergedShortcutGroups(pageGroups).flatMap((group) => {
+    const items: ShortcutPageRow[] = [];
+    for (const item of group.items) {
+      if (item.kind === "readonly") {
+        items.push(item.row);
+      } else if (item.anchorRow) {
+        items.push(effectiveShortcutPageRow(item.anchorRow, options));
+      }
+    }
+    if (items.length === 0) return [];
+    return [{ title: group.label, ...(group.note ? { note: group.note } : {}), items }];
+  });
 }
 
 function matchesMenuAccelerator(

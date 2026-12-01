@@ -235,10 +235,18 @@ export function KeyboardShortcutEditor() {
   const mergedGroups = useMemo(() => buildMergedShortcutGroups(pageGroups), [pageGroups]);
 
   const [userOpenGroups, setUserOpenGroups] = useState<Record<string, boolean>>({});
-  const [searchFoldState, setSearchFoldState] = useState<{
-    filterKey: string;
-    folded: ReadonlySet<string>;
-  }>({ filterKey: "", folded: EMPTY_FOLDED_GROUPS });
+  const [searchFoldedGroups, setSearchFoldedGroups] =
+    useState<ReadonlySet<string>>(EMPTY_FOLDED_GROUPS);
+
+  const updateSearch = (value: string) => {
+    setSearch(value);
+    setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
+  };
+
+  const updateChangedOnly = (value: boolean) => {
+    setChangedOnly(value);
+    setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
+  };
 
   // A link to one shortcut, such as a Settings search result, clears filters on navigation and opens its group.
   const location = useLocation();
@@ -253,6 +261,7 @@ export function KeyboardShortcutEditor() {
     if (isNewNavigation) {
       setSearch("");
       setChangedOnly(false);
+      setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
       revealedLocationRef.current = { location, opened: false };
     }
     if (revealedLocationRef.current && !revealedLocationRef.current.opened) {
@@ -298,13 +307,10 @@ export function KeyboardShortcutEditor() {
 
   const trimmedSearch = search.trim();
   const forceOpen = trimmedSearch !== "" || changedOnly;
-  const filterKey = `${trimmedSearch}\u0000${changedOnly ? "1" : "0"}`;
-  const activeSearchFolded =
-    searchFoldState.filterKey === filterKey ? searchFoldState.folded : EMPTY_FOLDED_GROUPS;
 
   const isGroupOpen = (groupId: string) =>
     forceOpen
-      ? !activeSearchFolded.has(groupId)
+      ? !searchFoldedGroups.has(groupId)
       : (userOpenGroups[groupId] ?? DEFAULT_OPEN_SHORTCUT_GROUPS.has(groupId));
 
   const toggleGroup = (groupId: string) => {
@@ -321,13 +327,11 @@ export function KeyboardShortcutEditor() {
       }
     }
     if (forceOpen) {
-      setSearchFoldState((previous) => {
-        const currentFolded =
-          previous.filterKey === filterKey ? previous.folded : EMPTY_FOLDED_GROUPS;
-        const nextFolded = new Set(currentFolded);
+      setSearchFoldedGroups((previous) => {
+        const nextFolded = new Set(previous);
         if (nextOpen) nextFolded.delete(groupId);
         else nextFolded.add(groupId);
-        return { filterKey, folded: nextFolded };
+        return nextFolded;
       });
     } else {
       setUserOpenGroups((previous) => ({ ...previous, [groupId]: nextOpen }));
@@ -629,14 +633,14 @@ export function KeyboardShortcutEditor() {
               onFocus={stopRecording}
               onChange={(event) => {
                 stopRecording();
-                setSearch(event.target.value);
+                updateSearch(event.target.value);
               }}
               onKeyDown={(event) => {
                 // An IME's Escape cancels its composition, not the committed query.
                 if (event.key === "Escape" && search !== "" && !isImeCompositionKeyEvent(event)) {
                   event.preventDefault();
                   stopRecording();
-                  setSearch("");
+                  updateSearch("");
                 }
               }}
               {...settingsControlProps(SHORTCUTS_SEARCH_ENTRY, "search")}
@@ -652,7 +656,7 @@ export function KeyboardShortcutEditor() {
             checked={changedOnly}
             onCheckedChange={(value) => {
               stopRecording();
-              setChangedOnly(value);
+              updateChangedOnly(value);
             }}
           />
           Changed only

@@ -15,7 +15,8 @@ import {
 } from "@/lib/keyboardShortcutPreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { shortcutPageGroups } from "@/lib/shortcuts/shortcutPage";
-import { searchSettings } from "@/pages/settings/search/settingsSearchIndex";
+import { effectiveShortcutPageGroups } from "@/pages/settings/mergedShortcuts";
+import { searchSettings, settingsSearchPath } from "@/pages/settings/search/settingsSearchIndex";
 
 import { useSettingsSearchTargets } from "./useSettingsSearchTargets";
 
@@ -42,11 +43,15 @@ function searchTargets(info: ServerInfo | "loading" = "loading") {
   return renderHook(() => useSettingsSearchTargets(), { wrapper }).result.current;
 }
 
-/** The shortcut of every row the Keyboard shortcuts page lists, read from the page itself. */
+/** The shortcut of every row the merged Keyboard shortcuts page lists. */
 function pageShortcutIds(info: ServerInfo | "loading") {
   const wrapper = settingsWrapper(info);
   const context = renderHook(() => useShortcutPageContext(), { wrapper }).result.current;
-  return shortcutPageGroups(context).flatMap((group) => group.items.map((row) => row.shortcutId));
+  const groups = effectiveShortcutPageGroups(shortcutPageGroups(context), {
+    environment: { mac: false },
+    defaultContext: { submitWithModEnter: context.submitWithModEnter, nativeShell: context.native },
+  });
+  return groups.flatMap((group) => group.items.map((row) => row.shortcutId));
 }
 
 /** The harnesses search offers a row of, by their entries' harness. */
@@ -86,12 +91,26 @@ describe("useSettingsSearchTargets and harness curation", () => {
 
 describe("useSettingsSearchTargets and the Keyboard shortcuts page", () => {
   it("offers every row the page lists, the composer's keys included", () => {
-    const { targets, shortcutRows } = searchTargets();
+    const { targets, shortcutRows, matchers } = searchTargets();
     const shortcutIds = targets.flatMap((target) => target.entry.shortcutId ?? []);
     expect(shortcutIds.toSorted()).toEqual(pageShortcutIds("loading").toSorted());
     expect([...shortcutRows.keys()].toSorted()).toEqual(shortcutIds.toSorted());
     expect(shortcutIds).toEqual(
-      expect.arrayContaining(["composer.send", "slash.apply", "response.stop"]),
+      expect.arrayContaining([
+        "composer.send",
+        "slash.previous",
+        "slash.next",
+        "slash.apply",
+        "response.stop",
+      ]),
+    );
+    const downResults = searchSettings("down", targets, matchers);
+    const nextSuggestion = downResults.find(
+      (result) => result.target.entry.shortcutId === "slash.next",
+    );
+    expect(nextSuggestion).toBeDefined();
+    expect(settingsSearchPath(nextSuggestion!.target)).toBe(
+      "/settings/shortcuts#shortcut.slash.next",
     );
   });
 
@@ -116,7 +135,9 @@ describe("useSettingsSearchTargets and the Keyboard shortcuts page", () => {
   });
 
   describe("when a shortcut is rebound while Settings is open", () => {
-    afterEach(() => resetShortcutPreference("commandPalette"));
+    afterEach(() => {
+      act(() => resetShortcutPreference("commandPalette"));
+    });
 
     it("updates shortcut key caps and chord ranking to the new binding", () => {
       Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
