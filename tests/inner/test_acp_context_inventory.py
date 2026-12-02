@@ -37,7 +37,9 @@ def owner(request, monkeypatch, tmp_path):
         executor, "_build_spawn_env", AsyncMock(return_value={}) if family == "qwen" else dict
     )
     if isinstance(executor, AcpExecutor):
-        monkeypatch.setattr(executor, "_sandbox_launch", lambda _: ("fake-acp", []))
+        monkeypatch.setattr(
+            executor, "_sandbox_launch", lambda _, *, resolved_argv=None: ("fake-acp", [])
+        )
     else:
         monkeypatch.setattr(executor, "_sandbox_launch_path", lambda _: "fake-acp")
     spawn = AsyncMock()
@@ -60,6 +62,7 @@ def process():
         await asyncio.Event().wait()
 
     return SimpleNamespace(
+        pid=None,
         returncode=None,
         stdout=SimpleNamespace(readline=wait_line),
         stderr=SimpleNamespace(readline=wait_line),

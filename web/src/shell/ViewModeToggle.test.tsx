@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
@@ -347,13 +347,17 @@ describe("ViewModeToggle in the chat pane's strip", () => {
 
   it("draws a recessed track sized to the strip's row, with the active segment lit", () => {
     renderPaneToggle(makeCtx({ view: "terminal" }));
-    const track = screen.getByRole("group", { name: "Switch between chat and terminal" });
-    expect(track).toHaveAttribute("data-variant", "pane");
-    expect(track).toHaveClass("view-mode-track");
+    const toggle = screen.getByTestId("view-mode-toggle");
+    expect(toggle).toHaveAttribute("data-variant", "pane");
+    const track = within(toggle).getByRole("radiogroup", {
+      name: "Switch between chat and terminal",
+    });
+    expect(track).toHaveClass("view-mode-track", "h-6");
     expect(track).not.toHaveClass("w-[74px]");
-    expect(terminalSegment()).toHaveAttribute("data-active");
-    expect(terminalSegment()).toHaveClass("view-mode-segment", "h-5");
-    expect(chatSegment()).not.toHaveAttribute("data-active");
+    expect(
+      within(track).getByRole("radio", { name: "Terminal view", checked: true }),
+    ).toBeVisible();
+    expect(within(track).getByRole("radio", { name: "Chat view", checked: false })).toBeVisible();
   });
 
   it("switches views as the header's switch does", () => {
