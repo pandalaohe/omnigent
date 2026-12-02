@@ -237,4 +237,33 @@ describe("ModelResolutionChip", () => {
     fireEvent.click(screen.getByTestId("model-resolution-warning"));
     expect(screen.queryByText("requested/a → resolved/b")).toBeNull();
   });
+
+  it("does not say launched B when a different model C launched (M5)", () => {
+    render(
+      <ModelResolutionChip
+        session={{
+          harness: "codex",
+          requested: "requested/a",
+          launched: "other/c",
+          running: "other/c",
+          labels: {
+            "omnigent.model_resolution": JSON.stringify([
+              {
+                setting: "session",
+                saved: "requested/a",
+                target: "old/b",
+                model: "new/b",
+                outcome: "mapped",
+                host: "host-a",
+              },
+            ]),
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("model-resolution-warning"));
+    expect(screen.getByText("requested/a → old/b (new/b)")).toBeInTheDocument();
+    expect(screen.queryByText(/launched new\/b/)).toBeNull();
+  });
 });

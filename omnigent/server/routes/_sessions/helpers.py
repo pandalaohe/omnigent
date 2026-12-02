@@ -2777,6 +2777,7 @@ def _resolve_llm_model(
     *,
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
+    include_executor: bool = False,
 ) -> str | None:
     """
     Resolve the LLM model identifier from a conversation's agent spec.
@@ -2788,6 +2789,8 @@ def _resolve_llm_model(
     :param conv: The conversation entity, or ``None``.
     :param agent_store: Optional store for resolving the bound agent.
     :param agent_cache: Optional cache for loading the bound agent spec.
+    :param include_executor: Also fall back to ``spec.executor.model`` when
+        ``spec.llm`` is absent or unset.
     :returns: Model string (e.g. ``"databricks-gpt-5-5"``), or
         ``None`` when unavailable.
     """
@@ -2813,7 +2816,9 @@ def _resolve_llm_model(
         loaded = agent_cache.load(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         )
-        return loaded.spec.llm.model if loaded.spec.llm else None
+        return (loaded.spec.llm.model if loaded.spec.llm else None) or (
+            loaded.spec.executor.model if include_executor else None
+        )
     # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
     except (
         KeyError,
@@ -14476,7 +14481,10 @@ def _reject_reserved_cost_control_label_seed(labels: dict[str, str]) -> None:
 
 
 def _reject_server_reserved_label_seed(
-    labels: dict[str, str] | None, *, at_creation: bool = False
+    labels: dict[str, str] | None,
+    *,
+    at_creation: bool = False,
+    allow_model_resolution: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -14499,7 +14507,7 @@ def _reject_server_reserved_label_seed(
         ACP_SESSION_MODE_SELECTION_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
-    from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+    from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL, RESOLUTION_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
         HISTORY_CLEAR_AFTER_LABEL_KEY,
@@ -14521,6 +14529,16 @@ def _reject_server_reserved_label_seed(
     if any(_may_collate_to(key, LAUNCHED_MODEL_LABEL, prefix=False) for key in labels):
         raise OmnigentError(
             f"label {LAUNCHED_MODEL_LABEL!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    if not allow_model_resolution and any(
+        _may_collate_to(key, RESOLUTION_LABEL, prefix=False)
+        or _may_collate_to(key, f"{RESOLUTION_LABEL}.", prefix=True)
+        for key in labels
+    ):
+        raise OmnigentError(
+            f"label {RESOLUTION_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -15350,10 +15368,10 @@ def _persist_stored_session_bundle(
     inference_kwargs: dict[str, Any] = {}
     if inference_snapshot is not None:
         inference_kwargs["inference_snapshot"] = inference_snapshot
-    if inference_model is not None:
-        inference_kwargs["model_override"] = inference_model
-    elif metadata.model_override is not None:
+    if metadata.model_override is not None:
         inference_kwargs["model_override"] = metadata.model_override
+    elif inference_model is not None:
+        inference_kwargs["model_override"] = inference_model
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -15467,9 +15485,9 @@ def _persist_session_for_uploaded_agent(
             **project_owner_kwargs,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
-            model_override=inference_model
-            if inference_model is not None
-            else metadata.model_override,
+            model_override=metadata.model_override
+            if metadata.model_override is not None
+            else inference_model,
         )
     except IntegrityError as exc:
         raise OmnigentError(

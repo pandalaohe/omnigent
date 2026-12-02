@@ -339,7 +339,11 @@ def resolve_calling(
     notes = ()
     if evidence is not None:
         model = evidence.model
-        if evidence.model != evidence.saved or evidence.outcome == "missing":
+        if (
+            evidence.model != evidence.saved
+            or evidence.outcome == "missing"
+            or (evidence.target is not None and evidence.outcome == "unverified")
+        ):
             note = {
                 "setting": model_source,
                 "saved": evidence.saved,
@@ -723,14 +727,19 @@ def check_calling_defaults(
         if readiness is not None:
             problems.append(readiness)
     ev = resolution.model_resolution
-    if ev is not None and ev.target and ev.outcome == "missing":
+    if ev is not None and ev.target and ev.outcome in {"missing", "unverified"}:
+        reason = (
+            f"could not be verified on host {host_id!r} ({resolution.harness or ''}) because "
+            "no model catalog is available"
+            if ev.outcome == "unverified"
+            else f"is not offered by host {host_id!r} ({resolution.harness or ''})"
+        )
         problems.append(
             {
                 "field": "model",
                 "setting": sources.get("model", "none"),
                 "message": (
-                    f"Model {ev.target!r} (from mapping {ev.saved} \u2192 {ev.target}) "
-                    f"is not offered by host {host_id!r} ({resolution.harness or ''})."
+                    f"Model {ev.target!r} (from mapping {ev.saved} \u2192 {ev.target}) {reason}."
                 ),
             }
         )
@@ -745,7 +754,7 @@ def check_calling_defaults(
             host_id=host_id,
             project_name=project_name,
             row_id=ev.row_id if ev else None,
-            allow_unknown_model=ev is not None and ev.outcome == "missing",
+            allow_unknown_model=ev is not None and ev.outcome in {"missing", "unverified"},
         )
     )
     return problems

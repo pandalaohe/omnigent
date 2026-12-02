@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -81,32 +82,44 @@ def selected_catalog_model(catalog: dict[str, Any], model: str | None) -> str:
 def _managed_model_candidate(
     *,
     model_override: str | None,
+    spec_model: str | None = None,
     default_model: str | None,
     labels: dict[str, str] | None,
+    controls_doc: dict[str, Any] | None = None,
+    groups: Mapping[str, frozenset[str]] | None = None,
+    harness: str | None = None,
 ) -> tuple[str | None, str, dict[str, str] | None]:
     """Recover the unmapped candidate before validating against the managed catalog."""
-    if model_override is None:
-        return (
-            default_model if isinstance(default_model, str) and default_model.strip() else None,
-            "provider_default",
-            None,
-        )
-    if labels:
-        from omnigent.server.model_resolution import notes_from_labels
+    if model_override is not None:
+        if labels:
+            from omnigent.server.model_resolution import notes_from_labels
 
-        for note in reversed(notes_from_labels(labels)):
-            setting = note.get("setting")
-            if isinstance(setting, str) and setting.startswith("member:"):
-                continue
-            saved = note.get("saved")
-            if (
-                note.get("outcome") == "mapped"
-                and note.get("model") == model_override
-                and isinstance(saved, str)
-                and saved.strip()
-            ):
-                return saved.strip(), setting or "explicit", note
-    return model_override, "explicit", None
+            for note in reversed(notes_from_labels(labels)):
+                setting = note.get("setting")
+                if isinstance(setting, str) and setting.startswith("member:"):
+                    continue
+                saved = note.get("saved")
+                if (
+                    note.get("outcome") == "mapped"
+                    and note.get("model") == model_override
+                    and isinstance(saved, str)
+                    and saved.strip()
+                ):
+                    return saved.strip(), setting or "explicit", note
+        return model_override, "explicit", None
+    if spec_model and harness:
+        from omnigent.agent_controls import effective_controls
+
+        if (
+            effective_controls(harness, controls_doc, provider_groups=groups).map_model(spec_model)
+            != spec_model
+        ):
+            return spec_model, "agent_default", None
+    return (
+        default_model if isinstance(default_model, str) and default_model.strip() else None,
+        "provider_default",
+        None,
+    )
 
 
 async def prepare_create_inference(
@@ -160,34 +173,30 @@ async def prepare_create_inference(
             "Choose a harness to use the parent session's saved inference providers",
             code=ErrorCode.INVALID_INPUT,
         )
-    if not configured_snapshot(snapshot):
-        return snapshot, model_override
-    assert snapshot is not None
-    resolve_bound_provider(snapshot["runtime_config"], harness, spec.executor.auth)
-    if spec.executor.profile:
-        raise OmnigentError(
-            "The agent's Databricks profile conflicts with the configured harness provider",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    if getattr(body, "cost_control_mode_override", None) == "on" or harness_override == "auto":
-        raise OmnigentError(
-            "Automatic provider routing is unavailable for a bound inference profile",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    catalog = await inference_service(request).catalog(snapshot)
-    snapshot["catalog"] = catalog
-    if catalog.get("status") != "ready":
+    if getattr(body, "sub_agent_name", None):
+        if not configured_snapshot(snapshot):
+            return snapshot, model_override
+        assert snapshot is not None
+        resolve_bound_provider(snapshot["runtime_config"], harness, spec.executor.auth)
+        if spec.executor.profile:
+            raise OmnigentError(
+                "The agent's Databricks profile conflicts with the configured harness provider",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if getattr(body, "cost_control_mode_override", None) == "on" or harness_override == "auto":
+            raise OmnigentError(
+                "Automatic provider routing is unavailable for a bound inference profile",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        catalog = await inference_service(request).catalog(snapshot)
+        snapshot["catalog"] = catalog
         return snapshot, selected_catalog_model(catalog, model_override)
 
-    effective_harness = snapshot.get("harness") or harness
-    candidate, setting, prior_note = _managed_model_candidate(
-        model_override=model_override,
-        default_model=catalog.get("default_model"),
-        labels=labels,
-    )
-    resolved_model = candidate
     prefs_store = getattr(request.app.state, "user_preferences_store", None)
-    if candidate and (prefs_store is not None or prior_note is not None):
+    spec_model = spec.executor.model or (spec.llm.model if spec.llm is not None else None)
+    if not configured_snapshot(snapshot):
+        if body.host_type != "managed":
+            return snapshot, model_override
         from omnigent.agent_controls import effective_controls
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.model_resolution import (
@@ -207,6 +216,134 @@ async def prepare_create_inference(
         groups = await asyncio.to_thread(
             read_provider_groups, prefs_store, user_id or RESERVED_USER_LOCAL
         )
+        candidate, setting, prior_note = _managed_model_candidate(
+            model_override=model_override,
+            spec_model=spec_model,
+            default_model=None,
+            labels=labels,
+            controls_doc=controls_doc,
+            groups=groups,
+            harness=harness,
+        )
+        mapped_target = (
+            effective_controls(harness, controls_doc, provider_groups=groups).map_model(candidate)
+            if candidate
+            else candidate
+        )
+        if not candidate or (mapped_target == candidate and prior_note is None):
+            return snapshot, model_override
+        sandbox_cat = await resolve_sandbox_catalog(
+            request.app.state,
+            provider=body.sandbox_provider,
+            harness=harness,
+            user_id=user_id,
+            spec=spec,
+            auth=spec.executor.auth,
+            service=inference_service(request),
+        )
+        if sandbox_cat.get("status") != "ready":
+            reason = sandbox_cat.get("error") or "no configured model list is available."
+            raise OmnigentError(
+                f"Model {mapped_target!r} (from mapping {candidate} \u2192 {mapped_target}) "
+                f"could not be verified: {reason}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        context = ResolutionContext(
+            getattr(body, "host_id", None) or "",
+            {harness: {"models": sandbox_cat.get("models", [])}},
+            groups,
+            controls=controls_doc,
+        )
+        resolution = context.resolve(harness, candidate, setting)
+        if resolution.target is not None and resolution.outcome in {"missing", "unverified"}:
+            raise OmnigentError(
+                f"Model {resolution.target!r} (from mapping {resolution.saved} \u2192 "
+                f"{resolution.target}) is not in this session's configured model list",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if labels is not None:
+            kept_member_notes = [
+                note
+                for note in notes_from_labels(labels)
+                if isinstance(note.get("setting"), str) and note["setting"].startswith("member:")
+            ]
+            for key in list(labels):
+                if key == "omnigent.model_resolution" or key.startswith(
+                    "omnigent.model_resolution."
+                ):
+                    labels.pop(key, None)
+            merged_notes = [*kept_member_notes, *(note.payload() for note in context.notes)]
+            if merged_notes:
+                labels.update(resolution_labels(merged_notes))
+        if warnings is not None:
+            for text in context.warnings():
+                if text not in warnings:
+                    warnings.append(text)
+        return snapshot, resolution.model
+    assert snapshot is not None
+    resolve_bound_provider(snapshot["runtime_config"], harness, spec.executor.auth)
+    if spec.executor.profile:
+        raise OmnigentError(
+            "The agent's Databricks profile conflicts with the configured harness provider",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if getattr(body, "cost_control_mode_override", None) == "on" or harness_override == "auto":
+        raise OmnigentError(
+            "Automatic provider routing is unavailable for a bound inference profile",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    catalog = await inference_service(request).catalog(snapshot)
+    snapshot["catalog"] = catalog
+    effective_harness = snapshot.get("harness") or harness
+    from omnigent.agent_controls import effective_controls
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.model_resolution import (
+        ResolutionContext,
+        notes_from_labels,
+        read_provider_groups,
+        resolution_labels,
+    )
+
+    controls_doc = None
+    if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        raw_controls, unreadable = await asyncio.to_thread(
+            prefs_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
+        )
+        if not unreadable:
+            controls_doc = raw_controls
+    groups = await asyncio.to_thread(
+        read_provider_groups, prefs_store, user_id or RESERVED_USER_LOCAL
+    )
+    candidate, setting, prior_note = _managed_model_candidate(
+        model_override=model_override,
+        spec_model=spec_model,
+        default_model=catalog.get("default_model"),
+        labels=labels,
+        controls_doc=controls_doc,
+        groups=groups,
+        harness=effective_harness,
+    )
+    if catalog.get("status") != "ready":
+        if candidate and (
+            effective_controls(effective_harness, controls_doc, provider_groups=groups).map_model(
+                candidate
+            )
+            != candidate
+            or prior_note is not None
+        ):
+            mapped = effective_controls(
+                effective_harness, controls_doc, provider_groups=groups
+            ).map_model(candidate)
+            reason = catalog.get("error") or "no configured model list is available."
+            raise OmnigentError(
+                f"Model {mapped!r} (from mapping {candidate} \u2192 {mapped}) "
+                f"could not be verified: {reason}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return snapshot, selected_catalog_model(catalog, model_override)
+
+    resolved_model = candidate
+    if candidate and (prefs_store is not None or prior_note is not None):
         context = ResolutionContext(
             getattr(body, "host_id", None) or "",
             {effective_harness: {"models": catalog.get("models", [])}},
@@ -218,7 +355,7 @@ async def prepare_create_inference(
         ).map_model(candidate)
         if mapped_target != candidate or prior_note is not None:
             resolution = context.resolve(effective_harness, candidate, setting)
-            if resolution.target is not None and resolution.outcome == "missing":
+            if resolution.target is not None and resolution.outcome in {"missing", "unverified"}:
                 raise OmnigentError(
                     f"Model {resolution.target!r} (from mapping {resolution.saved} \u2192 "
                     f"{resolution.target}) is not in this session's configured model list",
@@ -246,6 +383,95 @@ async def prepare_create_inference(
                         warnings.append(text)
     selected = selected_catalog_model(catalog, resolved_model)
     return snapshot, selected
+
+
+async def resolve_sandbox_catalog(
+    app_state: Any,
+    *,
+    provider: str | None,
+    harness: str,
+    user_id: str | None,
+    spec: Any = None,
+    auth: Any = None,
+    service: Any = None,
+) -> dict[str, Any]:
+    """Resolve the managed sandbox provider's model catalog for one harness/agent."""
+    if service is None:
+        from omnigent.server.inference_catalog import SandboxInferenceService
+
+        service = getattr(app_state, "inference_catalog", None)
+        if service is None:
+            service = SandboxInferenceService(app_state)
+            app_state.inference_catalog = service
+    try:
+        snapshot = await service.prepare(provider, harness, user_id, agent_auth=auth)
+        if snapshot is not None:
+            return snapshot["catalog"]
+    except (OmnigentError, ValueError) as exc:
+        return {
+            "configured": True,
+            "models": [],
+            "configuration_revision": None,
+            "provider_label": None,
+            "default_model": None,
+            "status": "unavailable",
+            "error": exc.message
+            if isinstance(exc, OmnigentError)
+            else "Invalid inference configuration",
+        }
+    result: dict[str, Any] = {
+        "configured": False,
+        "models": [],
+        "configuration_revision": None,
+        "provider_label": None,
+        "default_model": None,
+        "status": "unconfigured",
+    }
+    deployment = getattr(app_state, "sandbox_config", None)
+    target = deployment.for_provider(provider) if deployment is not None else None
+    # An agent's own provider takes precedence over the sandbox's default catalog.
+    if target is None or not target.managed_launch_supported or auth is not None:
+        return result
+    if spec is not None and (spec.executor.config.get("profile") or spec.executor.profile):
+        return result
+    ambient = await service.ambient_catalog(provider, harness, user_id)
+    if ambient is not None:
+        return ambient
+    if target.default_model_options is not None:
+        result["provider_label"] = "AI Gateway"
+        try:
+            rows = await asyncio.wait_for(
+                target.default_model_options(harness, user_id),
+                timeout=_DEFAULT_MODEL_OPTIONS_TIMEOUT_S,
+            )
+            if not all(isinstance(row.get("id"), str) and row["id"] for row in rows):
+                raise ValueError("default_model_options rows must carry a model id")
+            # Advisory rows never carry a default marker; Default stays a separate row.
+            models = [{**row, "isDefault": False} for row in rows]
+            result.update(models=models, status="ready" if models else "empty")
+            if not models:
+                result["error"] = "The gateway lists no usable models for this harness."
+        except NoReachableModels as exc:
+            reason = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ""
+            reason = reason.strip()[:_NO_REACHABLE_MODELS_REASON_MAX_CHARS]
+            _logger.info(
+                "Sandbox provider reports no reachable models for %s/%s: %s",
+                provider,
+                harness,
+                reason or "(no reason)",
+            )
+            result["status"] = "unsupported"
+            if reason:
+                result["error"] = reason
+        except Exception:
+            _logger.warning(
+                "AI Gateway model preview failed for %s/%s", provider, harness, exc_info=True
+            )
+            result.update(
+                status="unavailable",
+                error="Could not load AI Gateway models. You can use Default.",
+            )
+    return result
 
 
 async def validate_saved_selection(
@@ -305,76 +531,14 @@ def create_sandbox_inference_router(
             ).spec
             harness = actual_harness(spec, harness)
             auth = spec.executor.auth
-        try:
-            snapshot = await inference_service(request).prepare(
-                provider, harness, user_id, agent_auth=auth
-            )
-            if snapshot is not None:
-                return snapshot["catalog"]
-        except (OmnigentError, ValueError) as exc:
-            return {
-                "configured": True,
-                "models": [],
-                "configuration_revision": None,
-                "provider_label": None,
-                "default_model": None,
-                "status": "unavailable",
-                "error": exc.message
-                if isinstance(exc, OmnigentError)
-                else "Invalid inference configuration",
-            }
-        result: dict[str, Any] = {
-            "configured": False,
-            "models": [],
-            "configuration_revision": None,
-            "provider_label": None,
-            "default_model": None,
-            "status": "unconfigured",
-        }
-        deployment = getattr(request.app.state, "sandbox_config", None)
-        target = deployment.for_provider(provider) if deployment is not None else None
-        # An agent's own provider takes precedence over the sandbox's default catalog.
-        if target is None or not target.managed_launch_supported or auth is not None:
-            return result
-        if spec is not None and (spec.executor.config.get("profile") or spec.executor.profile):
-            return result
-        ambient = await inference_service(request).ambient_catalog(provider, harness, user_id)
-        if ambient is not None:
-            return ambient
-        if target.default_model_options is not None:
-            result["provider_label"] = "AI Gateway"
-            try:
-                rows = await asyncio.wait_for(
-                    target.default_model_options(harness, user_id),
-                    timeout=_DEFAULT_MODEL_OPTIONS_TIMEOUT_S,
-                )
-                if not all(isinstance(row.get("id"), str) and row["id"] for row in rows):
-                    raise ValueError("default_model_options rows must carry a model id")
-                # Advisory rows never carry a default marker; Default stays a separate row.
-                models = [{**row, "isDefault": False} for row in rows]
-                result.update(models=models, status="ready" if models else "empty")
-                if not models:
-                    result["error"] = "The gateway lists no usable models for this harness."
-            except NoReachableModels as exc:
-                reason = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ""
-                reason = reason.strip()[:_NO_REACHABLE_MODELS_REASON_MAX_CHARS]
-                _logger.info(
-                    "Sandbox provider reports no reachable models for %s/%s: %s",
-                    provider,
-                    harness,
-                    reason or "(no reason)",
-                )
-                result["status"] = "unsupported"
-                if reason:
-                    result["error"] = reason
-            except Exception:
-                _logger.warning(
-                    "AI Gateway model preview failed for %s/%s", provider, harness, exc_info=True
-                )
-                result.update(
-                    status="unavailable",
-                    error="Could not load AI Gateway models. You can use Default.",
-                )
-        return result
+        return await resolve_sandbox_catalog(
+            request.app.state,
+            provider=provider,
+            harness=harness,
+            user_id=user_id,
+            spec=spec,
+            auth=auth,
+            service=inference_service(request),
+        )
 
     return router

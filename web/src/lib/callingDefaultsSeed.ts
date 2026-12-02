@@ -272,13 +272,22 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   // Effort and speed belong to the concrete catalog row; only map a Default
   // when the server itself resolves a concrete default model on create.
   const defaultCatalogModelId = catalog?.models.find((row) => row.isDefault)?.id ?? null;
-  const serverDefaultModel = resolution.sources.model === "agent_default" ? resolution.model : null;
+  const serverDefaultModel =
+    resolution.default_model ??
+    (resolution.sources.model === "agent_default" ? resolution.model : null);
+  const resolvedDefaultCatalogModel = serverDefaultModel
+    ? (catalog?.models.find(
+        (row) => row.id === serverDefaultModel || row.model === serverDefaultModel,
+      )?.id ?? serverDefaultModel)
+    : null;
   const catalogSelectionModel =
     model !== null
       ? modelFromResolution
         ? (resolution.model ?? effectiveModelFor(model))
         : effectiveModelFor(model)
-      : ((modelFromResolution ? resolution.model : serverDefaultModel) ?? defaultCatalogModelId);
+      : ((modelFromResolution
+          ? (resolution.model ?? resolvedDefaultCatalogModel)
+          : resolvedDefaultCatalogModel) ?? defaultCatalogModelId);
 
   let effort: string | null;
   let effortFromResolution = false;

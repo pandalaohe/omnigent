@@ -491,8 +491,15 @@ export function AgentModelEditorSheet({
     setSheetError(null);
     try {
       await enqueueDocumentUpdate((next) => {
-        if (next.agents?.[harness]) {
-          next.agents = withoutKey(next.agents, harness);
+        const currentAgent = next.agents?.[harness];
+        if (currentAgent) {
+          const updatedAgent = withoutKey(currentAgent, "model");
+          if (Object.keys(updatedAgent).length > 0) {
+            next.agents = { ...(next.agents ?? {}), [harness]: updatedAgent };
+          } else {
+            const remainingAgents = withoutKey(next.agents, harness);
+            next.agents = Object.keys(remainingAgents).length > 0 ? remainingAgents : undefined;
+          }
         }
         next.failures = withoutModelFailures(next.failures, harness, (entryId) =>
           entryId.startsWith("model:"),

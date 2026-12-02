@@ -770,10 +770,31 @@ async def test_live_patch_and_fork_keep_base_behavior_when_model_map_is_set(
     assert forked.json()["requested"] is None
 
 
-async def test_bundle_create_carries_calling_default_mapping_provenance(references_env):
+async def test_bundle_create_carries_calling_default_mapping_provenance(
+    references_env, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
 
     env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"acp:ag-acp": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
     env.prefs.patch_namespace(
         OWNER,
         "calling_defaults",
@@ -797,7 +818,7 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(referenc
         env.client.post,
         "/v1/sessions",
         bundle,
-        metadata={},
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
     )
     assert response.status_code == 201, response.text
     body = response.json()
@@ -1187,3 +1208,776 @@ async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_
     )
     assert acp_resp.status_code == 201, acp_resp.text
     assert acp_resp.json()["notes"] == []
+
+
+async def test_single_non_acp_bundle_persists_final_mapped_override(references_env, monkeypatch):
+    """H1: explicit model on a single non-ACP bundle persists the mapped selection B."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.startup_admission import StartupQueued
+    from tests._helpers.session import post_session_bundle
+
+    env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+    single_bundle = build_agent_bundle(
+        name="non-acp-explicit-override",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        single_bundle,
+        metadata={
+            "host_id": HOST,
+            "workspace": "/opt/work/example",
+            "model_override": "claude-opus",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    saved = env.app.state.conversation_store.get_conversation(body["session_id"])
+    assert saved is not None and saved.model_override == "new/x"
+
+
+async def test_unverified_host_catalog_refuses_mapped_create_without_promotion(
+    references_env, monkeypatch
+):
+    """H2: missing, empty, or errored host catalogs refuse mapped picks naming A -> B."""
+    import uuid
+    from unittest.mock import AsyncMock
+
+    env = references_env
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+
+    missing_host = uuid.uuid4().hex
+    env.hosts.upsert_on_connect(missing_host, "missing-host", OWNER)
+    missing_conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    empty_host = uuid.uuid4().hex
+    env.hosts.upsert_on_connect(empty_host, "empty-host", OWNER)
+    env.catalogs.upsert(empty_host, "codex", [], 1)
+    failed_host = uuid.uuid4().hex
+    env.hosts.upsert_on_connect(failed_host, "failed-host", OWNER)
+    env.catalogs.mark_error(failed_host, "codex", "probe failed")
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "get",
+        lambda host: missing_conn if host in {missing_host, empty_host, failed_host} else None,
+    )
+
+    for target_host in (missing_host, empty_host, failed_host):
+        resp = await env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": env.agent,
+                "host_id": target_host,
+                "workspace": "/opt/work/example",
+                "model_override": "claude-opus",
+                "initial_items": [],
+            },
+        )
+        assert resp.status_code == 400, (target_host, resp.text)
+        assert "claude-opus \u2192 new/x" in resp.text, (target_host, resp.text)
+
+
+async def test_managed_session_choice_uses_managed_provider_catalog(
+    references_env, db_uri, monkeypatch
+):
+    """H2: managed Session Choice checks the managed provider list, not the routing host."""
+    import time
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.session_choice_runtime import CHOICE_PROTOCOL_HEADER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    # Keep HOST's catalog fresh so Session Choice reads real host models instead of
+    # falling back to an errored/unverified host cache during managed admission.
+    env.catalogs.upsert(HOST, "codex", [{"id": "new/x"}, {"id": "new/y"}], int(time.time()))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.app.state.permission_store = permissions
+
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex": True},
+            capabilities=[CAP_CACHED_MODEL_OPTIONS],
+        )
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    parent = env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+    )
+    permissions.grant(OWNER, parent.id, LEVEL_OWNER)
+
+    choice_doc = {
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "work", "label": "Work", "aliases": []}],
+        "defaultWorkType": "work",
+        "presets": [
+            {
+                "id": "p0",
+                "name": "Default",
+                "links": [{"agent": env.agent, "model": "claude-opus", "meter": "pool-0"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "claude-opus", "meter": "pool-0"}
+                            ],
+                            "weight": 1,
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        OWNER, choice_doc, env.prefs.session_choice(OWNER)["revision"]
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+
+    class _FakeManagedCatalog:
+        def __init__(self, models: list[dict[str, Any]], default_model: str) -> None:
+            self.models = models
+            self.default_model = default_model
+
+        async def prepare(
+            self,
+            provider: str | None,
+            harness: str,
+            user_id: str | None,
+            agent_auth: object = None,
+        ) -> dict[str, Any]:
+            return {
+                "version": 1,
+                "target_id": "sandbox:agent_sandbox",
+                "configuration_revision": "rev-1",
+                "harness": harness,
+                "owner_id": OWNER,
+                "runtime_config": {
+                    "providers": {
+                        "bifrost": {
+                            "kind": "gateway",
+                            "openai": {
+                                "base_url": "https://gateway.example/v1",
+                                "api_key_ref": "env:KEY",
+                                "wire_api": "responses",
+                            },
+                        }
+                    },
+                    "inference": {
+                        "harnesses": {
+                            harness: {
+                                "provider": "bifrost",
+                                "default_model": self.default_model,
+                                "model_allowlist": [row["id"] for row in self.models],
+                            }
+                        }
+                    },
+                },
+                "model_discovery": {},
+                "connections": {},
+                "catalog": {
+                    "configured": True,
+                    "configuration_revision": "rev-1",
+                    "provider_label": "Bifrost",
+                    "default_model": self.default_model,
+                    "status": "ready",
+                    "models": list(self.models),
+                },
+            }
+
+        async def catalog(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+            return dict(snapshot["catalog"])
+
+    env.app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            provider="agent_sandbox",
+            server_url="http://test",
+            launcher_factory=lambda: None,
+            token_ttl_s=100,
+        )
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._run_managed_launch",
+        AsyncMock(),
+    )
+
+    # Routing HOST offers new/x, but managed sandbox only offers managed/only -> must refuse.
+    env.app.state.inference_catalog = _FakeManagedCatalog(
+        [{"id": "managed/only", "isDefault": True}], "managed/only"
+    )
+    headers = {CHOICE_PROTOCOL_HEADER: "1"}
+    refused = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "parent_session_id": parent.id,
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "work_type": "work",
+        },
+    )
+    assert refused.status_code in {400, 409}, refused.text
+    assert "claude-opus \u2192 new/x" in refused.text, refused.text
+
+    # Managed sandbox offers managed/b (while routing HOST does not) -> must admit with managed/b.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "managed/b"}}}}},
+    )
+    env.app.state.inference_catalog = _FakeManagedCatalog(
+        [{"id": "managed/only", "isDefault": True}, {"id": "managed/b"}], "managed/only"
+    )
+    admitted = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "parent_session_id": parent.id,
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "work_type": "work",
+        },
+    )
+    assert admitted.status_code == 201, admitted.text
+    assert admitted.json()["model_override"] == "managed/b"
+
+
+async def test_release_choice_ignores_later_model_map_edits(references_env, db_uri, monkeypatch):
+    """H4: releasing an already-queued session keeps its saved model and pool."""
+    import time
+
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.session_choice import (
+        SLOT_LABEL,
+        Choice,
+        Link,
+    )
+    from omnigent.server.session_choice_runtime import choice_labels, choice_record, release_choice
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.app.state.permission_store = permissions
+
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    env.catalogs.upsert(HOST, "codex", [{"id": "claude-opus"}], int(time.time()))
+    choice_doc = {
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "work", "label": "Work", "aliases": []}],
+        "defaultWorkType": "work",
+        "presets": [
+            {
+                "id": "p0",
+                "name": "Default",
+                "links": [{"agent": env.agent, "model": "claude-opus", "meter": "pool-orig"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "claude-opus", "meter": "pool-orig"}
+                            ],
+                            "weight": 1,
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        OWNER, choice_doc, env.prefs.session_choice(OWNER)["revision"]
+    )
+
+    queued_link = Link(agent=env.agent, model="claude-opus", meter="pool-orig")
+    queued_choice = Choice(
+        "hold", "work", queued_link, 1, "pool-orig", "busy", saved_revision="rev-0"
+    )
+    labels = {
+        **choice_labels(queued_choice, f"{HOST}:codex:claude-opus"),
+        SLOT_LABEL: f"queued@{HOST}@pool-orig@100",
+    }
+    conv = env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+        model_override="claude-opus",
+        labels=labels,
+    )
+    permissions.grant(OWNER, conv.id, LEVEL_OWNER)
+
+    # Add a later model.map rule and drop claude-opus if it wasn't mapped: release must NOT remap.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+    released = await release_choice(env.app, conv, HOST)
+    assert released is True
+    updated = env.app.state.conversation_store.get_conversation(conv.id)
+    assert updated is not None
+    record = choice_record(updated)
+    assert record is not None
+    assert record["model"] == "claude-opus"
+    assert record["pool"] == "pool-orig"
+
+
+async def test_empty_model_map_acp_bundle_with_aliases_matches_base(references_env, monkeypatch):
+    """H6: empty model.map leaves ACP bundle creates with provider aliases identical to base."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.models.model_reference import ALIASES_NAMESPACE
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.startup_admission import StartupQueued
+    from tests._helpers.session import post_session_bundle
+
+    env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"acp:ag-acp": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    env.catalogs.upsert(HOST, "acp:ag-acp", [{"id": "new/x"}], 1)
+    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["legacy", "new"]]})
+    env.prefs.patch_namespace(OWNER, "agent_controls", {"version": 1, "agents": {}})
+
+    acp_bundle = build_agent_bundle(
+        name="acp-alias-empty-map",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "legacy/x", "config": {"harness": "acp:ag-acp"}},
+    )
+    resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        acp_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    saved = env.app.state.conversation_store.get_conversation(body["session_id"])
+    assert saved is not None and saved.model_override is None
+    assert notes_from_labels(body["labels"]) == [
+        {
+            "host": HOST,
+            "model": "legacy/x",
+            "outcome": "missing",
+            "saved": "legacy/x",
+            "setting": "session",
+        }
+    ]
+
+    # When resolved by resolve_app_session_model ("local" has the alias pair too), base writes
+    # "setting": "session" and never leaves a create-time "explicit" note on an empty map.
+    env.prefs.patch_namespace("local", ALIASES_NAMESPACE, {"pairs": [["legacy", "new"]]})
+
+    explicit_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        acp_bundle,
+        metadata={
+            "host_id": HOST,
+            "workspace": "/opt/work/example",
+            "model_override": "legacy/x",
+        },
+    )
+    assert explicit_resp.status_code == 201, explicit_resp.text
+    explicit_body = explicit_resp.json()
+    explicit_saved = env.app.state.conversation_store.get_conversation(explicit_body["session_id"])
+    assert explicit_saved is not None and explicit_saved.model_override == "new/x"
+    assert notes_from_labels(explicit_body["labels"]) == [
+        {
+            "host": HOST,
+            "model": "new/x",
+            "outcome": "renamed",
+            "saved": "legacy/x",
+            "setting": "session",
+        }
+    ]
+
+
+async def test_create_and_patch_reject_client_model_resolution_labels(references_env, monkeypatch):
+    """H7: clients cannot seed or patch server-internal omnigent.model_resolution labels."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.startup_admission import StartupQueued
+    from tests._helpers.session import post_session_bundle
+
+    env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+
+    for bad_key in ("omnigent.model_resolution", "omnigent.model_resolution.0"):
+        json_bad = await env.client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": env.agent,
+                "host_id": HOST,
+                "workspace": "/opt/work/example",
+                "model_override": "claude-opus",
+                "labels": {bad_key: '[{"saved":"fake","model":"fake","outcome":"mapped"}]'},
+                "initial_items": [],
+            },
+        )
+        assert json_bad.status_code == 400, (bad_key, json_bad.text)
+
+        bundle = build_agent_bundle(
+            name="forged-label-bundle",
+            include_llm=False,
+            executor={"type": "omnigent", "config": {"harness": "codex"}},
+        )
+        bundle_bad = await post_session_bundle(
+            env.client.post,
+            "/v1/sessions",
+            bundle,
+            metadata={
+                "host_id": HOST,
+                "workspace": "/opt/work/example",
+                "labels": {bad_key: "[]"},
+            },
+        )
+        assert bundle_bad.status_code == 400, (bad_key, bundle_bad.text)
+
+    created = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": env.agent,
+            "host_id": HOST,
+            "workspace": "/opt/work/example",
+            "initial_items": [],
+        },
+    )
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    for bad_key in ("omnigent.model_resolution", "omnigent.model_resolution.0"):
+        patched = await env.client.patch(
+            f"/v1/sessions/{sid}",
+            json={"labels": {bad_key: "[]"}},
+        )
+        assert patched.status_code == 400, (bad_key, patched.text)
+
+
+async def test_session_choice_required_model_maps_and_carries_provenance_onto_target_link(
+    references_env, db_uri, monkeypatch
+):
+    """M1: required_model A with A -> B rejects missing B and records A -> B onto link B."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.session_choice_runtime import CHOICE_PROTOCOL_HEADER
+    from omnigent.server.startup_admission import StartupQueued
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.app.state.permission_store = permissions
+
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex": True},
+            capabilities=[CAP_CACHED_MODEL_OPTIONS],
+        )
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    parent = env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent, host_id=HOST, workspace="/opt/work/example"
+    )
+    permissions.grant(OWNER, parent.id, LEVEL_OWNER)
+
+    choice_doc = {
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "work", "label": "Work", "aliases": []}],
+        "defaultWorkType": "work",
+        "presets": [
+            {
+                "id": "p0",
+                "name": "Default",
+                "links": [{"agent": env.agent, "model": "new/x", "meter": "pool-0"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [{"agent": env.agent, "model": "new/x", "meter": "pool-0"}],
+                            "weight": 1,
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        OWNER, choice_doc, env.prefs.session_choice(OWNER)["revision"]
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"requested/a": "new/x"}}}}},
+    )
+
+    headers = {CHOICE_PROTOCOL_HEADER: "1"}
+    ok = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "parent_session_id": parent.id,
+            "work_type": "work",
+            "model_override": "requested/a",
+        },
+    )
+    assert ok.status_code == 201, ok.text
+    body = ok.json()
+    assert body["model_override"] == "new/x"
+    assert body["requested"] == "requested/a"
+    assert any(
+        n["setting"] == "session_choice"
+        and n["saved"] == "requested/a"
+        and n["model"] == "new/x"
+        and n["outcome"] == "mapped"
+        for n in notes_from_labels(body["labels"])
+    )
+
+    # Missing target must refuse naming requested/a -> missing/b even when link=missing/b.
+    choice_doc_missing = {
+        **choice_doc,
+        "presets": [
+            {
+                "id": "p0",
+                "name": "Default",
+                "links": [{"agent": env.agent, "model": "missing/b", "meter": "pool-0"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "missing/b", "meter": "pool-0"}
+                            ],
+                            "weight": 1,
+                        }
+                    ]
+                ]
+            }
+        },
+    }
+    env.prefs.replace_session_choice(
+        OWNER, choice_doc_missing, env.prefs.session_choice(OWNER)["revision"]
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"requested/a": "missing/b"}}}}},
+    )
+    missing = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "parent_session_id": parent.id,
+            "work_type": "work",
+            "model_override": "requested/a",
+        },
+    )
+    assert missing.status_code == 409, missing.text
+    assert "requested/a \u2192 missing/b" in missing.text, missing.text
+
+
+async def test_executor_model_default_and_hostless_multipart_reach_model_map(
+    references_env, monkeypatch
+):
+    """M2: authored executor.model defaults and hostless/parent-host multipart hit model.map."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.startup_admission import StartupQueued
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import create_test_agent
+
+    env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    registered = await create_test_agent(
+        env.client,
+        include_llm=False,
+        executor={"type": "omnigent", "model": "claude-opus", "config": {"harness": "codex"}},
+    )
+    env.prefs.patch_namespace(OWNER, "calling_defaults", None)
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
+    )
+    created_default = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": registered["id"],
+            "host_id": HOST,
+            "workspace": "/opt/work/example",
+            "initial_items": [],
+        },
+    )
+    assert created_default.status_code == 201, created_default.text
+    assert created_default.json()["model_override"] == "new/x"
+    assert any(
+        n["setting"] == "agent_default" and n["saved"] == "claude-opus" and n["model"] == "new/x"
+        for n in notes_from_labels(created_default.json()["labels"])
+    )
+
+    # Hostless non-ACP single bundle with a matching rule must refuse (no positive evidence).
+    single_bundle = build_agent_bundle(
+        name="hostless-non-acp",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "claude-opus", "config": {"harness": "codex"}},
+    )
+    hostless = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        single_bundle,
+        metadata={"workspace": "/opt/work/example"},
+    )
+    assert hostless.status_code == 400, hostless.text
+    assert "claude-opus \u2192 new/x" in hostless.text, hostless.text
+
+    # Child upload inheriting parent host resolves against parent host catalog.
+    parent = env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent, host_id=HOST, workspace="/opt/work/example"
+    )
+    child_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        single_bundle,
+        metadata={"parent_session_id": parent.id, "workspace": "/opt/work/example"},
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child_saved = env.app.state.conversation_store.get_conversation(
+        child_resp.json()["session_id"]
+    )
+    assert child_saved is not None and child_saved.model_override == "new/x"

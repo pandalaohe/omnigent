@@ -376,4 +376,70 @@ describe("calling-defaults model mapping seed", () => {
     expect(seededAgentDefault.model).toBe("agent/a");
     expect(seededAgentDefault.serverDefaultModel).toBe("mapped/b");
   });
+
+  it("uses resolution.default_model even when project overrides resolution.model and clearing to Default (M4)", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: "default/other",
+      default_model: "mapped/b",
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "project_host", model: "project_host", effort: "none" },
+      problems: [],
+      notes: [],
+    });
+    listCatalogsMock.mockResolvedValue([
+      {
+        host_id: "host-a",
+        harness: "codex",
+        fetched_at: 10,
+        error: null,
+        stale: false,
+        models: [
+          {
+            id: "default/other",
+            model: "default/other",
+            isDefault: true,
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+          },
+          {
+            id: "mapped/b",
+            model: "mapped/b",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+          },
+        ],
+      },
+    ]);
+
+    const cleared = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "", speed: "" },
+      touched: { agent: false, model: true, effort: false, speed: false },
+      carryEnabled: true,
+      carry: {
+        last_agent_id: "ag_codex",
+        agents: {
+          ag_codex: {
+            harness: "codex",
+            model: "",
+            effort: "xhigh",
+            speed: "fast",
+            at: 100,
+          },
+        },
+      },
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(cleared.model).toBeNull();
+    expect(cleared.serverDefaultModel).toBe("mapped/b");
+    expect(cleared.effort).toBe("xhigh");
+    expect(cleared.speed).toBe("fast");
+  });
 });

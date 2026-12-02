@@ -440,11 +440,31 @@ async def resolve_create_calling_stores(
             root_conversation_id="",
             agent_id=resolution.agent_id,
         )
-        saved_default = await asyncio.to_thread(
+        llm_default = await asyncio.to_thread(
             _resolve_llm_model, probe, agent_store=agent_store, agent_cache=agent_cache
         )
-        if saved_default:
-            resolution = model_context.apply_default(resolution, saved_default)
+        executor_default = llm_default or await asyncio.to_thread(
+            _resolve_llm_model,
+            probe,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            include_executor=True,
+        )
+        if executor_default:
+            if llm_default is not None:
+                resolution = model_context.apply_default(resolution, llm_default)
+            elif model_context.controls is not None:
+                from omnigent.agent_controls import effective_controls
+
+                if (
+                    effective_controls(
+                        resolution.harness or "",
+                        model_context.controls,
+                        provider_groups=model_context.groups,
+                    ).map_model(executor_default)
+                    != executor_default
+                ):
+                    resolution = model_context.apply_default(resolution, executor_default)
     if model_context.notes:
         resolution = replace(
             resolution, notes=tuple(note.payload() for note in model_context.notes)

@@ -147,7 +147,7 @@ def resolve_catalog_model(
         allow_substitution=False if is_mapped else allow_substitution,
     )
     if is_mapped:
-        if result.outcome == "missing":
+        if result.outcome in {"missing", "unverified"}:
             return replace(result, saved=saved, target=mapped)
         return replace(result, saved=saved, outcome="mapped", target=mapped)
     return replace(result, saved=saved)
@@ -175,8 +175,13 @@ class ResolutionNote:
         return data
 
     def warning(self) -> str:
-        if self.outcome == "missing":
+        if self.outcome in {"missing", "unverified"}:
             if self.target:
+                if self.outcome == "unverified":
+                    return (
+                        f"Model {self.target!r} (from mapping {self.saved} \u2192 {self.target}) "
+                        f"could not be verified because host {self.host!r} has no model catalog."
+                    )
                 return (
                     f"Model {self.target!r} (from mapping {self.saved} \u2192 {self.target}) "
                     f"is not offered by host {self.host!r}."
@@ -204,7 +209,11 @@ class ResolutionContext:
             harness,
             agent_controls=self.controls,
         )
-        if result.model != saved or result.outcome == "missing":
+        if (
+            result.model != saved
+            or result.outcome == "missing"
+            or (result.target is not None and result.outcome == "unverified")
+        ):
             note = ResolutionNote(
                 setting,
                 saved,
@@ -223,16 +232,23 @@ class ResolutionContext:
     def apply_default(self, resolution: CallingResolution, saved: str | None) -> CallingResolution:
         if resolution.model is None and saved:
             evidence = self.resolve(resolution.harness, saved, "agent_default")
-            resolution = replace(
-                resolution,
-                model=evidence.model if evidence.model != saved else None,
-                model_resolution=evidence,
-            )
+            if evidence.target is not None or evidence.model != saved:
+                resolution = replace(
+                    resolution,
+                    model=evidence.model,
+                    sources={**resolution.sources, "model": "agent_default"},
+                    model_resolution=evidence,
+                )
+            else:
+                resolution = replace(resolution, model_resolution=evidence)
         return replace(resolution, notes=tuple(note.payload() for note in self.notes))
 
     def warnings(self) -> list[str]:
         return [
-            note.warning() for note in self.notes if note.outcome in {"substituted", "missing"}
+            note.warning()
+            for note in self.notes
+            if note.outcome in {"substituted", "missing"}
+            or (note.target is not None and note.outcome == "unverified")
         ]
 
 

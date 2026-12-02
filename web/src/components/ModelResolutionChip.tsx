@@ -97,7 +97,14 @@ function ModelResolutionWarningButton({
                         <> → {note.target ?? note.model}</>
                       )}
                       {note.target && note.target !== note.model && (
-                        <> ({modelState.launched ? `launched ${note.model}` : note.model})</>
+                        <>
+                          {" "}
+                          (
+                          {modelState.launched === note.model
+                            ? `launched ${note.model}`
+                            : note.model}
+                          )
+                        </>
                       )}
                     </>
                   ) : (

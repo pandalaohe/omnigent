@@ -213,7 +213,14 @@ describe("AgentModelEditorSheet", () => {
 
     await user.click(screen.getByTestId("agent-model-reset-agent"));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
-    expect(onSave.mock.calls[1]![0]).toEqual({ version: 1 });
+    expect(onSave.mock.calls[1]![0]).toEqual({
+      version: 1,
+      agents: {
+        "antigravity-native": {
+          permission: { hidden: ["plan"] },
+        },
+      },
+    });
   });
 
   it("disables Sync offline and does not report a cached row as refreshed", async () => {
@@ -335,5 +342,88 @@ describe("AgentModelEditorSheet", () => {
     await user.click(screen.getByRole("combobox", { name: "Host model list" }));
     await user.click(await screen.findByText("Alpha"));
     expect(await screen.findByText("Model list updated")).toBeInTheDocument();
+  });
+
+  it("resets only model rules and model failures without deleting permission settings (H5)", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const doc: AgentControlsDocument = {
+      version: 1,
+      agents: {
+        "antigravity-native": {
+          model: {
+            map: {
+              "claude-opus": "claude-opus-5-5-high",
+            },
+          },
+          permission: {
+            entries: {
+              custom: { native: { mode: "plan" } },
+            },
+          },
+          allow_terminals: false,
+        },
+      },
+      failures: {
+        "antigravity-native": {
+          "model:claude-opus": {
+            host: "alpha",
+            date: "2026-12-01",
+            message: "missing",
+          },
+          custom: {
+            host: "alpha",
+            date: "2026-12-01",
+            message: "perm error",
+          },
+        },
+      },
+    };
+
+    render(
+      <AgentModelEditorSheet
+        open
+        onOpenChange={() => {}}
+        harness="antigravity-native"
+        agentName="Antigravity"
+        agent={{
+          ...SAMPLE_AGENT,
+          model_map: { "claude-opus": "claude-opus-5-5-high" },
+          model_customized: true,
+          model_failures: {
+            "claude-opus": { host: "alpha", date: "2026-12-01", message: "missing" },
+          },
+        }}
+        document={doc}
+        hosts={HOSTS}
+        catalogs={CATALOGS}
+        onSaveDocument={onSave}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("agent-model-reset-agent"));
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith({
+        version: 1,
+        agents: {
+          "antigravity-native": {
+            permission: {
+              entries: {
+                custom: { native: { mode: "plan" } },
+              },
+            },
+            allow_terminals: false,
+          },
+        },
+        failures: {
+          "antigravity-native": {
+            custom: {
+              host: "alpha",
+              date: "2026-12-01",
+              message: "perm error",
+            },
+          },
+        },
+      }),
+    );
   });
 });

@@ -2384,6 +2384,48 @@ def _provider_groups_from_aliases(raw_aliases: object) -> ProviderGroups:
         return {}
 
 
+def _prune_stale_model_failures(
+    doc: dict[str, Any],
+    *,
+    old_agents: Mapping[str, Any] | None = None,
+) -> None:
+    """Drop stale ``model:<key>`` failure marks whose rule was deleted or retargeted."""
+    raw_failures = doc.get("failures")
+    if not isinstance(raw_failures, dict):
+        return
+    new_agents = doc.get("agents") if isinstance(doc.get("agents"), Mapping) else {}
+    for harness in list(raw_failures):
+        entry_map = raw_failures.get(harness)
+        if not isinstance(entry_map, dict):
+            continue
+        new_agent = new_agents.get(harness)
+        new_model = new_agent.get("model") if isinstance(new_agent, Mapping) else None
+        new_map = new_model.get("map") if isinstance(new_model, Mapping) else None
+        active_map = new_map if isinstance(new_map, Mapping) else {}
+
+        prior_map: Mapping[str, Any] | None = None
+        if old_agents is not None:
+            old_agent = old_agents.get(harness)
+            old_model = old_agent.get("model") if isinstance(old_agent, Mapping) else None
+            raw_old_map = old_model.get("map") if isinstance(old_model, Mapping) else None
+            prior_map = raw_old_map if isinstance(raw_old_map, Mapping) else {}
+
+        for entry_id in list(entry_map):
+            if not isinstance(entry_id, str) or not entry_id.startswith("model:"):
+                continue
+            model_key = entry_id[len("model:") :]
+            if model_key not in active_map or (
+                prior_map is not None
+                and model_key in prior_map
+                and active_map.get(model_key) != prior_map.get(model_key)
+            ):
+                entry_map.pop(entry_id, None)
+        if not entry_map:
+            raw_failures.pop(harness, None)
+    if not raw_failures:
+        doc.pop("failures", None)
+
+
 class SqlAlchemyUserPreferencesStore:
     """SQLAlchemy repository for current-user preferences.
 
@@ -2638,12 +2680,14 @@ class SqlAlchemyUserPreferencesStore:
 
             groups = _provider_groups_from_aliases(validated["settings"].get(ALIASES_NAMESPACE))
             try:
-                validated["settings"]["agent_controls"] = validate_agent_controls(
+                controls_value = validate_agent_controls(
                     validated["settings"]["agent_controls"],
                     provider_groups=groups,
                 )
             except ValueError as exc:
                 raise UserPreferencesValidationError(str(exc)) from exc
+            _prune_stale_model_failures(controls_value)
+            validated["settings"]["agent_controls"] = controls_value
 
         def write(session: Session) -> PreferencesEnvelope:
             _require_user_row(session, user_id, create_if_missing)
@@ -2874,6 +2918,16 @@ class SqlAlchemyUserPreferencesStore:
                             for f_harness, f_map in preserved_failures.items():
                                 combined_failures.setdefault(f_harness, {}).update(f_map)
                             merged_value["failures"] = combined_failures
+                    if namespace == "agent_controls" and isinstance(merged_value, dict):
+                        _prune_stale_model_failures(
+                            merged_value,
+                            old_agents=(
+                                existing.get("agents")
+                                if isinstance(existing, dict)
+                                and isinstance(existing.get("agents"), dict)
+                                else None
+                            ),
+                        )
                     settings[namespace] = merged_value
                     if (
                         namespace == SESSION_COLLAB_NAMESPACE

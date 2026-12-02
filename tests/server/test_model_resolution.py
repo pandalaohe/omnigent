@@ -843,6 +843,21 @@ def test_launched_model_label_rejected_for_generic_clients():
             _reject_server_reserved_label_seed({key: "fake-model"})
 
 
+def test_model_resolution_label_rejected_for_generic_clients():
+    """H7: generic client label seeding rejects omnigent.model_resolution and chunks."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions.helpers import _reject_server_reserved_label_seed
+
+    for key in (
+        "omnigent.model_resolution",
+        "OMNIGENT.MODEL_RESOLUTION ",
+        "omnigent.model_resolution.0",
+        "OMNIGENT.MODEL_RESOLUTION.0 ",
+    ):
+        with pytest.raises(OmnigentError):
+            _reject_server_reserved_label_seed({key: "[]"})
+
+
 def test_mutate_session_resolution_notes_is_atomic_on_group():
     """P2: note cleanup runs through mutate_label_group, preserving concurrent member notes."""
     import json

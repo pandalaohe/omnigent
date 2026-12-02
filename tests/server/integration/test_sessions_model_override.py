@@ -1361,6 +1361,8 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
 ) -> None:
     """Scenario #10: create, live PATCH, raw `--model`, AG slug, and failure marking."""
     import uuid
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
     from omnigent.runtime import get_agent_store, get_artifact_store, get_conversation_store
     from omnigent.runtime.agent_cache import AgentCache
@@ -1369,18 +1371,31 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
     from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.routes import sessions as sessions_facade
     from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+    from omnigent.server.startup_admission import StartupQueued
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+    from omnigent.stores.host_store import HostStore
 
     del runtime_init
+    host_id = "1" * 32
     conv_store = SqlAlchemyConversationStore(db_uri)
     agent_store = SqlAlchemyAgentStore(db_uri)
     file_store = SqlAlchemyFileStore(db_uri)
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "example-host", RESERVED_USER_LOCAL)
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        host_id,
+        "codex-native",
+        [{"id": "gpt-6.2-sol"}, {"id": "gpt-5.4-mini"}],
+        1,
+    )
     local_app = create_app(
         conversation_store=conv_store,
         agent_store=agent_store,
@@ -1388,6 +1403,28 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         user_preferences_store=prefs,
+        host_store=hosts,
+        host_model_catalog_cache_store=catalogs,
+    )
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex-native": True},
+            capabilities=[],
+            version="0.0.0",
+        )
+    )
+    monkeypatch.setattr(
+        local_app.state.host_registry, "get", lambda host: conn if host == host_id else None
+    )
+    monkeypatch.setattr(
+        local_app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
     )
     prefs.patch_namespace(
         RESERVED_USER_LOCAL,
@@ -1447,6 +1484,8 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
             "/v1/sessions",
             json={
                 "agent_id": aid,
+                "host_id": host_id,
+                "workspace": "/opt/work/example",
                 "model_override": "claude-opus",
                 "terminal_launch_args": ["--model", "claude-opus"],
                 "initial_items": [],
@@ -1500,6 +1539,14 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
 
         store.set_runner_id(sid, "runner_map_test")
         store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
+
+        async def _fake_runner_client(session_id: str, _router: Any, **_kwargs: Any) -> Any:
+            return object() if session_id == sid else None
+
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions.routes_core._get_runner_client",
+            _fake_runner_client,
+        )
         monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", capture_forward)
 
         reset_patch = await local_client.patch(

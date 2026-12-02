@@ -492,26 +492,77 @@ def create_calling_defaults_router(
                 }
 
         agent_name: str | None = None
+        effective_default_model: str | None = None
         if resolution.agent_id is not None:
             agent = await asyncio.to_thread(agent_row, resolution.agent_id)
             agent_name = getattr(agent, "name", None)
-            if agent is not None and resolution.model is None:
+            if agent is not None:
+                from omnigent.agent_controls import effective_controls
                 from omnigent.entities import Conversation
+                from omnigent.server.model_resolution import (
+                    resolve_catalog_model,
+                    usable_catalog,
+                )
                 from omnigent.server.routes._sessions.helpers import _resolve_llm_model
 
-                default_model = await asyncio.to_thread(
+                probe = Conversation(
+                    id="",
+                    root_conversation_id="",
+                    created_at=0,
+                    updated_at=0,
+                    agent_id=resolution.agent_id,
+                )
+                llm_default_model = await asyncio.to_thread(
                     _resolve_llm_model,
-                    Conversation(
-                        id="",
-                        root_conversation_id="",
-                        created_at=0,
-                        updated_at=0,
-                        agent_id=resolution.agent_id,
-                    ),
+                    probe,
                     agent_store=agent_store,
                     agent_cache=agent_cache,
                 )
-                resolution = model_context.apply_default(resolution, default_model)
+                executor_default_model = llm_default_model or await asyncio.to_thread(
+                    _resolve_llm_model,
+                    probe,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    include_executor=True,
+                )
+                if resolution.model is None and executor_default_model:
+                    is_mapped_executor = (
+                        llm_default_model is None
+                        and effective_controls(
+                            resolution.harness or "",
+                            controls_doc,
+                            provider_groups=model_context.groups,
+                        ).map_model(executor_default_model)
+                        != executor_default_model
+                    )
+                    if llm_default_model is not None or is_mapped_executor:
+                        resolution = model_context.apply_default(
+                            resolution, executor_default_model
+                        )
+                        if (
+                            resolution.sources.get("model") == "agent_default"
+                            and resolution.model_resolution is not None
+                            and resolution.model_resolution.outcome
+                            not in {"missing", "unverified"}
+                        ):
+                            effective_default_model = resolution.model
+                elif executor_default_model:
+                    default_ev = resolve_catalog_model(
+                        executor_default_model,
+                        usable_catalog(catalog),
+                        model_context.groups,
+                        resolution.harness,
+                        agent_controls=controls_doc,
+                    )
+                    is_mapped_or_aliased = default_ev.target is not None or (
+                        llm_default_model is not None
+                        and default_ev.model != executor_default_model
+                    )
+                    if is_mapped_or_aliased and default_ev.outcome not in {
+                        "missing",
+                        "unverified",
+                    }:
+                        effective_default_model = default_ev.model
         problems = check_calling_defaults(
             resolution=resolution,
             host_id=resolved_host_id or "",
@@ -529,6 +580,7 @@ def create_calling_defaults_router(
             agent_id=resolution.agent_id,
             harness=resolution.harness,
             model=resolution.model,
+            default_model=effective_default_model,
             effort=resolution.effort,
             speed=resolution.speed,
             permission=resolution.permission,

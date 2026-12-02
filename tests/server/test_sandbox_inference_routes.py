@@ -1274,3 +1274,76 @@ async def test_managed_patch_keeps_base_behavior_and_empty_map_matches_base(env:
     saved = env.store.get_conversation(session_id)
     assert saved is not None
     assert not any(note.get("setting") == "patch" for note in notes_from_labels(saved.labels))
+
+
+async def test_managed_named_child_and_unready_catalog_mapped_refusal(env: _Env, db_uri):
+    """M3 & H2: named children skip model.map in managed mode; unready catalogs refuse mapped."""
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    agent = await create_test_agent(
+        env.client,
+        name="managed-parent-with-subagent",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        sub_agents=[
+            {
+                "name": "worker",
+                "executor": {"type": "omnigent", "config": {"harness": "codex"}},
+                "prompt": "worker",
+            }
+        ],
+    )
+    parent = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "inference_configuration_revision": "revision-1",
+            "model_override": "gateway/main",
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    assert parent.json()["model_override"] == "gateway/fast"
+
+    named_child = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "sub_agent_name": "worker",
+            "model_override": "gateway/main",
+        },
+    )
+    assert named_child.status_code == 201, named_child.text
+    child_row = env.store.get_conversation(named_child.json()["id"])
+    assert child_row is not None and child_row.model_override == "gateway/main"
+    assert notes_from_labels(child_row.labels) == []
+
+    # H2: when managed catalog fails/is unready, mapped selection refuses naming A -> B.
+    async def unavailable_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **snapshot["catalog"],
+            "status": "unavailable",
+            "error": "gateway unreachable",
+            "models": [],
+        }
+
+    env.app.state.inference_catalog.catalog = unavailable_catalog  # type: ignore[method-assign]
+    failed = await _json_create(env, model_override="gateway/main")
+    assert failed.status_code == 400, failed.text
+    assert "gateway/main \u2192 gateway/fast" in failed.text, failed.text

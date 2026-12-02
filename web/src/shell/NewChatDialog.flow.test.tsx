@@ -4759,6 +4759,205 @@ describe("NewChatLandingScreen create flow", () => {
     expect(navigateMock).not.toHaveBeenCalled();
   });
 
+  it("blocks submit naming A -> B when mapped managed target B is missing instead of dropping A to Default (H3)", async () => {
+    const { useAgentControls } = await import("@/lib/agentControlsApi");
+    const { useSandboxModelOptions } = await import("@/hooks/useSandboxModelOptions");
+    vi.mocked(useAgentControls).mockReturnValue({
+      data: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        agents: {
+          "codex-native": {
+            harness: "codex-native",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: { "gateway/main": "gateway/missing" },
+          },
+        },
+      },
+      isLoading: false,
+      isError: false,
+    } as unknown as ReturnType<typeof useAgentControls>);
+    vi.mocked(useSandboxModelOptions).mockReturnValue({
+      data: {
+        configured: true,
+        status: "ready",
+        models: [{ id: "gateway/other", displayName: "Gateway Other", isDefault: true }],
+        configuration_revision: "rev-1",
+        provider_label: "Gateway",
+        default_model: "gateway/other",
+      },
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useSandboxModelOptions>);
+    setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+    localStorage.setItem(
+      "omnigent:last-mode-by-harness",
+      JSON.stringify({ "codex-native": { model: "gateway/main" } }),
+    );
+
+    try {
+      renderLanding([], {
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "test-sandbox",
+        sandbox_provider_capabilities: { "test-sandbox": { inference_models: true } },
+      });
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+      await waitFor(() =>
+        expect(screen.getByText(/gateway\/main → gateway\/missing/)).toBeInTheDocument(),
+      );
+      typeMessage("try submit");
+      expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+      expect(authenticatedFetch).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(useSandboxModelOptions).mockReturnValue({
+        data: {
+          configured: false,
+          status: "unconfigured",
+          models: [],
+          configuration_revision: null,
+          provider_label: null,
+          default_model: null,
+        },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSandboxModelOptions>);
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+    }
+  });
+
+  it("shows effective Default target capabilities after clearing and refreshes after model rule edits (M4)", async () => {
+    const { useAgentControls } = await import("@/lib/agentControlsApi");
+    let controlsDoc: ReturnType<typeof useAgentControls>["data"] = {
+      version: 1,
+      unreadable: false,
+      warnings: [],
+      document: { version: 1 },
+      tiers: {},
+      agents: {
+        "codex-native": {
+          harness: "codex-native",
+          customized: false,
+          supports_composite: false,
+          composite_relabel_only: false,
+          known_modes: [],
+          entries: [],
+          model_map: { "gpt-a": "gpt-b" },
+        },
+      },
+    };
+    vi.mocked(useAgentControls).mockImplementation(
+      () =>
+        ({
+          data: controlsDoc,
+          isLoading: false,
+          isError: false,
+        }) as unknown as ReturnType<typeof useAgentControls>,
+    );
+
+    setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [
+        {
+          id: "gpt-p",
+          displayName: "GPT P",
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
+        },
+        {
+          id: "gpt-a",
+          displayName: "GPT A",
+          isDefault: true,
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
+        },
+        {
+          id: "gpt-b",
+          displayName: "GPT B",
+          serviceTiers: [{ id: "priority", name: "Fast" }],
+          supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "Extra high" }],
+        },
+        {
+          id: "gpt-c",
+          displayName: "GPT C",
+          supportedReasoningEfforts: [{ reasoningEffort: "low", description: "Low" }],
+        },
+      ],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    localStorage.setItem(
+      "omnigent:last-mode-by-harness",
+      JSON.stringify({ "codex-native": { model: "gpt-p", effort: "", speed: "" } }),
+    );
+    vi.mocked(resolveCallingDefaults)
+      .mockResolvedValueOnce({
+        agent_id: "ag_codex",
+        harness: "codex-native",
+        model: "gpt-p",
+        default_model: "gpt-b",
+        effort: null,
+        speed: null,
+        permission: "approve-for-me",
+        sources: { agent: "master", model: "master", speed: "none" },
+        problems: [],
+        notes: [],
+      })
+      .mockResolvedValue({
+        agent_id: "ag_codex",
+        harness: "codex-native",
+        model: "gpt-p",
+        default_model: "gpt-c",
+        effort: null,
+        speed: null,
+        permission: "approve-for-me",
+        sources: { agent: "master", model: "master", speed: "none" },
+        problems: [],
+        notes: [],
+      });
+
+    try {
+      const { view } = renderLanding();
+      await waitForWorkspaceSeed();
+      await waitFor(() => expect(resolveCallingDefaults).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("button", { name: /^Speed:/ })).toBeNull();
+
+      // Clear model back to Default: must show gpt-b's Fast/Speed control (not gpt-a's).
+      openAgentModels("ag_codex");
+      fireEvent.click(await screen.findByTestId("new-chat-landing-agent-model-gpt-a"));
+      fireEvent.keyDown(screen.getByTestId("new-chat-landing-agent-models"), { key: "Escape" });
+      expect(await screen.findByRole("button", { name: /^Speed:/ })).toBeInTheDocument();
+
+      // Edit model.map rule to gpt-a -> gpt-c (no Fast tier) and rerender: seed refreshes.
+      controlsDoc = {
+        ...controlsDoc,
+        agents: {
+          "codex-native": {
+            ...controlsDoc.agents["codex-native"]!,
+            model_map: { "gpt-a": "gpt-c" },
+          },
+        },
+      };
+      view.rerender(<NewChatLandingScreen />);
+      await waitFor(() => expect(screen.queryByRole("button", { name: /^Speed:/ })).toBeNull());
+      expect(resolveCallingDefaults).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+    }
+  });
+
   it("remembers the picked agent and preselects it on the next visit", async () => {
     setAgents([agent(), agent({ id: "ag_two", name: "second_agent", display_name: "Second" })]);
 

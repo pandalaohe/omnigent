@@ -1571,7 +1571,11 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
 
 def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...]:
     result = link._model_resolution
-    if result is None or (result.model == result.saved and result.outcome != "missing"):
+    if result is None or (
+        result.model == result.saved
+        and result.outcome != "missing"
+        and not (result.target is not None and result.outcome == "unverified")
+    ):
         return ()
     note = {
         "setting": "session_choice",
@@ -1583,6 +1587,36 @@ def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...
     if result.target and result.target != result.model:
         note["target"] = result.target
     return (note,)
+
+
+def _resolve_required_model(link: Link, required_model: str, request: ChoiceRequest):
+    from omnigent.server.model_resolution import resolve_catalog_model
+
+    product = request.products.get(link.agent_id, link.agent_id)
+    harness = request.harnesses.get(link.agent_id) or product
+    return resolve_catalog_model(
+        required_model,
+        request.models.get(link.agent_id),
+        request.provider_groups,
+        harness,
+        allow_substitution=False,
+        agent_controls=request.controls,
+    )
+
+
+def _apply_required_resolution(link: Link, request: ChoiceRequest) -> Link:
+    if request.required_model is None:
+        return link
+    resolved = _resolve_required_model(link, request.required_model, request)
+    if (
+        resolved.model == link.model
+        and (resolved.target is not None or resolved.model != resolved.saved)
+        and (link._model_resolution is None or link._model_resolution.target is None)
+    ):
+        updated = link.model_copy()
+        object.__setattr__(updated, "_model_resolution", resolved)
+        return updated
+    return link
 
 
 @dataclass(frozen=True)
@@ -1744,18 +1778,10 @@ def _filter_link(
     if link.agent_id in request.unavailable:
         return Skipped(link, "unavailable")
     required_model = request.required_model
-    if required_model is not None and link.model != required_model:
-        from omnigent.server.model_resolution import resolve_catalog_model
-
-        harness = request.harnesses.get(link.agent_id) or product
-        resolved = resolve_catalog_model(
-            required_model,
-            request.models.get(link.agent_id),
-            request.provider_groups,
-            harness,
-            allow_substitution=False,
-            agent_controls=request.controls,
-        )
+    if required_model is not None:
+        resolved = _resolve_required_model(link, required_model, request)
+        if resolved.target is not None and resolved.outcome in {"missing", "unverified"}:
+            return Skipped(link, "model_unavailable")
         required_route = codex_route_pool(
             settings, resolved.target or required_model, product, request.provider_groups
         )
@@ -1768,7 +1794,7 @@ def _filter_link(
     if (
         link._model_resolution is not None
         and link._model_resolution.target is not None
-        and link._model_resolution.outcome == "missing"
+        and link._model_resolution.outcome in {"missing", "unverified"}
     ):
         return Skipped(link, "model_unavailable")
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
@@ -1897,7 +1923,10 @@ def plan_choice(
             for slot in order:
                 link = _candidate_link(settings, row.links[slot], request)
                 evidence = link._model_resolution
-                if evidence and evidence.outcome in {"substituted", "missing"}:
+                if evidence and (
+                    evidence.outcome in {"substituted", "missing"}
+                    or (evidence.target is not None and evidence.outcome == "unverified")
+                ):
                     from omnigent.server.model_resolution import ResolutionNote
 
                     warning = ResolutionNote(
@@ -1910,6 +1939,24 @@ def plan_choice(
                     ).warning()
                     if warning not in warnings:
                         warnings += (warning,)
+                if request.required_model is not None:
+                    resolved_req = _resolve_required_model(link, request.required_model, request)
+                    if resolved_req.target is not None and resolved_req.outcome in {
+                        "missing",
+                        "unverified",
+                    }:
+                        from omnigent.server.model_resolution import ResolutionNote
+
+                        req_warning = ResolutionNote(
+                            "session_choice",
+                            resolved_req.saved,
+                            resolved_req.model,
+                            resolved_req.outcome,
+                            request.host,
+                            target=resolved_req.target,
+                        ).warning()
+                        if req_warning not in warnings:
+                            warnings += (req_warning,)
                 failure = _filter_link(
                     settings, work, link, request, readings, running, floor_off, cooldowns, now
                 )
@@ -1918,6 +1965,7 @@ def plan_choice(
                         replace(failure, model_was_omitted=row.links[slot].model is None)
                     )
                 else:
+                    link = _apply_required_resolution(link, request)
                     survivors.append((index, position, row, link, len(tier) - position))
                     winner_slots[key] = slot
                     break
@@ -2063,18 +2111,19 @@ def plan_choice(
             for row in rows
             if any(_candidate_link(settings, link, request) == first.link for link in row.links)
         )
+        held_link = _apply_required_resolution(first.link, request)
         return ChoicePlan(
             Choice(
                 "hold",
                 work.id,
-                first.link,
+                held_link,
                 tier,
                 pool,
                 first.why + drop_note,
                 tuple(skipped),
                 flags,
                 warnings,
-                notes=model_notes(first.link, request),
+                notes=model_notes(held_link, request),
                 clears_at=first.until,
                 work_types=tuple(w.id for w in settings.work_types),
                 model_was_omitted=first.model_was_omitted,
@@ -2084,6 +2133,8 @@ def plan_choice(
     reason = "No eligible link"
     if request.required_model is not None:
         reason = f"No eligible link for requested model {request.required_model!r}"
+        if warnings:
+            reason = f"{reason} ({warnings[0]})"
     elif any(item.why == "model_unavailable" for item in skipped):
         reason = "Choose a model for this Codex route"
     return ChoicePlan(

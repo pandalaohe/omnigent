@@ -17834,6 +17834,9 @@ async def _create_session_from_existing_agent_impl(
         and body.sub_agent_name is None
         and "agent_id" not in request_fields_set
     )
+    # Validate client-supplied reserved labels before project/model resolution
+    # writes server-owned notes (e.g. omnigent.model_resolution).
+    _reject_server_reserved_label_seed(body.labels, at_creation=True)
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -17863,9 +17866,12 @@ async def _create_session_from_existing_agent_impl(
         warnings=calling_warnings,
         launchable_sandbox_providers=server_sandbox_providers(request),
         apply_model_map=(
-            choice_admission is None
-            or choice_admission.choice.link is None
-            or choice_admission.choice.link.model is None
+            body.host_type != "managed"
+            and (
+                choice_admission is None
+                or choice_admission.choice.link is None
+                or choice_admission.choice.link.model is None
+            )
         ),
     )
     body = project_resolution.body
@@ -17893,7 +17899,7 @@ async def _create_session_from_existing_agent_impl(
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     strip_creation_permission_labels(body.labels)
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    _reject_server_reserved_label_seed(body.labels, at_creation=True, allow_model_resolution=True)
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
 
     agent = await validate_session_agent(
