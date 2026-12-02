@@ -4147,6 +4147,13 @@ def _persist_native_cumulative_usage(
     # in the request would widen the forged-low-report race window and could
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
+    harness = _resolve_harness(conv) if conv else None
+    is_pi = harness == "pi-native"
+    if is_pi and cost == 0:
+        # Older Pi bridges sent zero before any tokens or when pricing was unknown.
+        cost = None
+    if is_pi and cost is None and policy_cost is None and not any((cin, cout, tokens_by_model)):
+        return None
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
@@ -4272,8 +4279,6 @@ def _persist_native_cumulative_usage(
 
             # Load provider config to check for custom pricing
             provider_config = load_config()
-            # Resolve harness from conversation (agent spec + overrides)
-            harness = _resolve_harness(conv) if conv else None
             # Resolve the actual named provider so non-default sessions are
             # priced at their configured rate, not the harness default's rate.
             provider_entry = _resolve_session_provider_entry(conv)
@@ -4300,6 +4305,17 @@ def _persist_native_cumulative_usage(
                 price_ref = pricing.price_ref
                 growth_priced = True
 
+    clear_unpriced_zero = (
+        is_pi
+        and not growth_priced
+        and current.get("total_cost_usd") == 0
+        and any(
+            int(current.get(key, 0) or 0) > billed_tokens.get(key, 0) for key in _MODEL_TOKEN_KEYS
+        )
+    )
+    if clear_unpriced_zero:
+        current.pop("total_cost_usd")
+
     if has_tokens:
         # Advance the billing mark unconditionally: an unpriced growth is
         # recorded once, in its own hourly row, and must not be charged later
@@ -4314,11 +4330,25 @@ def _persist_native_cumulative_usage(
     # switches. Clamp >= 0 so a lowered report never claws a bucket back (flat
     # tokens are SET not clamped, so buckets can exceed them then — fail-safe).
     if isinstance(model_name, str) and model_name:
+        if is_pi and isinstance(by_model := current.get("by_model"), dict):
+            _, _, bare = model_name.partition("/")
+            qualified_bucket = by_model.get(model_name)
+            # Repair the old split only when the qualified startup bucket is
+            # empty and there is no other provider for the same bare id.
+            if (
+                bare in by_model
+                and isinstance(qualified_bucket, dict)
+                and not any(qualified_bucket.values())
+                and sum(key.partition("/")[2] == bare for key in by_model) == 1
+            ):
+                by_model[model_name] = by_model.pop(bare)
         bucket = _model_usage_bucket(current, model_name)
         for key in _MODEL_TOKEN_KEYS:
             if key in current:
                 bucket[key] = int(bucket.get(key, 0)) + max(0, int(current[key]) - old_tokens[key])
-        if "total_cost_usd" in current:
+        if clear_unpriced_zero and bucket.get("total_cost_usd") == 0:
+            bucket.pop("total_cost_usd")
+        if "total_cost_usd" in current and (not is_pi or growth_priced):
             bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
                 0.0, float(current["total_cost_usd"]) - old_cost
             )

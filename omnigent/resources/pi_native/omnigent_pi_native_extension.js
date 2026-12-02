@@ -2836,7 +2836,7 @@ module.exports = function (pi) {
     cumulativeCacheReadTokens += usage.cacheRead;
     if (usage.cost === null) completeCost = false;
     else cumulativeCostUsd += usage.cost;
-    if (usage.model) usageModel = usage.model;
+    if (usage.model) usageModel = modelReference({ id: usage.model, provider: usage.provider });
     lastCacheUsage = {
       observedAt: Math.floor(Date.now() / 1000),
       read: usage.cacheRead,
@@ -2856,14 +2856,16 @@ module.exports = function (pi) {
   // its stored totals each flush. Deduped so a flush with no advance is a
   // no-op. Fail-open via ``postEvent`` so a failed POST never wedges Pi.
   async function postSessionUsage(ctx) {
-    const data = {
-      cost_complete: completeCost,
-      cumulative_input_tokens: cumulativeInputTokens,
-      cumulative_output_tokens: cumulativeOutputTokens,
-      cumulative_cache_read_input_tokens: cumulativeCacheReadTokens,
-    };
-    if (completeCost) data.cumulative_cost_usd = cumulativeCostUsd;
-    if (usageModel) data.model = usageModel;
+    const hasUsage = cumulativeInputTokens > 0 || cumulativeOutputTokens > 0;
+    const data = {};
+    if (hasUsage) {
+      data.cost_complete = completeCost;
+      data.cumulative_input_tokens = cumulativeInputTokens;
+      data.cumulative_output_tokens = cumulativeOutputTokens;
+      data.cumulative_cache_read_input_tokens = cumulativeCacheReadTokens;
+      if (completeCost) data.cumulative_cost_usd = cumulativeCostUsd;
+      if (usageModel) data.model = usageModel;
+    }
     if (lastCacheUsage) {
       const currentModel = ctx && ctx.model;
       const retention = process.env.PI_CACHE_RETENTION === "long" ? "long" : "short";
@@ -2905,12 +2907,11 @@ module.exports = function (pi) {
         // Older Pi versions may not expose a usable context snapshot.
       }
     }
-    if (!(cumulativeInputTokens || cumulativeOutputTokens || data.context_window ||
-          data.pi_cache_ttl_seconds !== undefined)) return;
+    if (Object.keys(data).length === 0) return;
     const postKey = JSON.stringify(data);
     if (postKey === lastPostedUsageKey) return;
     lastPostedUsageKey = postKey;
-    persistCumulativeUsage();
+    if (hasUsage) persistCumulativeUsage();
     await postEvent(config, { type: "external_session_usage", data });
   }
 
@@ -2978,7 +2979,9 @@ module.exports = function (pi) {
     const input = toInt(saved.cumulative_input_tokens);
     const output = toInt(saved.cumulative_output_tokens);
     const cacheRead = toInt(saved.cumulative_cache_read_input_tokens);
-    const cost = validCost(saved.cumulative_cost_usd);
+    // Old checkpoints could mark Pi's zero placeholder as complete.
+    const savedCost = validCost(saved.cumulative_cost_usd);
+    const cost = savedCost !== null && savedCost > 0 ? savedCost : null;
     const coversCurrent = input >= cumulativeInputTokens && output >= cumulativeOutputTokens;
     if (coversCurrent && (input || output)) {
       completeCost = cost !== null && saved.cost_complete !== false;
