@@ -482,11 +482,10 @@ def create_session_choice_router(
         }
 
     @router.get("/me/session-choice")
-    async def read(request: Request, session_id: str | None = None) -> dict[str, Any]:
-        user_id = require_user(request, auth_provider)
-        owner = user_id or RESERVED_USER_LOCAL
+    async def read(request: Request) -> dict[str, Any]:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         result = await asyncio.to_thread(preferences().session_choice, owner, include_runtime=True)
-        response: dict[str, Any] = {
+        return {
             **result,
             "capabilities": {
                 "documentVersions": [1, 2],
@@ -494,27 +493,6 @@ def create_session_choice_router(
                 "effectiveLimits": True,
             },
         }
-        if session_id:
-            conversation_store = getattr(request.app.state, "conversation_store", None)
-            permission_store = getattr(request.app.state, "permission_store", None)
-            quota_service = getattr(request.app.state, "agent_quota_service", None)
-            if conversation_store is not None and quota_service is not None:
-                from omnigent.server.routes._auth_helpers import is_session_owner
-
-                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-                if conv is not None and await asyncio.to_thread(
-                    is_session_owner,
-                    user_id,
-                    conv,
-                    auth_provider=auth_provider,
-                    permission_store=permission_store,
-                ):
-                    effective = await asyncio.to_thread(
-                        quota_service.session_choice_effective_limits, conv
-                    )
-                    if effective is not None:
-                        response["effectiveLimits"] = effective
-        return response
 
     @router.put("/me/session-choice", dependencies=[Depends(require_json_content_type)])
     async def update(request: Request) -> dict[str, Any]:

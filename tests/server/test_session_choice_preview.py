@@ -572,8 +572,8 @@ async def test_selection_preview_keeps_get_contract_and_adds_effective_source(pr
         replace(session, host_id=HOST, model_override="model-x")
     )
     assert "Session choice:" in summary
-    assert '"sourceRuleId":"base"' not in summary
     assert "Scoped limits:" not in summary
+    assert '"sourceRuleId":"base"' not in summary
 
 
 @pytest.mark.asyncio
@@ -641,6 +641,7 @@ async def test_summary_uses_side_chat_routing_host_and_reports_unknown(preview_e
     service = env.app.state.agent_quota_service
     summary = service.session_choice_line(side)
     assert "Session choice:" in summary
+    assert "host identity unresolved" not in summary.lower()
     assert "Scoped limits:" not in summary
     assert '"sourceRuleId":"host"' not in summary
     unresolved = service.session_choice_line(unknown)
@@ -992,109 +993,3 @@ async def test_candidate_preview_matches_modelless_v1_link_and_configured_in_tie
     assert body["configuredInTiers"] is True
     assert body["check"] == {"state": "blocked", "reason": "paused"}
     assert body["legacyChecks"]["linkMaxRunning"] == 0
-
-
-@pytest.mark.asyncio
-async def test_session_choice_read_returns_caller_effective_limits_on_demand(preview_env):
-    import json
-
-    from omnigent.runner.tool_dispatch import execute_tool
-    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
-
-    env = preview_env
-    prefs = env.app.state.user_preferences_store
-    draft = deepcopy(env.body["settings"])
-    draft["hosts"] = {HOST: {"work": [[{"links": [{"agent": env.agent, "model": "model-x"}]}]]}}
-    draft["limitRules"] = [
-        {"id": "base", "agent": env.agent, "maxRunning": 3},
-        {"id": "host", "agent": env.agent, "host": HOST, "maxRunning": 2},
-        {
-            "id": "model-rule",
-            "agent": env.agent,
-            "host": HOST,
-            "model": "model-x",
-            "maxRunning": 1,
-        },
-    ]
-    prefs.replace_session_choice(OWNER, draft, env.saved["revision"])
-    store = env.app.state.conversation_store
-
-    # Plain GET without session_id keeps the existing contract unchanged.
-    plain = (await env.client.get(URL)).json()
-    assert "effectiveLimits" not in plain
-
-    caller = store.create_conversation(
-        agent_id=env.agent,
-        host_id=HOST,
-        model_override="model-x",
-        workspace="/opt/work/project",
-    )
-    env.app.state.permission_store.grant(OWNER, caller.id, 4)
-    tool_raw = await execute_tool(
-        tool_name="sys_session_choice_read",
-        arguments="{}",
-        conversation_id=caller.id,
-        server_client=env.client,
-    )
-    tool_result = json.loads(tool_raw)
-    assert tool_result["settings"]["enabled"] is True
-    eff = tool_result["effectiveLimits"]
-    assert eff["status"] == "resolved"
-    assert eff["agent"] == env.agent
-    assert eff["host"] == HOST
-    assert eff["model"] == "model-x"
-    assert eff["fields"]["maxRunning"]["value"] == 1
-    assert eff["fields"]["maxRunning"]["sourceRuleId"] == "model-rule"
-    assert eff["legacyPoolLimitsRemain"] is False
-
-    # Side chat resolves through its source conversation's host.
-    side = store.create_conversation(
-        agent_id=env.agent,
-        model_override="model-y",
-        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: caller.id},
-    )
-    store.set_runner_id(caller.id, "f" * 32)
-    store.set_runner_id(side.id, "f" * 32)
-    env.app.state.permission_store.grant(OWNER, side.id, 4)
-    side_resp = (await env.client.get(URL, params={"session_id": side.id})).json()
-    assert side_resp["effectiveLimits"]["host"] == HOST
-    assert side_resp["effectiveLimits"]["fields"]["maxRunning"]["value"] == 2
-    assert side_resp["effectiveLimits"]["fields"]["maxRunning"]["sourceRuleId"] == "host"
-
-    # Unresolved host reports unavailable cleanly.
-    unknown_host = store.create_conversation(agent_id=env.agent, model_override="model-x")
-    env.app.state.permission_store.grant(OWNER, unknown_host.id, 4)
-    unknown_resp = (await env.client.get(URL, params={"session_id": unknown_host.id})).json()
-    assert unknown_resp["effectiveLimits"] == {
-        "status": "unavailable",
-        "reason": "host_identity_unresolved",
-    }
-
-    # Missing model when a rule depends on model reports model_identity_unresolved.
-    no_model = store.create_conversation(
-        agent_id=env.agent, host_id=HOST, workspace="/opt/work/project"
-    )
-    env.app.state.permission_store.grant(OWNER, no_model.id, 4)
-    no_model_resp = (await env.client.get(URL, params={"session_id": no_model.id})).json()
-    assert no_model_resp["effectiveLimits"]["status"] == "unavailable"
-    assert no_model_resp["effectiveLimits"]["reason"] == "model_identity_unresolved"
-
-    # Shared-session reader (read/edit/manage, not owner) and non-members get no effectiveLimits.
-    shared_reader = "reader@example.test"
-    for level in (1, 2, 3):
-        env.app.state.permission_store.grant(shared_reader, caller.id, level)
-        shared_resp = await env.client.get(
-            URL,
-            params={"session_id": caller.id},
-            headers={"X-Test-User": shared_reader},
-        )
-        assert shared_resp.status_code == 200, shared_resp.text
-        assert "effectiveLimits" not in shared_resp.json()
-
-    stranger_resp = await env.client.get(
-        URL,
-        params={"session_id": caller.id},
-        headers={"X-Test-User": "stranger@example.test"},
-    )
-    assert stranger_resp.status_code == 200, stranger_resp.text
-    assert "effectiveLimits" not in stranger_resp.json()

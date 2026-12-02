@@ -64,6 +64,64 @@ def _framework_part(part: InstructionPart) -> dict[str, Any]:
     }
 
 
+def _resolve_acp_flags(
+    harness: str | None,
+    spec: AgentSpec | None,
+) -> tuple[bool, bool]:
+    """Resolve ``(omnigent_mcp, inject_system_prompt)`` matching ACP startup."""
+    canonical = canonicalize_harness(harness)
+    acp_row = ACP_CLI_HARNESSES.get(canonical or "")
+    omnigent_mcp = acp_row.omnigent_mcp if acp_row is not None else True
+    inject_system_prompt = True
+    cfg = (
+        spec.executor.config if spec is not None and isinstance(spec.executor.config, dict) else {}
+    )
+    embedded = cfg.get("acp_agent")
+    if isinstance(embedded, dict):
+        if isinstance(embedded.get("omnigent_mcp"), bool):
+            omnigent_mcp = embedded["omnigent_mcp"]
+        if isinstance(embedded.get("inject_system_prompt"), bool):
+            inject_system_prompt = embedded["inject_system_prompt"]
+        return omnigent_mcp, inject_system_prompt
+    explicit_mcp = cfg.get("omnigent_mcp") if isinstance(cfg.get("omnigent_mcp"), bool) else None
+    explicit_inject = (
+        cfg.get("inject_system_prompt")
+        if isinstance(cfg.get("inject_system_prompt"), bool)
+        else None
+    )
+    if explicit_mcp is not None:
+        omnigent_mcp = explicit_mcp
+    if explicit_inject is not None:
+        inject_system_prompt = explicit_inject
+    if acp_row is None and canonical == "acp":
+        raw_harness = harness if isinstance(harness, str) and harness.startswith("acp:") else None
+        if raw_harness is None:
+            cfg_harness = cfg.get("harness")
+            if isinstance(cfg_harness, str) and cfg_harness.startswith("acp:"):
+                raw_harness = cfg_harness
+        slug = raw_harness.removeprefix("acp:").strip() if raw_harness else ""
+        entry: Any = None
+        try:
+            from omnigent.onboarding.acp_auth import acp_agents
+
+            configured = acp_agents()
+            if slug:
+                entry = next(
+                    (item for item in configured if getattr(item, "slug", None) == slug),
+                    None,
+                )
+            else:
+                entry = configured[0] if configured else None
+        except (OSError, ValueError, RuntimeError):
+            entry = None
+        if entry is not None:
+            if explicit_mcp is None:
+                omnigent_mcp = bool(getattr(entry, "omnigent_mcp", True))
+            if explicit_inject is None:
+                inject_system_prompt = bool(getattr(entry, "inject_system_prompt", True))
+    return omnigent_mcp, inject_system_prompt
+
+
 def preview_instructions(
     revisions: Sequence[GlobalInstructionRevision],
     *,
@@ -122,12 +180,24 @@ def preview_instructions(
     if session_prompt:
         sent_user_parts.append(_framework_part(InstructionPart("session_prompt", session_prompt)))
     replaced = [_layer_part(r, sent=False) for r in candidates if r not in sent_layers]
+    terminal = native_terminal_name(harness)
+    canonical = canonicalize_harness(harness)
+    acp_omnigent_mcp, acp_inject_system_prompt = (
+        _resolve_acp_flags(harness, spec) if is_acp_harness(canonical) else (True, True)
+    )
+    acp_inject_suppressed = is_acp_harness(canonical) and not acp_inject_system_prompt
     if spec is None:
+        user_parts = (
+            [{**part, "sent": False} for part in sent_user_parts]
+            if acp_inject_suppressed
+            else sent_user_parts
+        )
+        rendered_text = "" if acp_inject_suppressed else global_text
         return {
             "subject": {"name": name, "harness": harness},
-            "parts": sent_user_parts + replaced,
-            "text": global_text,
-            "total_chars": len(global_text),
+            "parts": user_parts + replaced,
+            "text": rendered_text,
+            "total_chars": len(rendered_text),
             "framework_unavailable": True,
         }
     session = session_instruction_parts(
@@ -137,8 +207,6 @@ def preview_instructions(
         peer_messaging_enabled=peer,
         has_parent=has_parent,
     )
-    terminal = native_terminal_name(harness)
-    canonical = canonicalize_harness(harness)
     native = terminal is not None and terminal != "opencode"
     browser_unresolved = False
     panel_unresolved = False
@@ -179,9 +247,7 @@ def preview_instructions(
                         }
                     )
         elif is_acp_harness(canonical):
-            acp_row = ACP_CLI_HARNESSES.get(canonical or "")
-            relay_disabled = acp_row is not None and not acp_row.omnigent_mcp
-            if not relay_disabled:
+            if not acp_inject_suppressed and acp_omnigent_mcp:
                 if panel_tools_advertised is True:
                     preview_tools.append(
                         {
@@ -272,6 +338,8 @@ def preview_instructions(
         parts.extend(session_placeholders)
     parts.append(_framework_part(InstructionPart("routing_note", None)))
     parts.extend(replaced)
+    if acp_inject_suppressed:
+        parts = [{**part, "sent": False} for part in parts]
     composed = "\n\n".join(p["text"] for p in parts if p["sent"] and p["text"] is not None)
     return {
         "subject": {"name": name, "harness": harness},

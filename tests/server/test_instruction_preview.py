@@ -225,6 +225,124 @@ def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unkno
     )
 
 
+def test_acp_preview_respects_spec_and_configured_opt_outs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    from omnigent.spec.types import ToolGroupsConfig
+
+    panel_sentence = (
+        "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+    )
+    browser_only = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {panel_sentence}")
+
+    # 1. Embedded acp_agent with omnigent_mcp: false -> browser/panel guidance absent
+    #    (not unresolved), while user layers and workspace-image guidance remain sent.
+    no_mcp_spec = AgentSpec(
+        spec_version=1,
+        instructions="Custom author",
+        tool_groups=ToolGroupsConfig(browser=True),
+        executor=ExecutorSpec(
+            config={
+                "harness": "acp:custom",
+                "acp_agent": {
+                    "name": "Custom",
+                    "command": "custom --acp",
+                    "omnigent_mcp": False,
+                },
+            }
+        ),
+    )
+    no_mcp = preview_instructions(
+        [_revision("shared", "Shared route")],
+        host_id=None,
+        agent_key=None,
+        spec=no_mcp_spec,
+        name="Custom",
+        harness="acp:custom",
+        has_parent=False,
+        spawn=False,
+        peer=False,
+    )
+    assert "Shared route" in no_mcp["text"]
+    assert "Custom author" in no_mcp["text"]
+    assert browser_only not in no_mcp["text"]
+    assert panel_sentence not in no_mcp["text"]
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"} for part in no_mcp["parts"]
+    )
+
+    # 2. Embedded acp_agent with inject_system_prompt: false -> startup lines marked not sent.
+    no_inject_spec = AgentSpec(
+        spec_version=1,
+        instructions="Custom author",
+        spawn=True,
+        tool_groups=ToolGroupsConfig(browser=True),
+        executor=ExecutorSpec(
+            config={
+                "harness": "acp:omp",
+                "acp_agent": {
+                    "name": "Omp",
+                    "command": "omp --acp",
+                    "inject_system_prompt": False,
+                },
+            }
+        ),
+    )
+    no_inject = preview_instructions(
+        [_revision("shared", "Shared route"), _revision("parent", "Parent block")],
+        host_id=None,
+        agent_key=None,
+        spec=no_inject_spec,
+        name="Omp",
+        harness="acp:omp",
+        has_parent=False,
+        spawn=True,
+        peer=True,
+        quota_line="Quota: sample",
+    )
+    assert no_inject["text"] == ""
+    assert no_inject["total_chars"] == 0
+    assert no_inject["parts"]
+    assert all(part["sent"] is False for part in no_inject["parts"])
+    assert any(
+        part.get("scope") == "shared" and part["text"] == "Shared route"
+        for part in no_inject["parts"]
+    )
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"} for part in no_inject["parts"]
+    )
+
+    # 3. Host-configured acp:<slug> (no embedded acp_agent) resolves the same flags via acp_auth.
+    monkeypatch.setattr(
+        "omnigent.onboarding.acp_auth.acp_agents",
+        lambda: [
+            SimpleNamespace(
+                slug="configured-quiet",
+                name="Quiet",
+                omnigent_mcp=False,
+                inject_system_prompt=False,
+            )
+        ],
+    )
+    configured = preview_instructions(
+        [_revision("shared", "Shared route")],
+        host_id=None,
+        agent_key=None,
+        spec=AgentSpec(spec_version=1, instructions="Configured author"),
+        name="Quiet",
+        harness="acp:configured-quiet",
+        has_parent=False,
+        spawn=False,
+        peer=False,
+    )
+    assert configured["text"] == ""
+    assert configured["total_chars"] == 0
+    assert all(part["sent"] is False for part in configured["parts"])
+
+
 def test_independent_replaced_layers_are_visible_but_not_sent() -> None:
     spec = AgentSpec(spec_version=1)
     preview = preview_instructions(
