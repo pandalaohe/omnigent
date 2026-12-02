@@ -213,6 +213,9 @@ _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0
 _MODEL_DISCOVERY_STDERR_TAIL_BYTES = 64 * 1024
 _MODEL_DISCOVERY_STDERR_LINE_CHARS = 500
+_DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS = 1.0
+# Allow a process-group TERM/KILL sweep and stderr drain before deferring to crash reaping.
+_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS = 8.0
 # ``codex`` is a wrapper that can exit on SIGTERM while the tree it started
 # keeps running, so teardown finishes on the recorded process group: SIGTERM,
 # wait out the grace, then SIGKILL whatever is left.
@@ -2059,10 +2062,38 @@ async def _discovery_app_server_client(
         await client.connect()
         yield client
     finally:
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.close()
-        await _stop_codex_model_discovery_process(discovery)
+        try:
+            if client is not None:
+                await _finish_discovery_cleanup(
+                    client.close(), "client close", _DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS
+                )
+        finally:
+            await _finish_discovery_cleanup(
+                _stop_codex_model_discovery_process(discovery),
+                "process stop",
+                _DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS,
+            )
+
+
+async def _finish_discovery_cleanup(
+    cleanup: Coroutine[None, None, None], phase: str, timeout: float
+) -> None:
+    """Bound the caller's wait, even while cleanup unwinds after cancellation."""
+
+    async def run() -> None:
+        try:
+            await cleanup
+        except Exception as exc:  # noqa: BLE001 - cleanup must preserve the probe's result
+            _logger.info("Codex discovery %s failed (%s)", phase, type(exc).__name__)
+
+    task = asyncio.create_task(run(), name=f"codex-discovery-{phase.replace(' ', '-')}")
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            _logger.info("Codex discovery %s timed out after %.1fs", phase, timeout)
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 async def _start_codex_model_discovery_process(
@@ -2183,12 +2214,12 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
                     discovery.process_group_id, discovery.session_tag
                 )
             else:
-                _proc.terminate_tree(process)
+                await asyncio.to_thread(_proc.terminate_tree, process)
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)
             except TimeoutError:
                 if os.name != "posix":
-                    _proc.kill_tree(process)
+                    await asyncio.to_thread(_proc.kill_tree, process)
                     await process.wait()
     finally:
         # Lock always released so an orphan is never mistaken for a sibling;
@@ -2206,10 +2237,10 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
                     and discovery.process.returncode is not None
                     and group_empty
                 ):
-                    unregister_codex_native_process(discovery.session_tag)
+                    await asyncio.to_thread(unregister_codex_native_process, discovery.session_tag)
             finally:
                 if discovery.owner_lock is not None:
-                    discovery.owner_lock.close()
+                    await asyncio.to_thread(discovery.owner_lock.close)
                 try:
                     await asyncio.wait({discovery.stderr_tail}, timeout=1.0)
                 finally:
@@ -2510,8 +2541,7 @@ async def prepare_codex_provider_config(
             response = await client.request(
                 "config/read", {"includeLayers": False, "cwd": str(cwd)}
             )
-            # The probe already has the reply. Let discovery finish its own teardown.
-            stage = "app-server cleanup"
+            # Discovery has separate cleanup deadlines once the reply is in hand.
             deadline.reschedule(None)
     except Exception as exc:  # noqa: BLE001 - attribution must not prevent a launch
         _logger.info(

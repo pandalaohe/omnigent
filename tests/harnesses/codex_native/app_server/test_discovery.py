@@ -1171,7 +1171,18 @@ async def test_codex_config_read_preserves_unrelated_errors() -> None:
 
 
 @pytest.mark.parametrize(
-    "outcome", ["inherited", "cold-start", "slow-cleanup", "unsupported", "timeout", "cancelled"]
+    "outcome",
+    [
+        "inherited",
+        "cold-start",
+        "slow-cleanup",
+        "cleanup-error",
+        "close-timeout",
+        "stop-timeout",
+        "unsupported",
+        "timeout",
+        "cancelled",
+    ],
 )
 async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str
@@ -1194,12 +1205,12 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     }
     client = AsyncMock(spec=CodexAppServerClient)
     client.request.return_value = {"result": {"config": {"model_providers": inherited}}}
+
+    async def stalled(*args: object) -> None:
+        await asyncio.Future()
+
     if outcome == "timeout":
-
-        async def stalled_request(*args: object) -> None:
-            await asyncio.Future()
-
-        client.request.side_effect = stalled_request
+        client.request.side_effect = stalled
     elif outcome in {"unsupported", "cancelled"}:
         client.request.side_effect = {
             "unsupported": CodexAppServerResponseError({"code": -32601}),
@@ -1217,6 +1228,14 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         ready.side_effect = past_old_probe_deadline
     if outcome == "slow-cleanup":
         stopped.side_effect = past_old_probe_deadline
+    elif outcome == "cleanup-error":
+        stopped.side_effect = OSError("private child detail")
+    elif outcome == "close-timeout":
+        monkeypatch.setattr(app_server, "_DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS", 0.05)
+        client.close.side_effect = stalled
+    elif outcome == "stop-timeout":
+        monkeypatch.setattr(app_server, "_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS", 0.05)
+        stopped.side_effect = stalled
     monkeypatch.setattr(app_server, "_allocate_loopback_port", lambda: 12345)
     monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", started)
     monkeypatch.setattr(app_server, "_wait_for_discovery_listener", ready)
@@ -1260,7 +1279,7 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     text = (home / "config.toml").read_text()
     providers = tomllib.loads(text)["model_providers"]
     assert providers["local"]["auth"] == {"command": "local-secret-helper"}
-    if outcome in {"inherited", "cold-start", "slow-cleanup"}:
+    if outcome not in {"unsupported", "timeout", "cancelled"}:
         assert providers["Inherited.Provider"]["http_headers"] == {
             "Databricks-Custom-Coding-Agent": "codex",
             "Databricks-Custom-Client-Surfaces": "omnigent-desktop, ug",
@@ -1270,6 +1289,13 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         assert "Inherited.Provider" not in providers
     if outcome == "timeout":
         assert "config/read failed (TimeoutError)" in caplog.text
+    elif outcome == "cleanup-error":
+        assert "Codex discovery process stop failed (OSError)" in caplog.text
+        assert "private child detail" not in caplog.text
+    elif outcome == "close-timeout":
+        assert "Codex discovery client close timed out" in caplog.text
+    elif outcome == "stop-timeout":
+        assert "Codex discovery process stop timed out" in caplog.text
     assert "inherited-secret" not in text
 
 
