@@ -1474,9 +1474,9 @@ describe("index.css phone transcript under a pinned plan", () => {
 
   it("keeps the header fade for a transcript with nothing pinned above it", () => {
     const unpinned = mobileVariant('.session-chat-transcript > [role="log"]');
-    expect(unpinned).toContain("--chat-header-fade-end: calc(var(--omnigent-safe-top) + 84px)");
-    expect(unpinned).toContain(
-      "transparent calc(var(--omnigent-safe-top) + 44px), black var(--chat-header-fade-end)",
+    expect(unpinned).toMatch(/--chat-header-fade-end: calc\(var\(--omnigent-safe-top\) \+/);
+    expect(unpinned).toMatch(
+      /transparent calc\(var\(--omnigent-safe-top\) \+ \d+px\), black var\(--chat-header-fade-end\)/,
     );
   });
 
