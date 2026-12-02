@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -76,38 +77,13 @@ def decision(tier: str, name: str, args: dict, host: TrustedHostContext | None =
     return decide_tier(tier, adapt_tool_call(name, args, host or posix_host()), RULES)
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"Workspace": "/opt/other"},
-        {"workspace": "/opt/other"},
-        {"Tools": ["write_file"]},
-        {"TypeName": "custom"},
-        {"Model": {}},
-    ],
-)
-def test_agy_proof_does_not_authorize_unchecked_spawn_arguments(extra):
-    host = posix_host(agy_delegation_status="proven")
-    arguments = {"TypeName": "self", "Prompt": "Read the workspace", **extra}
-    auto_res = decision("auto", "invoke_subagent", arguments, host)
+def test_invoke_subagent_uses_unknown_tool_tier_rules() -> None:
+    arguments = {"TypeName": "self", "Prompt": "Read the workspace"}
+    auto_res = decision("auto", "invoke_subagent", arguments)
     assert auto_res.action == Verdict.ALLOW
     assert auto_res.reason == "relaxed-auto:unknown-tool"
-    assert decision("ask", "invoke_subagent", arguments, host).action == Verdict.ASK
-    assert decision("plan", "invoke_subagent", arguments, host).action == Verdict.DENY
-
-
-def test_agy_spawn_proof_does_not_widen_child_tools_or_messages():
-    host = posix_host(agy_delegation_status="proven")
-    assert decision("plan", "read_file", {"Path": "seed.txt"}, host).action == Verdict.ALLOW
-    assert (
-        decision("plan", "write_file", {"Path": "child.txt", "Content": "x"}, host).action
-        == Verdict.DENY
-    )
-    assert decision("ask", "run_command", {"CommandLine": "echo safe"}, host).action == Verdict.ASK
-    assert (
-        decision("ask", "send_message", {"Recipient": "parent", "Content": "done"}, host).action
-        == Verdict.ASK
-    )
+    assert decision("ask", "invoke_subagent", arguments).action == Verdict.ASK
+    assert decision("plan", "invoke_subagent", arguments).action == Verdict.DENY
 
 
 def test_canonical_values_and_legacy_migration() -> None:
@@ -2235,3 +2211,16 @@ def test_per_segment_shell_writes_preserve_later_protected_and_critical_denials(
     s13 = decision("auto", "bash", {"command": "rm -rf / && echo x > $tmp"}, posix_host())
     assert s13.action == Verdict.ASK
     assert s13.rule_id in ("critical-delete", "root-delete")
+
+
+def test_all_signature_patterns_and_own_cases() -> None:
+    signatures = load_rules().signatures["signatures"]
+    assert len(signatures) == 214
+    for signature in signatures:
+        pattern = re.compile(
+            signature["pattern"], re.IGNORECASE if signature["ignore_case"] else 0
+        )
+        for text in signature.get("test_cases", {}).get("positive", []):
+            assert pattern.search(text), (signature["id"], text)
+        for text in signature.get("test_cases", {}).get("negative", []):
+            assert not pattern.search(text), (signature["id"], text)

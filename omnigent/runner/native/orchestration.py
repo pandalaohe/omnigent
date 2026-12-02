@@ -8599,9 +8599,6 @@ async def _run_antigravity_reader(
     )
 
 
-_AGY_CONFIRMED_PERMISSION_TIERS: dict[Path, str] = {}
-
-
 async def _ensure_antigravity_comment_relay(
     session_id: str,
     labels: Mapping[str, str],
@@ -9045,7 +9042,6 @@ async def _auto_create_antigravity_terminal(
             retry_succeeded=True,
         )
 
-    _AGY_CONFIRMED_PERMISSION_TIERS[bridge_dir.resolve()] = tier
     await _post_agent_control_launch_confirm(
         session_id=session_id,
         server_client=server_client,

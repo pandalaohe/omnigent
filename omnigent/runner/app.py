@@ -17091,13 +17091,6 @@ def create_runner_app(
                         tier=target,
                         revision=new_revision,
                     )
-                    if harness == "antigravity-native":
-                        from omnigent.runner.native.orchestration import (
-                            _AGY_CONFIRMED_PERMISSION_TIERS,
-                        )
-
-                        bridge_dir = permission_tiers.path(conversation_id).parent
-                        _AGY_CONFIRMED_PERMISSION_TIERS[bridge_dir.resolve()] = target
                     _permission_tier_targets.pop(conversation_id, None)
                     _permission_tier_commits[conversation_id] = (
                         transaction_id,

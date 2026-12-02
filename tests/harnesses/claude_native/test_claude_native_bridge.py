@@ -19615,77 +19615,6 @@ def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("antigravity", [False, True])
-async def test_permission_state_relay_is_session_scoped_and_minimal(
-    tmp_path, monkeypatch, antigravity
-):
-    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
-
-    requests = []
-    waits = []
-    bridge_dir = None
-    if antigravity:
-        monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
-        bridge_dir = agy_bridge.prepare_bridge_dir("conv_hook_eval")
-
-    def submit(coro, loop):
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        result = future.result
-
-        def observe_wait(*, timeout):
-            waits.append(timeout)
-            return result(timeout=timeout)
-
-        monkeypatch.setattr(future, "result", observe_wait)
-        return future
-
-    relay_asyncio = Mock(wraps=asyncio)
-    relay_asyncio.run_coroutine_threadsafe.side_effect = submit
-    monkeypatch.setattr(claude_native_bridge, "asyncio", relay_asyncio)
-    snapshot_options = {
-        "include_items": "false",
-        "include_liveness": "false",
-        "include_live_status": "false",
-        "include_usage": "false",
-    }
-
-    def handle(request):
-        requests.append(request)
-        if dict(request.url.params) != snapshot_options:
-            return httpx.Response(503)
-        return httpx.Response(
-            200,
-            json={
-                "permission_tier": "ask",
-                "permission_tier_revision": 3,
-                "permission_tier_state": "ready",
-                "permission_tiers_capability": True,
-                "items": [{"private": "not returned"}],
-            },
-        )
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url="http://server"
-    ) as upstream:
-        relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, upstream, bridge_dir=bridge_dir)
-        try:
-            body = await asyncio.to_thread(
-                _relay_request_raw, bridge_dir, "/permission-tiers/state", {}
-            )
-            assert json.loads(body) == {
-                "permission_tier": "ask",
-                "permission_tier_revision": 3,
-                "permission_tier_state": "ready",
-                "permission_tiers_capability": True,
-            }
-            assert requests[0].url.path == "/v1/sessions/conv_hook_eval"
-            assert requests[0].headers["X-Omnigent-Permission-Tiers"] == "1"
-            assert waits == [90.0 if antigravity else 5.0]
-        finally:
-            relay.close()
-
-
-@pytest.mark.asyncio
 async def test_native_permission_control_relay_keeps_session_callback(tmp_path, monkeypatch):
     events = []
 
@@ -19718,47 +19647,6 @@ async def test_native_permission_control_relay_keeps_session_callback(tmp_path, 
         assert events == [event]
     finally:
         relay.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["auto", "full"])
-@pytest.mark.parametrize("action", ["POLICY_ACTION_ALLOW", "POLICY_ACTION_DENY"])
-async def test_ag_native_policy_uses_authenticated_relay(tmp_path, monkeypatch, tier, action):
-    from omnigent.harnesses.antigravity_native import guard
-    from omnigent.permission_tiers.host import HostPermissionState
-
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        return httpx.Response(200, json={"result": action, "reason": "policy decision"})
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url="http://server"
-    ) as upstream:
-        relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, upstream)
-        try:
-            config = json.loads((bridge_dir / "tool_relay.json").read_text())
-            state = HostPermissionState("conv_hook_eval", "host", str(tmp_path), tier, 1, "ready")
-            payload = {
-                "toolCall": {"name": "view_file", "args": {"AbsolutePath": "a.py"}},
-                "conversationId": "cascade",
-                "stepIdx": 3,
-            }
-            result = await asyncio.to_thread(guard._lease_native_call, payload, state, config)
-            expected = (
-                "deny"
-                if action == "POLICY_ACTION_DENY"
-                else ("ask" if tier == "full" else "allow")
-            )
-            assert result["decision"] == expected
-            assert len(requests) == 1
-            assert requests[0].url.path == "/v1/sessions/conv_hook_eval/policies/evaluate"
-            event = json.loads(requests[0].content)["event"]
-            assert event["context"] == {"harness": "antigravity-native"}
-            assert event["data"]["call_id"] == guard._native_call_id(payload, state)
-        finally:
-            relay.close()
 
 
 @pytest.mark.asyncio

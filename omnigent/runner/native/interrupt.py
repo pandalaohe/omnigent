@@ -1144,14 +1144,13 @@ class NativeInterruptRunner:
     async def _antigravity_interrupt(
         self, conv_id: str, *, reject_placeholder_if_active: bool = False
     ) -> Response | None:
-        """Stop the vendor tree and revoke its parked approvals before reporting it."""
+        """Stop the vendor tree before reporting a confirmed interrupt."""
         from omnigent.harnesses.antigravity_native.bridge import (
             ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
             is_placeholder_conversation_id,
             read_bridge_state,
         )
-        from omnigent.harnesses.antigravity_native.reader import withdraw_guard_approvals
         from omnigent.harnesses.antigravity_native.rpc import (
             force_stop_cascade_tree,
             resolve_language_server_port,
@@ -1189,7 +1188,6 @@ class NativeInterruptRunner:
             stopped = await asyncio.to_thread(force_stop_cascade_tree, port, state.conversation_id)
             if stopped is None:
                 raise ValueError("Antigravity did not confirm stopping the conversation tree")
-            await withdraw_guard_approvals(self._server_client, conv_id, bridge_dir, stopped)
         except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
             return JSONResponse(
                 status_code=503,

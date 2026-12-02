@@ -998,11 +998,6 @@ async def test_retry_storm_is_bounded_by_max_retries() -> None:
 @pytest.mark.asyncio
 async def test_permission_interaction_passes_through_without_managed_tier_gating() -> None:
     """AG is outside managed permission tiers; persist choices pass through untouched."""
-    from omnigent.permission_tiers.host import HostPermissionState
-
-    async def get_state():
-        return HostPermissionState("session", "host", "/opt/work/project", "ask", 4, "ready")
-
     pending = _pending_permission(step_index=2, persist_pattern="ls")
     request, cards = _elicitation_returner(
         ElicitationResult.model_validate({"action": "accept", "_meta": {"persist": "always"}})
@@ -1014,7 +1009,6 @@ async def test_permission_interaction_passes_through_without_managed_tier_gating
         port=52548,
         get_steps=_steps_returner([_permission_step(step_index=2, persist_pattern="ls")]),
         request_elicitation=request,
-        get_permission_state=get_state,
         deliver=deliver,
         inject_tui=inject,
     )

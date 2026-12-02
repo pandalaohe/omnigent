@@ -1,10 +1,10 @@
-"""Tests for the retired Antigravity native guard hook and ARES signatures."""
+"""Tests for the neutral legacy Antigravity guard hook stub."""
 
 from __future__ import annotations
 
-import io
+import ast
 import json
-import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -12,39 +12,53 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.antigravity_native import guard
-from omnigent.permission_tiers import load_rules
 
 
-def _payload(name: str, args: dict[str, object]) -> dict[str, object]:
-    return {"toolCall": {"name": name, "args": args}}
+def test_guard_stub_uses_stdlib_only() -> None:
+    """The legacy hook stub must not import omnigent or third-party modules."""
+    tree = ast.parse(Path(guard.__file__).read_text(encoding="utf-8"))
+    allowed = sys.stdlib_module_names | {"__future__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".", 1)[0] in allowed
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            assert node.module.split(".", 1)[0] in allowed
 
 
 @pytest.mark.parametrize(
-    "name,args",
+    ("hook_event", "extra_args"),
     [
-        ("run_command", {"CommandLine": "echo safe"}),
-        ("run_command", {"CommandLine": "git status"}),
-        ("read_file", {"Path": "a.py"}),
-        ("write_file", {"Path": "a.py", "Content": "x"}),
-        ("unknown_tool", {}),
+        ("PreToolUse", []),
+        ("PostToolUse", ["--finish"]),
     ],
 )
-def test_retired_guard_main_allows_without_regating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name, args
+def test_guard_stub_runs_legacy_hook_command_and_allows(
+    tmp_path: Path, hook_event: str, extra_args: list[str]
 ) -> None:
-    """AG uses its own permission settings; the retired guard hook always emits {}."""
-    tier = tmp_path / "permission_tier"
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_payload(name, args))))
-    assert guard.main(["--tier-file", str(tier)]) == 0
-    assert json.loads(capsys.readouterr().out) == {}
-
-
-def test_retired_guard_subprocess_allows_even_with_missing_state(tmp_path: Path) -> None:
-    """Subprocess invocation returns {} and exits 0 with no state or relay files."""
-    tier = tmp_path / "missing_tier"
+    """Legacy PreToolUse/PostToolUse hook entries get {} and exit 0 under python -I."""
+    del hook_event
+    tier_file = tmp_path / "permission_tier"
+    tier_file.write_text("ask\n", encoding="utf-8")
+    command = shlex.join(
+        [
+            sys.executable,
+            "-I",
+            str(Path(guard.__file__).resolve()),
+            "--tier-file",
+            str(tier_file.absolute()),
+        ]
+    )
+    if extra_args:
+        command = f"{command} {shlex.join(extra_args)}"
+    payload = {
+        "conversationId": "conv_legacy",
+        "stepIdx": 0,
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo safe"}},
+    }
     result = subprocess.run(
-        [sys.executable, "-I", str(Path(guard.__file__)), "--tier-file", str(tier)],
-        input=json.dumps(_payload("run_command", {"CommandLine": "echo safe"})),
+        shlex.split(command),
+        input=json.dumps(payload),
         text=True,
         capture_output=True,
         check=False,
@@ -52,16 +66,3 @@ def test_retired_guard_subprocess_allows_even_with_missing_state(tmp_path: Path)
     assert result.returncode == 0
     assert result.stderr == ""
     assert json.loads(result.stdout) == {}
-
-
-def test_all_signature_patterns_and_own_cases() -> None:
-    signatures = load_rules().signatures["signatures"]
-    assert len(signatures) == 214
-    for signature in signatures:
-        pattern = re.compile(
-            signature["pattern"], re.IGNORECASE if signature["ignore_case"] else 0
-        )
-        for text in signature.get("test_cases", {}).get("positive", []):
-            assert pattern.search(text), (signature["id"], text)
-        for text in signature.get("test_cases", {}).get("negative", []):
-            assert not pattern.search(text), (signature["id"], text)

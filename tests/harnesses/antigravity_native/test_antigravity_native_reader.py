@@ -1690,6 +1690,60 @@ async def test_withdraw_helper_noop_while_still_waiting() -> None:
     assert captured == []
 
 
+@pytest.mark.asyncio
+async def test_failed_step_does_not_withdraw_later_waiting_interaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed earlier tool step leaves a later surfaced waiting interaction intact."""
+    failed = _load("run_command_done")
+    failed["status"] = "CORTEX_STEP_STATUS_ERROR"
+    waiting = copy.deepcopy(_load("run_command_waiting"))
+    waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 8
+    waiting["metadata"]["toolCall"]["id"] = "call_wait_8"
+    pending_calls: list[tuple[str, int, PendingInteraction]] = []
+
+    async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
+        pending_calls.append((cascade_id, port, pending))
+        await asyncio.Event().wait()
+
+    state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT)
+    sink = _PostSink()
+    client, captured = _capturing_client()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    try:
+        async with client:
+            await reader._process_committed_step(
+                waiting,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=_on_pending,
+            )
+            await asyncio.sleep(0)
+            waiting_key = reader._step_key(waiting)
+            assert waiting_key in state.surfaced_elicitations
+            assert len(pending_calls) == 1
+
+            await reader._process_committed_step(
+                failed,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=_on_pending,
+            )
+    finally:
+        if state.interaction_task is not None and not state.interaction_task.done():
+            state.interaction_task.cancel()
+            await asyncio.gather(state.interaction_task, return_exceptions=True)
+
+    withdraws = [b for b in captured if b.get("type") == "external_elicitation_resolved"]
+    assert withdraws == []
+    assert waiting_key in state.surfaced_elicitations
+    assert len(pending_calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # Status edges: RUNNING on user turn, IDLE on assistant-text close
 # ---------------------------------------------------------------------------
@@ -6857,189 +6911,6 @@ async def test_slow_completion_reads_are_sequential_with_transport_timeouts(
         await asyncio.gather(task, return_exceptions=True)
     assert calls == [2.0] * 4
     assert peak == 1
-
-
-# Delegation-proof governance watcher tests removed: AG uses its own settings without re-gating.
-
-
-async def test_full_child_observation_does_not_read_steps_or_revoke_proof(tmp_path, monkeypatch):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = tmp_path / "bridge"
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            "parent",
-            "host",
-            "/opt/work/project",
-            "full",
-            3,
-            "ready",
-        ),
-    )
-
-    def unexpected(*_):
-        raise AssertionError("Full observation must not contact the child")
-
-    monkeypatch.setattr(reader, "get_trajectory_steps", unexpected)
-    async with httpx.AsyncClient(base_url="http://server.test") as client:
-        await reader._watch_subagent_permissions(
-            port=4242,
-            child_cascade_id="child",
-            client=client,
-            session_id="parent",
-            bridge_dir=directory,
-        )
-    assert not proof.proof_path().exists()
-    assert not (directory / proof.DISABLED_FILE).exists()
-
-
-async def test_matching_child_hook_counts_do_not_require_matching_step_indices(
-    tmp_path, monkeypatch
-):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = tmp_path / "bridge"
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            "parent",
-            "host",
-            "/opt/work/project",
-            "ask",
-            3,
-            "ready",
-        ),
-    )
-    proof.record_hook(
-        directory,
-        {
-            "conversationId": "child-aaa",
-            "stepIdx": 100,
-            "toolCall": {"name": "run_command", "args": {"CommandLine": "pwd"}},
-        },
-        session_id="parent",
-        host_id="host",
-        revision=3,
-        call_id="agy-hook:one",
-    )
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [_load("run_command_done")])
-    stopped = []
-
-    def stop(_port, cid):
-        stopped.append(cid)
-        return frozenset({cid})
-
-    monkeypatch.setattr(reader, "force_stop_cascade_tree", stop)
-    client, posts = _subagent_client()
-    async with client:
-        await reader._watch_subagent_permissions(
-            port=4242,
-            child_cascade_id="child-aaa",
-            client=client,
-            session_id="parent",
-            bridge_dir=directory,
-        )
-    assert not proof.proof_path().exists()
-    assert not (directory / proof.DISABLED_FILE).exists()
-    assert posts == []
-    assert stopped == []
-
-
-@pytest.mark.parametrize("consumer", ["root", "child"])
-async def test_failed_step_does_not_cancel_a_later_pending_call(tmp_path, monkeypatch, consumer):
-    from omnigent.harnesses.antigravity_native import delegation_proof as proof
-    from omnigent.harnesses.antigravity_native import guard
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    directory = tmp_path / "bridge"
-    write_host_permission_state(
-        directory / "permission_state.json",
-        HostPermissionState(
-            "parent",
-            "host",
-            "/opt/work/project",
-            "ask",
-            3,
-            "ready",
-        ),
-    )
-    for index in [6, 8]:
-        proof.record_hook(
-            directory,
-            {
-                "conversationId": "child-aaa",
-                "stepIdx": index,
-                "toolCall": {"name": "run_command", "args": {"CommandLine": "pwd"}},
-            },
-            session_id="parent",
-            host_id="host",
-            revision=3,
-            call_id=f"agy-hook:{index}",
-        )
-    failed = _load("run_command_done")
-    failed["status"] = "CORTEX_STEP_STATUS_ERROR"
-    pending = copy.deepcopy(failed)
-    pending["status"] = "CORTEX_STEP_STATUS_RUNNING"
-    pending["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 8
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [failed, pending])
-    monkeypatch.setattr(
-        reader,
-        "get_all_cascade_trajectories",
-        lambda *_: {
-            "trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"}},
-        },
-    )
-    controls = []
-    monkeypatch.setattr(guard, "_relay_config", lambda *_: {})
-    monkeypatch.setattr(
-        guard, "_relay_post", lambda *_args: controls.append(_args) or {"finished": True}
-    )
-    tick = asyncio.Event()
-
-    async def pause(_seconds):
-        tick.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(reader, "_sleep", pause)
-    client, posts = _subagent_client()
-    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
-    async with client:
-        if consumer == "root":
-            await reader._process_committed_step(
-                failed,
-                client=client,
-                session_id="parent",
-                cascade_id="child-aaa",
-                state=reader._ReaderState(seen=set(), interacted=set(), bridge_dir=directory),
-                on_pending_interaction=cast(Any, object()),
-            )
-        else:
-            task = asyncio.create_task(
-                reader._watch_subagent_permissions(
-                    port=4242,
-                    child_cascade_id="child-aaa",
-                    client=client,
-                    session_id="parent",
-                    bridge_dir=directory,
-                )
-            )
-            try:
-                await asyncio.wait_for(tick.wait(), 5)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-    assert controls == []
-    assert not any(post["type"] == "external_elicitation_resolved" for post in posts)
-    assert proof.hook_receipts(directory, "child-aaa")[1]["finished"] is False
-
-
-# Root-exit governance-watcher drain test removed with AG delegation proof watcher.
 
 
 @pytest.mark.asyncio

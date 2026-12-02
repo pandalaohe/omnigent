@@ -761,7 +761,6 @@ async def _runner_client(
     from unittest.mock import patch
 
     from omnigent.harness_aliases import canonicalize_harness
-    from omnigent.runner.permission_tiers import PermissionTierRuntime
     from omnigent.server.permission_tiers import TIER_HARNESSES
 
     harness = canonicalize_harness(permission_harness)
@@ -822,7 +821,6 @@ async def _runner_client(
     with contextlib.ExitStack() as stack:
         if harness in TIER_HARNESSES:
             stack.enter_context(patch.object(NullServerClient, "get", server_get))
-            stack.enter_context(patch.object(PermissionTierRuntime, "_verify_installation"))
             stack.enter_context(
                 patch(
                     "omnigent.harnesses.pi_native.bridge.verify_pi_permission_installation",

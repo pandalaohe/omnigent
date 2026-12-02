@@ -34,19 +34,6 @@ def _runtime(
     return runtime
 
 
-def test_full_agy_does_not_read_broken_delegation_fingerprint(tmp_path):
-    runtime = _runtime(tmp_path, "full")
-    (runtime._paths["session-a"].parent / "agy_fingerprint").write_text("[]")
-    _binding, decision = runtime.inspect(
-        "session-a",
-        call_id="full-spawn",
-        name="invoke_subagent",
-        arguments={},
-        expected_revision=3,
-    )
-    assert decision.action.value == "ALLOW"
-
-
 @pytest.mark.asyncio
 async def test_runner_factory_advertises_protocol_on_native_bootstrap_get(
     monkeypatch: pytest.MonkeyPatch,
