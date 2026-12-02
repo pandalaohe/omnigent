@@ -129,6 +129,7 @@ class TrustedHostContext:
     acp_bridge_tool_name: str | None = None
     readable_control_file: tuple[str, str] | None = None  # (owning control, resolved file)
     readable_control_subtrees: tuple[str, ...] = ()
+    allow_builtin_tool_search: bool = False
 
 
 @dataclass(frozen=True)
@@ -545,7 +546,9 @@ def _validate_agy_argument_keys(name: str, arguments: Mapping[str, object]) -> N
         seen.add(folded)
 
 
-def plan_visible_tool_names(names: Iterable[str]) -> tuple[str, ...]:
+def plan_visible_tool_names(
+    names: Iterable[str], *, allow_builtin_tool_search: bool = False
+) -> tuple[str, ...]:
     """Keep only registered, framework-known read/question/control tools.
 
     This filters the model's tool list; the execution gate still checks every
@@ -555,7 +558,7 @@ def plan_visible_tool_names(names: Iterable[str]) -> tuple[str, ...]:
         *_READ_PATH,
         *_PI_OPTIONAL_READ_PATH,
         *_READ_NO_PATH,
-        "tool_search",
+        *({"tool_search"} if allow_builtin_tool_search else ()),
         *_QUESTION_TOOLS,
         *_CONTROL_TOOLS,
         "sys_child_cap",
@@ -1153,7 +1156,7 @@ def _adapt_unbound_call(
                 source=alternate,
                 target_text=bound_text,
             )
-        if name == "tool_search":
+        if name == "tool_search" and context.allow_builtin_tool_search:
             if not re.sub(r"[\s\ufeff]+", "", _required_text(arguments, "query")):
                 raise ValueError("Empty tool_search query")
             _validate_optional_number(arguments, "limit", integer_only=True)

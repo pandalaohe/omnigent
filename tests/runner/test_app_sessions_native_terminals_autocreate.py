@@ -9441,22 +9441,63 @@ def test_build_pi_native_args_adds_and_merges_tool_search(tmp_path: Path) -> Non
     ]
     assert ext_values == ["builtin:tool-search", str(ext)]
 
+    # M1: explicit `-e builtin:tool-search` with `-ne` stays before extension without duplicates.
+    explicit_builtin_args = _build_pi_native_args(
+        terminal_launch_args=["-ne", "-e", "builtin:tool-search", "-e", "builtin:tool-search"],
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    explicit_ext_vals = [
+        explicit_builtin_args[i + 1]
+        for i, flag in enumerate(explicit_builtin_args[:-1])
+        if flag in ("--extension", "-e")
+    ]
+    assert explicit_ext_vals == ["builtin:tool-search", str(ext)]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("probed_version", "expect_deferred"),
-    [((1, 7, 0), True), ((0, 84, 2), False), ((0, 99, 9), False), (None, False)],
+    ("probed_version", "tool_search_available", "terminal_launch_args", "expect_deferred"),
+    [
+        ((1, 7, 0), True, None, True),
+        ((0, 84, 2), True, None, False),
+        ((0, 99, 9), True, None, False),
+        (None, True, None, False),
+        ((1, 7, 0), False, None, False),
+        ((1, 7, 0), True, ["--tools", "+read,-tool_search"], False),
+        ((1, 7, 0), True, ["--no-tools"], False),
+        ((1, 7, 0), True, ["--exclude-tools", "tool_search"], False),
+    ],
 )
 async def test_auto_create_pi_terminal_deferred_exposure_version_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probed_version: tuple[int, int, int] | None,
+    tool_search_available: bool,
+    terminal_launch_args: list[str] | None,
     expect_deferred: bool,
 ) -> None:
-    """Pi >= 1.0 enables deferred loading and ``--tools +tool_search``."""
+    """Deferred loading requires verified non-prerelease Pi >= 1.0 and search enabled."""
     import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.main as pi_native
 
     captured = _pi_launch_test_stubs(tmp_path, monkeypatch, probed_version)
+    monkeypatch.setattr(pi_native, "pi_supports_tool_search", lambda _exe: tool_search_available)
+    if terminal_launch_args is not None:
+
+        async def _launch_with_args(**_kwargs: Any) -> _PiNativeLaunchConfig:
+            return _PiNativeLaunchConfig(
+                workspace=tmp_path,
+                server_url="http://127.0.0.1:8000",
+                terminal_launch_args=list(terminal_launch_args),
+                external_session_id=None,
+            )
+
+        monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _launch_with_args)
     seed_pi_permission_state(tmp_path, _PI_SESSION_ID, "full")
 
     await _auto_create_pi_terminal(
@@ -9470,12 +9511,80 @@ async def test_auto_create_pi_terminal_deferred_exposure_version_gate(
     config = json.loads(
         Path(spec.env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text(encoding="utf-8")
     )
+    bridge_dir = Path(spec.env["OMNIGENT_PI_NATIVE_BRIDGE_DIR"])
     if expect_deferred:
         assert config.get("deferNonCoreTools") is True
         assert "tool_search" in config["planVisibleTools"]
         assert spec.args[spec.args.index("--tools") + 1] == "+tool_search"
+        assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
     else:
         assert "deferNonCoreTools" not in config
         assert "coreTools" not in config
         assert "tool_search" not in config["planVisibleTools"]
-        assert "--tools" not in spec.args
+        assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+        if terminal_launch_args is None:
+            assert "--tools" not in spec.args
+        else:
+            assert "+tool_search" not in spec.args
+            assert "builtin:tool-search" not in spec.args
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_terminal_prerelease_and_extension_order_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H1/M1: prerelease 1.0.0-rc.1 stays eager and -e builtin:tool-search precedes guard."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.main as pi_native
+
+    rc_version = pi_native._PiVersionTuple((1, 0, 0), prerelease="rc.1")
+    captured_rc = _pi_launch_test_stubs(tmp_path / "rc", monkeypatch, rc_version)
+    monkeypatch.setattr(pi_native, "pi_supports_tool_search", lambda _exe: True)
+    seed_pi_permission_state(tmp_path / "rc", _PI_SESSION_ID, "full")
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured_rc["registry"],  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    rc_spec = captured_rc["spec"]
+    rc_cfg = json.loads(
+        Path(rc_spec.env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text(encoding="utf-8")
+    )
+    assert "deferNonCoreTools" not in rc_cfg
+    assert "--tools" not in rc_spec.args
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            Path(rc_spec.env["OMNIGENT_PI_NATIVE_BRIDGE_DIR"])
+        )
+        is False
+    )
+
+    # M1: explicit `-e builtin:tool-search` with `--no-extensions` places builtin before guard.
+    m1_dir = tmp_path / "m1"
+    captured_m1 = _pi_launch_test_stubs(m1_dir, monkeypatch, (1, 7, 0))
+    monkeypatch.setattr(pi_native, "pi_supports_tool_search", lambda _exe: True)
+
+    async def _launch_m1(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=m1_dir,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=["--no-extensions", "-e", "builtin:tool-search"],
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _launch_m1)
+    seed_pi_permission_state(m1_dir, _PI_SESSION_ID, "full")
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured_m1["registry"],  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    m1_args = captured_m1["spec"].args
+    ext_values = [
+        m1_args[i + 1] for i, token in enumerate(m1_args[:-1]) if token in ("--extension", "-e")
+    ]
+    assert ext_values[0] == "builtin:tool-search"
+    assert ext_values.count("builtin:tool-search") == 1
+    assert ext_values[-1].endswith("omnigent_pi_native_extension.js")

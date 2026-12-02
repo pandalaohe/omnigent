@@ -182,9 +182,35 @@ PI_AGENT_SETTLED_MIN_VERSION = (0, 80, 4)
 PI_DEFERRED_EXPOSURE_MIN_VERSION = (1, 0, 0)
 
 
+class _PiVersionTuple(tuple[int, int, int]):
+    """Three-part Pi CLI version tuple that retains an optional prerelease tag."""
+
+    prerelease: str | None
+
+    def __new__(
+        cls, parts: tuple[int, int, int], *, prerelease: str | None = None
+    ) -> _PiVersionTuple:
+        obj = super().__new__(cls, parts)
+        obj.prerelease = prerelease
+        return obj
+
+
 def pi_supports_deferred_exposure(version: tuple[int, int, int] | None) -> bool:
     """Return ``True`` when the Pi CLI version supports deferred tools and ``tool_search``."""
-    return version is not None and version >= PI_DEFERRED_EXPOSURE_MIN_VERSION
+    return (
+        version is not None
+        and not getattr(version, "prerelease", None)
+        and version >= PI_DEFERRED_EXPOSURE_MIN_VERSION
+    )
+
+
+def _resolve_pi_probe_command(executable: str) -> tuple[list[str], dict[str, str]]:
+    from omnigent.harnesses.pi_cli import pi_cli_argv as default_pi_cli_argv
+    from omnigent.harnesses.pi_cli import pi_cli_launch
+
+    if pi_cli_argv is default_pi_cli_argv:
+        return pi_cli_launch(executable)
+    return pi_cli_argv(executable), {}
 
 
 def pi_version(
@@ -209,15 +235,10 @@ def pi_version(
     import re
 
     from omnigent._windows_launcher import merge_shim_env
-    from omnigent.harnesses.pi_cli import pi_cli_argv as default_pi_cli_argv
-    from omnigent.harnesses.pi_cli import pi_cli_launch
     from omnigent.inner._proc import run_isolated
 
     try:
-        if pi_cli_argv is default_pi_cli_argv:
-            cmd_argv, shim_env = pi_cli_launch(executable)
-        else:
-            cmd_argv, shim_env = pi_cli_argv(executable), {}
+        cmd_argv, shim_env = _resolve_pi_probe_command(executable)
         # The parent owns scratch cleanup even if the sandbox launcher is killed.
         with TemporaryDirectory(prefix="omnigent-pi-probe-") as probe_tmpdir:
             probe_env = {**(os.environ if env is None else env), "TMPDIR": probe_tmpdir}
@@ -242,13 +263,104 @@ def pi_version(
     combined = result.stdout + "\n" + result.stderr
     match = re.search(
         r"^\s*(?:(?:pi|@[\w.-]+/pi-coding-agent)\s+(?:version\s+)?)?"
-        r"v?(\d+)\.(\d+)\.(\d+)(?:[-+]\S+)?\s*$",
+        r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+\S+)?\s*$",
         combined,
         re.MULTILINE | re.IGNORECASE,
     )
     if match is None:
         return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return _PiVersionTuple(
+        (int(match.group(1)), int(match.group(2)), int(match.group(3))),
+        prerelease=match.group(4),
+    )
+
+
+def pi_supports_tool_search(
+    executable: str,
+    *leading_args: str,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> bool:
+    """Verify live that *executable* loads ``builtin:tool-search`` and ``tool_search``."""
+    from omnigent._windows_launcher import merge_shim_env
+    from omnigent.inner._proc import run_isolated
+
+    probe_source = (
+        "module.exports = function (pi) {\n"
+        '  pi.on("session_start", () => {\n'
+        "    const available =\n"
+        '      typeof pi.getAllTools === "function" &&\n'
+        '      pi.getAllTools().some((tool) => tool && tool.name === "tool_search");\n'
+        "    process.stdout.write(\n"
+        '      JSON.stringify({ type: "omnigent_tool_search_probe", available }) + "\\n",\n'
+        "    );\n"
+        "  });\n"
+        "};\n"
+    )
+    try:
+        cmd_argv, shim_env = _resolve_pi_probe_command(executable)
+        with TemporaryDirectory(prefix="omnigent-pi-probe-") as probe_tmpdir:
+            probe_ext = Path(probe_tmpdir) / "probe_tool_search.js"
+            probe_ext.write_text(probe_source, encoding="utf-8")
+            probe_stdin = Path(probe_tmpdir) / "probe_stdin.jsonl"
+            probe_stdin.write_text('{"id":"p1","type":"get_state"}\n', encoding="utf-8")
+            probe_env = {
+                **(os.environ if env is None else env),
+                "HOME": probe_tmpdir,
+                "USERPROFILE": probe_tmpdir,
+                "PI_CODING_AGENT_DIR": probe_tmpdir,
+                "TMPDIR": probe_tmpdir,
+            }
+            with probe_stdin.open("r", encoding="utf-8") as stdin_handle:
+                result = run_isolated(
+                    [
+                        *cmd_argv,
+                        *leading_args,
+                        "--mode",
+                        "rpc",
+                        "--no-session",
+                        "--no-context-files",
+                        "--no-skills",
+                        "--no-prompt-templates",
+                        "--no-themes",
+                        "--no-extensions",
+                        "-e",
+                        "builtin:tool-search",
+                        "-e",
+                        str(probe_ext),
+                        "--agent-dir",
+                        probe_tmpdir,
+                    ],
+                    stdin=stdin_handle,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10.0,
+                    env=merge_shim_env(probe_env, shim_env),
+                    cwd=cwd,
+                )
+    except Exception:  # noqa: BLE001
+        return False
+    if result.returncode != 0:
+        return False
+    # Pi's RPC mode redirects extension console/stdout writes to stderr during
+    # startup so non-protocol lines don't corrupt the RPC JSONL stream.
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(payload, dict)
+            and payload.get("type") == "omnigent_tool_search_probe"
+            and payload.get("available") is True
+        ):
+            return True
+    return False
 
 
 def pi_supports_approve(executable: str) -> bool:

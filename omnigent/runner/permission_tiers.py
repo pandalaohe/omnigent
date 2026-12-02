@@ -706,8 +706,16 @@ class PermissionTierRuntime:
             and not registry_tool
             and "__" not in name
             and name not in _PI_BUILTIN_TOOLS
+            and name != "tool_search"
         ):
             eval_local_execution = True
+        allow_builtin_tool_search = False
+        if name == "tool_search" and eval_local_execution:
+            from omnigent.harnesses.pi_native.bridge import pi_builtin_tool_search_expected
+
+            bridge_path = self._paths.get(session_id)
+            if bridge_path is not None:
+                allow_builtin_tool_search = pi_builtin_tool_search_expected(bridge_path.parent)
         return evaluate_host_tool(
             state,
             name,
@@ -716,6 +724,7 @@ class PermissionTierRuntime:
             local_execution=eval_local_execution,
             registry_tool_name=name if registry_tool else None,
             auto_approval_floor="narrow",
+            allow_builtin_tool_search=allow_builtin_tool_search,
         )
 
     def inspect(

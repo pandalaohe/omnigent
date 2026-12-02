@@ -1390,6 +1390,37 @@ async function testDeferredExposureRegistrationAndPlanVisibility() {
       JSON.stringify({ activeTools, installed }),
     );
 
+    // H4: tool_search result & activeTools must never offer or re-activate non-plan tools.
+    activeTools = [...activeTools, "sys_os_write", "sys_host_load"];
+    const planSearchResult = await handlers.tool_result(
+      {
+        toolName: "tool_search",
+        toolCallId: "tc-plan-search",
+        content: [
+          {
+            type: "text",
+            text:
+              "Loaded 2 tools. They are available from your next call:\n" +
+              "- sys_host_load: Read host CPU and memory metrics\n" +
+              "- sys_os_write: Write a workspace file",
+          },
+        ],
+        details: { loaded: ["sys_host_load", "sys_os_write"] },
+      },
+      ctx,
+    );
+    assert(
+      "H4: plan tier tool_search strips sys_os_write from activeTools and result",
+      activeTools.includes("sys_host_load") &&
+        !activeTools.includes("sys_os_write") &&
+        planSearchResult &&
+        Array.isArray(planSearchResult.details.loaded) &&
+        planSearchResult.details.loaded.join(",") === "sys_host_load" &&
+        !planSearchResult.content[0].text.includes("sys_os_write") &&
+        planSearchResult.content[0].text.includes("sys_host_load"),
+      JSON.stringify({ activeTools, planSearchResult }),
+    );
+
     // 2. Legacy / old-Pi mode (deferNonCoreTools unset): tools keep promptSnippet and omit exposure.
     const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-legacy-"));
     const legacyInbox = path.join(legacyDir, "inbox");
@@ -1439,6 +1470,205 @@ async function testDeferredExposureRegistrationAndPlanVisibility() {
   }
 }
 
+async function testNativeAllowlistInitialFilterLiveTerminalBlockAndExtOrder() {
+  const prevInline = process.env.OMNIGENT_PI_PERMISSION_INLINE;
+  const prevCfg = process.env.OMNIGENT_PI_NATIVE_CONFIG;
+  const prevArgv = process.argv;
+  delete process.env.OMNIGENT_PI_PERMISSION_INLINE;
+
+  try {
+    // H2 + H4: explicit --tools naming deferred tools must not leave them active on turn 1,
+    // and disabled terminal tools cannot be re-activated or offered via tool_search.
+    const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-h2h4-"));
+    const inboxDir = path.join(bridgeDir, "inbox");
+    fs.mkdirSync(inboxDir);
+    const configPath = path.join(bridgeDir, "config.json");
+    let activeTools = [
+      "read",
+      "ask_user_async",
+      "sys_host_load",
+      "sys_terminal_launch",
+      "tool_search",
+    ];
+    const handlers = {};
+    const pi = {
+      on: (name, fn) => {
+        handlers[name] = fn;
+      },
+      registerCommand: () => {},
+      registerTool: () => {},
+      getAllTools: () => [],
+      getActiveTools: () => activeTools,
+      setActiveTools: (names) => {
+        activeTools = names;
+      },
+      sendUserMessage: () => {},
+    };
+    harnesses.push({ pi, bridgeDir });
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        inboxDir,
+        bridgeDir,
+        serverUrl: "http://mock",
+        sessionId: "conv_h2h4",
+        deferNonCoreTools: true,
+        coreTools: ["ask_user_async"],
+        allowTerminals: false,
+        tools: [
+          { name: "ask_user_async", description: "Ask", parameters: { type: "object" } },
+          { name: "sys_host_load", description: "Load", parameters: { type: "object" } },
+          { name: "sys_terminal_launch", description: "Term", parameters: { type: "object" } },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(bridgeDir, "terminal_access.json"),
+      JSON.stringify({ allow_terminals: false }),
+    );
+    process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ result: "POLICY_ACTION_ALLOW" }),
+    });
+    delete require.cache[EXT_PATH];
+    require(EXT_PATH)(pi);
+    const ctx = makeCtx({ idle: true });
+    await handlers.session_start({}, ctx);
+    assert(
+      "H2: native startup strips deferred tools named by explicit allowlist",
+      activeTools.includes("read") &&
+        activeTools.includes("ask_user_async") &&
+        activeTools.includes("tool_search") &&
+        !activeTools.includes("sys_host_load") &&
+        !activeTools.includes("sys_terminal_launch"),
+      JSON.stringify(activeTools),
+    );
+
+    activeTools = [...activeTools, "sys_terminal_launch"];
+    const termSearch = await handlers.tool_result(
+      {
+        toolName: "tool_search",
+        toolCallId: "tc-term-search",
+        content: [
+          {
+            type: "text",
+            text:
+              "Loaded 1 tool. They are available from your next call:\n" +
+              "- sys_terminal_launch: Term",
+          },
+        ],
+        details: { loaded: ["sys_terminal_launch"] },
+      },
+      ctx,
+    );
+    assert(
+      "H4: tool_search suppresses disabled terminal tool cleanly",
+      !activeTools.includes("sys_terminal_launch") &&
+        termSearch &&
+        termSearch.details.loaded.length === 0 &&
+        termSearch.content[0].text === "No matching tools found.",
+      JSON.stringify({ activeTools, termSearch }),
+    );
+
+    const blockedTerm = await handlers.tool_call(
+      { toolCallId: "tc-term-call", toolName: "sys_terminal_launch", input: {} },
+      ctx,
+    );
+    assert(
+      "H4: disabled terminal tool is blocked before dispatch",
+      blockedTerm && blockedTerm.block === true,
+      JSON.stringify(blockedTerm),
+    );
+
+    // M1: permissionExtensionOrderProven parses CLI flag/value pairs and stops at `--`.
+    for (const [label, argv, shouldMark] of [
+      [
+        "valid builtin before extension",
+        ["node", "pi", "--no-extensions", "-e", "builtin:tool-search", "-e", EXT_PATH],
+        true,
+      ],
+      [
+        "builtin after extension fails",
+        ["node", "pi", "--no-extensions", "-e", EXT_PATH, "-e", "builtin:tool-search"],
+        false,
+      ],
+      [
+        "flag value -ne does not spoof no-extensions",
+        ["node", "pi", "--system-prompt", "-ne", "--extension", EXT_PATH],
+        false,
+      ],
+      [
+        "trailing -- ignores later -e",
+        ["node", "pi", "--no-extensions", "-e", EXT_PATH, "--", "-e", "builtin:tool-search"],
+        true,
+      ],
+    ]) {
+      const m1Dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-m1-"));
+      fs.mkdirSync(path.join(m1Dir, "inbox"));
+      const m1Cfg = path.join(m1Dir, "config.json");
+      const m1Inst = "m1-install-id";
+      const m1Handlers = {};
+      let m1Active = ["read", "tool_search", "ask_user_async"];
+      const m1Pi = {
+        on: (name, fn) => {
+          m1Handlers[name] = fn;
+        },
+        registerCommand: () => {},
+        registerTool: () => {},
+        getAllTools: () => [],
+        getActiveTools: () => m1Active,
+        setActiveTools: (names) => {
+          m1Active = names;
+        },
+        sendUserMessage: () => {},
+      };
+      harnesses.push({ pi: m1Pi, bridgeDir: m1Dir });
+      fs.writeFileSync(
+        m1Cfg,
+        JSON.stringify({
+          inboxDir: path.join(m1Dir, "inbox"),
+          bridgeDir: m1Dir,
+          serverUrl: "http://mock",
+          sessionId: "conv_m1",
+          permissionInstallationId: m1Inst,
+          planVisibleTools: ["read", "tool_search", "ask_user_async"],
+          tools: [{ name: "ask_user_async", description: "Ask", parameters: { type: "object" } }],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(m1Dir, "permission_state.json"),
+        JSON.stringify({
+          session_id: "conv_m1",
+          host_id: "test-host",
+          workspace: m1Dir,
+          tier: "plan",
+          revision: 1,
+          status: "ready",
+        }),
+      );
+      process.argv = argv;
+      process.env.OMNIGENT_PI_NATIVE_CONFIG = m1Cfg;
+      delete require.cache[EXT_PATH];
+      require(EXT_PATH)(m1Pi);
+      await m1Handlers.session_start({}, makeCtx({ idle: true }));
+      const wroteReceipt = fs.existsSync(path.join(m1Dir, "permission_installation.json"));
+      assert(
+        `M1 permissionExtensionOrderProven: ${label}`,
+        wroteReceipt === shouldMark,
+        JSON.stringify({ argv, wroteReceipt, shouldMark }),
+      );
+    }
+  } finally {
+    process.argv = prevArgv;
+    if (prevInline === undefined) delete process.env.OMNIGENT_PI_PERMISSION_INLINE;
+    else process.env.OMNIGENT_PI_PERMISSION_INLINE = prevInline;
+    if (prevCfg === undefined) delete process.env.OMNIGENT_PI_NATIVE_CONFIG;
+    else process.env.OMNIGENT_PI_NATIVE_CONFIG = prevCfg;
+  }
+}
+
 (async () => {
   try {
     for (const window of [128000, 550000]) await testModelChangePrecedesItsUsage(window);
@@ -1473,6 +1703,7 @@ async function testDeferredExposureRegistrationAndPlanVisibility() {
     await testActiveDialogCancellation();
     await testRpcModeDoesNotWrapUi();
     await testDeferredExposureRegistrationAndPlanVisibility();
+    await testNativeAllowlistInitialFilterLiveTerminalBlockAndExtOrder();
   } finally {
     for (const h of harnesses) {
       if (h.pi.__omnigentInboxPoller) clearInterval(h.pi.__omnigentInboxPoller);

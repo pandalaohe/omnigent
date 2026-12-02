@@ -10196,7 +10196,11 @@ def test_generate_extension_js_deferred_exposure_and_plan_hook(tmp_path: Path) -
     ext_path = tmp_path / "omnigent_tools.js"
     ext_path.write_text(js, encoding="utf-8")
     prepare_permission_installation(
-        bridge, session_id="sess-defer", harness="pi", extension=ext_path
+        bridge,
+        session_id="sess-defer",
+        harness="pi",
+        extension=ext_path,
+        allow_builtin_tool_search=True,
     )
 
     runner = tmp_path / "check_defer.js"
@@ -10252,6 +10256,39 @@ def test_generate_extension_js_deferred_exposure_and_plan_hook(tmp_path: Path) -
               fn({}, { sessionManager: { getSessionId: () => "pi-s" } });
             }
             assert.deepEqual(active, ["read", "ask_user_async", "sys_read_inbox", "tool_search"]);
+
+            // H4: RPC plan tier suppresses non-plan deferred tools from tool_search results.
+            active = [...active, "sys_os_write", "sys_host_load"];
+            let filtered = null;
+            for (const fn of handlers.tool_result || []) {
+              const res = fn(
+                {
+                  toolName: "tool_search",
+                  content: [
+                    {
+                      type: "text",
+                      text:
+                        "Loaded 2 tools. They are available from your next call:\\n" +
+                        "- sys_host_load: Read host load metrics\\n" +
+                        "- sys_os_write: Write a file inside workspace",
+                    },
+                  ],
+                  details: { loaded: ["sys_host_load", "sys_os_write"] },
+                },
+                {},
+              );
+              if (res) filtered = res;
+            }
+            assert.deepEqual(active, [
+              "read",
+              "ask_user_async",
+              "sys_read_inbox",
+              "tool_search",
+              "sys_host_load",
+            ]);
+            assert.ok(filtered);
+            assert.deepEqual(filtered.details.loaded, ["sys_host_load"]);
+            assert.ok(!filtered.content[0].text.includes("sys_os_write"));
             """
         ),
         encoding="utf-8",
@@ -10265,29 +10302,68 @@ def test_generate_extension_js_deferred_exposure_and_plan_hook(tmp_path: Path) -
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert verify_pi_permission_installation(bridge, "plan") is True
 
+    # Without allow_builtin_tool_search=True in permission_expected.json, plan check fails.
+    prepare_permission_installation(
+        bridge,
+        session_id="sess-defer",
+        harness="pi",
+        extension=ext_path,
+        allow_builtin_tool_search=False,
+    )
+    (tmp_path / "omnigent_tools.js.permission_installation.json").write_text(
+        json.dumps(
+            {
+                **json.loads((bridge / "permission_expected.json").read_text()),
+                "tier": "plan",
+                "revision": 1,
+                "tools_verified": True,
+                "active_tools": ["read", "ask_user_async", "sys_read_inbox", "tool_search"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert verify_pi_permission_installation(bridge, "plan") is False
+
 
 @pytest.mark.parametrize(
-    ("probed_version", "expect_deferred"),
-    [((1, 7, 0), True), ((0, 99, 0), False), (None, False)],
+    ("probed_version", "tool_search_available", "bundle_args", "expect_deferred"),
+    [
+        ((1, 7, 0), True, None, True),
+        ((0, 99, 0), True, None, False),
+        (None, True, None, False),
+        ((1, 7, 0), False, None, False),
+        ((1, 7, 0), True, ["--tools", "+read,-tool_search"], False),
+        ((1, 7, 0), True, ["--exclude-tools", "tool_search"], False),
+    ],
 )
 def test_pi_executor_version_gate_and_allowlist_for_deferred_tools(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     probed_version: tuple[int, int, int] | None,
+    tool_search_available: bool,
+    bundle_args: list[str] | None,
     expect_deferred: bool,
 ) -> None:
-    """Pi >= 1.0 enables deferred extension and ``tool_search``; older keeps base."""
+    """Pi >= 1.0 enables deferred extension and ``tool_search``; failures keep base."""
     monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
     monkeypatch.setattr(
         "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: probed_version
     )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_supports_tool_search",
+        lambda *_args, **_kwargs: tool_search_available,
+    )
     executor = PiExecutor()
+    if bundle_args is not None:
+        executor._extra_args.extend(bundle_args)
     tools = [
         {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
         {"name": "sys_host_load", "description": "Host load", "parameters": {"type": "object"}},
     ]
     config = executor._build_env_and_dir(tools, 9999, "tok-test", None)
     try:
-        names_arg = config.extra_args[config.extra_args.index("--tools") + 1].split(",")
+        last_tools_pos = len(config.extra_args) - 1 - config.extra_args[::-1].index("--tools")
+        names_arg = config.extra_args[last_tools_pos + 1].split(",")
         ext_js = (Path(config.tmp_dir) / "omnigent_tools.js").read_text(encoding="utf-8")
         legacy_js = _generate_extension_js(9999, tools, "tok-test", deferred_exposure=False)
         if expect_deferred:
@@ -10299,6 +10375,115 @@ def test_pi_executor_version_gate_and_allowlist_for_deferred_tools(
             assert ext_js == legacy_js
     finally:
         shutil.rmtree(config.tmp_dir, ignore_errors=True)
+
+
+def test_pi_executor_prerelease_and_extension_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H1/M1: prerelease 1.0.0-rc.1 stays eager; builtin:tool-search precedes guard ext."""
+    from omnigent.harnesses.pi_native.main import _PiVersionTuple
+
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host load", "parameters": {"type": "object"}},
+    ]
+    legacy_js = _generate_extension_js(9999, tools, "tok-test", deferred_exposure=False)
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_supports_tool_search",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version",
+        lambda *_args, **_kwargs: _PiVersionTuple((1, 0, 0), prerelease="rc.1"),
+    )
+    rc_executor = PiExecutor()
+    rc_cfg = rc_executor._build_env_and_dir(tools, 9999, "tok-test", None)
+    try:
+        rc_ext_js = (Path(rc_cfg.tmp_dir) / "omnigent_tools.js").read_text(encoding="utf-8")
+        assert rc_ext_js == legacy_js
+        assert "builtin:tool-search" not in rc_cfg.extra_args
+    finally:
+        shutil.rmtree(rc_cfg.tmp_dir, ignore_errors=True)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (1, 7, 0)
+    )
+    m1_executor = PiExecutor()
+    m1_executor._extra_args.extend(
+        ["--no-extensions", "-e", "builtin:tool-search", "--extension", "builtin:tool-search"]
+    )
+    m1_cfg = m1_executor._build_env_and_dir(tools, 9999, "tok-test", None)
+    try:
+        ext_vals = [
+            m1_cfg.extra_args[i + 1]
+            for i, tok in enumerate(m1_cfg.extra_args[:-1])
+            if tok in ("--extension", "-e")
+        ]
+        assert ext_vals == [
+            "builtin:tool-search",
+            str(Path(m1_cfg.tmp_dir) / "omnigent_tools.js"),
+        ]
+    finally:
+        shutil.rmtree(m1_cfg.tmp_dir, ignore_errors=True)
+
+    # Old Pi gets no automatic builtin entry even when --no-extensions is passed.
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (0, 99, 0)
+    )
+    old_executor = PiExecutor()
+    old_executor._extra_args.append("--no-extensions")
+    old_cfg = old_executor._build_env_and_dir(tools, 9999, "tok-test", None)
+    try:
+        assert "builtin:tool-search" not in old_cfg.extra_args
+    finally:
+        shutil.rmtree(old_cfg.tmp_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_pi_executor_rpc_rebuilds_on_tool_list_change(tmp_path: Path) -> None:
+    """H4: RPC session keeps rebuilding when the per-turn tool-name list changes."""
+    executor, first_rpc = _session_executor([], pi_version=(1, 7, 0))
+    _, second_rpc = _session_executor([], pi_version=(1, 7, 0))
+    executor._session_states[_SESSION_KEY].system_prompt = "sys"
+    executor._session_states[_SESSION_KEY].model = "m"
+    executor._session_states[_SESSION_KEY].tool_names = ("sys_read_inbox",)
+    first_rpc.close = AsyncMock()  # type: ignore[method-assign]
+
+    try:
+        # Same tool list reuses the running RPC process.
+        same = await executor._ensure_rpc(
+            _SESSION_KEY,
+            "sys",
+            "m",
+            [{"name": "sys_read_inbox", "description": "Read", "parameters": {}}],
+        )
+        assert same is first_rpc
+
+        # Changed tool list must NOT reuse `first_rpc`; must rebuild via replacement path.
+        with (
+            patch.object(executor, "_ensure_tool_server", AsyncMock(return_value=9999)),
+            patch.object(
+                executor,
+                "_build_env_and_dir",
+                return_value=PiSubprocessConfig(env={}, tmp_dir=str(tmp_path), extra_args=[]),
+            ) as build_mock,
+            patch("omnigent.inner.pi_executor._PiRpcSession") as rpc_cls,
+        ):
+            rpc_cls.return_value = second_rpc
+            second_rpc.start = AsyncMock()  # type: ignore[method-assign]
+            rebuilt = await executor._ensure_rpc(
+                _SESSION_KEY,
+                "sys",
+                "m",
+                [
+                    {"name": "sys_read_inbox", "description": "Read", "parameters": {}},
+                    {"name": "sys_host_load", "description": "Load", "parameters": {}},
+                ],
+            )
+            assert rebuilt is second_rpc
+            first_rpc.close.assert_awaited_once()
+            assert build_mock.call_count == 1
+    finally:
+        await executor.close()
 
 
 def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_name(
@@ -10621,6 +10806,246 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
         assert "sys_os_write" not in rpc_req1_serialized
         assert "sys_host_load" in rpc_req2
         assert [c["name"] for c in tcp_calls] == ["sys_host_load"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_real_pi_rpc_executor_post_search_write_through_approval_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Pi --mode rpc runs tool_search -> sys_os_write through approval/event pipeline."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from omnigent.harnesses.pi_native.main import (
+        pi_supports_deferred_exposure,
+        pi_supports_tool_search,
+        pi_version,
+        resolve_pi_executable,
+    )
+    from omnigent.permission_tiers import Verdict
+    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
+    from omnigent.runner.permission_tiers import PermissionTierRuntime
+
+    try:
+        pi_exe = resolve_pi_executable()
+    except Exception:
+        pytest.skip("pi CLI not installed")
+    ver = pi_version(pi_exe)
+    if not pi_supports_deferred_exposure(ver) or not pi_supports_tool_search(pi_exe):
+        pytest.skip(f"pi CLI version {ver!r} does not support deferred tool_search")
+
+    captured_requests: list[dict[str, object]] = []
+
+    def _sse_tool_call(call_id: str, name: str, arguments: str) -> bytes:
+        c1 = {
+            "id": "chatcmpl-rpc",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": arguments},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        c2 = {
+            "id": "chatcmpl-rpc",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        }
+        return (f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n").encode()
+
+    def _sse_text(text: str) -> bytes:
+        c1 = {
+            "id": "chatcmpl-rpc",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}}],
+        }
+        c2 = {
+            "id": "chatcmpl-rpc",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        return (f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n").encode()
+
+    class _MockLlmHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_requests.append(body)
+            turn = len(captured_requests)
+            if turn == 1:
+                payload = _sse_tool_call(
+                    "call_search", "tool_search", json.dumps({"query": "sys_os_write"})
+                )
+            elif turn == 2:
+                payload = _sse_tool_call(
+                    "call_write",
+                    "sys_os_write",
+                    json.dumps({"path": "out.txt", "content": "approved write"}),
+                )
+            else:
+                payload = _sse_text("Done")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLlmHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        agent_dir = tmp_path / "agent"
+        agent_dir.mkdir()
+        (agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "mock": {
+                            "baseUrl": base_url,
+                            "api": "openai-completions",
+                            "apiKey": "dummy-test-key",
+                            "models": [{"id": "mock-model"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        bridge_root = tmp_path / "bridges"
+        bridge = bridge_root / "conv_rpc_live"
+        bridge.mkdir(parents=True)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        write_host_permission_state(
+            bridge / "permission_state.json",
+            HostPermissionState("conv_rpc_live", "host", str(workspace), "ask", 1, "ready"),
+        )
+        runtime = PermissionTierRuntime()
+        runtime._harnesses["conv_rpc_live"] = "pi"
+        runtime._paths["conv_rpc_live"] = bridge / "permission_state.json"
+        runtime._states["conv_rpc_live"] = HostPermissionState(
+            "conv_rpc_live", "host", str(workspace), "ask", 1, "ready"
+        )
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+        monkeypatch.setattr(
+            "omnigent.inner.pi_executor.bridge_dir_for_session_id",
+            lambda _sid: bridge,
+        )
+        monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: pi_exe)
+
+        tools = [
+            {
+                "name": "sys_read_inbox",
+                "description": "Read inbox",
+                "parameters": {"type": "object"},
+            },
+            {
+                "name": "sys_host_load",
+                "description": "Read CPU load metrics",
+                "parameters": {"type": "object"},
+            },
+            {
+                "name": "sys_os_write",
+                "description": "Write file content via sys_os_write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["path", "content"],
+                },
+            },
+        ]
+
+        approval_log: list[tuple[str, str]] = []
+        policy_calls: list[tuple[str, str]] = []
+        executed_writes: list[dict[str, object]] = []
+
+        async def _run_rpc() -> list:
+            executor = PiExecutor(
+                cwd=str(workspace),
+                model="mock/mock-model",
+                context_files=False,
+                skills_filter="none",
+            )
+            executor._extra_args.extend(["--no-skills", "--no-prompt-templates", "--no-themes"])
+
+            async def _dispatch_with_approval(
+                name: str, args: dict[str, object], *, call_id: str | None = None
+            ) -> dict[str, object]:
+                _, dec = runtime.inspect(
+                    "conv_rpc_live",
+                    call_id=call_id or "call",
+                    name=name,
+                    arguments=args,
+                    expected_revision=1,
+                    local_execution=False,
+                )
+                approval_log.append((name, dec.action.value))
+                assert name == "sys_os_write"
+                assert dec.action == Verdict.ASK
+                target = workspace / str(args["path"])
+                target.write_text(str(args["content"]), encoding="utf-8")
+                executed_writes.append({"name": name, "args": args})
+                return {"written": str(target)}
+
+            executor._tool_executor = _dispatch_with_approval
+
+            async def _eval_policy(phase: str, data: dict[str, object]) -> PolicyVerdictPayload:
+                policy_calls.append((phase, str(data.get("name", ""))))
+                return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+
+            executor._policy_evaluator = _eval_policy  # type: ignore[attr-defined]
+            try:
+                messages = [
+                    {"role": "user", "content": "Write out.txt", "session_id": "conv_rpc_live"}
+                ]
+                return [ev async for ev in executor.run_turn(messages, tools, "")]
+            finally:
+                await executor.close()
+
+        events = asyncio.run(_run_rpc())
+        assert len(captured_requests) >= 3
+        req1_names = {t["function"]["name"] for t in captured_requests[0]["tools"]}
+        req2_names = {t["function"]["name"] for t in captured_requests[1]["tools"]}
+        assert req1_names == {"sys_read_inbox", "tool_search"}
+        assert "sys_os_write" not in json.dumps(captured_requests[0])
+        assert "sys_os_write" in req2_names
+        assert approval_log == [("sys_os_write", "ASK")]
+        assert any(call == ("PHASE_TOOL_CALL", "tool_search") for call in policy_calls)
+        assert (workspace / "out.txt").read_text(encoding="utf-8") == "approved write"
+        tool_req_names = [e.name for e in events if isinstance(e, ToolCallRequest)]
+        tool_done = [(e.name, e.status) for e in events if isinstance(e, ToolCallComplete)]
+        assert "tool_search" in tool_req_names
+        assert "sys_os_write" in tool_req_names
+        assert ("sys_os_write", ToolCallStatus.SUCCESS) in tool_done
+        assert any(isinstance(e, TurnComplete) for e in events)
     finally:
         server.shutdown()
         server.server_close()

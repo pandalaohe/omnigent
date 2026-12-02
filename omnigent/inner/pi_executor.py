@@ -77,6 +77,7 @@ from omnigent.harnesses.pi_native.bridge import (
     permission_tool_registry_source,
     pi_has_deferred_tools,
     pi_permission_installation_failure,
+    plan_pi_tool_search_launch,
     prepare_bridge_dir,
     prepare_permission_installation,
     verify_pi_permission_installation,
@@ -1242,14 +1243,47 @@ function permissionExtensionOrderProven() {
         fs.realpathSync(__filename);
     } catch (_err) { return false; }
   }
+  const valueFlags = new Set([
+    "--mode", "--provider", "--model", "--api-key", "--system-prompt",
+    "--append-system-prompt", "--name", "-n", "--session", "--session-id",
+    "--fork", "--session-dir", "--agent-dir", "--models", "--tools", "-t",
+    "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e",
+    "--skill", "--prompt-template", "--theme", "--use-theme", "--tui-mode",
+  ]);
+  const optionalValueFlags = new Set(["--print", "-p", "--list-models"]);
+  const booleanFlags = new Set([
+    "--help", "-h", "--version", "-v", "--continue", "-c", "--resume", "-r",
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt",
+    "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns",
+    "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
+    "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline",
+  ]);
   const argv = process.argv;
-  if (!argv.includes("--no-extensions") && !argv.includes("-ne")) return false;
+  let hasNoExtensions = false;
   let lastExtension = null;
-  for (let index = 0; index < argv.length - 1; index += 1) {
-    if (argv[index] === "--extension" || argv[index] === "-e") {
-      lastExtension = argv[index + 1];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") break;
+    if (valueFlags.has(arg)) {
+      if (index + 1 >= argv.length) break;
+      if (arg === "--extension" || arg === "-e") lastExtension = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg === "--no-extensions" || arg === "-ne") {
+      hasNoExtensions = true;
+      continue;
+    }
+    if (optionalValueFlags.has(arg) || (
+      arg.startsWith("--") && !arg.includes("=") && !booleanFlags.has(arg)
+    )) {
+      const next = argv[index + 1];
+      if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) {
+        index += 1;
+      }
     }
   }
+  if (!hasNoExtensions) return false;
   try {
     return !!lastExtension && fs.realpathSync(path.resolve(lastExtension)) ===
       fs.realpathSync(__filename);
@@ -1632,7 +1666,9 @@ def _generate_extension_js(
         _rpc_permission_extension_setup(
             permission_bridge_dir,
             session_id,
-            list(plan_visible_tool_names(plan_candidates)),
+            list(
+                plan_visible_tool_names(plan_candidates, allow_builtin_tool_search=defer_non_core)
+            ),
         )
         if permission_bridge_dir is not None and session_id is not None
         else ""
@@ -1662,12 +1698,63 @@ const DEFERRED_TOOLS = new Set(
     .map((tool) => tool.name),
 );
 function installDeferredToolFilter(pi) {
-  if (DEFERRED_TOOLS.size === 0 || typeof pi.on !== "function") return;
-  pi.on("session_start", () => {
-    const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
-    if (!Array.isArray(active) || typeof pi.setActiveTools !== "function") return;
-    const filtered = active.filter((name) => !DEFERRED_TOOLS.has(name));
-    if (filtered.length !== active.length) pi.setActiveTools(filtered);
+  if (typeof pi.on !== "function") return;
+  if (DEFERRED_TOOLS.size > 0) {
+    pi.on("session_start", () => {
+      const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+      if (!Array.isArray(active) || typeof pi.setActiveTools !== "function") return;
+      const filtered = active.filter((name) => !DEFERRED_TOOLS.has(name));
+      if (filtered.length !== active.length) pi.setActiveTools(filtered);
+    });
+  }
+  pi.on("tool_result", (event) => {
+    if (!event || event.toolName !== "tool_search") return;
+    const state = typeof permissionState === "function" ? permissionState() : null;
+    if (!state || state.tier !== "plan" || typeof PLAN_VISIBLE_TOOLS === "undefined") return;
+    const isPlanAllowed = (name) => PLAN_VISIBLE_TOOLS.has(name);
+    if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
+      const liveActive = pi.getActiveTools();
+      if (Array.isArray(liveActive)) {
+        const filteredActive = liveActive.filter(isPlanAllowed);
+        if (filteredActive.length !== liveActive.length) pi.setActiveTools(filteredActive);
+      }
+    }
+    const loaded = event.details && Array.isArray(event.details.loaded)
+      ? event.details.loaded.filter((name) => typeof name === "string")
+      : null;
+    if (!loaded || !loaded.some((name) => !isPlanAllowed(name))) return;
+    const allowedLoaded = loaded.filter(isPlanAllowed);
+    const newDetails = { ...event.details, loaded: allowedLoaded };
+    if (allowedLoaded.length === 0) {
+      return {
+        content: [{ type: "text", text: "No matching tools found." }],
+        details: newDetails,
+      };
+    }
+    const allowedSet = new Set(allowedLoaded);
+    const firstText = Array.isArray(event.content)
+      ? (
+          event.content.find(
+            (item) => item && item.type === "text" && typeof item.text === "string",
+          )?.text ?? null
+        )
+      : null;
+    const bulletLines = typeof firstText === "string"
+      ? firstText.split(/\\r?\\n/).filter((line) => {
+          if (!line.startsWith("- ")) return false;
+          const colon = line.indexOf(":");
+          return colon !== -1 && allowedSet.has(line.slice(2, colon).trim());
+        })
+      : allowedLoaded.map((name) => `- ${name}:`);
+    const noun = allowedLoaded.length === 1 ? "" : "s";
+    const listSuffix = bulletLines.length ? "\\n" + bulletLines.join("\\n") : "";
+    const summary =
+      `Loaded ${allowedLoaded.length} tool${noun}. ` +
+      `They are available from your next call:${listSuffix}`;
+    return {
+      content: [{ type: "text", text: summary }],
+      details: newDetails,
+    };
   });
 }"""
     )
@@ -3771,6 +3858,7 @@ class PiExecutor(Executor):
             self._pi_launch_path, *self._pi_launcher_args, env=self._env, cwd=self._cwd
         )
         self._supports_deferred_exposure = pi_supports_deferred_exposure(self._pi_version)
+        self._builtin_tool_search_available: bool | None = None
         # Pi >= 0.80.4 reports ``agent_settled`` once a prompt's run is fully
         # finished; older builds only emit ``agent_end`` per run.
         self._settled_turn_boundary = (
@@ -4659,9 +4747,32 @@ class PiExecutor(Executor):
             tool_names = [
                 name for name in (s.get("name") for s in tools) if isinstance(name, str) and name
             ]
-            deferred_exposure = self._supports_deferred_exposure and pi_has_deferred_tools(
-                tool_names
+            has_deferred_tools = pi_has_deferred_tools(tool_names)
+            preliminary_plan = plan_pi_tool_search_launch(
+                extra_args,
+                deferred_capable=self._supports_deferred_exposure and has_deferred_tools,
+                has_base_no_tools=True,
             )
+            if preliminary_plan.defer_non_core:
+                if self._builtin_tool_search_available is None:
+                    from omnigent.harnesses.pi_native.main import pi_supports_tool_search
+
+                    self._builtin_tool_search_available = pi_supports_tool_search(
+                        self._pi_launch_path,
+                        *self._pi_launcher_args,
+                        env=self._env,
+                        cwd=self._cwd,
+                    )
+                deferred_capable = bool(self._builtin_tool_search_available)
+            else:
+                deferred_capable = False
+            search_plan = plan_pi_tool_search_launch(
+                extra_args,
+                deferred_capable=deferred_capable,
+                has_base_no_tools=True,
+            )
+            deferred_exposure = search_plan.defer_non_core
+            extra_args = list(search_plan.user_args)
             with open(ext_path, "w") as f:
                 f.write(
                     _generate_extension_js(
@@ -4682,12 +4793,9 @@ class PiExecutor(Executor):
                     session_id=permission_session_id,
                     harness="pi",
                     extension=pathlib.Path(ext_path),
+                    allow_builtin_tool_search=deferred_exposure,
                 )
-            if (
-                deferred_exposure
-                and any(arg in ("--no-extensions", "-ne") for arg in extra_args)
-                and "builtin:tool-search" not in extra_args
-            ):
+            if search_plan.add_builtin_extension:
                 extra_args.extend(["--extension", "builtin:tool-search"])
             extra_args.extend(["--extension", ext_path])
             # Allowlist the bridged tool names. ``--no-tools`` (set in

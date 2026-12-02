@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -625,6 +625,203 @@ def sync_terminal_access_state(session_id: str, *, allow_terminals: bool) -> Non
     )
 
 
+_PI_FLAG_TAKES_VALUE = frozenset(
+    {
+        "--mode",
+        "--provider",
+        "--model",
+        "--api-key",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--name",
+        "-n",
+        "--session",
+        "--session-id",
+        "--fork",
+        "--session-dir",
+        "--agent-dir",
+        "--models",
+        "--tools",
+        "-t",
+        "--exclude-tools",
+        "-xt",
+        "--thinking",
+        "--export",
+        "--extension",
+        "-e",
+        "--skill",
+        "--prompt-template",
+        "--theme",
+        "--use-theme",
+        "--tui-mode",
+    }
+)
+_PI_FLAG_OPTIONAL_VALUE = frozenset({"--print", "-p", "--list-models"})
+_PI_FLAG_BOOLEAN = frozenset(
+    {
+        "--help",
+        "-h",
+        "--version",
+        "-v",
+        "--continue",
+        "-c",
+        "--resume",
+        "-r",
+        "--no-session",
+        "--no-tools",
+        "-nt",
+        "--no-builtin-tools",
+        "-nbt",
+        "--no-extensions",
+        "-ne",
+        "--no-mcp",
+        "--no-skills",
+        "-ns",
+        "--no-prompt-templates",
+        "-np",
+        "--no-themes",
+        "--no-context-files",
+        "-nc",
+        "--verbose",
+        "--approve",
+        "-a",
+        "--no-approve",
+        "-na",
+        "--offline",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PiToolSearchLaunchPlan:
+    """Coordinated Pi launch argv decisions paired with tool-deferral registration."""
+
+    user_args: tuple[str, ...]
+    defer_non_core: bool
+    add_tool_search_flag: bool
+    add_builtin_extension: bool
+
+
+def plan_pi_tool_search_launch(
+    user_args: Sequence[str],
+    *,
+    deferred_capable: bool,
+    has_base_no_tools: bool = False,
+) -> PiToolSearchLaunchPlan:
+    """Derive argv and deferred-registration state from ONE effective selection.
+
+    Parses Pi CLI flag/value pairs cleanly up to ``--`` so values after
+    flags (or positional args) are never misread as ``-e`` / ``-ne`` /
+    ``--tools``. Disabling ``tool_search`` via ``--no-tools``/``-nt``,
+    ``--exclude-tools``/``-xt``, or ``--tools ...,-tool_search`` falls back
+    to the legacy eager path with original argv untouched.
+    """
+    raw_args = tuple(user_args)
+    if not deferred_capable:
+        return PiToolSearchLaunchPlan(
+            user_args=raw_args,
+            defer_non_core=False,
+            add_tool_search_flag=False,
+            add_builtin_extension=False,
+        )
+
+    merged = list(raw_args)
+    has_no_extensions = False
+    has_no_tools = False
+    last_tools_arg_index: int | None = None
+    excluded_tools: set[str] = set()
+    builtin_ext_pair_indices: list[tuple[int, int]] = []
+
+    index = 0
+    while index < len(merged):
+        arg = merged[index]
+        if arg == "--":
+            break
+        if arg in _PI_FLAG_TAKES_VALUE:
+            if index + 1 < len(merged):
+                value = merged[index + 1]
+                if arg in ("--extension", "-e") and value == "builtin:tool-search":
+                    builtin_ext_pair_indices.append((index, index + 1))
+                elif arg in ("--tools", "-t"):
+                    last_tools_arg_index = index + 1
+                elif arg in ("--exclude-tools", "-xt"):
+                    excluded_tools.update(
+                        item.strip() for item in value.split(",") if item.strip()
+                    )
+                index += 2
+                continue
+            break
+        if arg in ("--no-extensions", "-ne"):
+            has_no_extensions = True
+        elif arg in ("--no-tools", "-nt"):
+            has_no_tools = True
+        elif arg in _PI_FLAG_OPTIONAL_VALUE or (
+            arg.startswith("--") and "=" not in arg and arg not in _PI_FLAG_BOOLEAN
+        ):
+            if (
+                index + 1 < len(merged)
+                and not merged[index + 1].startswith("-")
+                and not merged[index + 1].startswith("@")
+            ):
+                index += 2
+                continue
+        index += 1
+
+    if "tool_search" in excluded_tools:
+        return PiToolSearchLaunchPlan(
+            user_args=raw_args,
+            defer_non_core=False,
+            add_tool_search_flag=False,
+            add_builtin_extension=False,
+        )
+
+    add_tool_search_flag = False
+    if last_tools_arg_index is not None:
+        entries = [
+            item.strip() for item in merged[last_tools_arg_index].split(",") if item.strip()
+        ]
+        if not entries:
+            return PiToolSearchLaunchPlan(
+                user_args=raw_args,
+                defer_non_core=False,
+                add_tool_search_flag=False,
+                add_builtin_extension=False,
+            )
+        is_modifier_list = any(item.startswith(("+", "-")) for item in entries)
+        matching = [item for item in entries if item.lstrip("+-") == "tool_search"]
+        if matching and matching[-1].startswith("-"):
+            return PiToolSearchLaunchPlan(
+                user_args=raw_args,
+                defer_non_core=False,
+                add_tool_search_flag=False,
+                add_builtin_extension=False,
+            )
+        if not matching:
+            entries.append("+tool_search" if is_modifier_list else "tool_search")
+            merged[last_tools_arg_index] = ",".join(entries)
+    elif has_no_tools and not has_base_no_tools:
+        return PiToolSearchLaunchPlan(
+            user_args=raw_args,
+            defer_non_core=False,
+            add_tool_search_flag=False,
+            add_builtin_extension=False,
+        )
+    else:
+        add_tool_search_flag = not has_base_no_tools
+
+    add_builtin_extension = has_no_extensions or bool(builtin_ext_pair_indices)
+    if builtin_ext_pair_indices:
+        drop_indices = {idx for pair in builtin_ext_pair_indices for idx in pair}
+        merged = [item for idx, item in enumerate(merged) if idx not in drop_indices]
+
+    return PiToolSearchLaunchPlan(
+        user_args=tuple(merged),
+        defer_non_core=True,
+        add_tool_search_flag=add_tool_search_flag,
+        add_builtin_extension=add_builtin_extension,
+    )
+
+
 def pi_has_deferred_tools(tool_names: Iterable[object]) -> bool:
     """Return ``True`` when *tool_names* contains any non-core, non-builtin tool."""
     return any(
@@ -700,7 +897,9 @@ def write_extension_files(
         "authHeaders": auth_headers or {},
         "tools": tools or [],
         "allowTerminals": bool(allow_terminals),
-        "planVisibleTools": list(plan_visible_tool_names(plan_candidates)),
+        "planVisibleTools": list(
+            plan_visible_tool_names(plan_candidates, allow_builtin_tool_search=defer_non_core)
+        ),
     }
     if defer_non_core:
         payload["deferNonCoreTools"] = True
@@ -731,14 +930,32 @@ def write_extension_files(
         session_id=session_id,
         harness="pi-native",
         extension=extension_path(bridge_dir),
+        allow_builtin_tool_search=defer_non_core,
     )
     _atomic_json(config_path(bridge_dir), payload)
     write_terminal_access_state(bridge_dir, allow_terminals=allow_terminals)
     return extension_path(bridge_dir), config_path(bridge_dir)
 
 
+def pi_builtin_tool_search_expected(bridge_dir: Path) -> bool:
+    """Return ``True`` only when this session's launch enabled ``builtin:tool-search``."""
+    expected_path = bridge_dir / PERMISSION_EXPECTED_FILE
+    try:
+        if expected_path.is_symlink():
+            return False
+        raw = json.loads(expected_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(raw, dict) and raw.get("allow_builtin_tool_search") is True
+
+
 def prepare_permission_installation(
-    bridge_dir: Path, *, session_id: str, harness: str, extension: Path
+    bridge_dir: Path,
+    *,
+    session_id: str,
+    harness: str,
+    extension: Path,
+    allow_builtin_tool_search: bool = False,
 ) -> str:
     """Pin the exact extension file this launch must load before any turn."""
     if harness not in ("pi", "pi-native") or not session_id:
@@ -756,6 +973,7 @@ def prepare_permission_installation(
         "extension_path": str(extension),
         "extension_sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
         "tool_registry_version": 1,
+        "allow_builtin_tool_search": bool(allow_builtin_tool_search),
     }
     _atomic_json(bridge_dir / PERMISSION_EXPECTED_FILE, expected)
     return installation_id
@@ -815,7 +1033,10 @@ def _pi_permission_installation_failure(
     active = installed.get("active_tools")
     if not isinstance(active, list) or not all(isinstance(name, str) for name in active):
         return "active_tools"
-    if tier == "plan" and tuple(active) != plan_visible_tool_names(active):
+    allow_builtin_tool_search = expected.get("allow_builtin_tool_search") is True
+    if tier == "plan" and tuple(active) != plan_visible_tool_names(
+        active, allow_builtin_tool_search=allow_builtin_tool_search
+    ):
         return "active_tools"
     try:
         extension = Path(str(expected.get("extension_path", "")))
@@ -853,6 +1074,7 @@ def _pi_permission_ack_matches(
     revision: int,
     result_revision: int,
     installation_id: str,
+    allow_builtin_tool_search: bool = False,
 ) -> bool:
     if not isinstance(ack, dict):
         return False
@@ -868,7 +1090,11 @@ def _pi_permission_ack_matches(
         and ack.get("revision") == result_revision
         and isinstance(active, list)
         and all(isinstance(name, str) for name in active)
-        and (target_tier != "plan" or tuple(active) == plan_visible_tool_names(active))
+        and (
+            target_tier != "plan"
+            or tuple(active)
+            == plan_visible_tool_names(active, allow_builtin_tool_search=allow_builtin_tool_search)
+        )
     )
 
 
@@ -923,6 +1149,7 @@ async def apply_pi_permission_tier(
                     revision=state.revision,
                     result_revision=state.revision + (target_tier != state.tier),
                     installation_id=installation_id,
+                    allow_builtin_tool_search=expected.get("allow_builtin_tool_search") is True,
                 )
             await asyncio.sleep(0.05)
     except (OSError, ValueError, TypeError):

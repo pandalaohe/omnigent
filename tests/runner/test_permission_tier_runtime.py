@@ -846,3 +846,55 @@ def test_ag_and_acp_are_not_regated_by_permission_runtime(tmp_path: Path) -> Non
                 {"call_id": "call-2", "name": "run_command", "arguments": {"CommandLine": "pwd"}},
             )
             assert acp_verdict.action == Verdict.ALLOW
+
+
+@pytest.mark.parametrize("deferred_exposure", [False, True])
+def test_pi_runtime_tool_search_plan_requires_session_launch_enablement(
+    tmp_path: Path, deferred_exposure: bool
+) -> None:
+    """Production path: tool_search is READ in plan iff this session's launch enabled it."""
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
+
+    runtime = _runtime(tmp_path, "plan")
+    runtime._harnesses["session-a"] = "pi-native"
+    bridge = runtime.path("session-a").parent
+    write_extension_files(
+        bridge,
+        session_id="session-a",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-a",
+        tools=[
+            {
+                "name": "sys_read_inbox",
+                "description": "Read inbox",
+                "parameters": {"type": "object"},
+            },
+            {
+                "name": "sys_host_load",
+                "description": "Host load",
+                "parameters": {"type": "object"},
+            },
+        ],
+        deferred_exposure=deferred_exposure,
+    )
+
+    _, local_decision = runtime.inspect(
+        "session-a",
+        call_id="call-local",
+        name="tool_search",
+        arguments={"query": "host load"},
+        expected_revision=3,
+        local_execution=True,
+    )
+    assert local_decision.action == (Verdict.ALLOW if deferred_exposure else Verdict.DENY)
+
+    # Even when enabled on the session, non-local bridged calls never inherit builtin READ.
+    _, bridged_decision = runtime.inspect(
+        "session-a",
+        call_id="call-bridged",
+        name="tool_search",
+        arguments={"query": "host load"},
+        expected_revision=3,
+        local_execution=False,
+    )
+    assert bridged_decision.action == Verdict.DENY

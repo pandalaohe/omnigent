@@ -892,6 +892,7 @@ def test_write_extension_files_deferred_exposure_and_plan_verification(tmp_path:
         ),
         encoding="utf-8",
     )
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
     assert pi_native_bridge.verify_pi_permission_installation(bridge_dir, "plan") is True
     assert pi_native_bridge._pi_permission_ack_matches(
         {
@@ -910,6 +911,26 @@ def test_write_extension_files_deferred_exposure_and_plan_verification(tmp_path:
         revision=1,
         result_revision=2,
         installation_id=install_id,
+        allow_builtin_tool_search=True,
+    )
+    assert not pi_native_bridge._pi_permission_ack_matches(
+        {
+            "id": "chg-1",
+            "ok": True,
+            "session_id": "conv_defer",
+            "target_tier": "plan",
+            "expected_revision": 1,
+            "revision": 2,
+            "installation_id": install_id,
+            "active_tools": ["read", "tool_search", "ask_user_async"],
+        },
+        change_id="chg-1",
+        session_id="conv_defer",
+        target_tier="plan",
+        revision=1,
+        result_revision=2,
+        installation_id=install_id,
+        allow_builtin_tool_search=False,
     )
 
 
@@ -946,3 +967,63 @@ def test_write_extension_files_old_pi_and_core_only_omit_deferral_fields(tmp_pat
     core_payload = json.loads(core_cfg.read_text(encoding="utf-8"))
     assert "deferNonCoreTools" not in core_payload
     assert "tool_search" not in core_payload["planVisibleTools"]
+    assert pi_native_bridge.pi_builtin_tool_search_expected(tmp_path / "old") is False
+    assert pi_native_bridge.pi_builtin_tool_search_expected(tmp_path / "core") is False
+
+
+def test_plan_pi_tool_search_launch_handles_exclusions_values_and_ext_dedup() -> None:
+    """Flag/value parsing disables deferral when search is off and dedups builtin."""
+    plan_fn = pi_native_bridge.plan_pi_tool_search_launch
+
+    # Explicitly excluding tool_search drops deferral and leaves argv untouched.
+    for argv in (
+        ["--tools", "+read,-tool_search"],
+        ["--no-tools"],
+        ["-nt"],
+        ["--exclude-tools", "tool_search"],
+        ["-xt", "bash,tool_search"],
+    ):
+        plan = plan_fn(argv, deferred_capable=True)
+        assert plan.defer_non_core is False
+        assert plan.add_tool_search_flag is False
+        assert plan.add_builtin_extension is False
+        assert plan.user_args == tuple(argv)
+
+    # Values after flags or after `--` are not misinterpreted as -ne / -e / --tools.
+    value_plan = plan_fn(
+        [
+            "--system-prompt",
+            "-ne --tools -tool_search",
+            "--",
+            "--no-tools",
+            "-e",
+            "builtin:tool-search",
+        ],
+        deferred_capable=True,
+    )
+    assert value_plan.defer_non_core is True
+    assert value_plan.add_tool_search_flag is True
+    assert value_plan.add_builtin_extension is False
+    assert value_plan.user_args == (
+        "--system-prompt",
+        "-ne --tools -tool_search",
+        "--",
+        "--no-tools",
+        "-e",
+        "builtin:tool-search",
+    )
+
+    # Duplicate/trailing `-e builtin:tool-search` + `-ne` moves once before guard ext.
+    dedup_plan = plan_fn(
+        ["-ne", "-e", "builtin:tool-search", "--extension", "builtin:tool-search"],
+        deferred_capable=True,
+    )
+    assert dedup_plan.defer_non_core is True
+    assert dedup_plan.add_builtin_extension is True
+    assert dedup_plan.user_args == ("-ne",)
+
+    # Old Pi (`deferred_capable=False`) adds no automatic builtin entry.
+    old_plan = plan_fn(["--no-extensions"], deferred_capable=False)
+    assert old_plan.defer_non_core is False
+    assert old_plan.add_builtin_extension is False
+    assert old_plan.user_args == ("--no-extensions",)
