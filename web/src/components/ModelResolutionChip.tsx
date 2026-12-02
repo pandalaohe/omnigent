@@ -96,7 +96,9 @@ function ModelResolutionWarningButton({
                 <p className="text-muted-foreground">
                   {note.outcome === "missing"
                     ? "Not listed by this host; tried as unknown."
-                    : "Resolved automatically for this host."}
+                    : note.outcome === "mapped"
+                      ? "Mapped by agent model rules for this host."
+                      : "Resolved automatically for this host."}
                 </p>
               </li>
             ))}

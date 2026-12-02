@@ -1577,6 +1577,12 @@ def _project_choice_effort(
     )
     if agent_harness != harness:
         return None
+    prefs_store = getattr(app.state, "user_preferences_store", None)
+    controls_doc = None
+    if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        raw_controls, unreadable = prefs_store.read_agent_controls(owner)
+        if not unreadable:
+            controls_doc = raw_controls
     defaults = resolve_calling(
         explicit={"agent_id": link.agent_id},
         explicit_fields={"agent_id"},
@@ -1584,10 +1590,11 @@ def _project_choice_effort(
         master={},
         host_id=host,
         agent_harness=lambda _: harness,
+        agent_controls=controls_doc,
     )
     if defaults.effort is None:
         return None
-    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    groups = read_provider_groups(prefs_store, owner)
     if (
         link.model is not None
         and not choice.model_was_omitted
@@ -1615,8 +1622,14 @@ def _project_choice_effort(
         if len(catalog_defaults) == 1:
             model = catalog_defaults[0]
     model_resolution = (
-        resolve_catalog_model(model, usable_catalog(catalog), groups, harness) if model else None
+        resolve_catalog_model(
+            model, usable_catalog(catalog), groups, harness, agent_controls=controls_doc
+        )
+        if model
+        else None
     )
+    if model_resolution is not None:
+        model = model_resolution.model
     if check_offered(
         harness=harness,
         model=model,

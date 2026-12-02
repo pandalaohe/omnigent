@@ -133,4 +133,34 @@ describe("ModelResolutionChip", () => {
     expect(screen.getByTestId("model-resolution-warning")).toBeInTheDocument();
     expect(screen.queryByTestId("model-resolution-popover")).toBeNull();
   });
+
+  it("renders mapped resolution note label when outcome is mapped", () => {
+    render(
+      <ModelResolutionChip
+        session={{
+          harness: "codex-native",
+          requested: "claude-opus",
+          launched: "gpt-6.2-sol",
+          running: "gpt-6.2-sol",
+          labels: {
+            "omnigent.model_resolution": JSON.stringify([
+              {
+                setting: "explicit",
+                saved: "claude-opus",
+                model: "gpt-6.2-sol",
+                outcome: "mapped",
+                host: "host-a",
+              },
+            ]),
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("model-resolution-warning"));
+    expect(screen.getByText("claude-opus → gpt-6.2-sol")).toBeInTheDocument();
+    expect(screen.getByText("Mapped by agent model rules for this host.")).toBeInTheDocument();
+    expect(screen.getAllByText("claude-opus").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("gpt-6.2-sol").length).toBeGreaterThanOrEqual(1);
+  });
 });

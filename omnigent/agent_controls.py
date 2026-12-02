@@ -15,7 +15,8 @@ import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal
 
 from omnigent.harness_capabilities import ModeContext
@@ -128,12 +129,17 @@ class EffectiveEntry:
 
 @dataclass(frozen=True)
 class EffectiveControls:
-    """Merged built-in and account-overridden permission entries for one harness."""
+    """Merged built-in and account-overridden controls for one harness."""
 
     harness: str
     entries: tuple[EffectiveEntry, ...]
     customized: bool
     known_modes: tuple[dict[str, str], ...]
+    model_map: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+
+    def map_model(self, model: str) -> str:
+        """Return the exact-match mapped target model for *model*, else *model* unchanged."""
+        return self.model_map.get(model, model)
 
     def entry_for(self, value: str) -> EffectiveEntry | None:
         if not isinstance(value, str) or not value:
@@ -177,6 +183,124 @@ class EffectiveControls:
                 if entry.concept == "omni-automatic":
                     return entry.id
         return None
+
+
+def _canonical_agent_lookup_key(harness: str) -> str:
+    if harness.startswith("acp:"):
+        return harness
+    from omnigent.harness_aliases import canonicalize_harness
+
+    return canonicalize_harness(harness) or harness
+
+
+def _agent_cfg_for_harness(agents_map: Any, harness: str) -> tuple[Mapping[str, Any] | None, str]:
+    canon = _canonical_agent_lookup_key(harness)
+    if not isinstance(agents_map, Mapping):
+        return None, canon
+    raw_exact = agents_map.get(harness)
+    if isinstance(raw_exact, Mapping):
+        return raw_exact, harness
+    raw_canon = agents_map.get(canon)
+    if isinstance(raw_canon, Mapping):
+        return raw_canon, canon
+    return None, canon
+
+
+def _extract_valid_model_map(
+    raw_model: object,
+    *,
+    harness: str,
+    warnings: list[str] | None,
+    strict: bool,
+) -> dict[str, str]:
+    from omnigent.models.model_override import validate_model_override
+
+    if not isinstance(raw_model, Mapping):
+        msg = f"agent_controls.agents[{harness!r}].model must be an object"
+        if strict:
+            raise ValueError(msg)
+        if warnings is not None:
+            warnings.append(msg)
+        return {}
+    unknown_keys = set(raw_model) - {"map"}
+    if unknown_keys:
+        msg = (
+            f"agent_controls.agents[{harness!r}].model has unknown key {sorted(unknown_keys)[0]!r}"
+        )
+        if strict:
+            raise ValueError(msg)
+        if warnings is not None:
+            warnings.append(msg)
+    if "map" not in raw_model or raw_model["map"] is None:
+        return {}
+    raw_map = raw_model["map"]
+    if not isinstance(raw_map, Mapping):
+        msg = f"agent_controls.agents[{harness!r}].model.map must be an object"
+        if strict:
+            raise ValueError(msg)
+        if warnings is not None:
+            warnings.append(msg)
+        return {}
+    clean_map: dict[str, str] = {}
+    for raw_requested, raw_target in raw_map.items():
+        if not isinstance(raw_requested, str):
+            msg = f"agent_controls.agents[{harness!r}].model.map keys must be strings"
+            if strict:
+                raise ValueError(msg)
+            if warnings is not None:
+                warnings.append(msg)
+            continue
+        try:
+            clean_requested = validate_model_override(raw_requested)
+        except ValueError as exc:
+            msg = (
+                f"agent_controls.agents[{harness!r}].model.map key "
+                f"{raw_requested!r} invalid: {exc}"
+            )
+            if strict:
+                raise ValueError(msg) from exc
+            if warnings is not None:
+                warnings.append(msg)
+            continue
+        if clean_requested in clean_map:
+            msg = (
+                f"agent_controls.agents[{harness!r}].model.map has duplicate key "
+                f"{clean_requested!r}"
+            )
+            if strict:
+                raise ValueError(msg)
+            if warnings is not None:
+                warnings.append(msg)
+            continue
+        if not isinstance(raw_target, str):
+            msg = (
+                f"agent_controls.agents[{harness!r}].model.map[{clean_requested!r}] "
+                "must be a string"
+            )
+            if strict:
+                raise ValueError(msg)
+            if warnings is not None:
+                warnings.append(msg)
+            continue
+        try:
+            clean_target = validate_model_override(raw_target)
+        except ValueError as exc:
+            msg = (
+                f"agent_controls.agents[{harness!r}].model.map[{clean_requested!r}] invalid: {exc}"
+            )
+            if strict:
+                raise ValueError(msg) from exc
+            if warnings is not None:
+                warnings.append(msg)
+            continue
+        if clean_target != clean_requested:
+            clean_map[clean_requested] = clean_target
+    return clean_map
+
+
+def _validate_agent_model_section(harness: str, raw_model: object) -> dict[str, Any]:
+    clean_map = _extract_valid_model_map(raw_model, harness=harness, warnings=None, strict=True)
+    return {"map": clean_map} if clean_map else {}
 
 
 def _is_valid_launch_args(value: object, path: str) -> list[str]:
@@ -293,11 +417,16 @@ def validate_agent_controls(document: object) -> dict[str, Any]:
                 raise ValueError(f"agent_controls.agents has invalid agent key {harness!r}")
             if not isinstance(agent_cfg, dict):
                 raise ValueError(f"agent_controls.agents[{harness!r}] must be an object")
-            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals"}
+            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals", "model"}
             if unknown_agent:
                 bad_key = sorted(unknown_agent)[0]
                 raise ValueError(f"agent_controls.agents[{harness!r}] has unknown key {bad_key!r}")
             clean_agent: dict[str, Any] = {}
+            raw_model = agent_cfg.get("model")
+            if raw_model is not None:
+                clean_model = _validate_agent_model_section(harness, raw_model)
+                if clean_model:
+                    clean_agent["model"] = clean_model
             if "allow_terminals" in agent_cfg:
                 allow_terminals_val = agent_cfg["allow_terminals"]
                 if type(allow_terminals_val) is not bool:
@@ -589,6 +718,12 @@ def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]
                             parsed_perm["hidden"] = list(dict.fromkeys(hidden_list))
                     if parsed_perm:
                         parsed_agent["permission"] = parsed_perm
+                if "model" in cfg:
+                    parsed_model_map = _extract_valid_model_map(
+                        cfg.get("model"), harness=harness, warnings=warnings, strict=False
+                    )
+                    if parsed_model_map:
+                        parsed_agent["model"] = {"map": parsed_model_map}
                 if parsed_agent:
                     agents[harness] = parsed_agent
 
@@ -1123,15 +1258,21 @@ def _effective_controls_from_parsed(
 ) -> EffectiveControls:
     tiers = _effective_tiers_from_parsed(parsed)
     agents_map = parsed.get("agents")
-    agent_perm = (
-        agents_map.get(harness, {}).get("permission", {})
-        if isinstance(agents_map, Mapping)
-        else {}
-    )
+    agent_cfg, lookup_key = _agent_cfg_for_harness(agents_map, harness)
+    agent_perm = agent_cfg.get("permission", {}) if isinstance(agent_cfg, Mapping) else {}
     overrides = agent_perm.get("entries", {}) if isinstance(agent_perm, Mapping) else {}
     hidden_set = set(agent_perm.get("hidden", ())) if isinstance(agent_perm, Mapping) else set()
+    raw_model_cfg = agent_cfg.get("model") if isinstance(agent_cfg, Mapping) else None
+    raw_model_map = raw_model_cfg.get("map") if isinstance(raw_model_cfg, Mapping) else None
+    model_map = (
+        {k: v for k, v in raw_model_map.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_model_map, Mapping)
+        else {}
+    )
     failures_map = parsed.get("failures")
-    harness_failures = failures_map.get(harness, {}) if isinstance(failures_map, Mapping) else {}
+    harness_failures = (
+        failures_map.get(lookup_key, {}) if isinstance(failures_map, Mapping) else {}
+    )
 
     builtin_rows = _builtin_rows_for_harness(harness, acp_options=acp_options)
     known_mode_concepts: dict[str, str] = {}
@@ -1304,6 +1445,7 @@ def _effective_controls_from_parsed(
         entries=tuple(entries),
         customized=any_custom,
         known_modes=tuple(known_modes),
+        model_map=MappingProxyType(model_map),
     )
 
 
@@ -1713,14 +1855,26 @@ def agent_controls_snapshot(
             target_harnesses.append(harness)
 
     agents_payload: dict[str, Any] = {}
+    failures_doc = parsed.get("failures")
     for harness in target_harnesses:
         eff = _effective_controls_from_parsed(harness, parsed)
-        agent_cfg = parsed["agents"].get(harness)
+        agent_cfg, lookup_key = _agent_cfg_for_harness(parsed["agents"], harness)
         allow_terminals = (
             agent_cfg.get("allow_terminals") is not False
             if isinstance(agent_cfg, Mapping)
             else True
         )
+        harness_failures = (
+            failures_doc.get(lookup_key, {}) if isinstance(failures_doc, Mapping) else {}
+        )
+        model_failures = {
+            entry_id[len("model:") :]: dict(info)
+            for entry_id, info in harness_failures.items()
+            if isinstance(entry_id, str)
+            and entry_id.startswith("model:")
+            and entry_id[len("model:") :] in eff.model_map
+            and isinstance(info, Mapping)
+        }
         agents_payload[harness] = {
             "harness": harness,
             "customized": eff.customized,
@@ -1729,6 +1883,9 @@ def agent_controls_snapshot(
             "composite_relabel_only": harness in PI_COMPOSITE_ALIAS_HARNESSES,
             "known_modes": list(eff.known_modes),
             "entries": [entry.as_dict() for entry in eff.entries],
+            "model_map": dict(eff.model_map),
+            "model_customized": bool(eff.model_map),
+            "model_failures": model_failures,
         }
 
     tiers_payload = {

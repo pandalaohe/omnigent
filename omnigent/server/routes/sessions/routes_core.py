@@ -7829,6 +7829,10 @@ def register_core_routes(
         # Empty / whitespace strings are rejected loud — the only
         # clear path is the explicit ``default | off | reset`` alias.
         model_override = body.model_override
+        mapped_requested_model: str | None = None
+        mapped_model_owner: str | None = None
+        mapped_model_harness: str | None = None
+        mapped_model_prefs: Any | None = None
         clear_model = (
             isinstance(model_override, str)
             and model_override.strip().lower() in EFFORT_CLEAR_VALUES
@@ -7858,6 +7862,46 @@ def register_core_routes(
             )
             if conv_for_model is None:
                 raise _session_not_found()
+            if not clear_model:
+                mapped_model_harness = await asyncio.to_thread(
+                    _resolve_harness,
+                    conv_for_model,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    preserve_acp_namespace=True,
+                )
+                mapped_model_prefs = getattr(request.app.state, "user_preferences_store", None)
+                if mapped_model_prefs is not None and mapped_model_harness:
+                    from omnigent.agent_controls import effective_controls as _patch_eff_controls
+                    from omnigent.server.auth import RESERVED_USER_LOCAL
+                    from omnigent.server.session_collab import (
+                        collab_owner_for as _patch_collab_owner,
+                    )
+
+                    owner_id_for_map = await asyncio.to_thread(
+                        _patch_collab_owner,
+                        conv_for_model,
+                        conversation_store,
+                        permission_store,
+                    )
+                    mapped_model_owner = owner_id_for_map or user_id or RESERVED_USER_LOCAL
+                    raw_patch_doc, patch_unreadable = await asyncio.to_thread(
+                        mapped_model_prefs.read_agent_controls, mapped_model_owner
+                    )
+                    if not patch_unreadable:
+                        candidate_mapped = _patch_eff_controls(
+                            mapped_model_harness, raw_patch_doc
+                        ).map_model(model_override)
+                        if candidate_mapped != model_override:
+                            try:
+                                candidate_mapped = validate_model_override(candidate_mapped)
+                            except ValueError as exc:
+                                raise OmnigentError(
+                                    f"invalid mapped model_override: {exc}",
+                                    code=ErrorCode.INVALID_INPUT,
+                                ) from exc
+                            mapped_requested_model = model_override
+                            model_override = candidate_mapped
             from omnigent.server.routes.sandbox_inference import (
                 configured_snapshot,
                 validate_saved_selection,
@@ -7875,6 +7919,25 @@ def register_core_routes(
                     None if clear_model else model_override,
                     agent_store,
                 )
+
+        async def _record_patch_model_failure(message: str) -> None:
+            if (
+                mapped_requested_model is None
+                or mapped_model_prefs is None
+                or not mapped_model_harness
+                or conv_for_model is None
+            ):
+                return
+            from omnigent.agent_controls import _canonical_agent_lookup_key
+
+            await asyncio.to_thread(
+                mapped_model_prefs.record_agent_control_failure,
+                mapped_model_owner or user_id or RESERVED_USER_LOCAL,
+                harness=_canonical_agent_lookup_key(mapped_model_harness),
+                entry_id=f"model:{mapped_requested_model}",
+                host=conv_for_model.host_id or "host",
+                message=message,
+            )
 
         if model_override is not None or requested_speed is not None:
             tier_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -8539,10 +8602,13 @@ def register_core_routes(
                 if result is None and conv.runner_id is None:
                     status, state, data = 202, "deferred", '{"state":"deferred"}'
                 if status in (400, 409):
+                    err_msg = (
+                        detail if isinstance(detail, str) else f"{runtime} settings were rejected."
+                    )
+                    if live_model_change:
+                        await _record_patch_model_failure(err_msg)
                     raise OmnigentError(
-                        detail
-                        if isinstance(detail, str)
-                        else f"{runtime} settings were rejected.",
+                        err_msg,
                         code=ErrorCode.INVALID_INPUT if status == 400 else ErrorCode.CONFLICT,
                     )
                 if (status, state) not in (
@@ -8550,10 +8616,15 @@ def register_core_routes(
                     (200, "applied"),
                     (200, "unchanged"),
                 ):
-                    raise OmnigentError(
+                    err_msg = (
                         detail
                         if isinstance(detail, str)
-                        else f"{runtime} settings could not be confirmed.",
+                        else f"{runtime} settings could not be confirmed."
+                    )
+                    if live_model_change:
+                        await _record_patch_model_failure(err_msg)
+                    raise OmnigentError(
+                        err_msg,
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 try:
@@ -8562,17 +8633,28 @@ def register_core_routes(
                     else:
                         acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
                 except ValidationError as exc:
-                    raise OmnigentError(
-                        f"Invalid {runtime} settings readback.", code=ErrorCode.RUNNER_UNAVAILABLE
-                    ) from exc
+                    err_msg = f"Invalid {runtime} settings readback."
+                    if live_model_change:
+                        await _record_patch_model_failure(err_msg)
+                    raise OmnigentError(err_msg, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
                 if pi_settings is not None:
                     settings_labels[PI_SETTINGS_DEFERRED_LABEL] = (
                         "true" if state == "deferred" else "false"
                     )
                     if state == "deferred":
-                        cold_efforts = await _validate_deferred_pi_selection(
-                            request, conv, conversation_store, changes, agent_store, agent_cache
-                        )
+                        try:
+                            cold_efforts = await _validate_deferred_pi_selection(
+                                request,
+                                conv,
+                                conversation_store,
+                                changes,
+                                agent_store,
+                                agent_cache,
+                            )
+                        except OmnigentError as exc:
+                            if live_model_change:
+                                await _record_patch_model_failure(exc.message)
+                            raise
                         if (
                             "model" in changes
                             and "effort" not in changes
@@ -8595,6 +8677,17 @@ def register_core_routes(
                                 and changes["effort"] != pi_settings.effort
                             )
                         ):
+                            if live_model_change and (
+                                not concrete_reported_model(pi_settings.model)
+                                or (
+                                    changes.get("model") is not None
+                                    and _runner_reply_field(data, "requested_model")
+                                    != changes["model"]
+                                )
+                            ):
+                                await _record_patch_model_failure(
+                                    "Pi did not confirm the requested setting."
+                                )
                             raise OmnigentError(
                                 "Pi did not confirm the requested setting.",
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -8602,23 +8695,31 @@ def register_core_routes(
                         if "effort" not in changes and conv.reasoning_effort is not None:
                             effort = pi_settings.effort
                 elif acp_harness and state == "deferred":
-                    await _validate_deferred_acp_selection(
-                        request,
-                        conv,
-                        conversation_store,
-                        acp_harness,
-                        changes,
-                        agent_store,
-                        agent_cache,
-                    )
+                    try:
+                        await _validate_deferred_acp_selection(
+                            request,
+                            conv,
+                            conversation_store,
+                            acp_harness,
+                            changes,
+                            agent_store,
+                            agent_cache,
+                        )
+                    except OmnigentError as exc:
+                        if live_model_change:
+                            await _record_patch_model_failure(exc.message)
+                        raise
                 elif acp_settings is not None:
                     for key in ("model", "effort", "permission_mode"):
                         if (
                             changes.get(key) is not None
                             and getattr(acp_settings, key) != changes[key]
                         ):
+                            err_msg = f"ACP did not confirm the requested {key}."
+                            if key == "model" and live_model_change:
+                                await _record_patch_model_failure(err_msg)
                             raise OmnigentError(
-                                f"ACP did not confirm the requested {key}.",
+                                err_msg,
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     with contextlib.suppress(ValueError):
@@ -8816,6 +8917,10 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                if combined_model_forward:
+                    await _record_patch_model_failure(
+                        "The terminal did not confirm the settings change."
+                    )
                 raise OmnigentError(
                     "The terminal did not confirm the settings change. The previous selection has been restored.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -8851,6 +8956,10 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                if combined_model_forward:
+                    await _record_patch_model_failure(
+                        "The terminal did not confirm the settings change."
+                    )
                 raise OmnigentError(
                     _CODEX_SETTINGS_RESTORED_MESSAGE
                     if restore_model
@@ -8887,6 +8996,9 @@ def register_core_routes(
                     live_change=live_change,
                     began=began,
                     saved=saved,
+                )
+                await _record_patch_model_failure(
+                    "The terminal did not confirm the settings change."
                 )
                 raise OmnigentError(
                     "The terminal did not confirm the settings change. The previous selection has been restored.",
@@ -8981,6 +9093,9 @@ def register_core_routes(
                             began=began,
                             saved=saved,
                         )
+                        await _record_patch_model_failure(
+                            unsupported or _CODEX_SETTINGS_RESTORED_MESSAGE
+                        )
                         raise OmnigentError(
                             _CODEX_SETTINGS_RESTORED_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE
                         )
@@ -8995,12 +9110,19 @@ def register_core_routes(
                         began=began,
                         saved=saved,
                     )
+                    await _record_patch_model_failure(
+                        unsupported or "The terminal did not apply the model change."
+                    )
                     if unsupported is not None:
                         raise OmnigentError(unsupported, code=ErrorCode.INVALID_INPUT)
                     raise OmnigentError(
                         "The terminal did not apply the model change. "
                         "Please check the current selection and try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+                if forward_failed:
+                    await _record_patch_model_failure(
+                        "The terminal did not apply the model change."
                     )
                 if _native_model_change_confirmed(
                     _model_forward,
@@ -9294,16 +9416,39 @@ def register_core_routes(
                     latest_for_notes is not None
                     and latest_for_notes.model_override == updated.model_override
                 ):
-                    await asyncio.to_thread(
-                        mutate_session_resolution_notes,
-                        conversation_store,
-                        session_id,
-                        lambda notes: [
+                    from omnigent.server.model_resolution import ResolutionNote
+
+                    def _update_patch_notes(
+                        notes: list[dict[str, str]],
+                    ) -> list[dict[str, str]]:
+                        kept = [
                             note
                             for note in notes
                             if isinstance(note.get("setting"), str)
                             and note["setting"].startswith("member:")
-                        ],
+                        ]
+                        if (
+                            not clear_model
+                            and mapped_requested_model is not None
+                            and updated.model_override is not None
+                            and updated.model_override != mapped_requested_model
+                        ):
+                            kept.append(
+                                ResolutionNote(
+                                    setting="patch",
+                                    saved=mapped_requested_model,
+                                    model=updated.model_override,
+                                    outcome="mapped",
+                                    host=updated.host_id or "",
+                                ).payload()
+                            )
+                        return kept
+
+                    await asyncio.to_thread(
+                        mutate_session_resolution_notes,
+                        conversation_store,
+                        session_id,
+                        _update_patch_notes,
                     )
         if launched_model_updated:
             from omnigent.runtime import session_stream
@@ -9921,10 +10066,69 @@ def register_core_routes(
         if prefs_for_fork is not None:
             from omnigent.server.auth import RESERVED_USER_LOCAL
 
-            fork_controls_doc, _ = await asyncio.to_thread(
+            raw_fork_doc, fork_unreadable = await asyncio.to_thread(
                 prefs_for_fork.read_agent_controls,
                 user_id or RESERVED_USER_LOCAL,
             )
+            if not fork_unreadable:
+                fork_controls_doc = raw_fork_doc
+        if override_model is not None and not clear_override_model and fork_controls_doc:
+            from omnigent.agent_controls import effective_controls as _fork_model_controls
+            from omnigent.server.model_resolution import (
+                ResolutionNote,
+                _resolution_label_keys,
+                resolution_labels,
+            )
+
+            fork_model_harness = target_harness
+            if target_harness == "acp":
+                from omnigent.server.routes._sessions.orchestration import (
+                    _create_resolved_harness,
+                )
+
+                fork_model_harness = await asyncio.to_thread(
+                    _create_resolved_harness,
+                    base_agent,
+                    None if switching_agent else source.harness_override,
+                    agent_cache,
+                )
+            if fork_model_harness:
+                candidate_fork_model = _fork_model_controls(
+                    fork_model_harness, fork_controls_doc
+                ).map_model(override_model)
+                if candidate_fork_model != override_model:
+                    try:
+                        candidate_fork_model = validate_model_override(candidate_fork_model)
+                    except ValueError as exc:
+                        raise OmnigentError(
+                            f"invalid mapped model_override: {exc}",
+                            code=ErrorCode.INVALID_INPUT,
+                        ) from exc
+                    dropped_label_keys_set.update(_resolution_label_keys(source.labels))
+                    fork_note_host = (
+                        (source.host_id if continue_source else body.host_id)
+                        or source.host_id
+                        or ""
+                    )
+                    extra_labels.update(
+                        resolution_labels(
+                            [
+                                ResolutionNote(
+                                    setting="fork",
+                                    saved=override_model,
+                                    model=candidate_fork_model,
+                                    outcome="mapped",
+                                    host=fork_note_host,
+                                ).payload()
+                            ]
+                        )
+                    )
+                    override_model = candidate_fork_model
+        if model_override_set or switching_agent:
+            from omnigent.server.model_resolution import _resolution_label_keys
+
+            if not any(k.startswith("omnigent.model_resolution") for k in extra_labels):
+                dropped_label_keys_set.update(_resolution_label_keys(source.labels))
         if body.permission_mode is not None:
             from omnigent.server.routes._session_create_validation import (
                 cached_acp_permission_options,

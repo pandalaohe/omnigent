@@ -435,3 +435,224 @@ async def test_resume_catalog_miss_for_same_selection_keeps_active_alias_provena
     outcomes = {(n["saved"], n["model"], n["outcome"]) for n in notes_from_labels(after.labels)}
     assert ("old/x", "new/x", "renamed") in outcomes
     assert ("new/x", "new/x", "missing") in outcomes
+
+
+async def test_agent_model_map_resolves_single_pass_at_create_and_resume(references_env, db_uri):
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import (
+        LAUNCHED_MODEL_LABEL,
+        notes_from_labels,
+        resolve_session_model,
+        session_model_display,
+    )
+    from omnigent.server.routes._session_create_validation import resolve_create_calling_stores
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    env.catalogs.upsert(HOST, "codex", [{"id": "new/x"}, {"id": "other/y"}], 2)
+    # Chain candidate new/x -> other/y must never trigger after claude-opus -> new/x.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "model": {
+                        "map": {
+                            "claude-opus": "new/x",
+                            "new/x": "other/y",
+                            "missing-target-key": "not/on-host",
+                        }
+                    }
+                }
+            },
+        },
+    )
+
+    create_res = await resolve_create_calling_stores(
+        user_id=OWNER,
+        project=None,
+        host_id=HOST,
+        explicit={"agent_id": env.agent, "model_override": "claude-opus"},
+        explicit_fields={"agent_id", "model_override"},
+        path_label="test",
+        host_store=env.hosts,
+        agent_store=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences_store=env.prefs,
+        catalog_store=env.catalogs,
+    )
+    assert create_res.model == "new/x"
+    assert create_res.model_resolution.outcome == "mapped"
+    assert create_res.notes == (
+        {
+            "setting": "explicit",
+            "saved": "claude-opus",
+            "model": "new/x",
+            "outcome": "mapped",
+            "host": HOST,
+        },
+    )
+
+    # Resuming / post-create resolve_session_model keeps new/x (single-pass, no chain to other/y).
+    conversations = env.app.state.conversation_store
+    conv = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+        model_override="new/x",
+        labels={
+            "omnigent.model_resolution": __import__("json").dumps(list(create_res.notes)),
+        },
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    permissions.grant(OWNER, conv.id, LEVEL_OWNER)
+
+    await resolve_session_model(
+        conv,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    current = conversations.get_conversation(conv.id)
+    assert current is not None
+    assert current.model_override == "new/x"
+    assert notes_from_labels(current.labels) == [
+        {
+            "setting": "session",
+            "saved": "claude-opus",
+            "model": "new/x",
+            "outcome": "mapped",
+            "host": HOST,
+        }
+    ]
+    display = session_model_display(
+        {**current.labels, LAUNCHED_MODEL_LABEL: "new/x"},
+        current.model_override,
+        "new/x",
+        harness="codex",
+    )
+    assert (display.requested, display.launched, display.running) == (
+        "claude-opus",
+        "new/x",
+        "new/x",
+    )
+
+    # Hostless create/resolve also applies model.map once cleanly.
+    hostless = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=None,
+        workspace="/opt/work/example",
+        model_override="claude-opus",
+    )
+    permissions.grant(OWNER, hostless.id, LEVEL_OWNER)
+    await resolve_session_model(
+        hostless,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    updated_hostless = conversations.get_conversation(hostless.id)
+    assert updated_hostless is not None and updated_hostless.model_override == "new/x"
+
+    # Missing mapped target warns ("missing") while keeping mapped target id.
+    missing_warnings: list[str] = []
+    missing_res = await resolve_create_calling_stores(
+        user_id=OWNER,
+        project=None,
+        host_id=HOST,
+        explicit={"agent_id": env.agent, "model_override": "missing-target-key"},
+        explicit_fields={"agent_id", "model_override"},
+        path_label="test",
+        host_store=env.hosts,
+        agent_store=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences_store=env.prefs,
+        catalog_store=env.catalogs,
+        warnings=missing_warnings,
+    )
+    assert missing_res.model == "not/on-host"
+    assert missing_res.model_resolution.outcome == "missing"
+    assert any("passing it to the host unchanged" in w for w in missing_warnings)
+
+
+def test_user_preferences_preserves_model_failure_until_rule_changes(references_env):
+    env = references_env
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "antigravity-native": {
+                    "model": {
+                        "map": {
+                            "claude-opus": "custom-unlisted",
+                            "keep-me": "other-target",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    env.prefs.record_agent_control_failure(
+        OWNER,
+        harness="antigravity-native",
+        entry_id="model:claude-opus",
+        host="host-a",
+        message="Invalid model selection",
+        date_str="2026-12-02",
+    )
+
+    # Unrelated change keeps model:claude-opus failure intact.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "antigravity-native": {
+                    "model": {
+                        "map": {
+                            "claude-opus": "custom-unlisted",
+                            "keep-me": "changed-target",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    doc, unreadable = env.prefs.read_agent_controls(OWNER)
+    assert not unreadable
+    assert doc["failures"]["antigravity-native"]["model:claude-opus"]["host"] == "host-a"
+
+    # Changing target of claude-opus clears its failure mark automatically.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "antigravity-native": {
+                    "model": {
+                        "map": {
+                            "claude-opus": "gemini-4-neon-high",
+                            "keep-me": "changed-target",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    after_doc, _ = env.prefs.read_agent_controls(OWNER)
+    assert "failures" not in after_doc or "model:claude-opus" not in after_doc["failures"].get(
+        "antigravity-native", {}
+    )

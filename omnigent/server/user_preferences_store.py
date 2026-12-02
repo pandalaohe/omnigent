@@ -2796,21 +2796,53 @@ class SqlAlchemyUserPreferencesStore:
                         for f_harness, f_map in existing["failures"].items():
                             if not isinstance(f_map, dict):
                                 continue
+                            old_agent = existing_agents.get(f_harness, {})
+                            new_agent = new_agents.get(f_harness, {})
                             old_entries = (
-                                existing_agents.get(f_harness, {})
-                                .get("permission", {})
-                                .get("entries", {})
+                                old_agent.get("permission", {}).get("entries", {})
+                                if isinstance(old_agent, dict)
+                                and isinstance(old_agent.get("permission"), dict)
+                                else {}
                             )
                             new_entries = (
-                                new_agents.get(f_harness, {})
-                                .get("permission", {})
-                                .get("entries", {})
+                                new_agent.get("permission", {}).get("entries", {})
+                                if isinstance(new_agent, dict)
+                                and isinstance(new_agent.get("permission"), dict)
+                                else {}
+                            )
+                            old_model_map = (
+                                old_agent.get("model", {}).get("map", {})
+                                if isinstance(old_agent, dict)
+                                and isinstance(old_agent.get("model"), dict)
+                                else {}
+                            )
+                            new_model_map = (
+                                new_agent.get("model", {}).get("map", {})
+                                if isinstance(new_agent, dict)
+                                and isinstance(new_agent.get("model"), dict)
+                                else {}
                             )
                             for f_entry, f_info in f_map.items():
+                                if f_entry in explicit_failures.get(f_harness, {}):
+                                    continue
+                                if isinstance(f_entry, str) and f_entry.startswith("model:"):
+                                    model_key = f_entry[len("model:") :]
+                                    if (
+                                        isinstance(old_model_map, dict)
+                                        and isinstance(new_model_map, dict)
+                                        and model_key in old_model_map
+                                        and new_model_map.get(model_key)
+                                        == old_model_map.get(model_key)
+                                    ):
+                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
+                                            f_info
+                                        )
+                                    continue
                                 if (
-                                    f_entry in old_entries
+                                    isinstance(old_entries, dict)
+                                    and isinstance(new_entries, dict)
+                                    and f_entry in old_entries
                                     and new_entries.get(f_entry) == old_entries.get(f_entry)
-                                    and f_entry not in explicit_failures.get(f_harness, {})
                                 ):
                                     preserved_failures.setdefault(f_harness, {})[f_entry] = f_info
                         if preserved_failures:

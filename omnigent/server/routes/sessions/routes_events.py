@@ -6376,6 +6376,10 @@ def register_events_routes(
                     offline_error,
                     runner_router,
                     created_by=created_by,
+                    preferences_store=getattr(request.app.state, "user_preferences_store", None),
+                    permission_store=permission_store,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
                 )
                 return {"queued": True, "item_id": item_id, "forwarded": False}
             # Raise so the Omnigent server doesn't persist an item the
@@ -6754,6 +6758,10 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
+            preferences_store=getattr(request.app.state, "user_preferences_store", None),
+            permission_store=permission_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
         )
         if not dispatch.forwarded and (
             comment_ids

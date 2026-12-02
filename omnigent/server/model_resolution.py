@@ -130,14 +130,22 @@ def resolve_catalog_model(
     harness: str | None,
     *,
     allow_substitution: bool = False,
+    agent_controls: Mapping[str, Any] | None = None,
 ) -> ModelResolution:
-    del harness
-    return resolve_saved_model(
-        saved,
+    mapped = saved
+    if harness:
+        from omnigent.agent_controls import effective_controls
+
+        mapped = effective_controls(harness, agent_controls).map_model(saved)
+    result = resolve_saved_model(
+        mapped,
         catalog,
         groups,
         allow_substitution=allow_substitution,
     )
+    if mapped != saved and result.outcome != "missing":
+        return replace(result, saved=saved, outcome="mapped")
+    return replace(result, saved=saved)
 
 
 @dataclass(frozen=True)
@@ -166,10 +174,28 @@ class ResolutionContext:
     records: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     groups: ProviderGroups = field(default_factory=dict)
     notes: list[ResolutionNote] = field(default_factory=list)
+    controls: Mapping[str, Any] | None = None
+    prior_mapped_notes: Mapping[tuple[str, str, str], str] = field(default_factory=dict)
 
     def resolve(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
+        prior_saved = self.prior_mapped_notes.get((setting, self.host, saved))
+        if prior_saved is not None:
+            result = resolve_saved_model(
+                saved,
+                usable_catalog(self.records.get(harness or "")),
+                self.groups,
+            )
+            outcome = "mapped" if result.outcome != "missing" else "missing"
+            note = ResolutionNote(setting, prior_saved, result.model, outcome, self.host)
+            if note not in self.notes:
+                self.notes.append(note)
+            return replace(result, saved=prior_saved, outcome=outcome)
         result = resolve_catalog_model(
-            saved, usable_catalog(self.records.get(harness or "")), self.groups, harness
+            saved,
+            usable_catalog(self.records.get(harness or "")),
+            self.groups,
+            harness,
+            agent_controls=self.controls,
         )
         if result.model != saved or result.outcome == "missing":
             note = ResolutionNote(setting, saved, result.model, result.outcome, self.host)
@@ -197,11 +223,30 @@ class ResolutionContext:
 
 
 async def resolution_context(
-    *, host: str | None, owner: str, preferences: Any = None, catalogs: Any = None
+    *,
+    host: str | None,
+    owner: str,
+    preferences: Any = None,
+    catalogs: Any = None,
+    prior_mapped_notes: Mapping[tuple[str, str, str], str] | None = None,
 ) -> ResolutionContext:
     groups = await asyncio.to_thread(read_provider_groups, preferences, owner)
     records = await asyncio.to_thread(catalogs.list, [host]) if host and catalogs else []
-    return ResolutionContext(host or "", {row["harness"]: row for row in records}, groups)
+    controls_doc: Mapping[str, Any] | None = None
+    read_controls = getattr(preferences, "read_agent_controls", None)
+    if callable(read_controls):
+        loaded = await asyncio.to_thread(read_controls, owner)
+        if isinstance(loaded, tuple) and len(loaded) == 2:
+            raw_controls, unreadable = loaded
+            if not unreadable and isinstance(raw_controls, Mapping):
+                controls_doc = raw_controls
+    return ResolutionContext(
+        host or "",
+        {row["harness"]: row for row in records},
+        groups,
+        controls=controls_doc,
+        prior_mapped_notes=prior_mapped_notes or {},
+    )
 
 
 async def resolve_session_model(
@@ -218,14 +263,31 @@ async def resolve_session_model(
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
     from omnigent.server.session_collab import collab_owner_for
 
-    if not conversation.agent_id or (
-        not conversation.host_id
-        and not any(key.startswith(MEMBER_LABEL_PREFIX) for key in conversation.labels)
-    ):
+    if not conversation.agent_id:
+        return conversation
+    has_members = any(key.startswith(MEMBER_LABEL_PREFIX) for key in conversation.labels)
+    if not conversation.host_id and not has_members and not conversation.model_override:
         return conversation
     owner = await asyncio.to_thread(collab_owner_for, conversation, conversations, permissions)
+    prior_notes = notes_from_labels(conversation.labels)
+    prior_mapped: dict[tuple[str, str, str], str] = {}
+    for note in prior_notes:
+        if (
+            note.get("outcome") == "mapped"
+            and isinstance(note.get("model"), str)
+            and isinstance(note.get("saved"), str)
+            and isinstance(note.get("host"), str)
+            and isinstance(note.get("setting"), str)
+        ):
+            setting_key = note["setting"] if note["setting"].startswith("member:") else "session"
+            prior_mapped[(setting_key, note["host"], note["model"])] = note["saved"]
+
     context = await resolution_context(
-        host=conversation.host_id, owner=owner, preferences=preferences, catalogs=catalogs
+        host=conversation.host_id,
+        owner=owner,
+        preferences=preferences,
+        catalogs=catalogs,
+        prior_mapped_notes=prior_mapped,
     )
     harness = await asyncio.to_thread(
         _resolve_harness_impl,
@@ -238,7 +300,7 @@ async def resolve_session_model(
         _resolve_llm_model, conversation, agent_store=agents, agent_cache=agent_cache
     )
     session_resolved_model: str | None = None
-    if saved and conversation.host_id:
+    if saved and (conversation.host_id or conversation.model_override):
         result = context.resolve(harness, saved, "session")
         session_resolved_model = result.model
         if result.model != saved:
@@ -247,7 +309,11 @@ async def resolve_session_model(
             )
             conversation.model_override = result.model
 
-    contexts = {conversation.host_id: context}
+    contexts: dict[str, ResolutionContext] = (
+        {conversation.host_id: context} if conversation.host_id else {}
+    )
+    if not conversation.host_id and context.notes:
+        contexts[""] = context
     labels = {}
     for key, raw in conversation.labels.items():
         if not key.startswith(MEMBER_LABEL_PREFIX):
@@ -264,7 +330,11 @@ async def resolve_session_model(
             continue
         if host not in contexts:
             contexts[host] = await resolution_context(
-                host=host, owner=owner, preferences=preferences, catalogs=catalogs
+                host=host,
+                owner=owner,
+                preferences=preferences,
+                catalogs=catalogs,
+                prior_mapped_notes=prior_mapped,
             )
         evidence = contexts[host].resolve(
             entry["harness"], entry["model"], f"member:{key[len(MEMBER_LABEL_PREFIX) :]}"
@@ -440,3 +510,70 @@ def session_model_display(
         )
     )
     return SessionModelDisplay(requested=requested, launched=launched, running=running)
+
+
+def record_mapped_model_failure(
+    conversation: Any,
+    *,
+    conversations: Any,
+    permissions: Any = None,
+    preferences: Any = None,
+    agents: Any = None,
+    agent_cache: Any = None,
+    message: str,
+    harness: str | None = None,
+) -> bool:
+    """Record a launch/switch failure against an active ``model.map`` rule when applicable."""
+    if preferences is None or conversation is None:
+        return False
+    recorder = getattr(preferences, "record_agent_control_failure", None)
+    if not callable(recorder):
+        return False
+    notes = notes_from_labels(getattr(conversation, "labels", None) or {})
+    override = getattr(conversation, "model_override", None)
+    matched = None
+    for note in reversed(notes):
+        if _is_member_setting(note):
+            continue
+        if (
+            note.get("outcome") == "mapped"
+            and isinstance(note.get("saved"), str)
+            and note["saved"].strip()
+            and isinstance(note.get("model"), str)
+            and (override is None or note.get("model") == override)
+        ):
+            matched = note
+            break
+    if matched is None:
+        return False
+    effective_harness = harness
+    if not effective_harness:
+        from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+        effective_harness = _resolve_harness_impl(
+            conversation,
+            agent_store=agents,
+            agent_cache=agent_cache,
+            preserve_acp_namespace=True,
+        )
+    if not effective_harness:
+        return False
+    from omnigent.agent_controls import _canonical_agent_lookup_key
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_collab import collab_owner_for
+
+    owner = (
+        collab_owner_for(conversation, conversations, permissions)
+        if conversations is not None
+        else None
+    )
+    control_key = _canonical_agent_lookup_key(effective_harness)
+    host = getattr(conversation, "host_id", None) or matched.get("host") or "host"
+    recorder(
+        owner or RESERVED_USER_LOCAL,
+        harness=control_key,
+        entry_id=f"model:{matched['saved']}",
+        host=str(host),
+        message=message,
+    )
+    return True

@@ -1351,3 +1351,242 @@ async def test_terminal_effort_report_claims_write_lock_before_antigravity_patch
     saved = store.get_conversation(sid)
     assert saved is not None and saved.reasoning_effort == "high"
     assert published == ["medium", "high"]
+
+
+async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
+    tmp_path: Any,
+    db_uri: str,
+    runtime_init: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scenario #10: create, live PATCH, raw `--model`, AG slug, and failure marking."""
+    import uuid
+
+    from omnigent.runtime import get_agent_store, get_artifact_store, get_conversation_store
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.model_resolution import notes_from_labels, session_model_display
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    del runtime_init
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    local_app = create_app(
+        conversation_store=conv_store,
+        agent_store=agent_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        user_preferences_store=prefs,
+    )
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "codex-native": {
+                    "model": {
+                        "map": {
+                            "claude-opus": "gpt-6.2-sol",
+                            "gpt-6.2-sol": "gpt-should-not-chain",
+                            "broken-alias": "nonexistent-model",
+                        }
+                    }
+                }
+            },
+        },
+    )
+
+    bundle = build_agent_bundle(
+        name="codex-map-test",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    aid = uuid.uuid4().hex
+    loc = f"agents/{aid}/bundle.zip"
+    get_artifact_store().put(loc, bundle)
+    get_agent_store().create_user_agent(aid, "codex-map-test", loc, RESERVED_USER_LOCAL)
+
+    ag_bundle = build_agent_bundle(
+        name="ag-slug-test",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "antigravity-native"}},
+    )
+    ag_aid = uuid.uuid4().hex
+    ag_loc = f"agents/{ag_aid}/bundle.zip"
+    get_artifact_store().put(ag_loc, ag_bundle)
+    get_agent_store().create_user_agent(ag_aid, "ag-slug-test", ag_loc, RESERVED_USER_LOCAL)
+
+    transport = httpx.ASGITransport(app=local_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as local_client:
+        # Scenario #10 second half: antigravity-native create with an agy Claude slug succeeds.
+        ag_create = await local_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": ag_aid,
+                "model_override": "claude-opus-4-6-thinking",
+                "initial_items": [],
+            },
+        )
+        assert ag_create.status_code == 201, ag_create.text
+        assert ag_create.json()["model_override"] == "claude-opus-4-6-thinking"
+
+        # Create with claude-opus + explicit raw --model flag in terminal_launch_args.
+        create_resp = await local_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": aid,
+                "model_override": "claude-opus",
+                "terminal_launch_args": ["--model", "claude-opus"],
+                "initial_items": [],
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        created = create_resp.json()
+        sid = created["id"]
+        assert created["model_override"] == "gpt-6.2-sol"
+        assert created["requested"] == "claude-opus"
+
+        store = get_conversation_store()
+        conv = store.get_conversation(sid)
+        assert conv is not None
+        assert conv.terminal_launch_args == ["--model", "claude-opus"]
+        notes = notes_from_labels(conv.labels)
+        assert any(
+            n.get("saved") == "claude-opus"
+            and n.get("model") == "gpt-6.2-sol"
+            and n.get("outcome") == "mapped"
+            for n in notes
+        )
+
+        # Bind fake runner so live PATCH forwards the mapped model to the runner.
+        forwarded: list[dict[str, Any]] = []
+
+        async def capture_forward(
+            session_id: str,
+            runner_router: Any,
+            payload: dict[str, Any],
+            **kwargs: Any,
+        ) -> _RunnerForwardResult:
+            del session_id, runner_router, kwargs
+            forwarded.append(payload)
+            if payload.get("model") == "nonexistent-model":
+                return _RunnerForwardResult(
+                    status_code=400,
+                    body=json.dumps({"detail": "unsupported model", "error": "unsupported_model"}),
+                )
+            applied = bool(payload.get("model"))
+            return _RunnerForwardResult(
+                status_code=200,
+                body=json.dumps({"model": payload.get("model"), "model_applied": applied}),
+                model_applied=applied,
+            )
+
+        store.set_runner_id(sid, "runner_map_test")
+        store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
+        monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", capture_forward)
+
+        # Unmap back to fresh value, then PATCH claude-opus -> gpt-6.2-sol.
+        reset_patch = await local_client.patch(
+            f"/v1/sessions/{sid}", json={"model_override": "default"}
+        )
+        assert reset_patch.status_code == 200
+        forwarded.clear()
+
+        mapped_patch = await local_client.patch(
+            f"/v1/sessions/{sid}", json={"model_override": "claude-opus"}
+        )
+        assert mapped_patch.status_code == 200, mapped_patch.text
+        patch_body = mapped_patch.json()
+        assert patch_body["model_override"] == "gpt-6.2-sol"
+        assert patch_body["requested"] == "claude-opus"
+        assert patch_body["launched"] == "gpt-6.2-sol"
+        assert any(
+            item.get("type") == "model_change" and item.get("model") == "gpt-6.2-sol"
+            for item in forwarded
+        )
+
+        after_patch = store.get_conversation(sid)
+        assert after_patch is not None
+        display = session_model_display(
+            after_patch.labels, after_patch.model_override, "gpt-6.2-sol", harness="codex-native"
+        )
+        assert (display.requested, display.launched, display.running) == (
+            "claude-opus",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol",
+        )
+
+        # Refused mapped PATCH records failure under
+        # failures[harness]["model:<req>"] without dropping rule.
+        refused = await local_client.patch(
+            f"/v1/sessions/{sid}", json={"model_override": "broken-alias"}
+        )
+        assert refused.status_code in {200, 400, 422, 503}
+        controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
+        assert controls_after_fail is not None
+        assert (
+            controls_after_fail["agents"]["codex-native"]["model"]["map"]["broken-alias"]
+            == "nonexistent-model"
+        )
+        assert "model:broken-alias" in controls_after_fail["failures"]["codex-native"]
+
+        # ACP live PATCH rejection (status=400) raises 400 and also records model failure.
+        acp_aid = uuid.uuid4().hex
+        acp_bundle = build_agent_bundle(
+            name="acp-map-test",
+            include_llm=False,
+            executor={"type": "omnigent", "config": {"harness": "acp:ag-acp"}},
+        )
+        acp_loc = f"agents/{acp_aid}/bundle.zip"
+        get_artifact_store().put(acp_loc, acp_bundle)
+        get_agent_store().create_user_agent(acp_aid, "acp-map-test", acp_loc, RESERVED_USER_LOCAL)
+        prefs.patch_namespace(
+            RESERVED_USER_LOCAL,
+            "agent_controls",
+            {
+                "version": 1,
+                "agents": {"acp:ag-acp": {"model": {"map": {"broken-acp": "bad-acp-target"}}}},
+            },
+        )
+        acp_create = await local_client.post(
+            "/v1/sessions", json={"agent_id": acp_aid, "initial_items": []}
+        )
+        assert acp_create.status_code == 201, acp_create.text
+        acp_sid = acp_create.json()["id"]
+        store.set_runner_id(acp_sid, "runner_acp_map_test")
+
+        async def _acp_reject_forward(
+            session_id: str,
+            runner_router: Any,
+            payload: dict[str, Any],
+            **kwargs: Any,
+        ) -> _RunnerForwardResult:
+            del session_id, runner_router, kwargs
+            assert payload.get("model") == "bad-acp-target"
+            return _RunnerForwardResult(
+                status_code=400,
+                body=json.dumps({"detail": "ACP rejected model"}),
+            )
+
+        monkeypatch.setattr(
+            sessions_facade, "_forward_session_change_to_runner", _acp_reject_forward
+        )
+        acp_refused = await local_client.patch(
+            f"/v1/sessions/{acp_sid}", json={"model_override": "broken-acp"}
+        )
+        assert acp_refused.status_code == 400, acp_refused.text
+        acp_controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
+        assert acp_controls_after_fail is not None
+        assert "model:broken-acp" in acp_controls_after_fail["failures"]["acp:ag-acp"]

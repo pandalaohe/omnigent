@@ -366,9 +366,10 @@ async def resolve_create_calling_stores(
     master = await load_master(user_id, preferences_store, warnings=warnings)
     controls_doc: dict[str, Any] | None = None
     if preferences_store is not None:
-        controls_doc, _ = await asyncio.to_thread(
+        raw_controls_doc, controls_unreadable = await asyncio.to_thread(
             preferences_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
         )
+        controls_doc = None if controls_unreadable else raw_controls_doc
     records = (
         await asyncio.to_thread(catalog_store.list, [host_id]) if host_id and catalog_store else []
     )
@@ -380,6 +381,7 @@ async def resolve_create_calling_stores(
         await asyncio.to_thread(
             read_provider_groups, preferences_store, user_id or RESERVED_USER_LOCAL
         ),
+        controls=controls_doc,
     )
     resolution = await asyncio.to_thread(
         resolve_calling,

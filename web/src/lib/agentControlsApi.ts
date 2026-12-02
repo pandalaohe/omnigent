@@ -40,6 +40,12 @@ export interface CompositeTierSpec {
   supported_agents: string[];
 }
 
+export interface AgentControlFailure {
+  host: string;
+  date: string;
+  message: string;
+}
+
 export interface AgentControlsAgent {
   harness: string;
   customized: boolean;
@@ -48,6 +54,9 @@ export interface AgentControlsAgent {
   composite_relabel_only: boolean;
   known_modes: { value: string; label: string }[];
   entries: EffectivePermissionEntry[];
+  model_map?: Record<string, string>;
+  model_customized?: boolean;
+  model_failures?: Record<string, AgentControlFailure>;
 }
 
 export interface AgentControlsDocument {
@@ -74,9 +83,12 @@ export interface AgentControlsDocument {
         >;
         hidden?: string[];
       };
+      model?: {
+        map?: Record<string, string>;
+      };
     }
   >;
-  failures?: Record<string, Record<string, { host: string; date: string; message: string }>>;
+  failures?: Record<string, Record<string, AgentControlFailure>>;
 }
 
 export interface AgentControlsSnapshot {
@@ -296,6 +308,23 @@ export function agentAllowTerminals(
   return docEntry?.allow_terminals !== false;
 }
 
+const MODEL_OVERRIDE_MAX_LEN = 256;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_MODEL_RE = /[\s\x00-\x1f\x7f;|&$`"'<>()\\!*?~#]/;
+
+export function validateModelIdValue(raw: string): { ok: true; value: string } | { ok: false } {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MODEL_OVERRIDE_MAX_LEN ||
+    trimmed.startsWith("-") ||
+    UNSAFE_MODEL_RE.test(trimmed)
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, value: trimmed };
+}
+
 export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentControlsDocument {
   const next: AgentControlsDocument = { version: 1 };
   if (doc.tiers && Object.keys(doc.tiers).length > 0) {
@@ -320,6 +349,20 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
           };
         }
       }
+      const rawMap = cfg.model?.map;
+      if (rawMap) {
+        const cleanMap: Record<string, string> = {};
+        for (const [rawReq, rawTarget] of Object.entries(rawMap)) {
+          const req = validateModelIdValue(rawReq);
+          const target = validateModelIdValue(rawTarget);
+          if (req.ok && target.ok && req.value !== target.value) {
+            cleanMap[req.value] = target.value;
+          }
+        }
+        if (Object.keys(cleanMap).length > 0) {
+          cleanedAgent.model = { map: cleanMap };
+        }
+      }
       if (Object.keys(cleanedAgent).length > 0) {
         cleanedAgents[harness] = cleanedAgent;
       }
@@ -329,7 +372,21 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
     }
   }
   if (doc.failures && Object.keys(doc.failures).length > 0) {
-    next.failures = { ...doc.failures };
+    const cleanedFailures: NonNullable<AgentControlsDocument["failures"]> = {};
+    for (const [harness, entryMap] of Object.entries(doc.failures)) {
+      const modelMap = next.agents?.[harness]?.model?.map ?? {};
+      const keptEntries = Object.fromEntries(
+        Object.entries(entryMap).filter(([entryId]) =>
+          entryId.startsWith("model:") ? entryId.slice("model:".length) in modelMap : true,
+        ),
+      );
+      if (Object.keys(keptEntries).length > 0) {
+        cleanedFailures[harness] = keptEntries;
+      }
+    }
+    if (Object.keys(cleanedFailures).length > 0) {
+      next.failures = cleanedFailures;
+    }
   }
   return next;
 }

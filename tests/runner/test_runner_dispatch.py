@@ -5660,6 +5660,7 @@ def _spec_with_subagent_harness(harness: str) -> SimpleNamespace:
         pytest.param("claude-native", "databricks-claude-sonnet-4-6", id="claude-native"),
         pytest.param("codex-native", "databricks-gpt-5-4", id="codex-native"),
         pytest.param("claude-sdk", "databricks-claude-sonnet-4-6", id="claude-sdk"),
+        pytest.param("antigravity-native", "claude-sonnet-4-6", id="antigravity-native-claude"),
     ],
 )
 async def test_sys_session_send_model_lands_in_child_create_body(
@@ -6301,6 +6302,12 @@ async def _dispatch_model_send(
             "us.anthropic.claude-sonnet-4-6",
             "us.anthropic.claude-sonnet-4-6",
             id="non-mechanical-passthrough",
+        ),
+        pytest.param(
+            "antigravity-native",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6",
+            id="agy-cli-owns-its-catalog",
         ),
     ],
 )

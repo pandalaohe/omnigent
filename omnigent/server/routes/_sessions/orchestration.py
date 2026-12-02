@@ -10499,6 +10499,10 @@ async def _persist_native_terminal_failure(
     *,
     created_by: str | None,
     failure_context: FailureContext | None = None,
+    preferences_store: Any | None = None,
+    permission_store: Any | None = None,
+    agent_store: Any | None = None,
+    agent_cache: Any | None = None,
 ) -> str:
     """
     Persist a consumed user message and terminal-start error.
@@ -10569,6 +10573,19 @@ async def _persist_native_terminal_failure(
         failure_origin="native_terminal_boot_failed",
         failure_context=failure_context,
     )
+    if preferences_store is not None:
+        from omnigent.server.model_resolution import record_mapped_model_failure
+
+        await asyncio.to_thread(
+            record_mapped_model_failure,
+            conv,
+            conversations=conversation_store,
+            permissions=permission_store,
+            preferences=preferences_store,
+            agents=agent_store,
+            agent_cache=agent_cache,
+            message=error.message,
+        )
     # A boot failure on a native sub-agent must wake the parent — mirror
     # the normal terminal-status path (publish + forward), gated on
     # ``kind == "sub_agent"`` so top-level native sessions are unaffected.
@@ -12942,6 +12959,10 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
+    preferences_store: Any | None = None,
+    permission_store: Any | None = None,
+    agent_store: Any | None = None,
+    agent_cache: Any | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13135,6 +13156,10 @@ async def _dispatch_session_event_to_runner_impl(
                 runner_router,
                 created_by=created_by,
                 failure_context=ensure_outcome.failure_context,
+                preferences_store=preferences_store,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
             return _SessionEventDispatchResult(item_id=item_id, pending_id=None, forwarded=False)
         if ensure_outcome.policy_notice is not None:

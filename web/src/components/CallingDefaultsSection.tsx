@@ -11,6 +11,7 @@ import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsT
 import { AgentContextTable } from "@/components/AgentContextTable";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
 import { AgentPermissionEditorSheet } from "@/components/AgentPermissionEditorSheet";
+import { AgentModelEditorSheet } from "@/components/AgentModelEditorSheet";
 import { CompositeTiersEditorSheet } from "@/components/CompositeTiersEditorSheet";
 import { SettingsPager } from "@/components/SettingsPager";
 import { Segmented } from "@/components/ui/segmented";
@@ -130,6 +131,7 @@ export function CallingDefaultsSection() {
   const agentControls = agentControlsQuery.data ?? null;
   const { save: saveAgentControlsDoc, reset: resetAgentControlsDoc } = useAgentControlsMutations();
   const [editingPermissionHarness, setEditingPermissionHarness] = useState<string | null>(null);
+  const [editingModelHarness, setEditingModelHarness] = useState<string | null>(null);
   const [tiersEditorOpen, setTiersEditorOpen] = useState(false);
   const [resettingUnreadable, setResettingUnreadable] = useState(false);
   const master = useCallingDefaults();
@@ -343,7 +345,7 @@ export function CallingDefaultsSection() {
           {lastSyncLabel(lastFetchedAt)}
         </span>
       </div>
-      {field === "permission" && agentControls?.unreadable && (
+      {(field === "permission" || field === "model") && agentControls?.unreadable && (
         <div
           role="alert"
           data-testid="agent-controls-unreadable-banner"
@@ -423,6 +425,11 @@ export function CallingDefaultsSection() {
                   ? (harness) => setEditingPermissionHarness(harness)
                   : undefined
               }
+              onEditAgentModels={
+                field === "model" && agentControls
+                  ? (harness) => setEditingModelHarness(harness)
+                  : undefined
+              }
               onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
             />
           )}
@@ -438,6 +445,27 @@ export function CallingDefaultsSection() {
           agentName={names[editingPermissionHarness] ?? editingPermissionHarness}
           agent={agentControls.agents[editingPermissionHarness] ?? null}
           document={agentControls.document}
+          onSaveDocument={saveAgentControlsDoc}
+        />
+      )}
+      {agentControls && editingModelHarness !== null && (
+        <AgentModelEditorSheet
+          open={editingModelHarness !== null}
+          onOpenChange={(open) => {
+            if (!open) setEditingModelHarness(null);
+          }}
+          harness={editingModelHarness}
+          agentName={names[editingModelHarness] ?? editingModelHarness}
+          agent={agentControls.agents[editingModelHarness] ?? null}
+          document={agentControls.document}
+          hosts={hostList}
+          initialHostId={mobile ? host?.host_id : undefined}
+          catalogs={catalogs}
+          syncingCatalogs={syncing}
+          onSyncModels={async (hostId, harness) => {
+            await syncCallingDefaults(hostId ? { hostId, harness } : undefined);
+            await reloadCatalogs();
+          }}
           onSaveDocument={saveAgentControlsDoc}
         />
       )}
