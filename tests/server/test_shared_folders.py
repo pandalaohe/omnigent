@@ -596,17 +596,21 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     mnt_sub = mnt_dir / "work_sub"
     mnt_replace = mnt_dir / "replace_sub"
     mnt_tamper = mnt_dir / "tamper_sub"
+    mnt_late = mnt_dir / "late_sub"
     mnt_sub.mkdir(parents=True)
     mnt_replace.mkdir(parents=True)
     mnt_tamper.mkdir(parents=True)
+    mnt_late.mkdir(parents=True)
     mnt_src = root / "src_tree"
     mnt_src.mkdir()
     (mnt_src / "file.txt").write_text("hello-mnt", encoding="utf-8")
+    mnt_late_ino = os.stat(mnt_late).st_ino
     submount_inos = {
         os.stat(mnt_dir).st_ino,
         os.stat(mnt_sub).st_ino,
         os.stat(mnt_replace).st_ino,
         os.stat(mnt_tamper).st_ino,
+        mnt_late_ino,
     }
     orig_fstat = shared_folders_mod.os.fstat
 
@@ -651,18 +655,44 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     service.copy(fid, "src_tree", "nested_mnt/replace_sub", on_conflict="replace")
     assert (mnt_replace / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
 
-    # Tampered staging dir: if replaced on disk, retirement skips decoy rmdir and keeps ID.
+    # Identity guard: displaced staging stays inside root so identity check alone rejects decoy.
     tamper_up = service.prepare_upload_target(fid, "nested_mnt/tamper_sub", "t.txt")
     tamper_stg_id = tamper_up.staging_dir_id
     assert tamper_stg_id is not None and tamper_stg_id in service._staging_ids()
     real_tamper_stg = mnt_tamper / ".omnigent-tmp-staging"
-    swapped_stg = outside / "swapped_staging"
+    swapped_stg = root / "swapped_staging"
     real_tamper_stg.rename(swapped_stg)
     real_tamper_stg.mkdir()
     service.abort_upload(tamper_up)
     assert real_tamper_stg.is_dir()
     assert swapped_stg.is_dir()
     assert tamper_stg_id in service._staging_ids()
+
+    # Late anchor escape: moving anchor outside root during _lstat_at aborts before rmdir.
+    late_up = service.prepare_upload_target(fid, "nested_mnt/late_sub", "l.txt")
+    late_stg_id = late_up.staging_dir_id
+    assert late_stg_id is not None and late_stg_id in service._staging_ids()
+    moved_late = outside / "moved_late_sub"
+    orig_retire_lstat = shared_folders_mod._lstat_at
+    retire_lstat_moved = False
+
+    def _move_anchor_after_lstat(dir_fd: int, name: str) -> os.stat_result:
+        nonlocal retire_lstat_moved
+        st = orig_retire_lstat(dir_fd, name)
+        if (
+            name == ".omnigent-tmp-staging"
+            and orig_fstat(dir_fd).st_ino == mnt_late_ino
+            and mnt_late.exists()
+        ):
+            retire_lstat_moved = True
+            os.rename(mnt_late, moved_late)
+        return st
+
+    monkeypatch.setattr(shared_folders_mod, "_lstat_at", _move_anchor_after_lstat)
+    service.abort_upload(late_up)
+    assert retire_lstat_moved
+    assert (moved_late / ".omnigent-tmp-staging").is_dir()
+    assert late_stg_id in service._staging_ids()
 
 
 def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_staging(

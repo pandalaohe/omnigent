@@ -1737,14 +1737,14 @@ class SharedFoldersService:
                     root_fd = self._borrow_root_fd(folder)
                     root_st = os.fstat(root_fd)
                     root_id = (root_st.st_dev, root_st.st_ino)
-                    _verify_dir_beneath_root(anchor_fd, root_id)
-                    _verify_dir_beneath_root(staging_fd, root_id)
                     staging_st = os.fstat(staging_fd)
                     if (staging_st.st_dev, staging_st.st_ino) != staging_id:
                         return
                     cur_st = _lstat_at(anchor_fd, _STAGING_DIR_NAME)
                     if (cur_st.st_dev, cur_st.st_ino) != staging_id:
                         return
+                    _verify_dir_beneath_root(staging_fd, root_id)
+                    _verify_dir_beneath_root(anchor_fd, root_id)
                     os.rmdir(_STAGING_DIR_NAME, dir_fd=anchor_fd)
                     self._discard_staging_id(staging_id)
                 except (OSError, OmnigentError):
@@ -2263,13 +2263,12 @@ class SharedFoldersService:
                             st = _lstat_at(cur_fd, segment)
                         else:
                             child_fd = _open_dir_fd(segment, dir_fd=cur_fd, follow_symlinks=False)
+                            dir_stack.append((child_fd, segment, cur_path / segment))
                             if _stat_is_forbidden(os.fstat(child_fd), forbidden_ids):
-                                _close_fd(child_fd)
                                 raise OmnigentError(
                                     f"Reserved path segment {segment!r}",
                                     code=ErrorCode.INVALID_INPUT,
                                 )
-                            dir_stack.append((child_fd, segment, cur_path / segment))
                             self._apply_ownership_fd(
                                 fd=child_fd,
                                 seam_path=cur_path / segment,
@@ -2304,12 +2303,11 @@ class SharedFoldersService:
                         )
                     elif stat.S_ISDIR(st.st_mode):
                         child_fd = _open_dir_fd(segment, dir_fd=cur_fd, follow_symlinks=False)
+                        dir_stack.append((child_fd, segment, cur_path / segment))
                         if _stat_is_forbidden(os.fstat(child_fd), forbidden_ids):
-                            _close_fd(child_fd)
                             raise OmnigentError(
                                 f"Reserved path segment {segment!r}", code=ErrorCode.INVALID_INPUT
                             )
-                        dir_stack.append((child_fd, segment, cur_path / segment))
                     else:
                         raise OmnigentError(
                             f"Path component {segment!r} is not a directory",
