@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import io
 import os
 import stat
 import threading
@@ -400,25 +402,30 @@ def test_fifo_nonblocking_rejected_and_recursive_delete_confined(
     assert not folder_to_del.exists()
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "top-secret"
 
-    # Moving an open directory outside root mid-delete aborts before unlinking outside contents.
+    # Moving an open dir outside root before unlink aborts without unlinking outside files.
     moving = root / "moving_victim"
     (moving / "inner").mkdir(parents=True)
     (moving / "inner" / "keep.txt").write_text("stay", encoding="utf-8")
     moved_dst = outside / "moved_victim"
+    inner_ino = os.stat(moving / "inner").st_ino
     orig_verify = shared_folders_mod._verify_dir_beneath_root
-    calls = 0
+    orig_fstat = os.fstat
+    inner_checks = 0
 
-    def _move_on_second_verify(dir_fd: int, root_id: tuple[int, int]) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 2 and moving.exists():
-            os.rename(moving, moved_dst)
+    def _move_before_inner_unlink(dir_fd: int, root_id: tuple[int, int]) -> None:
+        nonlocal inner_checks
+        if orig_fstat(dir_fd).st_ino == inner_ino:
+            inner_checks += 1
+            # 1: enter inner; 2: inner loop start; 3: post-stat immediately before unlink.
+            if inner_checks == 3 and moving.exists():
+                os.rename(moving, moved_dst)
         orig_verify(dir_fd, root_id)
 
-    monkeypatch.setattr(shared_folders_mod, "_verify_dir_beneath_root", _move_on_second_verify)
+    monkeypatch.setattr(shared_folders_mod, "_verify_dir_beneath_root", _move_before_inner_unlink)
     with pytest.raises(OmnigentError) as esc_exc:
         service.delete_entry(fid, "moving_victim", recursive=True)
     assert esc_exc.value.code == ErrorCode.INVALID_INPUT
+    assert inner_checks == 3
     assert (moved_dst / "inner" / "keep.txt").read_text(encoding="utf-8") == "stay"
 
 
@@ -491,20 +498,36 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     assert not (root / "dir_a" / "note.txt").exists()
     assert not (root / "dir_b" / "note.txt").exists()
 
-    # Exercise link-collision -> vanish-before-lstat -> retry-link -> created=True.
+    # Exercise link collision (FileExistsError) -> vanish before lstat -> retry -> created=True.
     vanish_target = root / "vanish.txt"
     vanish_target.write_text("old", encoding="utf-8")
     staged_vanish = service.prepare_upload_target(fid, "", "vanish.txt", overwrite=True)
     staged_vanish.write_chunk(b"replacement")
-    orig_lstat_at = shared_folders_mod._lstat_at
+    orig_os_link = shared_folders_mod.os.link
+    link_attempts = 0
 
-    def _unlink_before_overwrite_check(dir_fd: int, name: str) -> os.stat_result:
-        if name == "vanish.txt" and vanish_target.exists():
-            vanish_target.unlink()
-        return orig_lstat_at(dir_fd, name)
+    def _collide_then_vanish(
+        src: Any,
+        dst: Any,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal link_attempts
+        if dst == "vanish.txt":
+            link_attempts += 1
+            try:
+                orig_os_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            except FileExistsError:
+                if link_attempts == 1 and vanish_target.exists():
+                    vanish_target.unlink()
+                raise
+            return
+        orig_os_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    monkeypatch.setattr(shared_folders_mod, "_lstat_at", _unlink_before_overwrite_check)
+    monkeypatch.setattr(shared_folders_mod.os, "link", _collide_then_vanish)
     entry, created = service.finalize_upload(staged_vanish)
+    assert link_attempts == 2
     assert created is True
     assert entry.bytes == len(b"replacement")
     assert vanish_target.read_bytes() == b"replacement"
@@ -528,7 +551,7 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     finally:
         renamed_staging.rename(staging_path)
 
-    # Nested mount simulation: distinct st_dev stages upload and copy on dst mount.
+    # Nested mount simulation: distinct st_dev stages upload/copy on dst mount and retires cleanly.
     mnt_dir = root / "nested_mnt"
     mnt_dir.mkdir()
     mnt_src = root / "src_tree"
@@ -549,12 +572,55 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     assert mnt_upload.temp_path.parent == (mnt_dir.resolve() / ".omnigent-tmp-staging")
     service.finalize_upload(mnt_upload)
     assert (mnt_dir / "up.txt").read_bytes() == b"on-mount"
+    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
 
     service.copy(fid, "src_tree/file.txt", "nested_mnt/copied.txt")
     assert (mnt_dir / "copied.txt").read_text(encoding="utf-8") == "hello-mnt"
+    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+
     service.copy(fid, "src_tree", "nested_mnt/copied_dir")
     assert (mnt_dir / "copied_dir" / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
-    assert list((mnt_dir / ".omnigent-tmp-staging").iterdir()) == []
+    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+
+    # After retirement, empty subdirectories on the nested mount can be deleted or replaced.
+    service.delete_entry(fid, "nested_mnt/up.txt")
+    service.delete_entry(fid, "nested_mnt/copied.txt")
+    service.delete_entry(fid, "nested_mnt/copied_dir", recursive=True)
+    (mnt_dir / "empty_sub").mkdir()
+    (mnt_dir / "empty_sub2").mkdir()
+    service.delete_entry(fid, "nested_mnt/empty_sub", recursive=False)
+    assert not (mnt_dir / "empty_sub").exists()
+    service.copy(fid, "src_tree", "nested_mnt/empty_sub2", on_conflict="replace")
+    assert (mnt_dir / "empty_sub2" / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
+    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+
+
+def test_bind_mount_same_dev_distinct_mnt_id_stages_locally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, fid, root, _ = _service_with_root(tmp_path)
+    bind_dir = root / "nested_bind"
+    bind_dir.mkdir()
+    bind_ino = os.stat(bind_dir).st_ino
+    orig_fstat = os.fstat
+    orig_open = builtins.open
+
+    def _fdinfo_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, str) and file.startswith("/proc/self/fdinfo/"):
+            fd = int(file.rsplit("/", 1)[1])
+            mnt_id = 902 if orig_fstat(fd).st_ino == bind_ino else 101
+            return io.StringIO(f"pos:\t0\nflags:\t02000000\nmnt_id:\t{mnt_id}\n")
+        return orig_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(shared_folders_mod.sys, "platform", "linux")
+    monkeypatch.setattr(builtins, "open", _fdinfo_open)
+
+    staged = service.prepare_upload_target(fid, "nested_bind", "bind.txt")
+    staged.write_chunk(b"same-dev-bind")
+    assert staged.temp_path.parent == (bind_dir.resolve() / ".omnigent-tmp-staging")
+    service.finalize_upload(staged)
+    assert (bind_dir / "bind.txt").read_bytes() == b"same-dev-bind"
+    assert not (bind_dir / ".omnigent-tmp-staging").exists()
 
 
 def test_cross_instance_settings_cas_uses_shared_lock(
@@ -571,10 +637,12 @@ def test_cross_instance_settings_cas_uses_shared_lock(
     svc1_inside_lock = threading.Event()
     release_svc1 = threading.Event()
     t2_waiting_flock = threading.Event()
+    t1_id: int | None = None
     t2_id: int | None = None
 
     orig_read_1 = svc1._read_storage_unlocked
     orig_read_2 = svc2._read_storage_unlocked
+    orig_atomic_write = shared_folders_mod.atomic_write_json
     assert shared_folders_mod._fcntl is not None
     flock_mod = shared_folders_mod._fcntl
     orig_flock = flock_mod.flock
@@ -588,6 +656,11 @@ def test_cross_instance_settings_cas_uses_shared_lock(
         if is_t2_ex:
             events.append("t2_got_flock")
 
+    def _observed_write(path: Path, payload: Any) -> None:
+        orig_atomic_write(path, payload)
+        if t1_id is not None and threading.get_ident() == t1_id:
+            events.append("t1_write")
+
     def _paused_read_1() -> tuple[dict[str, Any], bool]:
         events.append("t1_read")
         result = orig_read_1()
@@ -600,6 +673,7 @@ def test_cross_instance_settings_cas_uses_shared_lock(
         return orig_read_2()
 
     monkeypatch.setattr(shared_folders_mod._fcntl, "flock", _observed_flock)
+    monkeypatch.setattr(shared_folders_mod, "atomic_write_json", _observed_write)
     monkeypatch.setattr(svc1, "_read_storage_unlocked", _paused_read_1)
     monkeypatch.setattr(svc2, "_read_storage_unlocked", _tracked_read_2)
 
@@ -607,6 +681,8 @@ def test_cross_instance_settings_cas_uses_shared_lock(
     results: list[int] = []
 
     def _run_1() -> None:
+        nonlocal t1_id
+        t1_id = threading.get_ident()
         try:
             updated = svc1.update_settings(
                 fid,
@@ -616,7 +692,6 @@ def test_cross_instance_settings_cas_uses_shared_lock(
                 expected_revision=1,
                 updated_by="admin@example.test",
             )
-            events.append("t1_committed")
             results.append(updated.revision)
         except BaseException as exc:  # pragma: no cover
             errors.append(exc)
@@ -651,7 +726,7 @@ def test_cross_instance_settings_cas_uses_shared_lock(
     t2.join(timeout=5.0)
 
     assert results == [2]
-    assert events == ["t1_read", "t2_wait_flock", "t1_committed", "t2_got_flock", "t2_read"]
+    assert events == ["t1_read", "t2_wait_flock", "t1_write", "t2_got_flock", "t2_read"]
     assert len(errors) == 1
     assert isinstance(errors[0], OmnigentError)
     assert errors[0].code == ErrorCode.CONFLICT

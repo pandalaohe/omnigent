@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 from pathlib import Path
 from typing import Any
@@ -723,6 +722,19 @@ async def test_import_attachment_unifies_animated_gif_file_cap_and_growing_quota
         assert len(file_store.list(conv.id).data) == 1
 
 
+async def _cancel_twice_and_assert_draining(
+    task: asyncio.Task[Any],
+    events: list[str],
+) -> None:
+    """Cancel *task* twice and verify real ``drain_shielded_task`` awaits completion."""
+    for _ in range(2):
+        task.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done()
+        assert events == []
+
+
 @pytest.mark.asyncio
 async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
     db_uri: str,
@@ -747,29 +759,12 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
         assert esc.status_code == 400
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep"
 
-    from omnigent.server.routes import server_folders as server_folders_mod
-    from omnigent.server.routes.sessions import routes_resources
-
-    drain_entered = asyncio.Event()
     write_entered = threading.Event()
     release_write = threading.Event()
     events: list[str] = []
     write_errors: list[BaseException] = []
     orig_write_chunk = StagedUpload.write_chunk
     orig_abort = SharedFoldersService.abort_upload
-
-    async def _tracked_drain(task: asyncio.Task[Any]) -> Any:
-        try:
-            return await asyncio.shield(task)
-        except BaseException:
-            drain_entered.set()
-            while not task.done():
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(task)
-            if not task.cancelled():
-                with contextlib.suppress(BaseException):
-                    task.exception()
-            raise
 
     def _blocking_write(self: StagedUpload, data: bytes) -> None:
         write_entered.set()
@@ -785,8 +780,6 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
         events.append("abort")
         orig_abort(self, staged)
 
-    monkeypatch.setattr(routes_resources, "drain_shielded_task", _tracked_drain)
-    monkeypatch.setattr(server_folders_mod, "drain_shielded_task", _tracked_drain)
     monkeypatch.setattr(StagedUpload, "write_chunk", _blocking_write)
     monkeypatch.setattr(SharedFoldersService, "abort_upload", _recorded_abort)
 
@@ -798,10 +791,8 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
             )
         )
         await poll_until_async(write_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        upload_task.cancel()
-        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        # Worker is drained before abort closes temp_fd, so releasing it never hits EBADF.
-        assert events == []
+        # Real drain_shielded_task drains worker before abort closes temp_fd, avoiding EBADF.
+        await _cancel_twice_and_assert_draining(upload_task, events)
         release_write.set()
         results = await asyncio.gather(upload_task, return_exceptions=True)
         assert isinstance(results[0], asyncio.CancelledError)
@@ -813,7 +804,6 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
 
     # Cancel during prepare_upload_target: handle returned by worker thread is aborted cleanly.
     monkeypatch.setattr(StagedUpload, "write_chunk", orig_write_chunk)
-    drain_entered = asyncio.Event()
     prep_entered = threading.Event()
     release_prep = threading.Event()
     events.clear()
@@ -841,9 +831,7 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
             )
         )
         await poll_until_async(prep_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        prep_task.cancel()
-        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        assert events == []
+        await _cancel_twice_and_assert_draining(prep_task, events)
         release_prep.set()
         prep_out = await asyncio.gather(prep_task, return_exceptions=True)
         assert isinstance(prep_out[0], asyncio.CancelledError)
@@ -854,7 +842,6 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
 
     # Cancel during finalize_upload: finalize completes under shield cleanly.
     monkeypatch.setattr(SharedFoldersService, "prepare_upload_target", orig_prepare)
-    drain_entered = asyncio.Event()
     fin_entered = threading.Event()
     release_fin = threading.Event()
     events.clear()
@@ -876,9 +863,7 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
             )
         )
         await poll_until_async(fin_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        fin_task.cancel()
-        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        assert events == []
+        await _cancel_twice_and_assert_draining(fin_task, events)
         release_fin.set()
         fin_out = await asyncio.gather(fin_task, return_exceptions=True)
         assert isinstance(fin_out[0], asyncio.CancelledError)
@@ -915,26 +900,12 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
 
     from omnigent.server.routes.sessions import routes_resources
 
-    drain_entered = asyncio.Event()
     entered_create = threading.Event()
     release_create = threading.Event()
     events: list[str] = []
     created_ids: list[str] = []
     orig_create = SqlAlchemyFileStore.create
     orig_delete_failed = routes_resources._delete_failed_upload
-
-    async def _tracked_drain(task: asyncio.Task[Any]) -> Any:
-        try:
-            return await asyncio.shield(task)
-        except BaseException:
-            drain_entered.set()
-            while not task.done():
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(task)
-            if not task.cancelled():
-                with contextlib.suppress(BaseException):
-                    task.exception()
-            raise
 
     def _blocking_create(
         self: SqlAlchemyFileStore,
@@ -965,7 +936,6 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
         events.append("rollback")
         orig_delete_failed(*args, **kwargs)
 
-    monkeypatch.setattr(routes_resources, "drain_shielded_task", _tracked_drain)
     monkeypatch.setattr(SqlAlchemyFileStore, "create", _blocking_create)
     monkeypatch.setattr(routes_resources, "_delete_failed_upload", _recorded_delete_failed)
 
@@ -985,9 +955,7 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
             )
         )
         await poll_until_async(entered_create.is_set, timeout_s=5.0, interval_s=0.01)
-        import_task.cancel()
-        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        assert events == []
+        await _cancel_twice_and_assert_draining(import_task, events)
         release_create.set()
         outcome = await asyncio.gather(import_task, return_exceptions=True)
         assert isinstance(outcome[0], asyncio.CancelledError)
@@ -1000,7 +968,6 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
 
     # Inline branch: cancel during artifact_store.put drains put and deletes DB row + blob.
     monkeypatch.setattr(SqlAlchemyFileStore, "create", orig_create)
-    drain_entered = asyncio.Event()
     entered_put = threading.Event()
     release_put = threading.Event()
     events.clear()
@@ -1023,9 +990,7 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
             )
         )
         await poll_until_async(entered_put.is_set, timeout_s=5.0, interval_s=0.01)
-        inline_task.cancel()
-        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
-        assert events == []
+        await _cancel_twice_and_assert_draining(inline_task, events)
         release_put.set()
         inline_out = await asyncio.gather(inline_task, return_exceptions=True)
         assert isinstance(inline_out[0], asyncio.CancelledError)

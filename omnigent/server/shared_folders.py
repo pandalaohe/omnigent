@@ -75,6 +75,22 @@ def _stat_is_forbidden(
     )
 
 
+def _fd_mount_key(fd: int) -> tuple[int, int | None]:
+    """Return ``(st_dev, linux_mnt_id)`` so bind mounts on the same device are distinct."""
+    st = os.fstat(fd)
+    mnt_id: int | None = None
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("mnt_id:"):
+                        mnt_id = int(line.split(":", 1)[1].strip())
+                        break
+        except (OSError, ValueError):
+            mnt_id = None
+    return st.st_dev, mnt_id
+
+
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -412,14 +428,16 @@ def _rmtree_at(root_id: tuple[int, int], parent_fd: int, dir_name: str) -> tuple
             child_frame: tuple[int, int, str] | None = None
             with os.scandir(cur_fd) as it:
                 for item in it:
-                    _verify_dir_beneath_root(cur_fd, root_id)
                     item_st = item.stat(follow_symlinks=False)
                     if stat.S_ISDIR(item_st.st_mode):
+                        _verify_dir_beneath_root(cur_fd, root_id)
                         child_fd = _open_dir_fd(item.name, dir_fd=cur_fd, follow_symlinks=False)
+                        _verify_dir_beneath_root(child_fd, root_id)
                         child_frame = (cur_fd, child_fd, item.name)
                         break
                     if stat.S_ISREG(item_st.st_mode):
                         bytes_deleted += item_st.st_size
+                    _verify_dir_beneath_root(cur_fd, root_id)
                     os.unlink(item.name, dir_fd=cur_fd)
                     entries_deleted += 1
             if child_frame is not None:
@@ -586,6 +604,8 @@ class StagedUpload:
     dest_name: str
     dest_path: Path
     overwrite: bool
+    staging_anchor_fd: int | None = None
+    staging_dir_id: tuple[int, int] | None = None
     _io_lock: threading.Lock = field(default_factory=threading.Lock)
     _closed: bool = False
     _finalized: bool = False
@@ -610,6 +630,8 @@ class StagedUpload:
             self.temp_fd = -1
             _close_fd(self.staging_dir_fd)
             self.staging_dir_fd = -1
+            _close_fd(self.staging_anchor_fd)
+            self.staging_anchor_fd = None
             _close_fd(self.dest_dir_fd)
             self.dest_dir_fd = -1
 
@@ -758,7 +780,7 @@ def _step_to_dir(
     initial_tokens: Sequence[str],
     *,
     hops: int,
-    forbidden_ids: frozenset[tuple[int, int]] = frozenset(),
+    forbidden_ids: frozenset[tuple[int, int]],
 ) -> int:
     """Descend *dir_stack* across *initial_tokens*, resolving symlinks in filesystem order."""
     tokens: deque[str] = deque(initial_tokens)
@@ -835,7 +857,7 @@ def _resolve_target_tokens(
     hops: int,
     must_exist: bool,
     allow_dangling_target: bool,
-    forbidden_ids: frozenset[tuple[int, int]] = frozenset(),
+    forbidden_ids: frozenset[tuple[int, int]],
 ) -> tuple[int | None, str, Path, tuple[str, ...], os.stat_result | None]:
     """Walk symlink target *link_raw* token-by-token; caller owns returned parent_fd."""
     work_stack: list[tuple[int, str, Path]] = [
@@ -944,7 +966,7 @@ def _open_confined_from_root_fd(
     allow_root: bool,
     must_exist: bool,
     allow_dangling_target: bool,
-    forbidden_ids: frozenset[tuple[int, int]] = frozenset(),
+    forbidden_ids: frozenset[tuple[int, int]],
 ) -> _ResolvedHandle:
     """Walk *parts* relative to verified *root_fd*, returning open verified descriptors."""
     rel_path = "/".join(parts)
@@ -1058,6 +1080,13 @@ def _open_confined_from_root_fd(
                         follow_symlinks=False,
                     )
                 )
+                if _stat_is_forbidden(os.fstat(resolved_dir_fd), forbidden_ids):
+                    _close_fd(resolved_dir_fd)
+                    resolved_dir_fd = None
+                    raise OmnigentError(
+                        f"Reserved path segment {resolved_name!r}",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
             leaf_parent_fd = os.dup(top_fd)
             return _ResolvedHandle(
                 rel_path=rel_path,
@@ -1085,6 +1114,13 @@ def _open_confined_from_root_fd(
             )
         if stat.S_ISDIR(leaf_st.st_mode):
             resolved_dir_fd = _open_dir_fd(leaf_name, dir_fd=leaf_parent_fd, follow_symlinks=False)
+            if _stat_is_forbidden(os.fstat(resolved_dir_fd), forbidden_ids):
+                _close_fd(resolved_dir_fd)
+                resolved_dir_fd = None
+                raise OmnigentError(
+                    f"Reserved path segment {leaf_name!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         return _ResolvedHandle(
             rel_path=rel_path,
             parts=parts,
@@ -1414,6 +1450,11 @@ class SharedFoldersService:
             with self._staging_ids_lock:
                 self._staging_dir_ids.add((st.st_dev, st.st_ino))
 
+    def _discard_staging_id(self, staging_id: tuple[int, int] | None) -> None:
+        if staging_id is not None:
+            with self._staging_ids_lock:
+                self._staging_dir_ids.discard(staging_id)
+
     def _resolve_open(
         self,
         folder: ConfiguredSharedFolder,
@@ -1667,31 +1708,91 @@ class SharedFoldersService:
             return
         self._chown(seam_path, uid, gid)
 
+    def _mount_anchor_for_parent(
+        self,
+        root_fd: int,
+        dst_parent_fd: int,
+        folder: ConfiguredSharedFolder,
+        dst_parent_dir: Path,
+    ) -> tuple[int, Path, bool]:
+        """Return ``(anchor_fd, anchor_path, is_nonroot)`` on *dst_parent_fd*'s mount."""
+        root_mount = _fd_mount_key(root_fd)
+        dst_mount = _fd_mount_key(dst_parent_fd)
+        if dst_mount == root_mount:
+            return os.dup(root_fd), folder.root, False
+
+        root_st = os.fstat(root_fd)
+        root_id = (root_st.st_dev, root_st.st_ino)
+        cur_fd = os.dup(dst_parent_fd)
+        cur_path = dst_parent_dir
+        try:
+            for _ in range(512):
+                cur_st = os.fstat(cur_fd)
+                if (cur_st.st_dev, cur_st.st_ino) == root_id:
+                    break
+                parent_fd = _open_dir_fd("..", dir_fd=cur_fd, follow_symlinks=False)
+                try:
+                    parent_st = os.fstat(parent_fd)
+                    same_dir = (parent_st.st_dev, parent_st.st_ino) == (
+                        cur_st.st_dev,
+                        cur_st.st_ino,
+                    )
+                    crossed_mount = _fd_mount_key(parent_fd) != dst_mount
+                except BaseException:
+                    _close_fd(parent_fd)
+                    raise
+                if same_dir or crossed_mount:
+                    _close_fd(parent_fd)
+                    break
+                os.close(cur_fd)
+                cur_fd = parent_fd
+                cur_path = cur_path.parent
+        except BaseException:
+            _close_fd(cur_fd)
+            raise
+        return cur_fd, cur_path, True
+
+    def _retire_nonroot_staging(
+        self,
+        folder_id: str,
+        anchor_fd: int | None,
+        staging_id: tuple[int, int] | None,
+    ) -> None:
+        """Remove an empty non-root staging directory on mount unmount/idle cleanup."""
+        if anchor_fd is None:
+            return
+        try:
+            with self._folder_tree_lock(folder_id), contextlib.suppress(OSError):
+                os.rmdir(_STAGING_DIR_NAME, dir_fd=anchor_fd)
+                self._discard_staging_id(staging_id)
+        finally:
+            _close_fd(anchor_fd)
+
     def _open_staging_dir_for_parent(
         self,
         root_fd: int,
         dst_parent_fd: int,
         folder: ConfiguredSharedFolder,
         dst_parent_dir: Path,
-    ) -> tuple[int, Path]:
-        """Open or create a service-private ``0o700`` staging dir on *dst_parent_fd*'s mount."""
-        root_st = os.fstat(root_fd)
-        parent_st = os.fstat(dst_parent_fd)
-        if parent_st.st_dev == root_st.st_dev:
-            anchor_fd, anchor_path = root_fd, folder.root
-        else:
-            anchor_fd, anchor_path = dst_parent_fd, dst_parent_dir
-
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(_STAGING_DIR_NAME, 0o700, dir_fd=anchor_fd)
+    ) -> tuple[int, Path, int | None, tuple[int, int] | None]:
+        """Open/create a ``0o700`` staging dir at root or nested mount root."""
+        anchor_fd, anchor_path, is_nonroot = self._mount_anchor_for_parent(
+            root_fd, dst_parent_fd, folder, dst_parent_dir
+        )
+        staging_fd: int | None = None
+        staging_id: tuple[int, int] | None = None
         try:
-            staging_fd = _open_dir_fd(_STAGING_DIR_NAME, dir_fd=anchor_fd, follow_symlinks=False)
-        except OSError as exc:
-            raise OmnigentError(
-                f"Failed to access private staging directory: {exc}",
-                code=ErrorCode.CONFLICT,
-            ) from exc
-        try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(_STAGING_DIR_NAME, 0o700, dir_fd=anchor_fd)
+            try:
+                staging_fd = _open_dir_fd(
+                    _STAGING_DIR_NAME, dir_fd=anchor_fd, follow_symlinks=False
+                )
+            except OSError as exc:
+                raise OmnigentError(
+                    f"Failed to access private staging directory: {exc}",
+                    code=ErrorCode.CONFLICT,
+                ) from exc
             st = os.fstat(staging_fd)
             if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
                 raise OmnigentError(
@@ -1701,10 +1802,16 @@ class SharedFoldersService:
             if (st.st_mode & 0o077) != 0 and hasattr(os, "fchmod"):
                 os.fchmod(staging_fd, 0o700)
             self._record_staging_id(st)
+            if st.st_ino != 0:
+                staging_id = (st.st_dev, st.st_ino)
         except BaseException:
             _close_fd(staging_fd)
+            _close_fd(anchor_fd)
             raise
-        return staging_fd, anchor_path / _STAGING_DIR_NAME
+        if not is_nonroot:
+            _close_fd(anchor_fd)
+            return staging_fd, anchor_path / _STAGING_DIR_NAME, None, staging_id
+        return staging_fd, anchor_path / _STAGING_DIR_NAME, anchor_fd, staging_id
 
     def _folder_tree_lock(self, folder_id: str) -> threading.RLock:
         return self._tree_locks[folder_id]
@@ -1944,6 +2051,8 @@ class SharedFoldersService:
             root_fd = self._borrow_root_fd(folder)
             dest_dir_fd: int | None = None
             staging_dir_fd: int | None = None
+            staging_anchor_fd: int | None = None
+            staging_dir_id: tuple[int, int] | None = None
             temp_fd = -1
             temp_name = ""
             try:
@@ -1969,8 +2078,10 @@ class SharedFoldersService:
                 dest_dir_fd, resolved_dir_path, dest_dir_inode = self._validate_upload_destination(
                     root_fd, folder, orig_dest_parts, rel_dest, overwrite=overwrite
                 )
-                staging_dir_fd, staging_dir_path = self._open_staging_dir_for_parent(
-                    root_fd, dest_dir_fd, folder, resolved_dir_path
+                staging_dir_fd, staging_dir_path, staging_anchor_fd, staging_dir_id = (
+                    self._open_staging_dir_for_parent(
+                        root_fd, dest_dir_fd, folder, resolved_dir_path
+                    )
                 )
                 temp_fd, temp_name, temp_path = _create_temp_file_at(
                     staging_dir_fd, staging_dir_path
@@ -1983,6 +2094,7 @@ class SharedFoldersService:
                         os.unlink(temp_name, dir_fd=staging_dir_fd)
                 _close_fd(staging_dir_fd)
                 _close_fd(dest_dir_fd)
+                self._retire_nonroot_staging(folder_id, staging_anchor_fd, staging_dir_id)
                 raise
             finally:
                 _close_fd(root_fd)
@@ -2000,10 +2112,14 @@ class SharedFoldersService:
                 dest_name=safe_name,
                 dest_path=resolved_dir_path / safe_name,
                 overwrite=overwrite,
+                staging_anchor_fd=staging_anchor_fd,
+                staging_dir_id=staging_dir_id,
             )
 
     def abort_upload(self, staged: StagedUpload) -> None:
         """Unlink a staged upload relative to its private staging descriptor."""
+        anchor_fd: int | None = None
+        staging_id = staged.staging_dir_id
         with staged._io_lock:
             if staged._closed or staged._finalized:
                 return
@@ -2017,6 +2133,9 @@ class SharedFoldersService:
             staged.staging_dir_fd = -1
             _close_fd(staged.dest_dir_fd)
             staged.dest_dir_fd = -1
+            anchor_fd = staged.staging_anchor_fd
+            staged.staging_anchor_fd = None
+        self._retire_nonroot_staging(staged.folder.folder_id, anchor_fd, staging_id)
 
     def finalize_upload(self, staged: StagedUpload) -> tuple[SharedFolderEntry, bool]:
         """Re-validate original destination path, chown on temp fd, and publish atomically."""
@@ -2072,7 +2191,12 @@ class SharedFoldersService:
             if not published and staged.staging_dir_fd >= 0:
                 with contextlib.suppress(OSError):
                     os.unlink(staged.temp_name, dir_fd=staged.staging_dir_fd)
+            with staged._io_lock:
+                anchor_fd = staged.staging_anchor_fd
+                staged.staging_anchor_fd = None
+                staging_id = staged.staging_dir_id
             staged.close_fds()
+            self._retire_nonroot_staging(staged.folder.folder_id, anchor_fd, staging_id)
 
     def mkdir(
         self,
@@ -2120,6 +2244,11 @@ class SharedFoldersService:
                         ) from exc
                     new_fd = _open_dir_fd(leaf, dir_fd=parent_fd, follow_symlinks=False)
                     try:
+                        if _stat_is_forbidden(os.fstat(new_fd), forbidden_ids):
+                            raise OmnigentError(
+                                f"Reserved path segment {leaf!r}",
+                                code=ErrorCode.INVALID_INPUT,
+                            )
                         self._apply_ownership_fd(
                             fd=new_fd, seam_path=parent_path / leaf, uid=uid, gid=gid
                         )
@@ -2178,6 +2307,11 @@ class SharedFoldersService:
                         )
                     elif stat.S_ISDIR(st.st_mode):
                         child_fd = _open_dir_fd(segment, dir_fd=cur_fd, follow_symlinks=False)
+                        if _stat_is_forbidden(os.fstat(child_fd), forbidden_ids):
+                            _close_fd(child_fd)
+                            raise OmnigentError(
+                                f"Reserved path segment {segment!r}", code=ErrorCode.INVALID_INPUT
+                            )
                         dir_stack.append((child_fd, segment, cur_path / segment))
                     else:
                         raise OmnigentError(
@@ -2407,6 +2541,9 @@ class SharedFoldersService:
                             _close_fd(src_file_fd)
             elif stat.S_ISDIR(l_st.st_mode):
                 sub_src_fd = _open_dir_fd(entry.name, dir_fd=src_dir_fd, follow_symlinks=False)
+                if _stat_is_forbidden(os.fstat(sub_src_fd), forbidden_ids):
+                    _close_fd(sub_src_fd)
+                    continue
                 os.mkdir(entry.name, dir_fd=dst_dir_fd)
                 sub_dst_fd = _open_dir_fd(entry.name, dir_fd=dst_dir_fd, follow_symlinks=False)
                 try:
@@ -2457,6 +2594,8 @@ class SharedFoldersService:
             uid, gid = self._root_uid_gid(folder)
             root_fd = self._borrow_root_fd(folder)
             staging_dir_fd: int | None = None
+            staging_anchor_fd: int | None = None
+            staging_dir_id: tuple[int, int] | None = None
             try:
                 root_st = os.fstat(root_fd)
                 root_id = (root_st.st_dev, root_st.st_ino)
@@ -2522,7 +2661,12 @@ class SharedFoldersService:
                             finally:
                                 _close_fd(check_fd)
 
-                    staging_dir_fd, staging_dir_path = self._open_staging_dir_for_parent(
+                    (
+                        staging_dir_fd,
+                        staging_dir_path,
+                        staging_anchor_fd,
+                        staging_dir_id,
+                    ) = self._open_staging_dir_for_parent(
                         root_fd, dst.leaf_parent_fd, folder, dst.leaf_parent_dir
                     )
                     if not src_is_dir:
@@ -2627,6 +2771,7 @@ class SharedFoldersService:
                     )
             finally:
                 _close_fd(staging_dir_fd)
+                self._retire_nonroot_staging(folder_id, staging_anchor_fd, staging_dir_id)
                 _close_fd(root_fd)
 
     def delete_entry(
