@@ -401,10 +401,10 @@ def register_model_option_routes(
         if (is_acp_harness(harness) or harness == "pi") and _runtime_model_options is not None:
             try:
                 return JSONResponse(content={"models": await _runtime_model_options(session_id)})
-            except (httpx.HTTPError, RuntimeError):
-                # The server treats an empty catalog as not-ready and retries
-                # with bounded backoff; a 503 here also reaches direct callers.
-                return JSONResponse(content={"models": []})
+            except (httpx.TimeoutException, httpx.TransportError, RuntimeError):
+                return JSONResponse(content={"models": [], "ready": False})
+            except httpx.HTTPError:
+                return JSONResponse(status_code=503, content={"models": []})
         if harness == "claude-native":
             return await get_session_claude_model_options(session_id)
         if harness in ("codex-native", "opencode-native"):

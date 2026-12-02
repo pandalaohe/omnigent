@@ -405,7 +405,9 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
     return f"Could not load the agent spec ({cause}). {detail}"
 
 
-def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
+def _warn_unresolved_sub_agent(
+    session_id: str | None, sub_agent_name: str, parent_spec: AgentSpec | None = None
+) -> None:
     """
     Log that a sub-agent name did not resolve to a declared child spec.
 
@@ -420,7 +422,12 @@ def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> N
     :param session_id: The session whose turn is resolving the spec.
     :param sub_agent_name: The name that failed to resolve in the parent
         spec tree.
+    :param parent_spec: Parent spec for Claude's expected built-in fallback.
     """
+    if parent_spec is not None and _native_runtime._quiet_claude_builtin_subagent_miss(
+        parent_spec, sub_agent_name
+    ):
+        return
     _logger.warning(
         "Sub-agent %r for session %s did not resolve in the parent spec; "
         "falling back to the parent spec (child runs with the parent's "
@@ -5375,7 +5382,7 @@ def create_runner_app(
                     spec_entry, _sa_name_assign
                 )
                 if _sub_entry is None:
-                    _warn_unresolved_sub_agent(session_id, _sa_name_assign)
+                    _warn_unresolved_sub_agent(session_id, _sa_name_assign, spec)
                     _session_sub_agent_resolved[session_id] = False
                 else:
                     spec_entry = _sub_entry
@@ -11358,7 +11365,7 @@ def create_runner_app(
             if sub_entry is None:
                 # Warn unless the child was confirmed resolved (True = already cached).
                 if _session_sub_agent_resolved.get(conv) is not True:
-                    _warn_unresolved_sub_agent(conv, _sa_name)
+                    _warn_unresolved_sub_agent(conv, _sa_name, cached_spec)
             else:
                 cached_spec_entry = sub_entry
                 sub_spec = _unwrap_resolved_spec(sub_entry)
@@ -12496,7 +12503,11 @@ def create_runner_app(
             # Re-warn on every turn when session-create established a miss.
             _ds_sa = _session_sub_agent_names.get(conv_id)
             if _ds_sa and _session_sub_agent_resolved.get(conv_id) is False:
-                _warn_unresolved_sub_agent(conv_id, _ds_sa)
+                _warn_unresolved_sub_agent(
+                    conv_id,
+                    _ds_sa,
+                    _unwrap_spec_entry(_session_spec_cache.get(conv_id)),
+                )
             if not _owns_live_turn():
                 return
             event_body = _wrap_as_message_event(_instr_body)
@@ -17419,7 +17430,9 @@ def create_runner_app(
                         spec_entry, sub_agent_name
                     )
                     if sub_entry is None:
-                        _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                        _warn_unresolved_sub_agent(
+                            session_id, sub_agent_name, _unwrap_resolved_spec(spec_entry)
+                        )
                         _session_sub_agent_resolved[session_id] = False
                     else:
                         spec_entry = sub_entry
@@ -19337,7 +19350,7 @@ async def _resolve_harness_launch(
                     spec_entry, sub_agent_name
                 )
                 if sub_entry is None:
-                    _warn_unresolved_sub_agent(session_id, sub_agent_name)
+                    _warn_unresolved_sub_agent(session_id, sub_agent_name, spec)
                 else:
                     sub_spec = _unwrap_resolved_spec(sub_entry)
                     needs_start_gate = needs_start_gate or sub_spec is not spec

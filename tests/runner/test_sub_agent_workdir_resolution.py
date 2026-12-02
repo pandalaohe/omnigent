@@ -124,6 +124,29 @@ def test_claude_builtin_lookup_miss_logs_debug_once_per_name(
     assert "not-declared" in warnings[0].getMessage()
 
 
+def test_claude_builtin_caller_fallback_warns_only_for_genuine_misses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Caller-side fallback logging uses the same built-in classification."""
+    from omnigent.runner.app import _warn_unresolved_sub_agent
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(orchestration, "_CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN", set(), raising=False)
+    caplog.set_level(logging.DEBUG, logger="omnigent.runner.app")
+    spec = AgentSpec(spec_version=1, name="claude-native-ui")
+
+    for _ in range(2):
+        _warn_unresolved_sub_agent("session", "Explore", spec)
+        _warn_unresolved_sub_agent("session", "general-purpose", spec)
+    _warn_unresolved_sub_agent("session", "not-declared", spec)
+
+    records = [record for record in caplog.records if "Sub-agent" in record.getMessage()]
+    assert len([record for record in records if record.levelno == logging.DEBUG]) == 2
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "not-declared" in warnings[0].getMessage()
+
+
 def test_synthetic_web_researcher_gets_no_workdir(bundle: Path) -> None:
     """The in-memory ``__web_researcher`` has no bundle directory.
 

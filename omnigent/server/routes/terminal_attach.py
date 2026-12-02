@@ -609,8 +609,12 @@ async def _shuttle_ws_frames(
                 else:
                     async with browser_send_lock:
                         await browser_ws.send_text(msg)
-        except (WebSocketDisconnect, RuntimeError):
+        except WebSocketDisconnect:
             return
+        except RuntimeError as exc:
+            if "websocket.close" in str(exc) or "response already completed" in str(exc):
+                return
+            raise
         except ConnectionClosed as cc:
             # Surface the runner-side close code so the browser
             # mirrors it (4404 for missing terminal, etc.). Use

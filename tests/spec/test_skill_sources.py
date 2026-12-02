@@ -663,6 +663,20 @@ def test_claude_provider_warns_once_per_missing_plugin_path(
     warnings = [record for record in caplog.records if "is not a directory" in record.getMessage()]
     assert len(warnings) == 2
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    use_missing_version("1.0.2")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(
+            pool.map(
+                lambda _: resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native"),
+                range(8),
+            )
+        )
+    assert results == [[]] * 8
+    warnings = [record for record in caplog.records if "is not a directory" in record.getMessage()]
+    assert len(warnings) == 3
+
 
 def test_claude_provider_tolerates_malformed_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

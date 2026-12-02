@@ -16946,13 +16946,26 @@ async def _load_model_options(
                 )
             return
         try:
-            options = _model_options_from_wire(resp.json().get("models", []))
+            payload = resp.json()
+            pending = payload.get("ready") is False
+            options = _model_options_from_wire(payload.get("models", []))
         except (ValueError, KeyError, TypeError, ValidationError):
             _logger.debug(
                 "Runner model-options payload malformed for %s",
                 session_id,
                 extra={"session_id": session_id},
             )
+            if _model_catalog_scope.get(session_id) == scope:
+                _model_catalog_error[session_id] = (
+                    "Model list unavailable; refresh models to retry"
+                )
+            return
+        if pending:
+            # Explicit readiness never replaces a live or authoritative empty
+            # catalog, including consumers that accept a genuine empty result.
+            if attempt < len(delays):
+                await asyncio.sleep(delays[attempt])
+                continue
             if _model_catalog_scope.get(session_id) == scope:
                 _model_catalog_error[session_id] = (
                     "Model list unavailable; refresh models to retry"

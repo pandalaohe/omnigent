@@ -21077,16 +21077,21 @@ async def _fetch_model_options(
                             )
                             if reply.status_code != 404:
                                 reply.raise_for_status()
-                                rows = _model_options_from_wire(reply.json().get("models"))
+                                payload = reply.json()
+                                pending = payload.get("ready") is False
+                                rows = _model_options_from_wire(payload.get("models"))
                                 if _model_catalog_scope.get(session_id) == scope:
                                     previous = _model_options_cache.get(session_id, [])
+                                    if pending and cached:
+                                        return
                                     if rows:
                                         _model_options_cache[session_id] = rows
                                         _model_catalog_fetched_at[session_id] = time.time()
                                         if rows != previous:
                                             _publish_model_options(session_id)
                                         return
-                                    _clear_pi_model_observation(session_id)
+                                    if not pending:
+                                        _clear_pi_model_observation(session_id)
                         except (httpx.HTTPError, ValueError, AttributeError):
                             if cached:
                                 return

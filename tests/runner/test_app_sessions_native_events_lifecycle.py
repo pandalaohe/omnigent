@@ -1650,14 +1650,22 @@ async def test_codex_native_model_options_returns_503_until_bridge_state_exists(
 
 
 @pytest.mark.asyncio
-async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry() -> None:
-    """A warming Pi runtime yields an empty catalog for the server's bounded retry."""
+@pytest.mark.parametrize("failure_kind", ["runtime", "http-status"])
+async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry(
+    failure_kind: str,
+) -> None:
+    """Warming yields a pending marker; real HTTP failures retain their 503."""
     rows = [{"id": "model-a", "displayName": "Model A"}]
     calls: list[str] = []
 
     async def runtime_options(session_id: str) -> list[dict[str, object]]:
         calls.append(session_id)
         if len(calls) == 1:
+            if failure_kind == "http-status":
+                request = httpx.Request("GET", "http://harness/v1/model-options")
+                raise httpx.HTTPStatusError(
+                    "unauthorized", request=request, response=httpx.Response(401, request=request)
+                )
             raise RuntimeError("runtime is warming")
         return rows
 
@@ -1681,8 +1689,10 @@ async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry() -
         pending = await client.get("/v1/sessions/conv_pi_warming/model-options")
         ready = await client.get("/v1/sessions/conv_pi_warming/model-options")
 
-    assert pending.status_code == 200, pending.text
-    assert pending.json() == {"models": []}
+    expected_status = 200 if failure_kind == "runtime" else 503
+    assert pending.status_code == expected_status, pending.text
+    expected_body = {"models": [], "ready": False} if failure_kind == "runtime" else {"models": []}
+    assert pending.json() == expected_body
     assert ready.status_code == 200, ready.text
     assert calls == ["conv_pi_warming", "conv_pi_warming"]
     assert ready.json() == {"models": rows}

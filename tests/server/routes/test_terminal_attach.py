@@ -493,6 +493,28 @@ async def test_shuttle_ws_frames_browser_close_is_not_a_task_crash(
     assert "terminal-attach proxy: task crashed" not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_shuttle_ws_frames_real_runner_failure_still_logs_task_crash(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unrelated receive RuntimeError is not mistaken for browser teardown."""
+
+    class _Browser:
+        async def receive(self) -> dict[str, object]:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    class _Runner:
+        async def recv(self) -> str:
+            raise RuntimeError("runner receive failed")
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.terminal_attach"):
+        await _shuttle_ws_frames(_Browser(), _Runner())  # type: ignore[arg-type]
+
+    assert "terminal-attach proxy: task crashed" in caplog.text
+    assert "runner receive failed" in caplog.text
+
+
 async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy() -> None:
     """A user without session access cannot attach to another user's terminal."""
     conv_store = _StubConversationStore()
