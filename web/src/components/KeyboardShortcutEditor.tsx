@@ -16,7 +16,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow } from "@/components/SettingsFields";
-import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
 import { useLocation } from "@/lib/routing";
@@ -876,7 +875,6 @@ export function KeyboardShortcutEditor() {
                       </Button>
                     </div>
                   ))}
-                  {definition.id === "pollSessions" && <SessionNavigationSettings />}
                 </>
               );
 

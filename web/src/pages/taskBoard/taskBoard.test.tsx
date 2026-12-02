@@ -319,7 +319,7 @@ it("keeps deployment and user gates ahead of every read", () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: false }));
   renderBoard();
   expect(screen.getByRole("link", { name: "Turn it on in Settings" }).getAttribute("href")).toBe(
-    "/settings/general#task-board-settings",
+    "/settings/usage#task-board-settings",
   );
   expect(mocks.fetch).not.toHaveBeenCalled();
 });
@@ -329,7 +329,7 @@ it("opens an empty board with source management in Settings", async () => {
   expect(await screen.findByRole("heading", { name: "No tasks yet" })).toBeTruthy();
   expect(
     screen.getByRole("link", { name: "Manage task sources in Settings" }).getAttribute("href"),
-  ).toBe("/settings/general#task-board-settings");
+  ).toBe("/settings/usage#task-board-settings");
   expect(screen.queryByText("/v1/me/tasks/sources/{source_id}")).toBeNull();
 });
 it("defaults to native parent/child sessions and watches without device activity", async () => {

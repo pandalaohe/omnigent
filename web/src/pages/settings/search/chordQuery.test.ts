@@ -318,6 +318,9 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  sessionCollab: true,
+  usageBoard: true,
+  taskBoard: true,
 };
 
 describe("chord results in Settings search", () => {

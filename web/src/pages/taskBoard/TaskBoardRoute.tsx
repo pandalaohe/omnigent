@@ -23,7 +23,7 @@ function TaskBoardContent() {
         <h1 className="text-lg font-semibold">{t("board.userOff")}</h1>
         <Link
           {...boardExitProps()}
-          to="/settings/general#task-board-settings"
+          to="/settings/usage#task-board-settings"
           className="text-sm underline underline-offset-2"
         >
           {t("board.enable")}

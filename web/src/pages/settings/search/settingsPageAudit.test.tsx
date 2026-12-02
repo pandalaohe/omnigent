@@ -41,7 +41,7 @@ import {
 } from "@/test/settingsPageSteps";
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
-import { SESSION_CHOICE_ENTRY } from "./catalog/general";
+import { SESSION_CHOICE_ENTRY } from "./catalog/multiSession";
 import type { SettingsEntry } from "./catalog/types";
 import { EMPTY_CHOICE } from "../sessionChoice/sessionChoiceData";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
@@ -773,6 +773,99 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         status: 503,
       },
     ],
+  },
+  {
+    section: "multi-session",
+    scenario: "web › session choice tab",
+    path: "/settings/multi-session#session-choice",
+    routes: [
+      {
+        url: "/v1/me/session-choice",
+        body: {
+          revision: "empty",
+          capabilities: { documentVersions: [1, 2], limitRules: false, effectiveLimits: true },
+          settings: EMPTY_CHOICE,
+        },
+      },
+      {
+        url: "/v1/me/session-choice/meters?host_id=host_1",
+        body: { meters: [], running: {}, floors: {} },
+      },
+      { url: "/v1/me/usage/lines?running=1", body: { tiles: {} } },
+    ],
+    ready: [{ row: "session-choice" }],
+    states: { "session-choice": ["session choice open"] },
+  },
+  {
+    section: "multi-session",
+    scenario: "web › session collaboration tab",
+    path: "/settings/multi-session#session-collab",
+    info: { features: { ...SERVER_INFO.features, session_peer_messaging: true } },
+    ready: [{ row: "session-collab" }],
+  },
+  {
+    section: "multi-session",
+    scenario: "web › parent sessions tab",
+    path: "/settings/multi-session#parent-sessions",
+    ready: [{ row: "parent-sessions" }],
+  },
+  {
+    section: "multi-session",
+    scenario: "web › child sessions tab",
+    path: "/settings/multi-session#child-sessions",
+    routes: [{ url: "/v1/child-checkin/defaults", body: { instructions: "Check progress." } }],
+    ready: [{ row: "child-sessions" }],
+  },
+  {
+    section: "multi-session",
+    scenario: "web › keep-warm tab",
+    path: "/settings/multi-session#keep-warm",
+    routes: [
+      { url: "/v1/agents/with-sessions", body: { agents: [] } },
+      {
+        method: "POST",
+        url: "/v1/me/preferences/keep_warm/convert",
+        body: {
+          layers: { corner: {}, hosts: { "": {} }, agents: {}, cells: {}, hostWins: {} },
+          already: true,
+        },
+      },
+    ],
+    ready: [{ row: "keep-warm" }],
+  },
+  {
+    section: "alerts",
+    scenario: "web",
+    ready: [{ row: "approvals-timeout" }, { row: "sound-alerts" }],
+  },
+  {
+    section: "usage",
+    scenario: "web",
+    info: { usage_board_enabled: false, task_board_enabled: false },
+    routes: [{ url: "/v1/agents/with-sessions", body: { agents: [] } }],
+    ready: [{ row: "context-usage" }],
+    hides: {
+      "usage-settings": "Usage board is off on this server.",
+      "task-board-settings": "Task board is off on this server.",
+    },
+  },
+  {
+    section: "usage",
+    scenario: "web › boards enabled",
+    info: { usage_board_enabled: true, task_board_enabled: true },
+    routes: [
+      { url: "/v1/agents/with-sessions", body: { agents: [] } },
+      { url: "/v1/me/usage/overview", body: { accounts: [], generated_at: 1_780_000_000 } },
+      { url: "/v1/me/usage/pricing", body: { cards: [] } },
+      { url: "/v1/me/tasks/sources", body: { sources: [] } },
+      { url: "/v1/me/tasks?state=open", body: { tasks: [] } },
+    ],
+    ready: [{ row: "context-usage" }, { row: "usage-settings" }, { row: "task-board-settings" }],
+  },
+  {
+    section: "mobile-controls",
+    scenario: "web",
+    ready: [{ row: "mobile-controls" }],
   },
   {
     section: "git",
@@ -1593,7 +1686,7 @@ describe("every Settings section, rendered by the real page", () => {
       { url: "/v1/me/usage/lines?running=1", body: { tiles: {} } },
     ]);
     vi.stubGlobal("fetch", routes.fetch);
-    renderSettingsPage("/settings/general#session-choice");
+    renderSettingsPage("/settings/multi-session#session-choice");
     await userEvent.click(await screen.findByRole("button", { name: "Audit preset" }));
     await userEvent.click(screen.getByRole("button", { name: /^Rule 1 · Group cap/ }));
     const row = document.querySelector(rowSelector(SESSION_CHOICE_ENTRY.id))!;

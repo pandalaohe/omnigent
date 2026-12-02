@@ -6,7 +6,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { desktopAppHandoffSupported } from "@/lib/desktopAppHandoff";
-import { customAgentControlsAvailable, isFeatureEnabled } from "@/lib/capabilities";
+import {
+  customAgentControlsAvailable,
+  isFeatureEnabled,
+  taskBoardAvailable,
+  usageBoardAvailable,
+} from "@/lib/capabilities";
 import {
   getDesktopFeatures,
   supportsBrowser,
@@ -50,6 +55,9 @@ export function useSettingsAvailability(): SettingsAvailability {
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
+  const sessionCollab = isFeatureEnabled(info, "session_peer_messaging");
+  const usageBoard = usageBoardAvailable(info);
+  const taskBoard = taskBoardAvailable(info);
   const floatingPanes = usePaneCorners().available;
   return useMemo(
     () => ({
@@ -67,6 +75,9 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      sessionCollab,
+      usageBoard,
+      taskBoard,
       floatingPanes,
     }),
     [
@@ -85,6 +96,9 @@ export function useSettingsAvailability(): SettingsAvailability {
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
+      sessionCollab,
+      usageBoard,
+      taskBoard,
       floatingPanes,
     ],
   );

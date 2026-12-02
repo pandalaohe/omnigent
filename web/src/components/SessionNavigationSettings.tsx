@@ -39,10 +39,9 @@ export function SessionNavigationSettings() {
   };
 
   return (
-    <section className="mt-3 space-y-3" data-testid="session-navigation-settings">
+    <section className="space-y-4" data-testid="session-navigation-settings">
       <SettingRow
         label="Polling window"
-        indent={1}
         hint="Limits polling by recent session activity. Leave blank to include all sessions."
       >
         <Input
@@ -61,23 +60,24 @@ export function SessionNavigationSettings() {
         />
         <span className="text-sm text-muted-foreground">h</span>
       </SettingRow>
-      <SettingRow
-        label="Background and Goal sessions"
-        indent={1}
-        hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
-      >
-        <Switch
-          aria-label="Deprioritize background and Goal sessions while polling"
-          checked={preferences.deprioritizeBackgroundSessions}
-          onCheckedChange={(enabled) =>
-            writeSessionNavigationPreferences({
-              ...preferences,
-              deprioritizeBackgroundSessions: enabled,
-            })
-          }
-          className="shrink-0"
-        />
-      </SettingRow>
+      <div className="border-t border-border pt-4">
+        <SettingRow
+          label="Background and Goal sessions"
+          hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
+        >
+          <Switch
+            aria-label="Deprioritize background and Goal sessions while polling"
+            checked={preferences.deprioritizeBackgroundSessions}
+            onCheckedChange={(enabled) =>
+              writeSessionNavigationPreferences({
+                ...preferences,
+                deprioritizeBackgroundSessions: enabled,
+              })
+            }
+            className="shrink-0"
+          />
+        </SettingRow>
+      </div>
     </section>
   );
 }

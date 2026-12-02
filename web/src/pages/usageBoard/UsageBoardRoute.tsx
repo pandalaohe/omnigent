@@ -18,7 +18,7 @@ import { UsageModelsPage } from "./UsageModelsPage";
 import { UsageCostPage } from "./UsageCostPage";
 import { UsageIssuesPage } from "./UsageIssuesPage";
 
-export const USAGE_BOARD_SETTINGS_PATH = "/settings/general#usage-settings";
+export const USAGE_BOARD_SETTINGS_PATH = "/settings/usage#usage-settings";
 
 function UsageBoardLegacyRedirect({ accountId }: { accountId?: string }) {
   const { pathname, search, hash } = useLocation();

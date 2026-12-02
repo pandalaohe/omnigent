@@ -14,7 +14,7 @@ import {
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
-import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
+import { SESSION_CHOICE_ENTRY } from "../search/catalog/multiSession";
 import { settingsControlProps } from "../search/settingsControl";
 import {
   SettingsOwner,

@@ -1061,7 +1061,7 @@ export function UsagePricingSummary({
           to={
             single
               ? boardPath(`/usage/board/${encodeURIComponent(single)}/settings#usage-pricing`)
-              : "/settings/general#usage-settings"
+              : "/settings/usage#usage-settings"
           }
           {...(!single ? boardExitProps() : {})}
         >
