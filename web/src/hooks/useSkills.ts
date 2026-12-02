@@ -1,10 +1,7 @@
 import { skipToken, useQuery } from "@tanstack/react-query";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
-import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { authenticatedFetch } from "@/lib/identity";
 import { withHostRequestTimeout } from "@/lib/hostRequestTimeout";
 import { ApiError } from "@/lib/sessionsApi";
-import { isTempConvId } from "@/lib/tempConversationId";
 import type {
   AgentCommandSummary,
   Session,
@@ -104,25 +101,16 @@ export function useSkills({
   starting = false,
   allowPending = false,
 }: SkillsOptions) {
-  const isTempTarget = target?.sessionId !== undefined && isTempConvId(target.sessionId);
-  const effectiveTarget = isTempTarget ? null : target;
-  const serveable = useWorkspaceServeable(effectiveTarget?.sessionId);
-  const authPaused = useAuthPollingPaused();
-  const available = enabled && effectiveTarget !== null && serveable !== false;
+  const available = enabled && target !== null;
   const query = useQuery({
-    queryKey: skillsQueryKey(effectiveTarget, allowPending),
-    queryFn: available
-      ? ({ signal }) => fetchSkills(effectiveTarget, signal, allowPending)
-      : skipToken,
+    queryKey: skillsQueryKey(target, allowPending),
+    queryFn: available ? ({ signal }) => fetchSkills(target, signal, allowPending) : skipToken,
     enabled: available,
     staleTime: 30_000,
-    refetchInterval: (skillsQuery) => {
-      if (!available || authPaused) return false;
-      if (isPollingTerminalStatus(skillsQuery.state.error, [401, 404])) return false;
-      return effectiveTarget.sessionId !== undefined || skillsQuery.state.status === "error"
+    refetchInterval: (skillsQuery) =>
+      available && (target.sessionId !== undefined || skillsQuery.state.status === "error")
         ? 60_000
-        : false;
-    },
+        : false,
     retry: false,
   });
   const skillsStatus: SkillsStatus = !available

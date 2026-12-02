@@ -1,6 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
-import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  isPollingBackoffStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -46,11 +49,11 @@ export function linkedTerminalTarget(id: string): { hostId: string; terminalId: 
 export function useLinkedTerminals(sessionId: string | null) {
   const client = useQueryClient();
   const serverId = isTempConvId(sessionId) ? null : sessionId;
-  const serveable = useWorkspaceServeable(serverId ?? undefined);
-  const authPaused = useAuthPollingPaused();
-  const enabled = Boolean(serverId) && serveable !== false;
+  const enabled = Boolean(serverId);
+  const queryKey = linkedTerminalsKey(serverId ?? "");
+  const authPaused = useAuthPollingRecovery(queryKey, enabled);
   return useQuery({
-    queryKey: linkedTerminalsKey(serverId ?? ""),
+    queryKey,
     enabled,
     retry: false,
     queryFn: async ({ signal }) => {
@@ -65,7 +68,8 @@ export function useLinkedTerminals(sessionId: string | null) {
     },
     refetchInterval:
       enabled && !authPaused
-        ? (query) => (isPollingTerminalStatus(query.state.error) ? false : 15_000)
+        ? (query) =>
+            isPollingBackoffStatus(query.state.error) ? RECOVERABLE_POLL_BACKOFF_MS : 15_000
         : false,
   });
 }

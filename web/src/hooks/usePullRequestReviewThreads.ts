@@ -1,5 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
+import {
+  isPollingBackoffStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "@/hooks/useAuthPollingPaused";
 import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { authenticatedFetch } from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
@@ -95,9 +99,9 @@ export function usePullRequestReviewThreads(
   const queryClient = useQueryClient();
   const serverId = isTempConvId(conversationId) ? "" : conversationId;
   const serveable = useWorkspaceServeable(serverId || undefined);
-  const authPaused = useAuthPollingPaused();
   const active = enabled && !!serverId && !!prUrl && serveable !== false;
   const key = ["github-review-threads", serverId, prUrl ?? "", account ?? "", revision];
+  const authPaused = useAuthPollingRecovery(key, active);
   const query = useQuery<CachedThreads>({
     queryKey: key,
     queryFn: async ({ signal }) => {
@@ -113,7 +117,8 @@ export function usePullRequestReviewThreads(
     retry: false,
     refetchInterval:
       active && !authPaused
-        ? (current) => (isPollingTerminalStatus(current.state.error) ? false : 10_000)
+        ? (current) =>
+            isPollingBackoffStatus(current.state.error) ? RECOVERABLE_POLL_BACKOFF_MS : 10_000
         : false,
     refetchIntervalInBackground: false,
   });

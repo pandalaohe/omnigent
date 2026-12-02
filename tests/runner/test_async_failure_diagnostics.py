@@ -226,6 +226,12 @@ async def test_windows_proactor_non_loopback_or_other_errors_still_log_error(
         peername=("127.0.0.1", 53817), sockname=("127.0.0.1", 61234)
     )
     no_endpoint_transport = _FakeProactorSocketTransport(peername=None, sockname=None)
+    missing_peer_transport = _FakeProactorSocketTransport(
+        peername=None, sockname=("127.0.0.1", 61234)
+    )
+    unparseable_peer_transport = _FakeProactorSocketTransport(
+        peername=("not-an-ip", 61234), sockname=("127.0.0.1", 61234)
+    )
 
     cases = [
         (
@@ -234,6 +240,14 @@ async def test_windows_proactor_non_loopback_or_other_errors_still_log_error(
         ),
         (
             asyncio.Handle(no_endpoint_transport._call_connection_lost, (None,), loop),
+            _win_conn_reset(10054),
+        ),
+        (
+            asyncio.Handle(missing_peer_transport._call_connection_lost, (None,), loop),
+            _win_conn_reset(10054),
+        ),
+        (
+            asyncio.Handle(unparseable_peer_transport._call_connection_lost, (None,), loop),
             _win_conn_reset(10054),
         ),
         (

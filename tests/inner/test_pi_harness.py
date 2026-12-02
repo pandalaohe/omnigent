@@ -768,3 +768,39 @@ async def test_pi_executor_usage_reporting_disabled_skips_usage_hooks_while_enab
         )
     assert reply == {"id": "req-1", "accepted": False, "allowed": False}
     assert any("Pi session usage bridge failed" in rec.message for rec in caplog.records)
+
+
+def test_ordinary_pi_launch_enables_permission_and_usage_despite_inherited_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inherited opt-out env vars cannot disable ordinary Pi permission/usage hooks."""
+    from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
+    from omnigent.runtime.workflow import _build_pi_spawn_env
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.setenv("HARNESS_PI_PERMISSION_CONTROLLED", "0")
+    monkeypatch.setenv("HARNESS_PI_USAGE_REPORTING", "0")
+
+    spec = AgentSpec(spec_version=1, name="ordinary-pi", executor=ExecutorSpec(type="pi"))
+    ordinary_env = _build_pi_spawn_env(spec)
+    assert ordinary_env["HARNESS_PI_PERMISSION_CONTROLLED"] == "1"
+    assert ordinary_env["HARNESS_PI_USAGE_REPORTING"] == "1"
+
+    merged_ordinary = _build_harness_spawn_env(ordinary_env)
+    assert merged_ordinary["HARNESS_PI_PERMISSION_CONTROLLED"] == "1"
+    assert merged_ordinary["HARNESS_PI_USAGE_REPORTING"] == "1"
+
+    # Even a bare spawn without per-spawn overrides strips inherited opt-outs.
+    merged_bare = _build_harness_spawn_env(None)
+    assert "HARNESS_PI_PERMISSION_CONTROLLED" not in merged_bare
+    assert "HARNESS_PI_USAGE_REPORTING" not in merged_bare
+
+    # Explicit per-spawn opt-out (background titles) still passes through.
+    merged_bg = _build_harness_spawn_env(
+        {
+            "HARNESS_PI_PERMISSION_CONTROLLED": "0",
+            "HARNESS_PI_USAGE_REPORTING": "0",
+        }
+    )
+    assert merged_bg["HARNESS_PI_PERMISSION_CONTROLLED"] == "0"
+    assert merged_bg["HARNESS_PI_USAGE_REPORTING"] == "0"

@@ -1,7 +1,6 @@
 import { fetchConversationById } from "./useOpenSessionRow";
 import { useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { useViewerId } from "./useViewerId";
-import { useAuthPollingPaused } from "./useAuthPollingPaused";
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { revokePermission } from "@/lib/permissionsApi";
 import { clearArtifactOpenRequest } from "@/lib/artifactOpenBus";
@@ -960,7 +959,6 @@ export function useConversations(
         : project
           ? ["conversations", searchQuery, includeArchived, project]
           : ["conversations", searchQuery, includeArchived];
-  const authPaused = useAuthPollingPaused();
   const query = useInfiniteQuery({
     queryKey,
     // `signal` aborts a superseded or unmounted list fetch and its remaining page
@@ -1003,15 +1001,14 @@ export function useConversations(
     // gone, so a retry reissues the same doomed cursor. The restart below
     // recovers it instead.
     retry: retryListFetch,
-    refetchInterval:
-      options.snapshot || authPaused
-        ? false
-        : (options.refreshIntervalMs ??
-          (streamConnected
-            ? options.reconcileWhileConnected
-              ? CONNECTED_STREAM_REFETCH_INTERVAL_MS
-              : false
-            : DISCONNECTED_STREAM_REFETCH_INTERVAL_MS)),
+    refetchInterval: options.snapshot
+      ? false
+      : (options.refreshIntervalMs ??
+        (streamConnected
+          ? options.reconcileWhileConnected
+            ? CONNECTED_STREAM_REFETCH_INTERVAL_MS
+            : false
+          : DISCONNECTED_STREAM_REFETCH_INTERVAL_MS)),
     // Lets callers mount the hook unconditionally while suppressing the fetch
     // until it's actually needed (e.g. the sidebar's tab-scoped query is
     // disabled when the user is not on the "mine" or "shared" tab).

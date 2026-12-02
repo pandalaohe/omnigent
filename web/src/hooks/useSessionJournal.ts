@@ -14,7 +14,6 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import {
   fetchJournalEntryPosition,
   fetchJournalPage,
@@ -212,13 +211,11 @@ export function useSessionJournal(
       if (id === conversationId && isSessionStreamOpen(id)) synchronizeCached();
     });
   }, [active, conversationId, queryClient, catchUp]);
-  const authPaused = useAuthPollingPaused();
   useEffect(() => {
-    if (!active || authPaused || (streamOpen && !catchUpError) || query.status !== "success")
-      return;
+    if (!active || (streamOpen && !catchUpError) || query.status !== "success") return;
     const timer = window.setInterval(() => void catchUp(), JOURNAL_FALLBACK_REFETCH_MS);
     return () => window.clearInterval(timer);
-  }, [active, authPaused, streamOpen, catchUpError, catchUp, query.status]);
+  }, [active, streamOpen, catchUpError, catchUp, query.status]);
 
   // When older pages exist, the current plan and its steps' statuses may be
   // among them, so read those two kinds on their own. Shares the journal's key

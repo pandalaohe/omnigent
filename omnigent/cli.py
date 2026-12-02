@@ -2284,7 +2284,7 @@ def _should_skip_cli_log(argv: list[str]) -> bool:
     """Return True for read-only CLI probes that must not leave per-call ``cli-*.log`` files."""
     if not argv:
         return False
-    if argv[0] in {"--help", "-h", "--version", "version"}:
+    if argv[0] == "version":
         return True
     return len(argv) >= 2 and argv[0] == "host" and argv[1] in {"load", "status"}
 

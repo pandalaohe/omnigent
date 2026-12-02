@@ -2132,23 +2132,25 @@ def _is_expected_windows_loopback_connection_lost(
         return False
     if transport is None:
         return False
-    endpoints: list[object] = []
+    peername: object = None
+    sockname: object = None
     get_extra = getattr(transport, "get_extra_info", None)
     if callable(get_extra):
-        for key in ("peername", "sockname"):
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            peername = get_extra("peername")
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            sockname = get_extra("sockname")
+    sock = getattr(transport, "_sock", None)
+    if peername is None:
+        getpeername = getattr(sock, "getpeername", None)
+        if callable(getpeername):
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                value = get_extra(key)
-                if value is not None:
-                    endpoints.append(value)
-    if not endpoints:
-        sock = getattr(transport, "_sock", None)
-        getsockname = getattr(sock, "getsockname", None)
-        if callable(getsockname):
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                endpoints.append(getsockname())
-    verdicts = [_is_loopback_endpoint(ep) for ep in endpoints]
-    known = [v for v in verdicts if v is not None]
-    return bool(known) and all(known)
+                peername = getpeername()
+    if _is_loopback_endpoint(peername) is not True:
+        return False
+    if sockname is not None and _is_loopback_endpoint(sockname) is False:
+        return False
+    return True
 
 
 def _handle_loop_exception(

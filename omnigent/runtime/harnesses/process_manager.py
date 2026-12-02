@@ -658,6 +658,10 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     :returns: The harness environment with explicit desktop grants and no runner-auth secrets.
     """
     merged = strip_desktop_session_env(os.environ)
+    # Never inherit Pi synthetic-session opt-outs from the runner's ambient env;
+    # only an explicit per-spawn override (background titles) may pass them.
+    merged.pop("HARNESS_PI_PERMISSION_CONTROLLED", None)
+    merged.pop("HARNESS_PI_USAGE_REPORTING", None)
     if env:
         merged.update(env)
     return strip_runner_auth_secrets(merged)

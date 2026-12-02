@@ -53,7 +53,6 @@ from omnigent.inner.executor import (
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
-    ToolCallStatus,
     TurnCancelled,
     TurnComplete,
     executor_callback_scope,
@@ -2531,23 +2530,12 @@ def _serialize_args(args: dict[str, Any]) -> str:
     return encoded
 
 
-_EMPTY_RESULT_OK_TOOLS = frozenset(
-    {"manage_task", "update_steps", "enter_plan_mode", "exit_plan_mode"}
-)
-
-
 def _serialize_tool_result(event: ToolCallComplete) -> str:
     """Stringify a ToolCallComplete for function_call_output (result preferred, error fallback)."""
     if event.result is not None:
         return _stringify_tool_payload(event.result)
     if event.error is not None:
         return f"[error] {event.error}"
-    if event.status == ToolCallStatus.SUCCESS and event.name in _EMPTY_RESULT_OK_TOOLS:
-        _logger.debug(
-            "ToolCallComplete for %s completed with empty payload",
-            event.name,
-        )
-        return ""
     _logger.warning(
         "ToolCallComplete for %s had neither result nor error",
         event.name,

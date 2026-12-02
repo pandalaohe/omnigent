@@ -8,10 +8,8 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
-import { isTempConvId } from "@/lib/tempConversationId";
 
 /** One MCP server as the session's harness reports it. */
 export interface LiveMcpServer {
@@ -96,22 +94,18 @@ async function postLiveMcpReconnect(
 
 /** Read the session harness's MCP connections; re-read on each enable. */
 export function useSessionLiveMcpServers(sessionId: string | null, enabled: boolean) {
-  const serverId = isTempConvId(sessionId) ? null : sessionId;
-  const authPaused = useAuthPollingPaused();
   return useQuery({
-    queryKey: sessionLiveMcpServersQueryKey(serverId),
+    queryKey: sessionLiveMcpServersQueryKey(sessionId),
     queryFn:
-      enabled && serverId !== null
-        ? ({ signal }) => fetchSessionLiveMcpServers(serverId, signal)
+      enabled && sessionId !== null
+        ? ({ signal }) => fetchSessionLiveMcpServers(sessionId, signal)
         : skipToken,
     staleTime: 0,
     retry: false,
-    refetchInterval: (query) => {
-      if (authPaused || isPollingTerminalStatus(query.state.error)) return false;
-      return query.state.data?.servers.some((server) => server.status === "pending")
+    refetchInterval: (query) =>
+      query.state.data?.servers.some((server) => server.status === "pending")
         ? LIVE_MCP_PENDING_POLL_MS
-        : false;
-    },
+        : false,
   });
 }
 

@@ -1,5 +1,9 @@
 import { createComment, type Comment } from "./useComments";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "./useAuthPollingPaused";
+import {
+  isPollingBackoffStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "./useAuthPollingPaused";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -582,10 +586,11 @@ function usePullRequestQueryContext(rawConversationId: string | undefined) {
   // A `temp:*` id (navigate-first new-chat window) has no server session.
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
-  const authPaused = useAuthPollingPaused();
+  const enabled = !!conversationId && serveable !== false;
+  const authPaused = useAuthPollingRecovery(["github-info", conversationId], enabled);
   // Use the health poll so hovering sidebar rows does not load their session snapshots.
   const retry = useRunnerOfflineRetry(serveable !== false);
-  return { conversationId, enabled: !!conversationId && serveable !== false, retry, authPaused };
+  return { conversationId, enabled, retry, authPaused };
 }
 
 /** The query key of a session's pull request info, or one of its pull requests' by URL. */
@@ -735,16 +740,23 @@ function pullRequestInfoQueryOptions(
     refetchInterval:
       options?.poll && !authPaused
         ? (query) => {
+            const info = query.state.data;
+            const baseInterval =
+              options.poll === "linked"
+                ? computeLinkedPullRequestPollInterval(info)
+                : options.poll === "list"
+                  ? computePullRequestPollInterval(info, true)
+                  : info?.tracking_available
+                    ? 10_000
+                    : computePullRequestPollInterval(info);
+            if (baseInterval === false) return false;
             if (
               query.state.error instanceof RunnerOfflineError ||
-              isPollingTerminalStatus(query.state.error, [401, 409])
+              isPollingBackoffStatus(query.state.error)
             ) {
-              return false;
+              return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
             }
-            const info = query.state.data;
-            if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-            if (options.poll === "list") return computePullRequestPollInterval(info, true);
-            return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
+            return baseInterval;
           }
         : false,
     refetchIntervalInBackground: false,

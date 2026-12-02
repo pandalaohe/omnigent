@@ -17,10 +17,15 @@ import { isFramePath } from "./boardFrame";
  */
 
 import {
+  clearAuthPollingOnRecovery,
   clearAuthPollingPaused,
+  hasAuthPollingSubscribers,
   isAuthPollingPaused,
-  setAuthPollingPaused,
+  isAuthPollingPausedFor,
+  pauseAuthPolling,
+  registerAuthRecoveryHook,
   subscribeAuthPollingPaused,
+  syncAuthConnectionId,
 } from "./authPollingGate";
 import { stripBasePath, withBasePath } from "./basePath";
 import { toast } from "sonner";
@@ -426,6 +431,131 @@ export function subscribeFrameAuth(listener: () => void): () => void {
 
 export { clearAuthPollingPaused, isAuthPollingPaused, subscribeAuthPollingPaused };
 
+const AUTH_RECOVERY_INITIAL_MS = 5_000;
+const AUTH_RECOVERY_MAX_MS = 60_000;
+const IDENTITY_ENDPOINT_RE = /(?:^|\/)v1\/me(?:[?#]|$)/;
+
+let authRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let authRecoveryConnectionId: string | null = null;
+let authRecoveryGeneration = 0;
+let authRecoveryDelayMs = AUTH_RECOVERY_INITIAL_MS;
+let authRecoveryInFlight = false;
+
+function isIdentityEndpoint(url: string): boolean {
+  return IDENTITY_ENDPOINT_RE.test(url);
+}
+
+function cancelAuthRecoveryProbe(): void {
+  if (authRecoveryTimer !== null) {
+    clearTimeout(authRecoveryTimer);
+    authRecoveryTimer = null;
+  }
+  authRecoveryGeneration += 1;
+  authRecoveryConnectionId = null;
+  authRecoveryDelayMs = AUTH_RECOVERY_INITIAL_MS;
+  authRecoveryInFlight = false;
+}
+
+function pauseAuthForConnection(connectionId: string): void {
+  syncAuthConnectionId(currentIdentityConnectionId());
+  pauseAuthPolling(connectionId);
+}
+
+function clearAuthForConnection(connectionId: string): void {
+  syncAuthConnectionId(currentIdentityConnectionId());
+  clearAuthPollingOnRecovery(connectionId);
+}
+
+function scheduleAuthRecoveryProbe(connectionId: string): void {
+  if (
+    !hasAuthPollingSubscribers() ||
+    !isAuthPollingPausedFor(connectionId) ||
+    isOnLoginPath() ||
+    loginRedirectPending
+  ) {
+    return;
+  }
+  if (authRecoveryConnectionId !== connectionId) {
+    cancelAuthRecoveryProbe();
+    authRecoveryConnectionId = connectionId;
+  }
+  if (authRecoveryTimer !== null || authRecoveryInFlight) return;
+  const gen = authRecoveryGeneration;
+  const delayMs = authRecoveryDelayMs;
+  authRecoveryTimer = setTimeout(() => {
+    authRecoveryTimer = null;
+    void runAuthRecoveryProbe(connectionId, gen);
+  }, delayMs);
+}
+
+async function runAuthRecoveryProbe(connectionId: string, gen: number): Promise<boolean> {
+  if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
+    return false;
+  }
+  authRecoveryInFlight = true;
+  try {
+    const res = await hostFetch("/v1/me", { cache: "no-store" }, { hostless: true });
+    if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
+      return false;
+    }
+    if (res.ok) {
+      let data: unknown = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
+        return false;
+      }
+      if (typeof data === "object" && data !== null && "user_id" in data) {
+        const record = data as { user_id?: string | null; is_admin?: boolean };
+        identityConnectionId = connectionId;
+        currentUserId = record.user_id ?? null;
+        currentIsAdmin = record.is_admin ?? false;
+        identityResolved = true;
+        for (const listener of identityListeners) listener();
+        authRecoveryInFlight = false;
+        clearAuthPollingOnRecovery(connectionId);
+        return true;
+      }
+    }
+  } catch {
+    // Still unreachable or unauthenticated; back off and retry.
+  } finally {
+    if (gen === authRecoveryGeneration) {
+      authRecoveryInFlight = false;
+    }
+  }
+  if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
+    return false;
+  }
+  authRecoveryDelayMs = Math.min(authRecoveryDelayMs * 2, AUTH_RECOVERY_MAX_MS);
+  scheduleAuthRecoveryProbe(connectionId);
+  return false;
+}
+
+async function probeAuthRecoveryNow(connectionId: string): Promise<boolean> {
+  if (!isAuthPollingPausedFor(connectionId)) return false;
+  if (authRecoveryTimer !== null) {
+    clearTimeout(authRecoveryTimer);
+    authRecoveryTimer = null;
+  }
+  authRecoveryGeneration += 1;
+  authRecoveryConnectionId = connectionId;
+  authRecoveryDelayMs = AUTH_RECOVERY_INITIAL_MS;
+  authRecoveryInFlight = false;
+  return runAuthRecoveryProbe(connectionId, authRecoveryGeneration);
+}
+
+registerAuthRecoveryHook((connectionId) => {
+  if (connectionId === null) {
+    cancelAuthRecoveryProbe();
+    return;
+  }
+  scheduleAuthRecoveryProbe(connectionId);
+});
+
 /**
  * Hand the browser to `loginUrl`, at most once per document.
  *
@@ -527,7 +657,7 @@ async function probeIdentity(
     const res = await hostFetch("/v1/me", undefined, { hostless: true });
     if (!identityIsCurrent(epoch, connectionId)) return null;
     if (res.status === 401) {
-      setAuthPollingPaused(true);
+      pauseAuthForConnection(connectionId);
       // OIDC / accounts mode: server requires authentication.
       // Redirect to the login URL provided in the response body —
       // unless we're already there (avoid an infinite reload loop
@@ -550,7 +680,6 @@ async function probeIdentity(
       return true;
     }
     if (res.ok) {
-      setAuthPollingPaused(false);
       const data = (await res.json()) as {
         user_id: string | null;
         is_admin?: boolean;
@@ -559,6 +688,7 @@ async function probeIdentity(
       if (!identityIsCurrent(epoch, connectionId)) return null;
       currentUserId = data.user_id;
       currentIsAdmin = data.is_admin ?? false;
+      clearAuthForConnection(connectionId);
       await initializeUserPreferencesSync(
         data.preferences,
         authenticatedFetch,
@@ -621,7 +751,9 @@ export async function resolveIdentity(): Promise<string | null> {
     identityRetryDelayMs = IDENTITY_RETRY_INITIAL_MS;
     identityRetryAfter = 0;
     cancelIdentityRetry();
-    setAuthPollingPaused(false);
+    cancelAuthRecoveryProbe();
+    syncAuthConnectionId(preferenceConnectionId);
+    clearAuthPollingPaused();
   }
   if (identityResolved) return currentUserId;
   if (identityPromise) return identityPromise;
@@ -1073,7 +1205,7 @@ export async function authenticatedFetch(
     supportsSignInAgain() &&
     currentIdentityConnectionId() === dispatchConnectionId
   ) {
-    if (res.status === 401) setAuthPollingPaused(true);
+    if (res.status === 401) pauseAuthForConnection(dispatchConnectionId);
     toast.error("A trusted human browser session is required", {
       id: "browser-session-required",
       action: {
@@ -1082,20 +1214,29 @@ export async function authenticatedFetch(
           if (currentIdentityConnectionId() !== dispatchConnectionId) return;
           void signInAgain()
             .then((signedIn) => {
-              if (signedIn) setAuthPollingPaused(false);
-              else toast.error("Sign-in was not completed. Try again.");
+              if (currentIdentityConnectionId() !== dispatchConnectionId) return;
+              if (signedIn) {
+                if (isAuthPollingPausedFor(dispatchConnectionId)) {
+                  void probeAuthRecoveryNow(dispatchConnectionId);
+                }
+              } else {
+                toast.error("Sign-in was not completed. Try again.");
+              }
             })
-            .catch(() => toast.error("Sign-in was not completed. Try again."));
+            .catch(() => {
+              if (currentIdentityConnectionId() !== dispatchConnectionId) return;
+              toast.error("Sign-in was not completed. Try again.");
+            });
         },
       },
     });
     return res;
   }
   const urlString = input.toString();
-  if (res.ok && !urlString.includes("/v1/info")) {
-    setAuthPollingPaused(false);
+  if (res.ok && isIdentityEndpoint(urlString)) {
+    clearAuthForConnection(dispatchConnectionId);
   }
-  handleUnauthorizedResponse(input, res);
+  handleUnauthorizedResponse(input, res, dispatchConnectionId);
   return res;
 }
 
@@ -1121,10 +1262,14 @@ export async function authenticatedFetch(
  * @param input The original request URL (the /v1/me and /auth/ gates read it).
  * @param res The 401 response to map.
  */
-export function handleUnauthorizedResponse(input: RequestInfo | URL, res: Response): void {
+export function handleUnauthorizedResponse(
+  input: RequestInfo | URL,
+  res: Response,
+  connectionId: string = currentIdentityConnectionId(),
+): void {
   const url = input.toString();
   if (res.status === 401 && !url.includes("/auth/")) {
-    setAuthPollingPaused(true);
+    pauseAuthForConnection(connectionId);
   }
   if (
     !getOmnigentHostConfig().fetcher &&

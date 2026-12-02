@@ -4844,32 +4844,21 @@ class AcpExecutor(Executor):
 
         return None, None, kind
 
-    def _omnigent_mcp_permission_tool(
-        self, params: _AcpJsonObject
-    ) -> tuple[str, _AcpJsonObject] | None:
-        """Return ``(tool_name, raw_args)`` when *params* invokes our own Omnigent MCP server.
+    def _is_confirmed_bridge_permission_tool(self, params: _AcpJsonObject) -> bool:
+        """Return True when *params* names a confirmed advertised Omnigent MCP bridge alias.
 
-        OS-environment tools (``sys_os_*``) are excluded so they always go through local
-        OS command/path classification. External MCP servers do not match
-        :data:`_ACP_OMNIGENT_PREFIXES` and remain unclassified.
+        An empty :attr:`_bridge_tool_aliases` set confirms nothing (so lookalike
+        ``mcp_omnigent_*`` tools from external servers or unadvertised sessions still
+        warn as unclassified). OS-environment tools (``sys_os_*``) are excluded so they
+        always go through local OS command/path classification.
         """
+        if not self._bridge_tool_aliases:
+            return False
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         call_id = (
             tool_call.get("toolCallId") if isinstance(tool_call.get("toolCallId"), str) else None
         )
         observed = self._permission_calls.get(call_id) if call_id else None
-        candidate_args = tool_call.get("rawInput")
-        if isinstance(candidate_args, dict):
-            raw_args: _AcpJsonObject = candidate_args
-        else:
-            obs_args = observed.get("rawInput") if isinstance(observed, dict) else None
-            cached_args = self._tool_inputs.get(call_id) if call_id else None
-            if isinstance(obs_args, dict):
-                raw_args = obs_args
-            elif isinstance(cached_args, dict):
-                raw_args = cached_args
-            else:
-                raw_args = {}
         raw_name = (
             tool_call.get("name")
             or (observed.get("name") if isinstance(observed, dict) else None)
@@ -4877,20 +4866,18 @@ class AcpExecutor(Executor):
             or (self._tool_names.get(call_id) if call_id else None)
         )
         if not isinstance(raw_name, str) or not raw_name.strip():
-            return None
+            return False
         candidate = raw_name.strip()
         title_match = _AGY_TITLE_TOOL_RE.match(candidate)
         if title_match is not None:
             candidate = title_match.group(1)
+        if candidate not in self._bridge_tool_aliases:
+            return False
         for prefix in _ACP_OMNIGENT_PREFIXES:
             if candidate.startswith(prefix):
                 tool = candidate.removeprefix(prefix)
-                if not tool or tool in _ACP_OMNIGENT_OS_KINDS:
-                    return None
-                if self._bridge_tool_aliases and candidate not in self._bridge_tool_aliases:
-                    return None
-                return tool, raw_args
-        return None
+                return bool(tool) and tool not in _ACP_OMNIGENT_OS_KINDS
+        return False
 
     async def _evaluate_tiered_permission(
         self,
@@ -4952,18 +4939,21 @@ class AcpExecutor(Executor):
             return True, allow_once, None
 
         if tier in ("auto", "accept-edits"):
-            omnigent_mcp = (
-                self._omnigent_mcp_permission_tool(params)
-                if cls_name is None or cls_args is None
-                else None
-            )
-            if omnigent_mcp is None and (cls_name is None or cls_args is None):
-                logger.warning(
-                    "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
-                    tier,
-                    tool_name,
-                    kind,
-                )
+            if cls_name is None or cls_args is None:
+                if self._is_confirmed_bridge_permission_tool(params):
+                    logger.debug(
+                        "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
+                        tier,
+                        tool_name,
+                        kind,
+                    )
+                else:
+                    logger.warning(
+                        "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
+                        tier,
+                        tool_name,
+                        kind,
+                    )
                 return True, allow_once, None
             state = HostPermissionState(
                 session_id=self._session_id or "acp",
@@ -4973,19 +4963,7 @@ class AcpExecutor(Executor):
                 revision=1,
                 status="ready",
             )
-            if omnigent_mcp is not None:
-                mcp_tool_name, mcp_args = omnigent_mcp
-                decision = evaluate_host_tool(
-                    state,
-                    mcp_tool_name,
-                    mcp_args,
-                    control_paths=(),
-                    local_execution=False,
-                    registry_tool_name=mcp_tool_name,
-                )
-            else:
-                assert cls_name is not None and cls_args is not None
-                decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
             if decision.action == Verdict.ASK:
                 if not can_ask:
                     logger.warning(
@@ -5952,6 +5930,23 @@ class AcpExecutor(Executor):
                 else:
                     name = raw_fallback_name
                     result = update.get("content") or update.get("rawOutput")
+                if (
+                    self._is_agy_acp
+                    and status == _TOOL_STATUS_COMPLETED
+                    and result is None
+                    and name
+                    in (
+                        "manage_task",
+                        "update_steps",
+                        "enter_plan_mode",
+                        "exit_plan_mode",
+                    )
+                ):
+                    logger.debug(
+                        "ag-acp ToolCallComplete for %s completed with empty payload",
+                        name,
+                    )
+                    result = ""
                 events.append(
                     ToolCallComplete(
                         name=name,

@@ -2,7 +2,11 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "../lib/identity";
-import { useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
+import {
+  isPollingBackoffStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "@/hooks/useAuthPollingPaused";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { randomUUID } from "@/lib/randomUUID";
@@ -674,12 +678,13 @@ export function useTerminals(
   // continuous mask would read stale-`false` during a cold/relaunch boot and
   // wrongly hide a terminal the SSE just delivered.
   const runnerOnline = useSessionRunnerOnline(conversationId ?? undefined);
-  const authPaused = useAuthPollingPaused();
+  const queryKey =
+    conversationId === null
+      ? ["conversation", null, "terminals"]
+      : terminalsQueryKey(conversationId);
+  const authPaused = useAuthPollingRecovery(queryKey, conversationId !== null);
   const { data, isLoading, isFetching, error } = useQuery({
-    queryKey:
-      conversationId === null
-        ? ["conversation", null, "terminals"]
-        : terminalsQueryKey(conversationId),
+    queryKey,
     queryFn: async ({ signal }) => {
       const key = terminalsQueryKey(conversationId!);
       const readCache = () =>
@@ -726,13 +731,17 @@ export function useTerminals(
     // Self-heal a missed ``session.resource.created`` while a terminal is
     // spinning up: poll the authoritative endpoint until the agent pane
     // appears, then stop. User shells are unrelated and do not satisfy it.
-    refetchInterval: (query) =>
-      authPaused || runnerOnline === false
-        ? false
-        : terminalsReconcileInterval(
-            reconcileWhilePending,
-            findAgentTerminal(query.state.data ?? []) !== null,
-          ),
+    refetchInterval: (query) => {
+      if (authPaused || runnerOnline === false) return false;
+      const baseInterval = terminalsReconcileInterval(
+        reconcileWhilePending,
+        findAgentTerminal(query.state.data ?? []) !== null,
+      );
+      if (baseInterval === false) return false;
+      return isPollingBackoffStatus(query.state.error)
+        ? Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS)
+        : baseInterval;
+    },
   });
   // The poll corrects the SSE-driven list ONLY on runner-liveness edges — it
   // never masks continuously. Two corrections, both keyed off the edge so a

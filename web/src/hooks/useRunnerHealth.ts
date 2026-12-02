@@ -11,11 +11,8 @@
 // HTTP reconcile, not by this poll.
 
 import { useEffect, useState } from "react";
-import { useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
-import { isAuthPollingPaused } from "@/lib/authPollingGate";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
-import { isTempConvId } from "@/lib/tempConversationId";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -107,7 +104,6 @@ export function useRunnerHealth(
 ): Map<string, SessionLiveness> {
   const [statusMap, setStatusMap] = useState<Map<string, SessionLiveness>>(new Map());
   const [hostStatusRevision, setHostStatusRevision] = useState(0);
-  const authPaused = useAuthPollingPaused();
 
   // Desktop reconnects and sandbox wakes update the badge without waiting for the next poll.
   useEffect(() => {
@@ -121,14 +117,14 @@ export function useRunnerHealth(
   }, []);
 
   useEffect(() => {
-    const ids = sessions?.map((c) => c.id).filter((id) => !isTempConvId(id)) ?? [];
-    if (ids.length === 0) {
+    if (!sessions || sessions.length === 0) {
       // Nothing to poll: clear any stale fallback state so a session that
       // dropped out of the poll set doesn't keep a stuck liveness value.
       setStatusMap((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
-    if (authPaused) return;
+
+    const ids = sessions.map((c) => c.id);
 
     let cancelled = false;
     // Self-rescheduling poll: backs off on error so we don't hammer
@@ -137,16 +133,12 @@ export function useRunnerHealth(
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
-      if (isAuthPollingPaused()) return;
       let success = false;
-      let unauthorized = false;
       try {
         const param = ids.join(",");
         const resp = await authenticatedFetch(`/health?session_ids=${encodeURIComponent(param)}`);
         if (cancelled) return;
-        if (resp.status === 401) {
-          unauthorized = true;
-        } else if (resp.ok) {
+        if (resp.ok) {
           const body = (await resp.json()) as BatchHealthResponse;
           if (cancelled) return;
           if (body.sessions) {
@@ -169,7 +161,7 @@ export function useRunnerHealth(
       } catch {
         // Network error — leave current state unchanged.
       }
-      if (cancelled || unauthorized || isAuthPollingPaused()) return;
+      if (cancelled) return;
       if (success) {
         nextDelayMs = POLL_INTERVAL_MS;
       } else {
@@ -183,7 +175,7 @@ export function useRunnerHealth(
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [sessions, hostStatusRevision, authPaused]);
+  }, [sessions, hostStatusRevision]);
 
   return statusMap;
 }

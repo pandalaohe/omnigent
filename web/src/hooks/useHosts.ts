@@ -6,7 +6,6 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { isSandboxHostChoice, readLastHostChoice } from "@/lib/hostPreferences";
 import { withHostRequestTimeout } from "@/lib/hostRequestTimeout";
@@ -324,7 +323,6 @@ export function useHosts(options: UseHostsOptions = {}) {
   const enabled = options.enabled ?? true;
   const includeSandbox = options.includeSandbox ?? false;
   const refetchOnFocus = options.refetchOnFocus ?? false;
-  const authPaused = useAuthPollingPaused();
   return useQuery({
     // Distinct cache key per filtering mode so the picker's filtered
     // list and the header's unfiltered list don't overwrite each other.
@@ -343,8 +341,8 @@ export function useHosts(options: UseHostsOptions = {}) {
     // flow via `refetchOnFocus` so the other ~8 consumers don't pay it. The 60 s
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
-    refetchOnWindowFocus: refetchOnFocus && !authPaused,
-    refetchInterval: enabled && !authPaused ? 60_000 : false,
+    refetchOnWindowFocus: refetchOnFocus,
+    refetchInterval: enabled ? 60_000 : false,
   });
 }
 
@@ -378,17 +376,13 @@ async function fetchHostCliRetention(hostId: string): Promise<HostCliRetentionRe
 
 /** Effective idle-CLI policy plus the latest Runner application snapshot for one Host. */
 export function useHostCliRetention(hostId: string | null, enabled = true) {
-  const authPaused = useAuthPollingPaused();
   return useQuery({
     queryKey: hostCliRetentionQueryKey(hostId),
     queryFn: () => fetchHostCliRetention(hostId as string),
     enabled: enabled && hostId !== null,
     staleTime: 5_000,
-    refetchInterval:
-      enabled && hostId !== null && !authPaused
-        ? (query) => (isPollingTerminalStatus(query.state.error) ? false : 5_000)
-        : false,
-    refetchOnWindowFocus: !authPaused,
+    refetchInterval: enabled && hostId !== null ? 5_000 : false,
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }
@@ -553,17 +547,13 @@ export function useCodexRateLimits(
 ) {
   const sessionId = options?.sessionId ?? null;
   const model = options?.model ?? null;
-  const authPaused = useAuthPollingPaused();
   return useQuery({
     queryKey: ["host-codex-rate-limits", hostId, sessionId, model],
     queryFn: () => fetchCodexRateLimits(hostId as string, { sessionId, model }),
     enabled: enabled && hostId !== null,
     staleTime: 30_000,
-    refetchInterval:
-      enabled && hostId !== null && !authPaused
-        ? (query) => (isPollingTerminalStatus(query.state.error) ? false : 60_000)
-        : false,
-    refetchOnWindowFocus: !authPaused,
+    refetchInterval: enabled && hostId !== null ? 60_000 : false,
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }
@@ -680,7 +670,6 @@ export function useHostModelOptions(
   }: { poll?: boolean; timeoutMs?: number; includePreview?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
-  const authPaused = useAuthPollingPaused();
   const canRefresh = enabled && hostId !== null && poll;
   const server = getOmnigentServerIdentity();
   const queryKey = ["host-model-options", hostId, harness, server];
@@ -724,16 +713,13 @@ export function useHostModelOptions(
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.
     staleTime: 15_000,
-    refetchInterval:
-      canRefresh && !authPaused
-        ? (current) => (isPollingTerminalStatus(current.state.error) ? false : 15_000)
-        : false,
+    refetchInterval: canRefresh ? 15_000 : false,
     ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     // Retry boot-probe races while any picker uses this catalog. Persistent
     // failures surface after bounded backoff (~22 s).
     retry: (failureCount, error) =>
       error.name !== "TimeoutError" &&
-      !(error instanceof ApiError && [401, 404, 409, 504].includes(error.status)) &&
+      !(error instanceof ApiError && error.status === 504) &&
       (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
       failureCount < 6,
     retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
