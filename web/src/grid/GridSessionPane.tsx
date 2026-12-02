@@ -3,12 +3,19 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentProps,
   Suspense,
 } from "react";
+import {
+  clearClassicViewingTarget,
+  clearViewingSourceMode,
+  publishClassicViewingTarget,
+  setViewingSourceMode,
+} from "@/lib/activeViewingTarget";
 import { createPortal } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
@@ -390,6 +397,22 @@ export function GridSessionPane({
     },
     [tabsSidebar, sessionId, navigateWorkspace, updateWorkspace, onOpenWorkspace],
   );
+  const classicViewingSourceRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    const source = (classicViewingSourceRef.current ??= Symbol("GridSessionPaneClassicViewing"));
+    setViewingSourceMode(source, tabsSidebar ? "tabs" : "classic");
+    return () => clearViewingSourceMode(source);
+  }, [tabsSidebar]);
+  useLayoutEffect(() => {
+    const source = (classicViewingSourceRef.current ??= Symbol("GridSessionPaneClassicViewing"));
+    if (tabsSidebar) {
+      clearClassicViewingTarget(source);
+      return;
+    }
+    publishClassicViewingTarget(source, sessionId, workspace.selectedFilePath ?? null);
+    return () => clearClassicViewingTarget(source);
+  }, [tabsSidebar, sessionId, workspace.selectedFilePath]);
+
   const fileContext = useMemo(
     () => ({
       openFile,
@@ -425,6 +448,7 @@ export function GridSessionPane({
       workspaceHome: environment.data?.home ?? null,
       sessionHostId: session?.hostId,
       isChangedPath,
+      viewingFilePath: !tabsSidebar ? (workspace.selectedFilePath ?? null) : undefined,
     }),
     [
       tabsSidebar,
@@ -439,6 +463,7 @@ export function GridSessionPane({
       environment.data,
       session?.hostId,
       isChangedPath,
+      workspace.selectedFilePath,
     ],
   );
   const rightRailTab =

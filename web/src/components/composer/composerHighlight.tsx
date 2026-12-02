@@ -86,6 +86,16 @@ export function splitNativeShellCommand(
   return { before, token: "!", after: rest.slice(1) };
 }
 
+/** True when `value` carries a leading `!` shell prefix that `harness` routes specially. */
+export function hasNativeShellPrefix(value: string, harness: string | null | undefined): boolean {
+  if (!harness || !supportsNativeShellInput(harness)) return false;
+  if (harness === "claude-native") {
+    return claudeDeliveredText(value).startsWith("!");
+  }
+  const rest = value.replace(LEADING_PYTHON_WHITESPACE, "");
+  return rest.startsWith("!") && !rest.startsWith("!!");
+}
+
 /**
  * The harness whose `!` rule applies to this viewer's sends, else null. The
  * server runs codex `!` input only for the owner.

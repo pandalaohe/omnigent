@@ -56,6 +56,16 @@ import {
   resetDesignOutbox,
   useDesignOutbox,
 } from "@/components/BrowserPane/designTools/core/designOutbox";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import {
+  publishActiveViewingTarget,
+  recordSentViewingSource,
+  resetActiveViewingTargetsForTests,
+} from "@/lib/activeViewingTarget";
+import {
+  resetWorkspaceTabsSessionsForTests,
+  workspaceTabsSession,
+} from "@/shell/workspaceTabs/workspaceTabsSessions";
 import { SideChatPane } from "./SideChatPane";
 
 vi.mock("@/store/chatStore", async (importOriginal) => ({
@@ -3918,5 +3928,305 @@ describe("side-chat composer engine", () => {
     expect(screen.getByTestId("side-chat-input").tagName).toBe("TEXTAREA");
     expect(document.querySelector('[data-composer-engine="codemirror"]')).toBeNull();
     expect(codeMirrorComposerLoad().status).toBe("idle");
+  });
+});
+
+describe("grid cell viewing marker regressions", () => {
+  beforeEach(() => {
+    resetWorkspaceTabsSessionsForTests();
+    resetActiveViewingTargetsForTests();
+    clearSessionDrafts();
+    writeAlwaysSteer(false);
+  });
+
+  afterEach(() => {
+    resetWorkspaceTabsSessionsForTests();
+    resetActiveViewingTargetsForTests();
+    clearSessionDrafts();
+  });
+
+  const renderViewingGridCell = () =>
+    renderPane(
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+        }}
+      >
+        <TooltipProvider>
+          <SideChatPane childId={childId} fullSession gridComposer={{}} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+
+  it("omits [Viewing: ...] from native slash commands (/side, /btw, /compact, /goal, skills) and queued sends", async () => {
+    mockSession.snapshot = { hostId: "h1", workspace: "/opt/work/app" };
+    skillsFixture.current = {
+      skills: [{ name: "inspect", description: "Inspect file" }],
+      skillsStatus: "ready",
+    };
+    const { store } = workspaceTabsSession(childId);
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/app.ts" } }, { opener: "user" });
+    });
+
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "codex-native",
+      sessionStatus: "running",
+      boundAgentId: "agent_side",
+    });
+    renderHook(() => useSharedSessionDraft(childId));
+    renderViewingGridCell();
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/app.ts");
+
+    const input = screen.getByTestId("side-chat-input");
+    // Busy codex /side sends immediately without [Viewing: ...].
+    fireEvent.change(input, { target: { value: "/side why?" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledWith("/side why?", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+
+    // Native `/side` carrying an @file tag (carriesMessageContext=true) also omits [Viewing: ...].
+    const prevEntries = mentionListing.rootEntries;
+    mentionListing.rootEntries = [
+      { path: "app.ts", name: "app.ts", type: "file", bytes: 10, modified_at: null },
+    ];
+    try {
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: "/side @app", selectionStart: 10 } });
+      fireEvent.click(await screen.findByTitle("Attach app.ts"));
+      fireEvent.change(input, {
+        target: { value: `${(input as HTMLTextAreaElement).value}why?` },
+      });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(send.mock.calls.at(-1)?.[0]).toBe("/side [Attached file: app.ts] why?");
+    } finally {
+      mentionListing.rootEntries = prevEntries;
+    }
+
+    // Busy codex /compact and bare `!` queue without [Viewing: ...]; ordinary text queues with viewingEligible.
+    fireEvent.change(input, { target: { value: "/compact" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "!" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "queued follow up" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.viewingEligible])).toEqual([
+      ["/compact", false],
+      ["!", false],
+      ["queued follow up", true],
+    ]);
+
+    // Switch file before idle flush -> queued follow-up resolves live target at delivery time, /compact and `!` stay unmarked.
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/switched.ts" } }, { opener: "user" });
+    });
+    act(() => conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" }));
+    fireEvent.change(input, { target: { value: "!" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "/goal finish regressions" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "$inspect src/app.ts" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    act(() => conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-native" }));
+    fireEvent.change(input, { target: { value: "/btw quick check" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "/inspect src/app.ts" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "review this" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(send.mock.calls.slice(2).map((call) => call[0])).toEqual([
+      "/compact",
+      "!",
+      "queued follow up\n\n[Viewing: src/switched.ts]",
+      "!",
+      "/goal finish regressions",
+      "$inspect src/app.ts",
+      "/btw quick check",
+      "/inspect src/app.ts",
+      "review this\n\n[Viewing: src/switched.ts]",
+    ]);
+  });
+
+  it("preserves quotes, tags, and authored [Viewing: ...] on Edit and resend, queue edit, and failed send", async () => {
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Intro", text: "Quoted block" }],
+      text: 'explain [Session: "Fix CI" id=sess_fix subagent=no]\n\n[Viewing: example.md]',
+    };
+    const authoredText = serializeReplyDraft(replyDraft);
+    const taggedWire = `${authoredText}\n\n${SESSION_MENTION_HINT}`;
+    recordSentViewingSource(childId, ["sent-generated"], {
+      text: taggedWire,
+      replyDraft: { ...replyDraft, text: `${replyDraft.text}\n\n${SESSION_MENTION_HINT}` },
+      generatedMarker: "[Viewing: src/live.ts]",
+    });
+
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "codex-native",
+      sessionStatus: "idle",
+      boundAgentId: "agent_side",
+      blocks: itemsToBlocks([
+        {
+          id: "sent-generated",
+          response_id: "t1",
+          type: "message",
+          role: "user",
+          status: "completed",
+          content: [
+            {
+              type: "input_text",
+              text: `${authoredText}\n\n[Viewing: src/live.ts]\n\n${SESSION_MENTION_HINT}`,
+            },
+          ],
+        },
+        {
+          id: "sent-literal",
+          response_id: "t2",
+          type: "message",
+          role: "user",
+          status: "completed",
+          content: [{ type: "input_text", text: "literal message\n\n[Viewing: example.md]" }],
+        },
+      ]),
+    });
+
+    renderViewingGridCell();
+    const editButtons = screen.getAllByRole("button", { name: "Edit and resend" });
+    expect(editButtons).toHaveLength(2);
+
+    // Generated marker bubble strips only [Viewing: src/live.ts] and keeps quote, @Fix CI, and [Viewing: example.md].
+    fireEvent.click(editButtons[0]!);
+    expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue("Intro");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue(
+      "explain @Fix CI\n\n[Viewing: example.md]",
+    );
+
+    // Literal authored [Viewing: example.md] bubble with no recorded source keeps its final paragraph.
+    fireEvent.click(editButtons[1]!);
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
+        "button",
+        { name: "Replace draft" },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("side-chat-input")).toHaveValue(
+        "literal message\n\n[Viewing: example.md]",
+      ),
+    );
+
+    // Queue edit keeps quote, @session tag, authored [Viewing: example.md], and dismissal.
+    act(() => conversationRegistry.acquire(childId).setState({ sessionStatus: "running" }));
+    publishActiveViewingTarget(childId, { kind: "workspace", path: "src/app.ts" });
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [
+          {
+            queueId: "q_grid_keep",
+            conversationId: childId,
+            text: taggedWire,
+            replyDraft: { ...replyDraft, text: `${replyDraft.text}\n\n${SESSION_MENTION_HINT}` },
+            viewingEligible: true,
+            viewingTagsSessions: true,
+            viewingDismissed: true,
+          },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit queued message" }));
+    expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue("Intro");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue(
+      "explain @Fix CI\n\n[Viewing: example.md]",
+    );
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+  });
+
+  it("keeps ✕ suppression across file switches, reserves per submit before settle, and restores it on failed-send restore", async () => {
+    const { store } = workspaceTabsSession(childId);
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/app.ts" } }, { opener: "user" });
+    });
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({
+      sessionHarness: "codex-native",
+      sessionStatus: "idle",
+      boundAgentId: "agent_side",
+    });
+
+    let resolveFirst!: (accepted: boolean) => void;
+    send.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    send.mockResolvedValueOnce(true);
+    renderViewingGridCell();
+    fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+
+    // Switching files while the draft is still unsent preserves ✕ dismissal.
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/other.ts" } }, { opener: "user" });
+    });
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.change(input, { target: { value: "attempt 1" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenNthCalledWith(
+      1,
+      "attempt 1",
+      "agent_side",
+      undefined,
+      expect.objectContaining({ viewingEligible: true, viewingDismissed: true }),
+    );
+
+    // Claiming attempt 1 re-arms the chip immediately for a second submit before attempt 1 settles.
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/other.ts");
+    fireEvent.change(input, { target: { value: "attempt 2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenNthCalledWith(
+      2,
+      "attempt 2\n\n[Viewing: src/other.ts]",
+      "agent_side",
+      undefined,
+      expect.not.objectContaining({ viewingDismissed: true }),
+    );
+    resolveFirst(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Failed send recovery also preserves authored [Viewing: example.md] + quote + dismissal.
+    const failedReply: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Before", text: "Q" }],
+      text: "retry text\n\n[Viewing: example.md]",
+    };
+    act(() =>
+      entry.setState({
+        abortController: new AbortController(),
+        failedSendDraft: {
+          conversationId: childId,
+          text: serializeReplyDraft(failedReply),
+          replyDraft: failedReply,
+          files: [],
+          stableId: "grid_fail_view",
+          viewingDismissed: true,
+        },
+      }),
+    );
+    expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue(
+      "Before",
+    );
+    expect(screen.getByTestId("side-chat-input")).toHaveValue(
+      "retry text\n\n[Viewing: example.md]",
+    );
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
   });
 });

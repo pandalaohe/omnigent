@@ -2,8 +2,27 @@ import {
   listCallingDefaultCatalogs,
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
+import {
+  claimViewingDismissal,
+  clearViewingTargetDismissal,
+  dismissViewingTargetForMessage,
+  readEffectiveViewingTarget,
+} from "@/lib/activeViewingTarget";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
-import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
+import {
+  applyViewingMarkerToOutgoing,
+  beginPendingViewingSubmission,
+  buildOutgoingMessage,
+  carriesMessageContext,
+  claimPendingViewingSubmission,
+  finishPendingViewingSubmission,
+  isViewingMarkerEligiblePayload,
+  prepareViewingDelivery,
+  recallDraftRecord,
+  type ViewingBaseDraft,
+} from "@/lib/outgoingComposerMessage";
+import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
+import { ComposerViewingChip } from "@/components/composer/ComposerViewingChip";
 import {
   EditSentMessageContext,
   useEditSentMessage,
@@ -133,6 +152,7 @@ import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
   holdsInitialDraft,
+  isCompactControl,
   isStaleTempConvId,
   onPendingInitialPrompt,
   returnPendingInitialPrompt,
@@ -183,7 +203,6 @@ import {
   findMentionTokens,
   mergeTaggedDrafts,
   presentMentions,
-  recallSessionMentions,
   type SessionMention,
   type TaggedMentions,
   detectMentionAt,
@@ -192,7 +211,6 @@ import {
   type MentionItem,
   mentionMarkerFor,
   type MentionState,
-  recallFileMentions,
 } from "@/lib/composerMentions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
@@ -481,24 +499,16 @@ function recallComposerDraft(
   replyDraft?: StoredReplyDraft,
   source?: Partial<Parameters<typeof restoreRecordDraft>[0]>,
 ): { text: string; replyDraft?: StoredReplyDraft; sessions: SessionMention[] } {
-  if (source?.composerParts?.length) {
-    const positioned = restoreRecordDraft({ ...source, text, replyDraft });
-    return recallComposerDraft(serializeReplyDraft(positioned), snapshotReplyDraft(positioned));
-  }
-  if (!replyDraft) {
-    const recalled = recallSessionMentions(text);
-    return { text: recalled.main, sessions: recalled.sessions };
-  }
-  const recalled = recallSessionMentions(
-    replyDraft.text,
-    replyDraft.quotes.map((quote) => quote.before),
-  );
-  const restored: StoredReplyDraft = {
-    ...replyDraft,
-    text: recalled.main,
-    quotes: replyDraft.quotes.map((quote, i) => ({ ...quote, before: recalled.others[i]! })),
+  const recalled = recallDraftRecord({
+    ...source,
+    text,
+    ...(replyDraft !== undefined ? { replyDraft } : {}),
+  });
+  return {
+    text: recalled.text,
+    ...(recalled.replyDraft !== undefined ? { replyDraft: recalled.replyDraft } : {}),
+    sessions: recalled.mentions.sessions,
   };
-  return { text: serializeReplyDraft(restored), replyDraft: restored, sessions: recalled.sessions };
 }
 
 /**
@@ -710,6 +720,9 @@ export function ChatPage() {
     files: File[];
     composerParts?: ComposerDraftPart[];
     replyDraft?: StoredReplyDraft;
+    viewingEligible?: boolean;
+    viewingTagsSessions?: boolean;
+    viewingDismissed?: boolean;
   } | null>(null);
 
   // Replay the queued message once the picker's bind brings the runner
@@ -722,11 +735,29 @@ export function ChatPage() {
     if (pendingResumePrompt === null || !agentId || !urlConvId) return;
     if (pendingResumePrompt.sessionId !== urlConvId) return;
     if (runnerOnline !== true) return;
-    const { text, files, composerParts, replyDraft } = pendingResumePrompt;
-    setPendingResumePrompt(null);
-    void useChatStore.getState().send(text, agentId, files, {
-      ...(composerParts ? { composerParts } : {}),
+    const {
+      text,
+      files,
+      composerParts,
       replyDraft,
+      viewingEligible,
+      viewingTagsSessions,
+      viewingDismissed,
+    } = pendingResumePrompt;
+    setPendingResumePrompt(null);
+    const delivery = prepareViewingDelivery({ text, files, composerParts, replyDraft }, urlConvId, {
+      viewingEligible,
+      viewingTagsSessions,
+      suppressed: viewingDismissed,
+      ignoreComposerDismissal: true,
+    });
+    void useChatStore.getState().send(delivery.text, agentId, files, {
+      ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
+      replyDraft: delivery.replyDraft,
+      ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+      ...(viewingEligible !== undefined ? { viewingEligible } : {}),
+      ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+      ...(viewingDismissed ? { viewingDismissed: true } : {}),
     });
   }, [pendingResumePrompt, runnerOnline, agentId, urlConvId]);
 
@@ -1071,6 +1102,18 @@ export function ChatPage() {
       if (!agentId) return;
       // No server session yet (still creating) — nothing to POST to.
       if (isTempConvId(urlConvId)) return;
+      const submission = claimPendingViewingSubmission();
+      const baseText = submission ? submission.base.text : text;
+      const baseFiles = submission ? submission.base.sendFiles : files;
+      const baseReplyDraft = submission ? submission.base.replyDraft : replyDraft;
+      const baseParts = submission ? submission.base.parts : composerParts;
+      const viewingMeta = submission
+        ? {
+            viewingEligible: submission.viewingEligible,
+            ...(submission.tagsSessions ? { viewingTagsSessions: true } : {}),
+            ...(submission.viewingDismissed ? { viewingDismissed: true } : {}),
+          }
+        : undefined;
       // An unbound coding clone (fork-source label) needs a directory before
       // it can run: open the picker and stash this message to replay after
       // the bind. Pin the prompt to THIS session so it replays here, never
@@ -1079,10 +1122,11 @@ export function ChatPage() {
       if (urlConvId && runnerOnline === false && routesToResumePicker) {
         setPendingResumePrompt({
           sessionId: urlConvId,
-          text,
-          files: files ?? [],
-          ...(composerParts ? { composerParts } : {}),
-          replyDraft,
+          text: baseText,
+          files: baseFiles ?? [],
+          ...(baseParts ? { composerParts: baseParts } : {}),
+          replyDraft: baseReplyDraft,
+          ...viewingMeta,
         });
         setResumeDirDialogOpen(true);
         return;
@@ -1091,10 +1135,13 @@ export function ChatPage() {
       if (urlConvId && isUnreachable) {
         void reconnect();
         // Posting now could record a failed turn, so the message waits for the host.
+        // Preserve the pre-marker 5-arg call shape (no ordered composer parts) so
+        // legacy attachment order is unchanged when waiting for host reconnect.
         if (sendReconnectsArca) {
-          useChatStore
-            .getState()
-            .enqueueMessage(text, files, replyDraft, urlConvId, { waitingForHost: true });
+          useChatStore.getState().enqueueMessage(baseText, baseFiles, baseReplyDraft, urlConvId, {
+            waitingForHost: true,
+            ...viewingMeta,
+          });
         }
         return;
       }
@@ -1110,10 +1157,10 @@ export function ChatPage() {
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) &&
         isSideChatCommand(
-          composerParts ? composerPartsToText(composerParts) : text,
-          composerParts
-            ? composerParts.some((part) => part.type === "attachment")
-            : (files?.length ?? 0) > 0,
+          baseParts ? composerPartsToText(baseParts) : baseText,
+          baseParts
+            ? baseParts.some((part) => part.type === "attachment")
+            : (baseFiles?.length ?? 0) > 0,
         );
       if (
         shouldQueueSend(
@@ -1126,12 +1173,37 @@ export function ChatPage() {
           holdsInitialDraft(chat),
         )
       ) {
-        chat.enqueueMessage(text, files, composerParts, replyDraft);
+        chat.enqueueMessage(baseText, baseFiles, baseParts, baseReplyDraft, viewingMeta);
         return;
       }
-      void useChatStore.getState().send(text, agentId, files, {
-        ...(composerParts ? { composerParts } : {}),
-        replyDraft,
+      let sendText = text;
+      let sendParts = composerParts;
+      let sendReplyDraft = replyDraft;
+      let viewingBaseDraft: ViewingBaseDraft | undefined;
+      if (submission) {
+        if (submission.viewingEligible) {
+          const liveTarget = readEffectiveViewingTarget(chat.conversationId, {
+            suppressed: submission.viewingDismissed,
+            ignoreComposerDismissal: true,
+          });
+          const applied = applyViewingMarkerToOutgoing(submission.base, liveTarget, {
+            tagsSessions: submission.tagsSessions,
+          });
+          sendText = applied.outgoing.text;
+          sendParts = applied.outgoing.parts;
+          sendReplyDraft = applied.outgoing.replyDraft;
+          viewingBaseDraft = applied.viewingBaseDraft;
+        } else {
+          sendText = submission.base.text;
+          sendParts = submission.base.parts;
+          sendReplyDraft = submission.base.replyDraft;
+        }
+      }
+      void useChatStore.getState().send(sendText, agentId, baseFiles, {
+        ...(sendParts ? { composerParts: sendParts } : {}),
+        replyDraft: sendReplyDraft,
+        ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
+        ...viewingMeta,
         onConversationCreated: (newId) => {
           // Eager URL update: the moment the server tells us this
           // conversation's id, promote `/` → `/c/:newId`. Replace (not
@@ -3392,6 +3464,7 @@ function ComposerImpl(
       : undefined);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
+  const viewing = useSessionViewingTarget(composerSessionId ?? undefined);
   const lonePrUrl =
     composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
@@ -4048,7 +4121,6 @@ function ComposerImpl(
     mentionOpen,
     sessionMenu,
     mentionedItems,
-    setMentionedItems,
     attachMention,
     attachMember,
     openMentionDir,
@@ -4227,6 +4299,9 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
     restoreTaggedMentionsRef.current({ files: [], sessions: recalled.sessions });
     dirtyRef.current = true;
+    if (failed.viewingDismissed) {
+      dismissViewingTargetForMessage(failed.conversationId);
+    }
     if (failed.replaceComposer) {
       attachmentsRef.current.restoreFiles(failed.files);
       clearError();
@@ -4278,6 +4353,9 @@ function ComposerImpl(
     restoreTaggedMentionsRef.current(undefined);
     attachmentsRef.current.replaceFiles([]);
     dirtyRef.current = false;
+    if (restoredSendDraft.viewingDismissed) {
+      clearViewingTargetDismissal(restoredSendDraft.conversationId);
+    }
     if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
@@ -4781,23 +4859,29 @@ function ComposerImpl(
   // Replace the draft with a message brought back for editing, and focus it.
   // Files recovered from history are validated; queued drafts were checked when added.
   const loadIntoComposer = (
-    text: string,
     loadedFiles: File[],
     {
-      replyDraft,
       source,
+      recallFileMentions = false,
       validateFiles = false,
     }: {
-      replyDraft?: StoredReplyDraft;
-      source?: Partial<Parameters<typeof restoreRecordDraft>[0]>;
+      source: {
+        text: string;
+        files?: readonly File[];
+        composerParts?: readonly ComposerDraftPart[];
+        replyDraft?: StoredReplyDraft;
+      };
+      recallFileMentions?: boolean;
       validateFiles?: boolean;
-    } = {},
+    },
   ) => {
-    restoreRecalledText(text, replyDraft, source);
+    const recalled = recallDraftRecord(source, { recallFileMentions });
+    replaceText(recalled.text, recalled.replyDraft);
     dirtyRef.current = true;
     resetCursor();
     recallingRef.current = false;
     textareaRef.current = tailTextareaRef.current;
+    resetMentions(recalled.mentions);
     if (validateFiles) replaceFiles(loadedFiles);
     else restoreFiles(loadedFiles);
     textareaRef.current?.focus();
@@ -4807,14 +4891,14 @@ function ComposerImpl(
     // An edited message may land wherever the user could type it.
     canAccept: () => !inputDisabled,
     hasDraft: () => hasDraft,
-    loadText: (text) => {
+    loadText: (text: string, message?: SentMessage) => {
       setCommandError(null);
       dismissMention();
-      const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
-      const recalled = recallFileMentions(text, sessionTokens);
-      loadIntoComposer(recalled.text, [], { validateFiles: true });
-      // After the load, which clears file mentions while restoring session mentions.
-      setMentionedItems(recalled.files);
+      loadIntoComposer([], {
+        source: message?.viewingSource ?? { text },
+        recallFileMentions: true,
+        validateFiles: true,
+      });
     },
     focusComposer: () => textareaRef.current?.focus(),
   });
@@ -5134,24 +5218,72 @@ function ComposerImpl(
     }
 
     setCommandError(null);
-    // Each "@" token becomes its marker where it sits in the sentence: files as
-    // the harness's "[Attached: <path>]" wording (the vendor reads the on-disk
-    // path; no upload), sessions as "[Session: …]". A tagged session also adds
-    // one tool hint at the end.
-    const outgoing = buildOutgoingMessage(
+    // Gate `[Viewing: ...]` on the built base payload's routing class (native `!`,
+    // `/side`, `/btw`, `/goal`, `/compact`, `/clear`/`/new`, or a known slash
+    // command/skill without context) and reserve any chip dismissal for this submit.
+    const hasContext = carriesMessageContext(draft, attachedFiles, sendContext);
+    const tagsSessions = sendContext.mentions.some((m) => m.marker.startsWith("[Session: "));
+    const base = buildOutgoingMessage(
       draft,
       goalMessage ?? authoredOutgoingText(fullText, trimmed),
-      sendContext,
+      { ...sendContext, viewingTarget: null },
       files,
     );
+    const chat = useChatStore.getState();
+    const viewingEligible = isViewingMarkerEligiblePayload(base, {
+      harness: chat.sessionHarness,
+      hasContext,
+      isCompact: isCompactControl(chat.sessionHarness, base.text, base.sendFiles),
+      knownCommands: slashCommandNames,
+      anyCaseCommands: hasContext ? [] : anyCaseBuiltinNames,
+      goalMatched: goalMessage !== null,
+      skillMatched: skill !== null,
+    });
+    const opensSideChat =
+      usesNativeSideChatFork(chat.sessionHarness) &&
+      isSideChatCommand(
+        base.parts ? composerPartsToText(base.parts) : base.text,
+        base.parts
+          ? base.parts.some((part) => part.type === "attachment")
+          : (base.sendFiles?.length ?? 0) > 0,
+      );
+    const willQueue =
+      queue ||
+      (unreachable && sendReconnectsArca) ||
+      shouldQueueSend(
+        chat.conversationId,
+        chat.status,
+        chat.sessionStatus,
+        chat.queuedMessages,
+        readAlwaysSteer() && !queue,
+        opensSideChat,
+        holdsInitialDraft(chat),
+      );
+    const viewingDismissed = conversationId ? claimViewingDismissal(conversationId) : false;
+    const immediate =
+      !willQueue && viewingEligible && !viewingDismissed && viewing.activeTarget
+        ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions }).outgoing
+        : base;
+    beginPendingViewingSubmission({
+      base,
+      tagsSessions,
+      viewingEligible,
+      viewingDismissed,
+    });
     // Sending while a prior response is streaming is fine — the
     // server queues the message and delivers it to the running task
     // (or starts a fresh one once the current drains). Escape still
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
-    if (queue)
-      onSend(outgoing.text, outgoing.sendFiles, outgoing.replyDraft, outgoing.parts, { queue });
-    else sendWithParts(outgoing.text, outgoing.sendFiles, outgoing.replyDraft, outgoing.parts);
+    try {
+      if (queue) {
+        onSend(base.text, base.sendFiles, base.replyDraft, base.parts, { queue });
+      } else {
+        sendWithParts(immediate.text, immediate.sendFiles, immediate.replyDraft, immediate.parts);
+      }
+    } finally {
+      finishPendingViewingSubmission();
+    }
     if (goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
@@ -5407,6 +5539,9 @@ function ComposerImpl(
             restoreFiles(target.files ?? []);
             dequeueMessage(target.queueId);
             applyRecall(ta, target, target.composerParts ?? [], target.files ?? []);
+            if (conversationId && target.viewingDismissed) {
+              dismissViewingTargetForMessage(conversationId);
+            }
             return;
           }
         }
@@ -5496,6 +5631,13 @@ function ComposerImpl(
             the header clearance down into a blank band, and here the overlays
             anchored to this form (background-task pill) float above it. */}
         <RunnerLogRunawayBanner labels={runnerLogLabels} fallbackLabels={runnerLogFallbackLabels} />
+        {/* Active Files place chip — dismissed for one message via ✕. */}
+        {!isReadOnly && (
+          <ComposerViewingChip
+            target={viewing.activeTarget}
+            onDismiss={viewing.dismissForNextMessage}
+          />
+        )}
         {/* Design tool requests still on their way to this session. */}
         <DesignOutboxStrip conversationId={conversationId} widthClassName="mx-3 w-auto" />
         {/* Queued messages — peeks above the workspace bar like the
@@ -5514,10 +5656,10 @@ function ComposerImpl(
             const target = queuedMessages.find((m) => m.queueId === queueId);
             if (!target) return;
             dequeueMessage(queueId);
-            loadIntoComposer(target.text, target.files ?? [], {
-              replyDraft: target.replyDraft,
-              source: target,
-            });
+            loadIntoComposer(target.files ?? [], { source: target });
+            if (conversationId && target.viewingDismissed) {
+              dismissViewingTargetForMessage(conversationId);
+            }
           }}
           onSteer={(queueId) => steerMessage(queueId)}
           onReorder={reorderQueuedMessage}

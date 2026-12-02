@@ -78,6 +78,24 @@ import {
 import type { Session } from "@/lib/types";
 import { reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+import {
+  claimViewingDismissal,
+  clearClassicViewingTarget,
+  dismissViewingTargetForMessage,
+  publishActiveViewingTarget,
+  publishClassicViewingTarget,
+  readEffectiveViewingTarget,
+  resetActiveViewingTargetsForTests,
+} from "@/lib/activeViewingTarget";
+import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
+import { assignLabels } from "@/lib/composerTokens";
+import {
+  applyViewingMarkerToOutgoing,
+  buildOutgoingMessage,
+  isViewingMarkerEligiblePayload,
+  prepareViewingDelivery,
+} from "@/lib/outgoingComposerMessage";
+import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import {
@@ -31656,5 +31674,465 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
+  });
+});
+
+describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
+  afterEach(() => {
+    resetActiveViewingTargetsForTests();
+    localStorage.clear();
+  });
+
+  it("defers viewing markers for queued messages until delivery from live foreground or background state", async () => {
+    const convId = "conv_view_queue";
+    const bgId = "conv_view_bg";
+    const posted: { id: string; text: string }[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const match = /\/v1\/sessions\/([^/]+)\/events$/.exec(url);
+      if (match && init?.method === "POST") {
+        const body = JSON.parse(init.body as string);
+        const text = (body.data?.content ?? []).find(
+          (block: { type: string }) => block.type === "input_text",
+        )?.text;
+        posted.push({ id: match[1]!, text });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    bindConversationForTest(convId, {
+      status: "streaming",
+      sessionStatus: "running",
+      boundAgentId: "agent_xyz",
+    });
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/open.ts" });
+
+    useChatStore.getState().enqueueMessage("closed before send", undefined, undefined, undefined, {
+      viewingEligible: true,
+    });
+    useChatStore
+      .getState()
+      .enqueueMessage("setting off before send", undefined, undefined, undefined, {
+        viewingEligible: true,
+      });
+    useChatStore
+      .getState()
+      .enqueueMessage("switched before send", undefined, undefined, undefined, {
+        viewingEligible: true,
+      });
+    useChatStore.getState().enqueueMessage("/side why?", undefined, undefined, undefined, {
+      viewingEligible: false,
+    });
+
+    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+      "closed before send",
+      "setting off before send",
+      "switched before send",
+      "/side why?",
+    ]);
+
+    // 1. File closes before delivery -> no marker.
+    publishActiveViewingTarget(convId, null);
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    // 2. Setting turns off before delivery -> no marker.
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/open.ts" });
+    writeSendViewingMarker(false);
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(2));
+
+    // 3. Setting on + file switches before delivery -> new file path.
+    writeSendViewingMarker(true);
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/switched.ts" });
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(3));
+
+    // 4. Native slash command stays unmarked even with an open file.
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(4));
+
+    expect(posted).toEqual([
+      { id: convId, text: "closed before send" },
+      { id: convId, text: "setting off before send" },
+      { id: convId, text: "switched before send\n\n[Viewing: src/switched.ts]" },
+      { id: convId, text: "/side why?" },
+    ]);
+
+    // 5. Background flush also resolves from live target at delivery time.
+    seedConversationsCache([conv(convId, "running"), conv(bgId, "idle")]);
+    publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/old.ts" });
+    useChatStore.setState({
+      queuedMessages: [
+        {
+          queueId: "q_bg_view",
+          conversationId: bgId,
+          text: "background follow up",
+          viewingEligible: true,
+        },
+      ],
+    });
+    publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/bg-live.ts" });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() => expect(posted).toHaveLength(5));
+    expect(posted[4]).toEqual({
+      id: bgId,
+      text: "background follow up\n\n[Viewing: src/bg-live.ts]",
+    });
+  });
+
+  it("reserves ✕ dismissal per draft/retry even across file switches and restores dismissal on failed sends", async () => {
+    const convId = "conv_dismiss_lifecycle";
+    bindConversationForTest(convId, {
+      status: "idle",
+      sessionStatus: "idle",
+      boundAgentId: "agent_xyz",
+    });
+    const fileA = { kind: "workspace", path: "src/a.ts" } as const;
+    const fileB = { kind: "workspace", path: "src/b.ts" } as const;
+    publishActiveViewingTarget(convId, fileA);
+    dismissViewingTargetForMessage(convId);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // Switching files while composing keeps ✕ suppressed.
+    publishActiveViewingTarget(convId, fileB);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+    const firstDismissed = claimViewingDismissal(convId);
+    expect(firstDismissed).toBe(true);
+    // Next draft immediately re-arms while first attempt retains `viewingDismissed: true`.
+    expect(readEffectiveViewingTarget(convId)).toEqual(fileB);
+
+    // POST error attaches `viewingDismissed: true` to failedSendDraft.
+    let mode: "fail" | "deny" | "ok" = "fail";
+    const postedTexts: string[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/events") && init?.method === "POST") {
+        const body = JSON.parse(init.body as string);
+        postedTexts.push(body.data?.content?.[0]?.text);
+        if (mode === "fail") {
+          return mockResponse({ detail: "network down" }, { ok: false, status: 500 });
+        }
+        if (mode === "deny") {
+          return mockResponse(
+            { queued: false, forwarded: false, denied: true },
+            { ok: true, status: 200 },
+          );
+        }
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const failedOk = await useChatStore.getState().send("first attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissed: firstDismissed,
+    });
+    expect(failedOk).toBe(false);
+    expect(useChatStore.getState().failedSendDraft?.viewingDismissed).toBe(true);
+
+    // Restoring failedSendDraft re-arms ✕ in composer; switching file again still suppresses.
+    const restored = takeFailedSendDraft(convId, false);
+    if (restored?.viewingDismissed) dismissViewingTargetForMessage(convId);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // Policy denial returns false without marking delivered or losing composer dismissal.
+    mode = "deny";
+    const secondDismissed = claimViewingDismissal(convId);
+    expect(secondDismissed).toBe(true);
+    const deniedOk = await useChatStore.getState().send("denied attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissed: secondDismissed,
+    });
+    expect(deniedOk).toBe(false);
+    dismissViewingTargetForMessage(convId);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // Accepted retry succeeds without marker while the chip stays available for the next message.
+    mode = "ok";
+    const thirdDismissed = claimViewingDismissal(convId);
+    expect(thirdDismissed).toBe(true);
+    const retryOk = await useChatStore.getState().send("retry attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissed: thirdDismissed,
+    });
+    expect(retryOk).toBe(true);
+    expect(readEffectiveViewingTarget(convId)).toEqual(fileB);
+    expect(postedTexts).toEqual(["first attempt", "denied attempt", "retry attempt"]);
+  });
+
+  it("verifies POST bodies across bare !, /side @file, ✕ switch/concurrency, attachment retry, mixed inline+tray, offline host reconnect, and navigation drain", async () => {
+    const convId = "conv_viewing_post_matrix";
+    const posted: { id: string; content: Record<string, unknown>[] }[] = [];
+    let failUploadOnce = false;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/resources/files") && init?.method === "POST") {
+        if (failUploadOnce) {
+          failUploadOnce = false;
+          return mockResponse({ detail: "temporary upload failure" }, { ok: false, status: 500 });
+        }
+        return mockResponse({ id: `uploaded_${posted.length}`, name: "asset.png" });
+      }
+      const match = /\/v1\/sessions\/([^/]+)\/events$/.exec(url);
+      if (match && init?.method === "POST") {
+        const body = JSON.parse(init.body as string);
+        posted.push({ id: match[1]!, content: body.data?.content ?? [] });
+        if (holdNextPostResolvers.length > 0) {
+          const pushResolve = holdNextPostResolvers.shift()!;
+          return new Promise<Response>((resolve) => {
+            pushResolve(() => resolve(mockResponse({ queued: false })));
+          });
+        }
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const holdNextPostResolvers: ((release: () => void) => void)[] = [];
+
+    bindConversationForTest(convId, {
+      status: "idle",
+      sessionStatus: "idle",
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_xyz",
+    });
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/a.ts" });
+
+    // 1 & 2. Native bare `!` and `/side @file` omit `[Viewing: ...]` in POST bodies.
+    const bareBang = buildOutgoingMessage(
+      { quotes: [], text: "!" },
+      "!",
+      { mentions: [], reviewComments: [], viewingTarget: null },
+      [],
+    );
+    const bareBangDelivery = prepareViewingDelivery(
+      { text: bareBang.text, composerParts: bareBang.parts, replyDraft: bareBang.replyDraft },
+      convId,
+      {
+        viewingEligible: isViewingMarkerEligiblePayload(bareBang, {
+          harness: "codex-native",
+          hasContext: false,
+          isCompact: false,
+          knownCommands: ["/side", "/goal", "/clear"],
+        }),
+      },
+    );
+    await useChatStore.getState().send(bareBangDelivery.text, "agent_xyz", undefined, {
+      viewingEligible: false,
+    });
+
+    const sideWithFile = buildOutgoingMessage(
+      { quotes: [], text: "/side [Attached: a.ts] why?" },
+      "/side [Attached: a.ts] why?",
+      { mentions: [], reviewComments: [], viewingTarget: null },
+      [],
+    );
+    const sideDelivery = prepareViewingDelivery(
+      {
+        text: sideWithFile.text,
+        composerParts: sideWithFile.parts,
+        replyDraft: sideWithFile.replyDraft,
+      },
+      convId,
+      {
+        viewingEligible: isViewingMarkerEligiblePayload(sideWithFile, {
+          harness: "codex-native",
+          hasContext: true,
+          isCompact: false,
+          knownCommands: ["/side", "/goal", "/clear"],
+        }),
+      },
+    );
+    await useChatStore.getState().send(sideDelivery.text, "agent_xyz", undefined, {
+      viewingEligible: false,
+    });
+
+    // 3. ✕ dismissed on file A -> switch to file B + two submits before first POST settles.
+    dismissViewingTargetForMessage(convId);
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/b.ts" });
+
+    let releaseFirstPost!: () => void;
+    holdNextPostResolvers.push((release) => {
+      releaseFirstPost = release;
+    });
+    const dismissed1 = claimViewingDismissal(convId);
+    const d1 = prepareViewingDelivery({ text: "first while dismissed" }, convId, {
+      viewingEligible: true,
+      suppressed: dismissed1,
+      ignoreComposerDismissal: true,
+    });
+    const firstSend = useChatStore.getState().send(d1.text, "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissed: dismissed1,
+    });
+
+    // Second submit before first POST settles sees chip restored and gets file B.
+    const dismissed2 = claimViewingDismissal(convId);
+    expect(dismissed2).toBe(false);
+    const d2 = prepareViewingDelivery({ text: "second before settle" }, convId, {
+      viewingEligible: true,
+      suppressed: dismissed2,
+      ignoreComposerDismissal: true,
+    });
+    const secondSend = useChatStore.getState().send(d2.text, "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissed: dismissed2,
+    });
+
+    await vi.waitFor(() => expect(releaseFirstPost).toBeDefined());
+    releaseFirstPost();
+    await Promise.all([firstSend, secondSend]);
+
+    // Queued row with ✕ suppresses switched file B when draining, while following row gets file B.
+    dismissViewingTargetForMessage(convId);
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/c.ts" });
+    const qDismissed = claimViewingDismissal(convId);
+    useChatStore.setState({ status: "streaming", sessionStatus: "running" });
+    useChatStore.getState().enqueueMessage("queued suppressed", undefined, undefined, undefined, {
+      viewingEligible: true,
+      viewingDismissed: qDismissed,
+    });
+    useChatStore.getState().enqueueMessage("queued marked", undefined, undefined, undefined, {
+      viewingEligible: true,
+    });
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(5));
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(6));
+
+    // 5. Attachment upload failure + Retry after switch-off emits clean base without `[Viewing: ...]`.
+    failUploadOnce = true;
+    const retryShot = new File(["shot"], "shot.png", { type: "image/png" });
+    const retryBase = buildOutgoingMessage(
+      { quotes: [], text: "describe shot" },
+      "describe shot",
+      { mentions: [], reviewComments: [], viewingTarget: null },
+      [retryShot],
+    );
+    const retryInitial = applyViewingMarkerToOutgoing(retryBase, {
+      kind: "workspace",
+      path: "src/c.ts",
+    });
+    await useChatStore.getState().send(retryInitial.outgoing.text, "agent_xyz", [retryShot], {
+      composerParts: retryInitial.outgoing.parts,
+      replyDraft: retryInitial.outgoing.replyDraft,
+      viewingBaseDraft: retryInitial.viewingBaseDraft,
+      viewingEligible: true,
+    });
+    const failedCard = useChatStore
+      .getState()
+      .blocks.find((block) => block.type === "error" && block.failedAttachmentSend);
+    expect(failedCard).toMatchObject({
+      failedAttachmentSend: { text: "describe shot", viewingEligible: true },
+    });
+    writeSendViewingMarker(false);
+    await retryFailedAttachmentSend(convId, failedCard!.ctx.itemId);
+
+    // 6. Mixed inline + tray attachment + `@session` hint places `[Viewing: ...]` once before hint and keeps tray file last.
+    writeSendViewingMarker(true);
+    const inlineImg = new File(["inline"], "inline.png", { type: "image/png" });
+    const trayImg = new File(["tray"], "tray.png", { type: "image/png" });
+    assignLabels([inlineImg, trayImg], []);
+    const sessionRef = { token: "@auth", marker: '[Session: "auth" id=s_1 subagent=no]' };
+    const mixBase = buildOutgoingMessage(
+      { quotes: [], text: "compare [image 1] and @auth" },
+      "compare [image 1] and @auth",
+      { mentions: [sessionRef], reviewComments: [], viewingTarget: null },
+      [inlineImg, trayImg],
+    );
+    const mixApplied = applyViewingMarkerToOutgoing(
+      mixBase,
+      { kind: "workspace", path: "src/mix.ts" },
+      {
+        tagsSessions: true,
+      },
+    );
+    await useChatStore
+      .getState()
+      .send(mixApplied.outgoing.text, "agent_xyz", [inlineImg, trayImg], {
+        composerParts: mixApplied.outgoing.parts,
+        replyDraft: mixApplied.outgoing.replyDraft,
+        viewingBaseDraft: mixApplied.viewingBaseDraft,
+        viewingEligible: true,
+        viewingTagsSessions: true,
+      });
+
+    // 7. Offline host base 5-arg queue shape (no composerParts, switch OFF) keeps legacy [file, text] order.
+    writeSendViewingMarker(false);
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    const reconnectQuote = {
+      version: 1 as const,
+      quotes: [{ before: "", text: "quoted" }],
+      text: "after reconnect",
+    };
+    const reconnectText = serializeReplyDraft(reconnectQuote);
+    const reconnectFile = new File(["reconnect"], "reconnect.png", { type: "image/png" });
+    useChatStore.getState().enqueueMessage(reconnectText, [reconnectFile], reconnectQuote, convId, {
+      waitingForHost: true,
+      viewingEligible: true,
+    });
+    expect(useChatStore.getState().queuedMessages.at(-1)?.composerParts).toBeUndefined();
+    useChatStore.getState().releaseHostHeldMessages(convId);
+    useChatStore.getState().maybeFlushQueuedHead(convId);
+    await vi.waitFor(() => expect(posted).toHaveLength(9));
+
+    // 4. Background drain after classic navigation never falls back to cached stale tabs target.
+    writeSendViewingMarker(true);
+    const bgId = "conv_bg_nav";
+    seedConversationsCache([conv(convId, "running"), conv(bgId, "idle")]);
+    publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/stale-tabs.ts" });
+    const classicSource = Symbol("AppShellClassicTest");
+    publishClassicViewingTarget(classicSource, bgId, "src/classic.ts");
+    useChatStore.setState((s) => ({
+      queuedMessages: [
+        ...s.queuedMessages,
+        {
+          queueId: "q_bg_after_nav",
+          conversationId: bgId,
+          text: "background after navigation",
+          viewingEligible: true,
+        },
+      ],
+    }));
+    clearClassicViewingTarget(classicSource);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() => expect(posted).toHaveLength(10));
+
+    expect(posted[0]!.content).toEqual([{ type: "input_text", text: "!" }]);
+    expect(posted[1]!.content).toEqual([
+      { type: "input_text", text: "/side [Attached: a.ts] why?" },
+    ]);
+    expect(posted[2]!.content).toEqual([{ type: "input_text", text: "first while dismissed" }]);
+    expect(posted[3]!.content).toEqual([
+      { type: "input_text", text: "second before settle\n\n[Viewing: src/b.ts]" },
+    ]);
+    expect(posted[4]!.content).toEqual([{ type: "input_text", text: "queued suppressed" }]);
+    expect(posted[5]!.content).toEqual([
+      { type: "input_text", text: "queued marked\n\n[Viewing: src/c.ts]" },
+    ]);
+    expect(posted[6]!.content).toEqual([
+      { type: "input_image", file_id: "uploaded_6", filename: "asset.png" },
+      { type: "input_text", text: "describe shot" },
+    ]);
+    expect(posted[7]!.content).toEqual([
+      { type: "input_text", text: "compare " },
+      { type: "input_image", file_id: "uploaded_7", filename: "asset.png" },
+      {
+        type: "input_text",
+        text: ` and ${sessionRef.marker}\n\n[Viewing: src/mix.ts]\n\n${SESSION_MENTION_HINT}`,
+      },
+      { type: "input_image", file_id: "uploaded_7", filename: "asset.png" },
+    ]);
+    expect(posted[8]!.content).toEqual([
+      { type: "input_image", file_id: "uploaded_8", filename: "asset.png" },
+      { type: "input_text", text: reconnectText },
+    ]);
+    expect(posted[9]).toEqual({
+      id: bgId,
+      content: [{ type: "input_text", text: "background after navigation" }],
+    });
   });
 });

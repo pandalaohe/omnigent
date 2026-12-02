@@ -275,6 +275,8 @@ import {
   type ReplyQuote,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
+import { recordSentViewingSource, type SentViewingSource } from "@/lib/activeViewingTarget";
+import { prepareViewingDelivery, type ViewingBaseDraft } from "@/lib/outgoingComposerMessage";
 import { toast } from "sonner";
 
 export interface SendOptions {
@@ -331,6 +333,13 @@ export interface SendOptions {
   retriesRefused?: boolean;
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
+  /** Pre-marker authored payload retained when `[Viewing: ...]` was attached at send time. */
+  viewingBaseDraft?: ViewingBaseDraft;
+  /** Whether a queued or deferred copy may resolve `[Viewing: ...]` at delivery time. */
+  viewingEligible?: boolean;
+  viewingTagsSessions?: boolean;
+  /** True when the draft's one-shot composer `✕` dismissal was claimed for this send. */
+  viewingDismissed?: boolean;
 }
 
 // Who hears of each send the runner takes, by its committed item's id and by the pending
@@ -790,6 +799,8 @@ export interface PendingUserMessage {
   standaloneSkill?: true;
   /** The attachment currently being uploaded for this pending bubble. */
   uploadProgress?: PendingUploadProgress;
+  /** Pre-marker authored payload when a `[Viewing: ...]` suffix was appended at send time. */
+  viewingSource?: SentViewingSource;
 }
 
 /**
@@ -851,6 +862,12 @@ export interface QueuedMessage {
    * text back after a reload.
    */
   offScreen?: boolean;
+  /** Whether delivery resolves `[Viewing: ...]` (`false` suppresses for commands). */
+  viewingEligible?: boolean;
+  /** True when queued text carries a trailing `SESSION_MENTION_HINT`. */
+  viewingTagsSessions?: boolean;
+  /** True when this queued row claimed the composer's one-shot `✕` dismissal. */
+  viewingDismissed?: boolean;
 }
 
 /**
@@ -1112,6 +1129,9 @@ export interface ConversationState {
     stableId?: string;
     composerParts?: ComposerDraftPart[];
     replyDraft?: StoredReplyDraft;
+    sentText?: string;
+    sentReplyDraft?: StoredReplyDraft;
+    viewingDismissed?: boolean;
     /**
      * The send is known refused (an error answer to the POST, a snapshot
      * rejection naming its item, or an unanswered untouched retry of such a
@@ -1152,6 +1172,9 @@ export interface ConversationState {
     files: File[];
     composerParts?: ComposerDraftPart[];
     replyDraft?: StoredReplyDraft;
+    sentText?: string;
+    sentReplyDraft?: StoredReplyDraft;
+    viewingDismissed?: boolean;
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     delivered: boolean;
@@ -1515,8 +1538,20 @@ export interface ChatActions {
     files?: File[],
     composerParts?: ComposerDraftPart[] | StoredReplyDraft,
     replyDraft?: StoredReplyDraft | string,
-    conversationId?: string | { waitingForHost?: boolean },
-    opts?: { waitingForHost?: boolean },
+    conversationId?:
+      | string
+      | {
+          waitingForHost?: boolean;
+          viewingEligible?: boolean;
+          viewingTagsSessions?: boolean;
+          viewingDismissed?: boolean;
+        },
+    opts?: {
+      waitingForHost?: boolean;
+      viewingEligible?: boolean;
+      viewingTagsSessions?: boolean;
+      viewingDismissed?: boolean;
+    },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -2230,7 +2265,17 @@ export async function retryFailedAttachmentSend(
   if (card?.type !== "error" || !card.failedAttachmentSend || !stableId)
     throw new Error("This upload is no longer available to retry");
   if (holdsInitialDraft(state)) throw new Error("Wait for the session to start before retrying");
-  const { agentId, text, parts, replyDraft, restoreToComposer } = card.failedAttachmentSend;
+  const {
+    agentId,
+    text,
+    parts,
+    composerParts,
+    replyDraft,
+    viewingEligible,
+    viewingTagsSessions,
+    viewingDismissed,
+    restoreToComposer,
+  } = card.failedAttachmentSend;
   const files = composerAttachments(parts);
   if (restoreToComposer) {
     if (state.failedSendDraft) throw new Error("Wait for the previous draft to be restored");
@@ -2239,8 +2284,9 @@ export async function retryFailedAttachmentSend(
         conversationId,
         text,
         files,
-        composerParts: parts,
+        composerParts: composerParts ?? parts,
         replyDraft,
+        ...(viewingDismissed ? { viewingDismissed: true } : {}),
         replaceComposer: true,
         attachmentRetryCardId: stableId,
         onRestored: () => clearFailedAttachmentSend(conversationId, stableId),
@@ -2251,12 +2297,26 @@ export async function retryFailedAttachmentSend(
   const retryAgent = state.boundAgentId ?? agentId;
   if (!retryAgent) throw new Error("Wait for the session to load before retrying");
   clearFailedAttachmentSend(conversationId, stableId);
-  await useChatStore.getState().send(text, retryAgent, files, {
+  const delivery = prepareViewingDelivery(
+    { text, files, composerParts, replyDraft },
+    conversationId,
+    {
+      viewingEligible,
+      viewingTagsSessions,
+      suppressed: viewingDismissed,
+      ignoreComposerDismissal: true,
+    },
+  );
+  await useChatStore.getState().send(delivery.text, retryAgent, files, {
     pinnedConversationId: conversationId,
     retryingUpload: true,
     stableId,
-    composerParts: parts,
-    replyDraft,
+    ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
+    replyDraft: delivery.replyDraft,
+    ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+    ...(viewingEligible !== undefined ? { viewingEligible } : {}),
+    ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+    ...(viewingDismissed ? { viewingDismissed: true } : {}),
   });
 }
 
@@ -2803,31 +2863,52 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   enqueueMessage: (text, files, partsOrDraft, draftOrTarget, targetOrOptions, explicitOptions) => {
     const composerParts = Array.isArray(partsOrDraft) ? partsOrDraft : undefined;
     const replyDraft = Array.isArray(partsOrDraft)
-      ? typeof draftOrTarget === "object"
+      ? typeof draftOrTarget === "object" && draftOrTarget !== null
         ? draftOrTarget
         : undefined
-      : (partsOrDraft ?? (typeof draftOrTarget === "object" ? draftOrTarget : undefined));
+      : (partsOrDraft ??
+        (typeof draftOrTarget === "object" && draftOrTarget !== null ? draftOrTarget : undefined));
     const targetId =
       typeof draftOrTarget === "string"
         ? draftOrTarget
         : typeof targetOrOptions === "string"
           ? targetOrOptions
           : undefined;
-    const opts = typeof targetOrOptions === "object" ? targetOrOptions : explicitOptions;
+    const opts =
+      typeof targetOrOptions === "object" && targetOrOptions !== null
+        ? targetOrOptions
+        : explicitOptions;
     const target = queueTarget(get, targetId);
     if (target === null) return;
     const { conversationId, boundAgentId, sessionHarness, startupPending } = target.state;
     if (conversationId === null) return;
     const waitingForHost = opts?.waitingForHost === true;
+    const viewingMeta = {
+      ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
+      ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
+      ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+    };
     if (
       !waitingForHost &&
       startupPending &&
       boundAgentId &&
       !isCompactControl(sessionHarness, text, files)
     ) {
-      void get().send(text, boundAgentId, files, {
-        composerParts,
-        replyDraft,
+      const delivery = prepareViewingDelivery(
+        { text, files, composerParts, replyDraft },
+        conversationId,
+        {
+          viewingEligible: opts?.viewingEligible,
+          viewingTagsSessions: opts?.viewingTagsSessions,
+          suppressed: opts?.viewingDismissed,
+          ignoreComposerDismissal: true,
+        },
+      );
+      void get().send(delivery.text, boundAgentId, files, {
+        composerParts: delivery.composerParts,
+        replyDraft: delivery.replyDraft,
+        ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+        ...viewingMeta,
         pinnedConversationId: conversationId,
       });
       return;
@@ -2858,6 +2939,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(replyDraft ? { replyDraft } : {}),
           ...(waitingForHost ? { waitingForHost } : {}),
           ...(offScreen ? { offScreen } : {}),
+          ...viewingMeta,
         },
       ],
     }));
@@ -2928,7 +3010,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (targetState !== null && holdsInitialDraft(targetState)) return;
     // Remove BEFORE the POST so a concurrent flush can't also send it.
     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId) });
-    void s.send(target.text, agentId, target.files, queuedSendOptions(target));
+    const delivery = prepareViewingDeliveryForQueued(target);
+    void s.send(
+      delivery.text,
+      agentId,
+      target.files,
+      queuedSendOptions(target, undefined, delivery),
+    );
   },
 
   steerAllQueuedMessages: (conversationId) => {
@@ -2963,7 +3051,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     for (const m of batch) {
       const agentId = m.agentId ?? s.boundAgentId;
       if (agentId === null) continue;
-      void s.send(m.text, agentId, m.files, queuedSendOptions(m, batchOrder));
+      const delivery = prepareViewingDeliveryForQueued(m);
+      void s.send(delivery.text, agentId, m.files, queuedSendOptions(m, batchOrder, delivery));
     }
   },
 
@@ -3047,8 +3136,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (uploading) queuedHeadUploads.add(head.conversationId);
     target.write({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== head.queueId) });
     let uploadNotPosted = false;
-    const send = s.send(head.text, head.agentId ?? s.boundAgentId, head.files, {
-      ...queuedSendOptions(head),
+    const delivery = prepareViewingDeliveryForQueued(head);
+    const send = s.send(delivery.text, head.agentId ?? s.boundAgentId, head.files, {
+      ...queuedSendOptions(head, undefined, delivery),
       deliveryMode: "queue",
       onUploadNotPosted: () => {
         uploadNotPosted = true;
@@ -3157,8 +3247,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           };
         });
       };
-      const orderedParts = head.composerParts ?? legacyComposerParts(head.text, head.files ?? []);
-      const hasAttachments = orderedParts.some((part) => part.type === "attachment");
+      const delivery = prepareViewingDeliveryForQueued(head);
+      const deliveryParts =
+        delivery.composerParts ?? legacyComposerParts(delivery.text, head.files ?? []);
+      const hasAttachments = deliveryParts.some((part) => part.type === "attachment");
       const uploadAgentId = agentId ?? candidate.agent_id;
       if (hasAttachments && uploadAgentId) {
         // Keep the bubble and its Cancel action available if the user returns
@@ -3166,11 +3258,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         conversationRegistry.acquire(conversationId);
         let uploadNotPosted = false;
         void s
-          .send(head.text, uploadAgentId, head.files, {
-            composerParts: head.composerParts,
+          .send(delivery.text, uploadAgentId, head.files, {
+            composerParts: delivery.composerParts,
             deliveryMode: "queue",
-            replyDraft: head.replyDraft,
+            replyDraft: delivery.replyDraft,
             stableId: head.stableId,
+            ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+            ...(head.viewingEligible !== undefined
+              ? { viewingEligible: head.viewingEligible }
+              : {}),
+            ...(head.viewingTagsSessions ? { viewingTagsSessions: head.viewingTagsSessions } : {}),
+            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
             pinnedConversationId: conversationId,
             backgroundQueue: true,
             onError: requeue,
@@ -3190,28 +3288,44 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       let postChain = hasAttachments ? undefined : enterSendChain(conversationId);
       void (async () => {
+        const stableId = head.stableId ?? randomUUID().replace(/-/g, "");
         let content: ContentBlock[];
         try {
-          content = await uploadComposerParts(conversationId, orderedParts);
+          content = await uploadComposerParts(conversationId, deliveryParts);
         } catch (error) {
           conversationRegistry.acquire(conversationId);
-          const card = failedAttachmentCard(
-            error,
-            head.stableId ?? randomUUID().replace(/-/g, ""),
-            {
-              text: head.text,
-              parts: orderedParts,
-              replyDraft: head.replyDraft,
-            },
-          );
+          const baseParts = head.composerParts ?? legacyComposerParts(head.text, head.files ?? []);
+          const card = failedAttachmentCard(error, stableId, {
+            text: head.text,
+            parts: baseParts,
+            ...(head.composerParts ? { composerParts: head.composerParts } : {}),
+            replyDraft: head.replyDraft,
+            ...(head.viewingEligible !== undefined
+              ? { viewingEligible: head.viewingEligible }
+              : {}),
+            ...(head.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
+          });
           setterFor(conversationId)((state) => ({ blocks: [...state.blocks, card] }));
           return;
+        }
+        if (delivery.viewingBaseDraft) {
+          recordSentViewingSource(
+            conversationId,
+            [stableId],
+            toSentViewingSource(delivery.viewingBaseDraft),
+          );
         }
         postChain ??= enterSendChain(conversationId);
         await postChain.waitForPrior();
         await postConversationEvent(conversationId, {
           type: "message",
-          data: { role: "user", content, stable_id: head.stableId, delivery_mode: "queue" },
+          data: {
+            role: "user",
+            content,
+            stable_id: delivery.viewingBaseDraft ? (head.stableId ?? stableId) : head.stableId,
+            delivery_mode: "queue",
+          },
         });
       })()
         .catch(requeue)
@@ -3289,12 +3403,25 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       restoredDraft?.conversationId ?? pinnedId ?? get().conversationId;
     if (!opts?.retryingUpload && composerConversationId !== null)
       forgetRestoredSend(composerConversationId);
+    const baseDraft = opts?.viewingBaseDraft;
+    const viewingSource = toSentViewingSource(baseDraft);
+    const restoreDraft = baseDraft
+      ? {
+          text: baseDraft.text,
+          ...(baseDraft.replyDraft ? { replyDraft: baseDraft.replyDraft } : {}),
+          ...(baseDraft.composerParts ? { composerParts: baseDraft.composerParts } : {}),
+        }
+      : {
+          text,
+          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(opts?.composerParts ? { composerParts: opts.composerParts } : {}),
+        };
     // A restored failed send keeps its stable id only when resent untouched:
     // the server persists a web send under that id and dedupes a repeat, so an
     // edited body under the old id would run without ever being persisted.
     const reusableRetryId =
       retryId !== null &&
-      restoredSendDraftUnchanged(restoredDraft, retryId, text, files, opts?.replyDraft)
+      restoredWireSendUnchanged(restoredDraft, retryId, text, files, opts?.replyDraft)
         ? retryId
         : null;
     // An untouched retry of a send the server refused goes out under the id of
@@ -3359,13 +3486,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             ...s.queuedMessages,
             {
               queueId: `q_${queueSeq}`,
-              text,
+              text: restoreDraft.text,
               stableId,
               conversationId: target,
               agentId: queuedAgentId,
               ...(files && files.length > 0 ? { files } : {}),
-              ...(opts?.composerParts ? { composerParts: opts.composerParts } : {}),
-              ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+              ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
+              ...(restoreDraft.replyDraft ? { replyDraft: restoreDraft.replyDraft } : {}),
+              ...(opts?.viewingEligible !== undefined
+                ? { viewingEligible: opts.viewingEligible }
+                : {}),
+              ...(opts?.viewingTagsSessions
+                ? { viewingTagsSessions: opts.viewingTagsSessions }
+                : {}),
+              ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
             },
           ],
         }));
@@ -3447,6 +3581,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 createdAtS: Math.floor(Date.now() / 1000),
                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
                 ...(sentMidTurn ? { sentMidTurn } : {}),
+                ...(viewingSource ? { viewingSource } : {}),
                 beforePost: true,
               },
             ],
@@ -3501,6 +3636,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const sessionId = await ensureBoundSession(agentId, get, opts, submitConversationId, rekey);
       postedSessionId = sessionId;
       inFlightSendSessions.set(stableId, sessionId);
+      recordSentViewingSource(sessionId, [tempId, stableId], viewingSource);
       // Until this send settles, the server may hold the message without persisting
       // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
@@ -3509,9 +3645,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (!compacts && sentOnScreen && senderId !== null && text.trim() && !opts?.external) {
         rememberUnsentSend(sessionId, {
           stableId,
-          text,
+          text: restoreDraft.text,
           authorId: senderId,
-          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(restoreDraft.replyDraft ? { replyDraft: restoreDraft.replyDraft } : {}),
+          ...(viewingSource
+            ? {
+                sentText: text,
+                ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
+              }
+            : {}),
+          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
         });
       }
       if (initialDraft && !(await waitForInitialDispatch(sessionId, tempId))) return false;
@@ -3553,10 +3696,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
               failedSendDraft: {
                 conversationId: sessionId,
-                text,
+                text: restoreDraft.text,
                 files: composerAttachments(orderedParts),
-                composerParts: opts?.composerParts,
-                replyDraft: opts?.replyDraft,
+                composerParts: restoreDraft.composerParts,
+                replyDraft: restoreDraft.replyDraft,
+                ...(viewingSource
+                  ? {
+                      sentText: text,
+                      ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
+                    }
+                  : {}),
+                ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
                 replaceComposer: true,
               },
             }));
@@ -3615,11 +3765,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // messages behind it until the user retries.
           if (initialDraft) throw error;
           opts?.onUploadNotPosted?.();
+          const baseParts =
+            restoreDraft.composerParts ?? legacyComposerParts(restoreDraft.text, files ?? []);
           const card = failedAttachmentCard(error, stableId, {
             agentId,
-            text,
-            parts: orderedParts,
-            replyDraft: opts?.replyDraft,
+            text: restoreDraft.text,
+            parts: baseParts,
+            ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
+            replyDraft: restoreDraft.replyDraft,
+            ...(opts?.viewingEligible !== undefined
+              ? { viewingEligible: opts.viewingEligible }
+              : {}),
+            ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
           });
           write((state) => ({
             pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -3725,6 +3883,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } else {
         endPlanStop();
+        if (postResult.pendingId && viewingSource) {
+          recordSentViewingSource(sessionId, [postResult.pendingId], viewingSource);
+        }
         // POST accepted: the server can now account for this message
         // (native: pending_inputs replay until the round-trip commits it;
         // non-native: already persisted). Mark the bubble settled — that is
@@ -3808,13 +3969,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         holdTarget !== null;
       if (heldForHost) {
         holdSendForHost(holdTarget, message, {
-          text,
+          text: restoreDraft.text,
           stableId,
           ...(agentId ? { agentId } : {}),
           ...(files && files.length > 0 ? { files } : {}),
-          ...(opts?.composerParts ? { composerParts: opts.composerParts } : {}),
-          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
+          ...(restoreDraft.replyDraft ? { replyDraft: restoreDraft.replyDraft } : {}),
           ...(sentOnScreen ? {} : { offScreen: true }),
+          ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
+          ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
+          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
         });
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
@@ -3897,18 +4061,25 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         !callerHandlesError &&
         !deliveredDespiteFailure &&
         draftSessionId !== null &&
-        (text.trim() !== "" || (files?.length ?? 0) > 0)
+        (restoreDraft.text.trim() !== "" || (files?.length ?? 0) > 0)
       ) {
         setterFor(draftSessionId)({
           failedSendDraft: {
             conversationId: draftSessionId,
-            text,
+            text: restoreDraft.text,
             files: files ?? [],
             stableId,
-            ...(opts?.composerParts ? { composerParts: opts.composerParts } : {}),
+            ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
             serverRefused,
             ...(unsettled ? { unsettled: true } : {}),
-            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(restoreDraft.replyDraft ? { replyDraft: restoreDraft.replyDraft } : {}),
+            ...(viewingSource
+              ? {
+                  sentText: text,
+                  ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
+                }
+              : {}),
+            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
           },
         });
       }
@@ -5133,17 +5304,40 @@ function holdSendForHost(
   });
 }
 
+function toSentViewingSource(draft: ViewingBaseDraft | undefined): SentViewingSource | undefined {
+  if (!draft) return undefined;
+  return {
+    text: draft.text,
+    ...(draft.replyDraft ? { replyDraft: draft.replyDraft } : {}),
+    generatedMarker: draft.generatedMarker,
+  };
+}
+
+function prepareViewingDeliveryForQueued(message: QueuedMessage) {
+  return prepareViewingDelivery(message, message.conversationId, {
+    viewingEligible: message.viewingEligible,
+    viewingTagsSessions: message.viewingTagsSessions,
+    suppressed: message.viewingDismissed,
+    ignoreComposerDismissal: true,
+  });
+}
+
 function queuedSendOptions(
   message: QueuedMessage,
   batchOrder?: ReadonlyMap<string, number>,
+  delivery?: ReturnType<typeof prepareViewingDelivery>,
 ): SendOptions {
   const stableId = message.stableId ?? randomUUID().replace(/-/g, "");
   return {
     command: message.command,
-    composerParts: message.composerParts,
-    replyDraft: message.replyDraft,
+    composerParts: delivery ? delivery.composerParts : message.composerParts,
+    replyDraft: delivery ? delivery.replyDraft : message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    ...(delivery?.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+    ...(message.viewingEligible !== undefined ? { viewingEligible: message.viewingEligible } : {}),
+    ...(message.viewingTagsSessions ? { viewingTagsSessions: message.viewingTagsSessions } : {}),
+    ...(message.viewingDismissed ? { viewingDismissed: true } : {}),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
@@ -5727,7 +5921,15 @@ useChatStore.subscribe((state, previous) => {
       m.offScreen ||
       !m.text.trim()
         ? []
-        : [{ stableId: m.stableId, text: m.text, authorId, replyDraft: m.replyDraft }],
+        : [
+            {
+              stableId: m.stableId,
+              text: m.text,
+              authorId,
+              replyDraft: m.replyDraft,
+              ...(m.viewingDismissed ? { viewingDismissed: true } : {}),
+            },
+          ],
     );
     rememberQueuedSends(id, [...earlier, ...kept]);
   }
@@ -9687,6 +9889,26 @@ export function restoredSendDraftUnchanged(
   );
 }
 
+function restoredWireSendUnchanged(
+  restored: ConversationState["restoredSendDraft"],
+  stableId: string,
+  text: string,
+  files: File[] | undefined,
+  replyDraft: StoredReplyDraft | undefined,
+): boolean {
+  if (restored === null || restored.stableId !== stableId) return true;
+  const outgoing = files ?? [];
+  const sentText = restored.sentText ?? restored.text;
+  const sentReplyDraft =
+    restored.sentText !== undefined ? restored.sentReplyDraft : restored.replyDraft;
+  return (
+    sentText === text &&
+    outgoing.length === restored.files.length &&
+    outgoing.every((file) => restored.files.includes(file)) &&
+    JSON.stringify(sentReplyDraft ?? null) === JSON.stringify(replyDraft ?? null)
+  );
+}
+
 /**
  * Consume a session's failed send once, retaining retry identity only when restored.
  * `appendsRecovered`: the composer adds a recovered send after its newer input.
@@ -9716,6 +9938,9 @@ export function takeFailedSendDraft(
       files: failed.files,
       ...(failed.composerParts ? { composerParts: failed.composerParts } : {}),
       replyDraft: failed.replyDraft,
+      ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
+      ...(failed.sentReplyDraft !== undefined ? { sentReplyDraft: failed.sentReplyDraft } : {}),
+      ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
       serverRefused: failed.serverRefused,
       delivered: false,
     };
@@ -9730,6 +9955,9 @@ export function takeFailedSendDraft(
         text: failed.text,
         authorId,
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
+        ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
+        ...(failed.sentReplyDraft ? { sentReplyDraft: failed.sentReplyDraft } : {}),
+        ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
       });
     } else {
       forgetRestoredSend(conversationId);
@@ -9872,7 +10100,14 @@ function unsentSendToRestore(
     text: serializeReplyDraft(joined),
     files: [],
     // A resend of one message reuses its id, which the server dedupes; joined text is a new message.
-    ...(sends.length === 1 ? { stableId: first.stableId } : {}),
+    ...(sends.length === 1
+      ? {
+          stableId: first.stableId,
+          ...(first.sentText !== undefined ? { sentText: first.sentText } : {}),
+          ...(first.sentReplyDraft ? { sentReplyDraft: first.sentReplyDraft } : {}),
+          ...(first.viewingDismissed ? { viewingDismissed: true } : {}),
+        }
+      : {}),
     ...(replyDraft ? { replyDraft } : {}),
     serverRefused: false,
     recovered: true,
@@ -9910,6 +10145,9 @@ function restoredSendAfterReload(
     text: send.text,
     files: [],
     ...(send.replyDraft ? { replyDraft: send.replyDraft } : {}),
+    ...(send.sentText !== undefined ? { sentText: send.sentText } : {}),
+    ...(send.sentReplyDraft ? { sentReplyDraft: send.sentReplyDraft } : {}),
+    ...(send.viewingDismissed ? { viewingDismissed: true } : {}),
     serverRefused: true,
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),
@@ -10130,6 +10368,7 @@ function committedUserBlock(
   webStableId?: string,
   deliveryUnconfirmed = false,
   runtimeNotice = false,
+  viewingSource?: SentViewingSource,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -10152,6 +10391,7 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    ...(viewingSource !== undefined ? { viewingSource } : {}),
     ...(runtimeNotice ? { runtimeNotice: true as const } : {}),
   };
 }
@@ -11524,11 +11764,28 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               (cleared != null && (p.tempId === cleared || p.pendingId === cleared)),
           );
           if (at >= 0) {
+            const matched = s.pendingUserMessages[at]!;
+            if (matched.viewingSource) {
+              recordSentViewingSource(
+                sourceConversationId,
+                [event.itemId, alias],
+                matched.viewingSource,
+              );
+            }
             return {
               pendingUserMessages: [
                 ...s.pendingUserMessages.slice(0, at),
                 ...s.pendingUserMessages.slice(at + 1),
               ],
+              ...(matched.viewingSource
+                ? {
+                    blocks: s.blocks.map((block) =>
+                      block.type === "user_message" && block.ctx.itemId === event.itemId
+                        ? { ...block, viewingSource: matched.viewingSource }
+                        : block,
+                    ),
+                  }
+                : {}),
             };
           }
           if (settledShell || alias) return {};
@@ -11545,7 +11802,25 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           }
           if (!pendingHead || pendingHead.initialDraft || pendingHead.beforePost) return {};
           if (!pendingMatchesConsumedEvent(event, pendingHead)) return {};
-          return { pendingUserMessages: s.pendingUserMessages.filter((p) => p !== pendingHead) };
+          if (pendingHead.viewingSource) {
+            recordSentViewingSource(
+              sourceConversationId,
+              [event.itemId, alias],
+              pendingHead.viewingSource,
+            );
+          }
+          return {
+            pendingUserMessages: s.pendingUserMessages.filter((p) => p !== pendingHead),
+            ...(pendingHead.viewingSource
+              ? {
+                  blocks: s.blocks.map((block) =>
+                    block.type === "user_message" && block.ctx.itemId === event.itemId
+                      ? { ...block, viewingSource: pendingHead.viewingSource }
+                      : block,
+                  ),
+                }
+              : {}),
+          };
         }
 
         // 1. Drop by id when the server names the drained entry.
@@ -11560,6 +11835,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             const matched = s.pendingUserMessages[idx]!;
             const content = committedContentFor(event, matched.content);
             if (content === null) return {};
+            if (matched.viewingSource) {
+              recordSentViewingSource(
+                sourceConversationId,
+                [event.itemId, alias],
+                matched.viewingSource,
+              );
+            }
             return {
               pendingUserMessages: [
                 ...s.pendingUserMessages.slice(0, idx),
@@ -11578,6 +11860,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   alias,
                   deliveryUnconfirmed,
                   runtimeNotice,
+                  matched.viewingSource,
                 ),
               ),
             };
@@ -11605,6 +11888,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         if (matchedHead) {
           const content = committedContentFor(event, matchedHead.content);
           if (content === null) return {};
+          if (matchedHead.viewingSource) {
+            recordSentViewingSource(
+              sourceConversationId,
+              [event.itemId, alias],
+              matchedHead.viewingSource,
+            );
+          }
           return {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p !== matchedHead),
             // stableKey = the popped optimistic bubble's temp id so the
@@ -11620,6 +11910,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                 alias,
                 deliveryUnconfirmed,
                 runtimeNotice,
+                matchedHead.viewingSource,
               ),
             ),
           };

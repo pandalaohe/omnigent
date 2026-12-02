@@ -9,6 +9,11 @@ import { toast } from "sonner";
 
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
+import {
+  publishActiveViewingTarget,
+  resetActiveViewingTargetsForTests,
+  viewingTargetFromWorkspacePlace,
+} from "@/lib/activeViewingTarget";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
 import { workingCopyComparisons } from "@/lib/workingCopyComparisons";
 
@@ -116,12 +121,21 @@ function createSession(sessionId: string): WorkspaceTabsSession {
     const tab = store.findTab(tabId);
     return tab && !isUnknownTab(tab) ? tab.place : undefined;
   };
+  const publishViewing = () => {
+    const selected = store.selectedTab();
+    publishActiveViewingTarget(
+      sessionId,
+      selected && !isUnknownTab(selected) ? viewingTargetFromWorkspacePlace(selected.place) : null,
+    );
+  };
+  publishViewing();
   // A citation ends when its tab moves on, by a navigation, Back or Forward, or closing.
   store.subscribe(() => {
     for (const [tabId, { place }] of fileRequests) {
       const shown = currentPlace(tabId);
       if (!shown || !samePlace(shown, place)) fileRequests.delete(tabId);
     }
+    publishViewing();
   });
   return {
     store,
@@ -186,6 +200,7 @@ const latestFileLinks = new Map<string, object>();
 export function resetWorkspaceTabsSessionsForTests(): void {
   sessions.clear();
   latestFileLinks.clear();
+  resetActiveViewingTargetsForTests();
 }
 
 /** The file position a place's cited lines stand for. */

@@ -132,6 +132,20 @@ export function routeToWorkspaceTabs(
 }
 
 /**
+ * Hydrate saved workspace tabs into `activeViewingTarget` when the tabs panel
+ * itself has not mounted yet (classic mode never enters this chunk).
+ */
+export function ensureWorkspaceViewingSync(sessionId: string): Promise<void> {
+  return loadWorkspaceTabs()
+    .then((tabs) => {
+      tabs.workspaceTabsSession(sessionId);
+    })
+    .catch(() => {
+      // Passive viewing marker sync fails silently; opening the panel retries.
+    });
+}
+
+/**
  * Show the session's shell or side chat tab, the selected one first, as the session menu's
  * Shells and Side chats do; with none open, a New tab to start or choose one in.
  */

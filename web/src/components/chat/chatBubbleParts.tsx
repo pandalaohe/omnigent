@@ -145,6 +145,7 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/components/SessionImage";
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
 import { EditSentMessageContext } from "@/components/chat/editSentMessage";
+import { lookupSentViewingSource } from "@/lib/activeViewingTarget";
 import { buildMessageDeepLink } from "@/lib/messageDeepLink";
 import { copyText } from "@/lib/clipboard";
 import { copyMarkdown } from "@/lib/copyMarkdown";
@@ -409,6 +410,8 @@ export function buildPendingBubbles(
       ...(sendingSinceMs === undefined ? {} : { sendingSinceMs }),
       ...(p.uploadProgress ? { uploadProgress: p.uploadProgress } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
+      ...(p.stableId ? { stableId: p.stableId } : {}),
+      ...(p.viewingSource ? { viewingSource: p.viewingSource } : {}),
       content: p.content,
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
@@ -1633,11 +1636,24 @@ function UserBubble({
                   tooltip="Edit and resend"
                   size="icon-xxs"
                   className="max-md:size-8"
-                  onClick={() =>
+                  onClick={() => {
+                    const bubbleText = isShellCommand ? text : userMessageBody(bubble.content);
+                    const tracked = isShellCommand
+                      ? null
+                      : (bubble.viewingSource ??
+                        lookupSentViewingSource(sessionId, [
+                          bubble.itemId,
+                          bubble.webStableId,
+                          bubble.stableKey,
+                          bubble.stableId,
+                        ]));
+                    const viewingSource =
+                      tracked && bubbleText.includes(tracked.generatedMarker) ? tracked : null;
                     editSentMessage({
-                      text: isShellCommand ? text : userMessageBody(bubble.content),
-                    })
-                  }
+                      text: bubbleText,
+                      ...(viewingSource ? { viewingSource } : {}),
+                    });
+                  }}
                   componentId="chat.message.edit_user"
                 >
                   <PencilIcon size={14} />

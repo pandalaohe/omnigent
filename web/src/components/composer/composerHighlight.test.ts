@@ -5,6 +5,7 @@ import { supportsNativeShellInput } from "@/lib/harnessSetup";
 import {
   SHELL_MENTION_REFUSAL,
   composerHighlightSplit,
+  hasNativeShellPrefix,
   splitKnownSlashCommand,
   splitNativeShellCommand,
   useComposerHighlight,
@@ -361,5 +362,23 @@ describe("supportsNativeShellInput", () => {
     [null, false],
   ])("%s -> %s", (harness, expected) => {
     expect(supportsNativeShellInput(harness)).toBe(expected);
+  });
+});
+
+describe("hasNativeShellPrefix", () => {
+  it.each([
+    ["codex-native", "!", true],
+    ["codex-native", "!   \n", true],
+    ["codex-native", "\x1c!", true],
+    ["codex-native", "!git status", true],
+    ["codex-native", "!!escaped", false],
+    ["codex-native", "> quote\n\n!git status", false],
+    ["claude-native", "!", true],
+    ["claude-native", "\x05!", true],
+    ["claude-native", "!!cmd", true],
+    ["claude-sdk", "!cmd", false],
+    [null, "!cmd", false],
+  ])("%s on %j -> %s", (harness, value, expected) => {
+    expect(hasNativeShellPrefix(value, harness)).toBe(expected);
   });
 });

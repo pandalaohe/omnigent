@@ -7,6 +7,11 @@ export interface UnsentSend {
   stableId: string;
   text: string;
   replyDraft?: StoredReplyDraft;
+  /** Wire-sent payload when a `[Viewing: ...]` suffix was appended at send time. */
+  sentText?: string;
+  sentReplyDraft?: StoredReplyDraft;
+  /** True when the draft's one-shot composer `✕` dismissal was active at send time. */
+  viewingDismissed?: boolean;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
 }
@@ -16,6 +21,9 @@ export interface RestoredSend {
   stableId: string;
   text: string;
   replyDraft?: StoredReplyDraft;
+  sentText?: string;
+  sentReplyDraft?: StoredReplyDraft;
+  viewingDismissed?: boolean;
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -36,13 +44,32 @@ if (typeof window !== "undefined") {
   });
 }
 
+function parseViewingFields(
+  entry: object,
+): Pick<UnsentSend, "sentText" | "sentReplyDraft" | "viewingDismissed"> {
+  const { sentText, sentReplyDraft, viewingDismissed } = entry as {
+    sentText?: unknown;
+    sentReplyDraft?: unknown;
+    viewingDismissed?: unknown;
+  };
+  const parsedSent =
+    typeof sentText === "string"
+      ? readComposerDraft({ text: sentText, replyDraft: sentReplyDraft })
+      : undefined;
+  return {
+    ...(parsedSent ? { sentText: parsedSent.text } : {}),
+    ...(parsedSent?.replyDraft ? { sentReplyDraft: parsedSent.replyDraft } : {}),
+    ...(viewingDismissed === true ? { viewingDismissed: true } : {}),
+  };
+}
+
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
   const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId };
+  return { ...draft, stableId, authorId, ...parseViewingFields(entry) };
 }
 
 function parseRestored(entry: unknown): RestoredSend | null {
@@ -50,7 +77,7 @@ function parseRestored(entry: unknown): RestoredSend | null {
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
   const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId };
+  return { ...draft, stableId, authorId, ...parseViewingFields(entry) };
 }
 
 function parseQueue(entry: unknown): UnsentSend[] | null {

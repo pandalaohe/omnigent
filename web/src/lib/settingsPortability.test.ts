@@ -53,6 +53,11 @@ import {
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
 } from "./workspaceTabPreferences";
+import {
+  FILE_BROWSER_STORAGE_KEY,
+  useSendViewingMarker,
+  writeSendViewingMarker,
+} from "./fileBrowserPreferences";
 
 beforeEach(() => {
   localStorage.clear();
@@ -321,6 +326,25 @@ it("carries hidden session-row quick actions through export and import to a moun
   const exported = collectSettings()!;
   expect(exported.settings[SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY]).toBe("false");
   const { result } = renderHook(() => useSessionRowQuickActions());
+  expect(result.current).toBe(false);
+
+  act(() => {
+    applyImportedSettings({ version: 1, settings: {} });
+  });
+  expect(result.current).toBe(true);
+  act(() => {
+    applyImportedSettings(exported);
+  });
+  expect(result.current).toBe(false);
+});
+
+it("carries file_browser viewing marker preference through export and import", () => {
+  writeSendViewingMarker(false);
+  const exported = collectSettings()!;
+  expect(exported.settings[FILE_BROWSER_STORAGE_KEY]).toBe(
+    JSON.stringify({ sendViewingMarker: false }),
+  );
+  const { result } = renderHook(() => useSendViewingMarker());
   expect(result.current).toBe(false);
 
   act(() => {

@@ -2,6 +2,7 @@
 // that shows it, leaving the transcript unchanged.
 import { createContext, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import type { SentViewingSource } from "@/lib/activeViewingTarget";
 import {
   Dialog,
   DialogContent,
@@ -16,6 +17,8 @@ import { showToast } from "@/components/ui/toast";
 export interface SentMessage {
   /** The text as sent, with its file and session mention markers. */
   text: string;
+  /** Pre-marker authored payload recorded when `[Viewing: ...]` was generated at send time. */
+  viewingSource?: SentViewingSource;
 }
 
 /**
@@ -40,8 +43,8 @@ export function useEditSentMessage({
   target: string | null;
   canAccept: () => boolean;
   hasDraft: () => boolean;
-  /** Replace the composer's draft, attachments included, with ``text``. */
-  loadText: (text: string) => void;
+  /** Replace the composer's draft, attachments included, with ``message``. */
+  loadText: (text: string, message?: SentMessage) => void;
   focusComposer: () => void;
 }): { editMessage: (message: SentMessage) => void; confirmDialog: ReactNode } {
   const [pending, setPending] = useState<{ target: string | null; message: SentMessage } | null>(
@@ -60,7 +63,7 @@ export function useEditSentMessage({
       return;
     }
     loadedRef.current = true;
-    latest.loadText(message.text);
+    latest.loadText(message.text, message);
   }, []);
 
   const editMessage = useCallback(

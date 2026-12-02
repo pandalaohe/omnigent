@@ -1,3 +1,4 @@
+import type { SentViewingSource } from "./activeViewingTarget";
 import type { PendingUploadProgress } from "@/store/chatStore";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
@@ -241,6 +242,12 @@ export type Bubble =
        * optimistic→committed swap (no remount/flink).
        */
       stableKey?: string;
+      /** Client stable send id on pending sends before itemId is assigned. */
+      stableId?: string;
+      /** Native mirror's web send id when hydrated from committed history. */
+      webStableId?: string;
+      /** Pre-marker authored payload when `[Viewing: ...]` was generated at send time. */
+      viewingSource?: SentViewingSource;
       /** The server marked this message as a runtime notice. */
       runtimeNotice?: true;
     }
@@ -982,6 +989,10 @@ function walkBubbles(
         // Carry the optimistic temp id (when promoted) so bubbleKey holds
         // steady across the optimistic→committed swap — no remount/flink.
         stableKey: b.type === "user_message" ? b.stableKey : undefined,
+        ...(b.type === "user_message" && b.ctx.webStableId
+          ? { webStableId: b.ctx.webStableId }
+          : {}),
+        ...(b.type === "user_message" && b.viewingSource ? { viewingSource: b.viewingSource } : {}),
         ...(b.type === "user_message" && b.runtimeNotice ? { runtimeNotice: true as const } : {}),
       });
       if (chipIndexes !== undefined) {
@@ -2181,6 +2192,9 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||
       a.stableKey !== b.stableKey ||
+      a.stableId !== b.stableId ||
+      a.webStableId !== b.webStableId ||
+      a.viewingSource !== b.viewingSource ||
       a.shellCommand !== b.shellCommand ||
       a.content.length !== b.content.length
     )
