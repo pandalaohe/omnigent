@@ -10679,7 +10679,9 @@ def test_local_agent_bundle_unsupported_platform_uses_legacy_baseline(
 
     monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
     source = tmp_path / "helper.yaml"
-    source.write_text("name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n")
+    source.write_text(
+        "name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
+    )
 
     payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
 

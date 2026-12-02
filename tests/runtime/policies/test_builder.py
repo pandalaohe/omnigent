@@ -141,6 +141,21 @@ _CODEX = "codex-native"
 _CURSOR = "cursor-native"
 _DEVIN = "devin-native"
 _PI = "pi-native"
+_SDK_PI = "pi"
+
+
+def _required_policy_names(scheduled: str) -> list[str]:
+    """The scheduled choice plus the fork's other mandatory approval guards."""
+    return [
+        "__ask_on_add_policy",
+        scheduled,
+        "__ask_on_terminal_agent_access",
+        "__ask_on_host_restart",
+        "__ask_on_standing_approval_grant",
+        "__ask_on_instruction_layer_update",
+        "__ask_on_project_settings_update",
+        "__ask_on_session_choice_update",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -172,8 +187,8 @@ _PI = "pi-native"
         (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
         # Pi has no tool approval of its own.
         (_PI, {}, [], False),
-        # A session another session or an automation started: the starting agent
-        # picked its mode, so it keeps the review.
+        (_SDK_PI, {}, [], False),
+        # Session origin adds no anti-tamper review under the fork baseline.
         (
             _CLAUDE,
             {
@@ -181,20 +196,20 @@ _PI = "pi-native"
                 CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
             },
             PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
-            True,
+            False,
         ),
         (
             _CLAUDE,
             {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
             PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
-            True,
+            False,
         ),
-        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], False),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
             PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
-            True,
+            False,
         ),
     ],
 )
@@ -209,8 +224,8 @@ def test_scheduled_task_review_follows_the_session_mode(
     """The scheduled-task review gives way to its check when the session's harness doesn't ask.
 
     That is a mode that skips approval, an automatic mode, or Pi, which has no tool
-    approval of its own, in a session a person started; any other mode keeps the
-    review. Adding a policy always asks.
+    approval of its own; any other mode keeps the review. Session origin adds no
+    anti-tamper review. Adding a policy always asks.
     """
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     conv = conversation_store.create_conversation(
@@ -224,7 +239,7 @@ def test_scheduled_task_review_follows_the_session_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    assert [p.spec.name for p in engine.policies] == _required_policy_names(scheduled)
 
 
 @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
@@ -248,14 +263,14 @@ def test_a_wrapper_only_claude_session_follows_its_live_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    assert [p.spec.name for p in engine.policies] == _required_policy_names(scheduled)
 
 
-def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+def test_a_sub_agent_in_auto_mode_uses_the_scheduled_task_check(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks."""
+    """A sub-agent's origin adds no anti-tamper scheduling review."""
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     parent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(
@@ -269,10 +284,9 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
         conversation_id=child.id,
         conversation_store=conversation_store,
     )
-    assert [p.spec.name for p in engine.policies] == [
-        "__ask_on_add_policy",
-        "__ask_on_scheduled_task_change",
-    ]
+    assert [p.spec.name for p in engine.policies] == _required_policy_names(
+        "__check_scheduled_task_change"
+    )
 
 
 def test_build_with_empty_guardrails_block(

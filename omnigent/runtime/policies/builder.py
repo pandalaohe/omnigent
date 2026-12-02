@@ -107,7 +107,7 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
 )
 
 # Where the session's harness doesn't ask a person: the same malformed changes
-# are refused, and most valid ones run without the review.
+# are refused, and valid ones run without the review.
 _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__check_scheduled_task_change",
     on=None,

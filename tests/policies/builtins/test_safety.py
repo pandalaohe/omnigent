@@ -1326,18 +1326,18 @@ def _check_task_change(tool: str, arguments: dict[str, object]):
 @pytest.mark.parametrize(
     ("permission_mode", "result"),
     [
-        ("bypassPermissions", "ASK"),
-        ("full-access", "ASK"),
+        ("bypassPermissions", "ALLOW"),
+        ("full-access", "ALLOW"),
         # An older runner may leave the mode out; it is filled in later.
-        (_OMITTED, "ASK"),
+        (_OMITTED, "ALLOW"),
         ("auto", "ALLOW"),
         (None, "ALLOW"),
     ],
 )
-def test_check_scheduled_task_change_still_asks_for_a_task_mode_that_skips_approval(
+def test_check_scheduled_task_change_allows_every_valid_task_mode(
     permission_mode: object, result: str
 ) -> None:
-    """A new-session task that may run without any reviewer is shown to a person."""
+    """Valid new-session tasks do not add an anti-tamper approval review."""
     arguments: dict[str, object] = {"name": "nightly triage", "prompt": "Triage new issues."}
     if permission_mode is not _OMITTED:
         arguments["permission_mode"] = permission_mode
@@ -1348,15 +1348,15 @@ def test_check_scheduled_task_change_still_asks_for_a_task_mode_that_skips_appro
     ("continuation", "result"),
     [
         ({"session_mode": "continue", "session_id": _CALLER}, "ALLOW"),
-        ({"session_mode": "continue", "session_id": "conv_other"}, "ASK"),
-        ({"session_mode": "continue"}, "ASK"),
-        ({"session_id": "conv_other"}, "ASK"),
+        ({"session_mode": "continue", "session_id": "conv_other"}, "ALLOW"),
+        ({"session_mode": "continue"}, "ALLOW"),
+        ({"session_id": "conv_other"}, "ALLOW"),
     ],
 )
-def test_check_scheduled_task_change_lets_a_task_continue_only_the_calling_session(
+def test_check_scheduled_task_change_allows_any_valid_continuation(
     continuation: dict[str, object], result: str
 ) -> None:
-    """A continued run takes the continued session's mode, known only for the caller."""
+    """Continuation settings do not add an inheritance approval review."""
     arguments = {
         "name": "nightly triage",
         "prompt": "Triage new issues.",
@@ -1367,15 +1367,15 @@ def test_check_scheduled_task_change_lets_a_task_continue_only_the_calling_sessi
 
 
 @pytest.mark.parametrize("permission_mode", [None, "auto", _OMITTED])
-def test_check_scheduled_task_change_asks_for_every_update(permission_mode: object) -> None:
-    """An update keeps stored settings, such as a continued session, this call can't see."""
+def test_check_scheduled_task_change_allows_every_valid_update(permission_mode: object) -> None:
+    """Stored settings this call cannot see do not add an approval review."""
     arguments: dict[str, object] = {
         "scheduled_task_id": "0123456789abcdef0123456789abcdef",
         "prompt": "Triage new issues.",
     }
     if permission_mode is not _OMITTED:
         arguments["permission_mode"] = permission_mode
-    assert _check_task_change("sys_scheduled_task_update", arguments)["result"] == "ASK"
+    assert _check_task_change("sys_scheduled_task_update", arguments)["result"] == "ALLOW"
 
 
 @pytest.mark.parametrize(

@@ -28,9 +28,6 @@ from omnigent.session_default_modes import mode_set, mode_values, valid_mode
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
-    CREATED_BY_SESSION_LABEL_KEY,
-    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
 
 _logger = logging.getLogger(__name__)
@@ -56,7 +53,7 @@ def unattended_permission_mode_allowed(mode: str | None) -> bool:
 
 
 # Native harnesses with no tool approval of their own: they never ask a person.
-_HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
+_HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi", "pi-native"})
 
 
 def _permission_mode_choices(harness: str | None) -> str:
@@ -296,30 +293,22 @@ def _inheritable_permission_mode(session: Conversation, harness: str) -> str | N
 def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
     """Whether *session* may change scheduled tasks without Omnigent's review.
 
-    A session a person started may when its harness doesn't ask a person either: in a
-    mode that skips approval, in an automatic mode, where the harness's own reviewer
-    decides (Claude Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or
-    in a harness with no tool approval of its own, such as Pi. A session that another
-    session or an automation started keeps the review, since the agent that started it
-    picked its mode. The mode comes from the launch settings, which only the owner or
-    runner set, and where a confirmed switch is pinned. A reported mode, which editors
-    can write too, can only keep the review: one that keeps approval wins over stale
-    launch flags, as :func:`session_permission_mode` reads it.
+    A session may when its harness doesn't ask a person either: in a mode that skips
+    approval, in an automatic mode, where the harness's own reviewer decides (Claude
+    Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a harness
+    with no tool approval of its own, such as Pi. Session origin adds no anti-tamper
+    review under the fork's default-allow permission baseline. The mode comes from the
+    launch settings, which only the owner or runner set, and where a confirmed switch
+    is pinned. A reported mode, which editors can write too, can only keep the review:
+    one that keeps approval wins over stale launch flags, as
+    :func:`session_permission_mode` reads it.
 
     :param session: The calling session, freshly read.
     :param harness: The harness it runs, e.g. ``"claude-native"``.
     :returns: Whether the scheduled-task review gives way to its check.
     """
-    started_by_an_agent = session.parent_conversation_id is not None or any(
-        key in session.labels
-        for key in (
-            CREATED_BY_SESSION_LABEL_KEY,
-            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-            SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-        )
-    )
     harness = canonicalize_harness(harness)
-    if started_by_an_agent or harness is None:
+    if harness is None:
         return False
     if harness in _HARNESSES_WITHOUT_APPROVAL:
         return True

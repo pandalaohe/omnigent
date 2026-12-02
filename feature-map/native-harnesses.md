@@ -118,7 +118,7 @@ implements them separately, so a fix for one harness does not reach the others.
   Claude runs Omnigent's timer and journal tools, and scheduled-task create and
   update, without its own prompt or auto-mode check; Omnigent's policies still
   apply to them. In a session a person started in auto or in a mode that skips
-  approval, the scheduled-task review allows some changes without asking (see
+  approval, the scheduled-task review allows valid changes without asking (see
   `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
