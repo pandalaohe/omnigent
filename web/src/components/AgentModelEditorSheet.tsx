@@ -46,7 +46,10 @@ export interface AgentModelEditorSheetProps {
   initialHostId?: string;
   catalogs: readonly CallingDefaultsCatalogRow[];
   syncingCatalogs?: boolean;
-  onSyncModels?: (hostId: string | undefined, harness: string) => Promise<void>;
+  onSyncModels?: (
+    hostId: string | undefined,
+    harness: string,
+  ) => Promise<readonly CallingDefaultsCatalogRow[]>;
   onSaveDocument: (document: AgentControlsDocument) => Promise<void>;
 }
 
@@ -347,6 +350,12 @@ export function AgentModelEditorSheet({
     [onSaveDocument],
   );
 
+  const selectedHost = hosts.find((host) => host.host_id === selectedHostId) ?? null;
+  const syncUnavailable =
+    selectedHost === null ||
+    selectedHost.status !== "online" ||
+    selectedHost.configured_harnesses?.[harness] !== true;
+
   const selectedCatalog = useMemo(
     () => catalogs.find((row) => row.host_id === selectedHostId && row.harness === harness) ?? null,
     [catalogs, selectedHostId, harness],
@@ -392,12 +401,26 @@ export function AgentModelEditorSheet({
   const isCustomized = mapEntries.length > 0 || Boolean(agent?.model_customized);
 
   const handleSync = async () => {
-    if (!onSyncModels) return;
+    if (!onSyncModels || syncUnavailable) return;
     setLocalSyncing(true);
     setSyncStatus(null);
+    const previousFetchedAt = selectedCatalog?.fetched_at ?? null;
     try {
-      await onSyncModels(selectedHostId || undefined, harness);
-      setSyncStatus({ kind: "saved", text: interfaceText("agentControlsModelSynced") });
+      const rows = await onSyncModels(selectedHostId || undefined, harness);
+      const refreshed = rows.find(
+        (row) => row.host_id === selectedHostId && row.harness === harness,
+      );
+      const didRefresh =
+        refreshed !== undefined &&
+        !refreshed.stale &&
+        !refreshed.error &&
+        refreshed.fetched_at !== null &&
+        (previousFetchedAt === null || refreshed.fetched_at > previousFetchedAt);
+      setSyncStatus(
+        didRefresh
+          ? { kind: "saved", text: interfaceText("agentControlsModelSynced") }
+          : { kind: "error", text: interfaceText("agentControlsModelSyncFailed") },
+      );
     } catch (error) {
       setSyncStatus({
         kind: "error",
@@ -459,9 +482,7 @@ export function AgentModelEditorSheet({
     try {
       await enqueueDocumentUpdate((next) => {
         if (next.agents?.[harness]) {
-          const agentCopy = { ...next.agents[harness] };
-          delete agentCopy.model;
-          next.agents[harness] = agentCopy;
+          next.agents = withoutKey(next.agents, harness);
         }
         next.failures = withoutModelFailures(next.failures, harness, (entryId) =>
           entryId.startsWith("model:"),
@@ -525,9 +546,12 @@ export function AgentModelEditorSheet({
                   variant="outline"
                   size="sm"
                   className="mt-4 shrink-0"
-                  disabled={localSyncing || syncingCatalogs || !selectedHostId}
+                  disabled={localSyncing || syncingCatalogs || !selectedHostId || syncUnavailable}
                   onClick={() => void handleSync()}
                   data-testid="agent-model-sync-button"
+                  title={
+                    syncUnavailable ? interfaceText("agentControlsModelSyncUnavailable") : undefined
+                  }
                 >
                   <RefreshCwIcon
                     className={cn(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -148,14 +149,21 @@ async def prepare_create_inference(
 
 
 async def validate_saved_selection(
-    request: Request, conversation: Conversation, model: str | None
+    request: Request,
+    conversation: Conversation,
+    model: str | None,
+    *,
+    resolve_selection: Callable[[str | None, dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> str | None:
-    """Recheck availability using saved provider/credential identity, never current defaults."""
+    """Recheck availability after resolving the effective saved selection."""
     snapshot = conversation.inference_snapshot
     if not configured_snapshot(snapshot):
         return model
     catalog = await inference_service(request).catalog(snapshot)
-    return selected_catalog_model(catalog, model)
+    selected = model or catalog.get("default_model")
+    if resolve_selection is not None:
+        selected = await resolve_selection(selected, catalog)
+    return selected_catalog_model(catalog, selected)
 
 
 def create_sandbox_inference_router(

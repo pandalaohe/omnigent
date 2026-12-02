@@ -89,6 +89,8 @@
   "agentControlsModelSync": "同步模型",
   "agentControlsModelSyncing": "同步中…",
   "agentControlsModelSynced": "模型列表已更新",
+  "agentControlsModelSyncFailed": "此主机和 Agent 的模型列表未更新。",
+  "agentControlsModelSyncUnavailable": "此主机和 Agent 当前无法同步。",
   "agentControlsModelNoHosts": "暂无在线主机，可手动输入目标模型名称。",
   "agentControlsModelWhenAskedFor": "请求模型名",
   "agentControlsModelSend": "实际发送",

@@ -6306,8 +6306,8 @@ async def _dispatch_model_send(
         pytest.param(
             "antigravity-native",
             "claude-sonnet-4-6",
-            "claude-sonnet-4-6",
-            id="agy-cli-owns-its-catalog",
+            "system.ai.claude-sonnet-4-6",
+            id="agy-empty-map-keeps-base-normalization",
         ),
     ],
 )

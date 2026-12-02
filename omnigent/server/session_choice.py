@@ -1565,7 +1565,9 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
 
 def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...]:
     result = link._model_resolution
-    if result is None or (result.model == result.saved and result.outcome != "missing"):
+    if result is None or (
+        result.model == result.saved and result.outcome not in {"missing", "fallback"}
+    ):
         return ()
     return (
         {

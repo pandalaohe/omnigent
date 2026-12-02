@@ -1077,3 +1077,36 @@ async def test_same_harness_fork_validates_model_against_saved_policy(
         assert fork is not None and original is not None
         assert fork.model_override == expected
         assert fork.inference_snapshot == original.inference_snapshot
+
+
+async def test_configured_fork_maps_default_before_catalog_validation(env: _Env, db_uri):
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"requested/a": "resolved/b"}}}},
+        },
+    )
+    env.catalog.runtime_config["inference"]["harnesses"]["codex"] = {
+        "provider": "bifrost",
+        "default_model": "requested/a",
+        "model_allowlist": ["requested/a", "resolved/b"],
+    }
+    source_agent_id = await _builtin(env, "codex")
+    snapshot = await env.catalog.prepare("agent_sandbox", "codex", "local")
+    snapshot["catalog"]["default_model"] = "requested/a"
+    snapshot["catalog"]["models"] = [{"id": "resolved/b"}]
+    source = env.store.create_conversation(agent_id=source_agent_id, inference_snapshot=snapshot)
+
+    response = await env.client.post(
+        f"/v1/sessions/{source.id}/fork", json={"model_override": "default"}
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["model_override"] == "resolved/b"
+    assert response.json()["requested"] == "requested/a"

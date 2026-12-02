@@ -104,6 +104,16 @@ function isEffortOffered(
   return ladder.includes(effort);
 }
 
+/** Keep the requested default in the picker; create applies its rule once. */
+function requestedCallingModel(resolution: CallingDefaultsResolution): string | null {
+  const resolved = resolution.model;
+  if (resolved === null) return null;
+  for (const note of [...(resolution.notes ?? [])].reverse()) {
+    if (note.outcome === "mapped" && note.model === resolved && note.saved) return note.saved;
+  }
+  return resolved;
+}
+
 function quoted(value: string | null): string {
   return value === null ? "the default" : `"${value}"`;
 }
@@ -210,23 +220,26 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     if (current.model === "" || isModelOffered(catalog, current.model)) {
       model = current.model === "" ? null : current.model;
     } else {
-      model = resolution.model;
+      model = requestedCallingModel(resolution);
       modelFromResolution = true;
       notices.push(modelNotice(current.model, model, hostLabel));
     }
   } else if (carryModel !== null && isModelOffered(catalog, carryModel)) {
     model = carryModel;
   } else {
-    model = resolution.model;
+    model = requestedCallingModel(resolution);
     modelFromResolution = true;
   }
+  // Effort and speed belong to the concrete catalog row, while the visible
+  // and submitted model remains the requested id resolved above.
+  const catalogSelectionModel = modelFromResolution ? resolution.model : model;
 
   let effort: string | null;
   let effortFromResolution = false;
   if (touched.effort || (input.preserveAgent && current.effort !== "")) {
     if (
       current.effort === "" ||
-      isEffortOffered(catalog, resolution.harness, model, current.effort)
+      isEffortOffered(catalog, resolution.harness, catalogSelectionModel, current.effort)
     ) {
       effort = current.effort === "" ? null : current.effort;
     } else {
@@ -248,7 +261,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   const offered = (candidate: string | null | undefined) =>
     candidate == null || speedRows.length === 0
       ? (candidate ?? null)
-      : reconcileSpeed(candidate, speedRows, model);
+      : reconcileSpeed(candidate, speedRows, catalogSelectionModel);
   const speed = touched.speed
     ? current.speed === ""
       ? null

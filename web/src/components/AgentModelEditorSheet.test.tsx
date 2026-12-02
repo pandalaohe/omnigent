@@ -135,7 +135,7 @@ describe("AgentModelEditorSheet", () => {
   it("adds a new mapping rule, syncs selected host models, resets row, and resets agent", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
-    const onSync = vi.fn().mockResolvedValue(undefined);
+    const onSync = vi.fn().mockResolvedValue([{ ...CATALOGS[0]!, fetched_at: 1700000001 }]);
 
     const { rerender } = render(
       <AgentModelEditorSheet
@@ -196,7 +196,10 @@ describe("AgentModelEditorSheet", () => {
         document={{
           version: 1,
           agents: {
-            "antigravity-native": { model: { map: { "claude-opus": "custom-unlisted" } } },
+            "antigravity-native": {
+              model: { map: { "claude-opus": "custom-unlisted" } },
+              permission: { hidden: ["plan"] },
+            },
           },
         }}
         hosts={HOSTS}
@@ -209,6 +212,51 @@ describe("AgentModelEditorSheet", () => {
     await user.click(screen.getByTestId("agent-model-reset-agent"));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
     expect(onSave.mock.calls[1]![0]).toEqual({ version: 1 });
+  });
+
+  it("disables Sync offline and does not report a cached row as refreshed", async () => {
+    const user = userEvent.setup();
+    const onSync = vi.fn().mockResolvedValue(CATALOGS);
+    const baseProps = {
+      open: true,
+      onOpenChange: () => {},
+      harness: "antigravity-native",
+      agentName: "Antigravity",
+      agent: { ...SAMPLE_AGENT, model_map: {}, model_customized: false, model_failures: {} },
+      document: { version: 1 } as AgentControlsDocument,
+      catalogs: CATALOGS,
+      onSyncModels: onSync,
+      onSaveDocument: async () => {},
+    };
+    const { rerender } = render(<AgentModelEditorSheet {...baseProps} hosts={HOSTS} />);
+
+    await user.click(screen.getByTestId("agent-model-sync-button"));
+    expect(
+      await screen.findByText("Model list was not updated for this host and agent."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Model list updated")).not.toBeInTheDocument();
+
+    rerender(
+      <AgentModelEditorSheet
+        {...baseProps}
+        hosts={[{ ...HOSTS[0]!, status: "offline" }, HOSTS[1]!]}
+      />,
+    );
+    expect(screen.getByTestId("agent-model-sync-button")).toBeDisabled();
+    rerender(
+      <AgentModelEditorSheet
+        {...baseProps}
+        hosts={[
+          {
+            ...HOSTS[0]!,
+            configured_harnesses: { "antigravity-native": "needs-auth" },
+          },
+          HOSTS[1]!,
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("agent-model-sync-button")).toBeDisabled();
+    expect(onSync).toHaveBeenCalledTimes(1);
   });
 
   it("renders bottom-sheet layout on 390px mobile viewports and resets individual rows", async () => {

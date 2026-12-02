@@ -463,8 +463,9 @@ export function CallingDefaultsSection() {
           catalogs={catalogs}
           syncingCatalogs={syncing}
           onSyncModels={async (hostId, harness) => {
-            await syncCallingDefaults(hostId ? { hostId, harness } : undefined);
+            const rows = await syncCallingDefaults(hostId ? { hostId, harness } : undefined);
             await reloadCatalogs();
+            return rows;
           }}
           onSaveDocument={saveAgentControlsDoc}
         />

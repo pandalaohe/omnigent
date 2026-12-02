@@ -37,6 +37,32 @@ def test_launch_preserves_qualified_model_and_accepts_explicit_provider_rename()
     assert (reverse.model, reverse.row_id, reverse.outcome) == ("old/x", "old/x", "renamed")
 
 
+def test_missing_mapped_target_keeps_original_and_does_not_remap_on_resume():
+    context = ResolutionContext(
+        "host-a",
+        {"codex": {"models": [{"id": "original-model"}]}},
+        controls={
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"original-model": "retired-model"}}}},
+        },
+    )
+    result = context.resolve("codex", "original-model", "session")
+    assert (result.model, result.outcome) == ("original-model", "fallback")
+    assert context.notes[0].saved == context.notes[0].model == "original-model"
+
+    from omnigent.server.model_resolution import prior_resolution_selections
+
+    mapped, fallbacks = prior_resolution_selections(context.labels())
+    resumed = ResolutionContext(
+        "host-a",
+        {"codex": {"models": [{"id": "original-model"}]}},
+        controls=context.controls,
+        prior_mapped_notes=mapped,
+        prior_fallback_notes=fallbacks,
+    )
+    assert resumed.resolve("codex", "original-model", "session").outcome == "fallback"
+
+
 def test_missing_is_a_note_not_a_changed_launch_and_notes_fit_label_columns():
     context = ResolutionContext("host-a", {"pi-native": {"models": [{"id": "other/y"}]}})
     for index in range(4):
@@ -864,3 +890,76 @@ def test_mutate_session_resolution_notes_is_atomic_on_group():
     assert applied_changes[0].deletes  # excess chunk deleted atomically alongside upsert
     assert notes_from_labels(result) == [member_note]
     assert json.loads(result[RESOLUTION_LABEL])  # still decodable after atomic mutation
+
+
+async def test_native_model_rejection_retries_once_with_original_selection(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+):
+    from omnigent.entities import ErrorData
+    from omnigent.server.model_resolution import notes_from_labels, resolution_labels
+    from omnigent.server.routes._sessions.helpers import _NativeTerminalEnsureOutcome
+    from omnigent.server.routes._sessions.orchestration import (
+        _ensure_native_terminal_with_model_fallback,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        agent_id="ag_00000000000000000000000000000001",
+        model_override="retired-model",
+        labels=resolution_labels(
+            [
+                {
+                    "setting": "session",
+                    "saved": "original-model",
+                    "model": "retired-model",
+                    "outcome": "mapped",
+                    "host": "host-a",
+                }
+            ]
+        ),
+    )
+    attempted: list[str | None] = []
+
+    async def ensure(_client, _session_id, current, **_kwargs):
+        attempted.append(current.model_override)
+        if len(attempted) == 1:
+            return _NativeTerminalEnsureOutcome(
+                error=ErrorData(
+                    source="execution",
+                    code="harness_not_configured",
+                    message="The agent rejected the mapped model",
+                )
+            )
+        return _NativeTerminalEnsureOutcome(error=None)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        ensure,
+    )
+    retried, outcome = await _ensure_native_terminal_with_model_fallback(
+        object(),
+        conv.id,
+        conv,
+        store,
+        runner_router=None,
+        preferences_store=None,
+        permission_store=None,
+        agent_store=None,
+        agent_cache=None,
+    )
+
+    assert attempted == ["retired-model", "original-model"]
+    assert outcome.error is None
+    assert retried.model_override == "original-model"
+    saved = store.get_conversation(conv.id)
+    assert saved is not None and saved.model_override == "original-model"
+    assert notes_from_labels(saved.labels) == [
+        {
+            "setting": "session",
+            "saved": "original-model",
+            "model": "original-model",
+            "outcome": "fallback",
+            "host": "host-a",
+        }
+    ]

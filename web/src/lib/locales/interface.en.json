@@ -89,6 +89,8 @@
   "agentControlsModelSync": "Sync models",
   "agentControlsModelSyncing": "Syncing…",
   "agentControlsModelSynced": "Model list updated",
+  "agentControlsModelSyncFailed": "Model list was not updated for this host and agent.",
+  "agentControlsModelSyncUnavailable": "Sync is unavailable for this host and agent.",
   "agentControlsModelNoHosts": "No hosts connected — enter target model names manually.",
   "agentControlsModelWhenAskedFor": "When asked for",
   "agentControlsModelSend": "Send",

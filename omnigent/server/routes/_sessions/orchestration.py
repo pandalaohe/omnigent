@@ -10489,6 +10489,64 @@ async def _ensure_native_terminal_ready(
     return _native_terminal_failure_from_runner_response(resp, display_name=display_name)
 
 
+async def _ensure_native_terminal_with_model_fallback(
+    runner_client: httpx.AsyncClient,
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    runner_router: RunnerRouter | None,
+    preferences_store: Any | None,
+    permission_store: Any | None,
+    agent_store: Any | None,
+    agent_cache: Any | None,
+) -> tuple[Conversation, _NativeTerminalEnsureOutcome]:
+    """Retry one refused mapped launch with its original model selection."""
+    outcome = await _ensure_native_terminal_ready(
+        runner_client,
+        session_id,
+        conv,
+        runner_router=runner_router,
+    )
+    if outcome.error is None:
+        return conv, outcome
+    from omnigent.server.model_resolution import (
+        record_mapped_model_failure,
+        restore_mapped_model,
+    )
+
+    if preferences_store is not None:
+        try:
+            await asyncio.to_thread(
+                record_mapped_model_failure,
+                conv,
+                conversations=conversation_store,
+                permissions=permission_store,
+                preferences=preferences_store,
+                agents=agent_store,
+                agent_cache=agent_cache,
+                message=outcome.error.message,
+            )
+        except Exception:  # noqa: BLE001 — telemetry must not block launch fallback
+            _logger.warning(
+                "Could not mark the refused mapped model before restoring the original",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+    restored = await asyncio.to_thread(
+        restore_mapped_model, conv, conversations=conversation_store
+    )
+    if restored is None:
+        return conv, outcome
+    retry = await _ensure_native_terminal_ready(
+        runner_client,
+        session_id,
+        conv,
+        runner_router=runner_router,
+    )
+    return conv, retry
+
+
 async def _persist_native_terminal_failure(
     session_id: str,
     conv: Conversation,
@@ -13129,16 +13187,20 @@ async def _dispatch_session_event_to_runner_impl(
         # for syntactically valid user messages; assistant/system-shaped
         # inputs should still fail locally without creating terminals.
         await asyncio.to_thread(_build_native_terminal_message_event, conv, body)
-        ensure_outcome = (
-            _NativeTerminalEnsureOutcome(error=None)
-            if native_terminal_ready
-            else await _ensure_native_terminal_ready(
+        if native_terminal_ready:
+            ensure_outcome = _NativeTerminalEnsureOutcome(error=None)
+        else:
+            conv, ensure_outcome = await _ensure_native_terminal_with_model_fallback(
                 runner_client,
                 session_id,
                 conv,
+                conversation_store,
                 runner_router=runner_router,
+                preferences_store=preferences_store,
+                permission_store=permission_store,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
-        )
         if ensure_outcome.error is not None:
             if body.data.get("delivery_mode") == "steer":
                 raise SteerRefusedError(

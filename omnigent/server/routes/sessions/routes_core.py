@@ -4580,6 +4580,20 @@ def register_core_routes(
             if "reasoning_effort" not in explicit_fields and resolution.effort is not None:
                 updates["reasoning_effort"] = resolution.effort
             if updates:
+                # The calling-defaults resolver already applied model.map when
+                # it supplied this value. Carry its provenance onto the row so
+                # the shared post-create resolver cannot apply a chained rule.
+                if "model_override" in updates and resolution.notes:
+                    from omnigent.server.model_resolution import resolution_labels
+
+                    parsed_metadata = parsed_metadata.model_copy(
+                        update={
+                            "labels": {
+                                **parsed_metadata.labels,
+                                **resolution_labels(resolution.notes),
+                            }
+                        }
+                    )
                 parsed_metadata = parsed_metadata.model_copy(update=updates)
 
         inference_snapshot, inference_model = await prepare_create_inference(
@@ -7833,6 +7847,7 @@ def register_core_routes(
         mapped_model_owner: str | None = None
         mapped_model_harness: str | None = None
         mapped_model_prefs: Any | None = None
+        patch_model_resolution: Any | None = None
         clear_model = (
             isinstance(model_override, str)
             and model_override.strip().lower() in EFFORT_CLEAR_VALUES
@@ -7862,6 +7877,26 @@ def register_core_routes(
             )
             if conv_for_model is None:
                 raise _session_not_found()
+            patch_resolution_context = None
+
+            async def _resolve_patch_selection(
+                selected: str | None, catalog: dict[str, Any] | None = None
+            ) -> str | None:
+                nonlocal model_override, mapped_requested_model, patch_model_resolution
+                if selected is None or patch_resolution_context is None:
+                    return selected
+                if catalog is not None:
+                    patch_resolution_context.records = {
+                        mapped_model_harness or "": {"models": catalog.get("models", [])}
+                    }
+                resolution = patch_resolution_context.resolve(
+                    mapped_model_harness, selected, "patch"
+                )
+                patch_model_resolution = resolution
+                if resolution.outcome == "mapped":
+                    mapped_requested_model = resolution.saved
+                return resolution.model
+
             if not clear_model:
                 mapped_model_harness = await asyncio.to_thread(
                     _resolve_harness,
@@ -7872,8 +7907,8 @@ def register_core_routes(
                 )
                 mapped_model_prefs = getattr(request.app.state, "user_preferences_store", None)
                 if mapped_model_prefs is not None and mapped_model_harness:
-                    from omnigent.agent_controls import effective_controls as _patch_eff_controls
                     from omnigent.server.auth import RESERVED_USER_LOCAL
+                    from omnigent.server.model_resolution import resolution_context
                     from omnigent.server.session_collab import (
                         collab_owner_for as _patch_collab_owner,
                     )
@@ -7885,23 +7920,15 @@ def register_core_routes(
                         permission_store,
                     )
                     mapped_model_owner = owner_id_for_map or user_id or RESERVED_USER_LOCAL
-                    raw_patch_doc, patch_unreadable = await asyncio.to_thread(
-                        mapped_model_prefs.read_agent_controls, mapped_model_owner
+                    patch_resolution_context = await resolution_context(
+                        host=conv_for_model.host_id,
+                        owner=mapped_model_owner,
+                        preferences=mapped_model_prefs,
+                        catalogs=getattr(
+                            request.app.state, "host_model_catalog_cache_store", None
+                        ),
                     )
-                    if not patch_unreadable:
-                        candidate_mapped = _patch_eff_controls(
-                            mapped_model_harness, raw_patch_doc
-                        ).map_model(model_override)
-                        if candidate_mapped != model_override:
-                            try:
-                                candidate_mapped = validate_model_override(candidate_mapped)
-                            except ValueError as exc:
-                                raise OmnigentError(
-                                    f"invalid mapped model_override: {exc}",
-                                    code=ErrorCode.INVALID_INPUT,
-                                ) from exc
-                            mapped_requested_model = model_override
-                            model_override = candidate_mapped
+
             from omnigent.server.routes.sandbox_inference import (
                 configured_snapshot,
                 validate_saved_selection,
@@ -7909,10 +7936,15 @@ def register_core_routes(
 
             if configured_snapshot(conv_for_model.inference_snapshot):
                 model_override = await validate_saved_selection(
-                    request, conv_for_model, None if clear_model else model_override
+                    request,
+                    conv_for_model,
+                    None if clear_model else model_override,
+                    resolve_selection=(_resolve_patch_selection if not clear_model else None),
                 )
                 clear_model = False
             else:
+                if not clear_model:
+                    model_override = await _resolve_patch_selection(model_override)
                 await asyncio.to_thread(
                     _validate_session_model_selection,
                     conv_for_model,
@@ -9429,16 +9461,17 @@ def register_core_routes(
                         ]
                         if (
                             not clear_model
-                            and mapped_requested_model is not None
+                            and patch_model_resolution is not None
+                            and patch_model_resolution.outcome in {"mapped", "fallback"}
                             and updated.model_override is not None
-                            and updated.model_override != mapped_requested_model
+                            and updated.model_override == patch_model_resolution.model
                         ):
                             kept.append(
                                 ResolutionNote(
                                     setting="patch",
-                                    saved=mapped_requested_model,
-                                    model=updated.model_override,
-                                    outcome="mapped",
+                                    saved=patch_model_resolution.saved,
+                                    model=patch_model_resolution.model,
+                                    outcome=patch_model_resolution.outcome,
                                     host=updated.host_id or "",
                                 ).payload()
                             )
@@ -9763,6 +9796,46 @@ def register_core_routes(
             )
         assert base_agent is not None
 
+        from dataclasses import replace
+
+        target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
+        target_harness = (
+            target_native.harness
+            if target_native is not None
+            else await asyncio.to_thread(
+                _resolve_harness,
+                replace(source, agent_id=base_agent.id, harness_override=None, sub_agent_name=None)
+                if switching_agent
+                else source,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+        )
+        source_harness = await asyncio.to_thread(
+            _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
+        )
+        fork_model_harness = target_harness
+        if fork_model_harness == "acp":
+            from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
+
+            fork_model_harness = await asyncio.to_thread(
+                _create_resolved_harness,
+                base_agent,
+                None if switching_agent else source.harness_override,
+                agent_cache,
+            )
+        fork_controls_doc: dict[str, Any] | None = None
+        prefs_for_fork = getattr(request.app.state, "user_preferences_store", None)
+        if prefs_for_fork is not None:
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+
+            raw_fork_doc, fork_unreadable = await asyncio.to_thread(
+                prefs_for_fork.read_agent_controls,
+                user_id or RESERVED_USER_LOCAL,
+            )
+            if not fork_unreadable:
+                fork_controls_doc = raw_fork_doc
+
         if source.inference_snapshot is not None and switching_agent:
             from omnigent.harness_aliases import canonicalize_harness
             from omnigent.inference_config import resolve_bound_provider
@@ -9887,13 +9960,50 @@ def register_core_routes(
                 # aliases), so the fork falls back to the bound agent default.
                 clear_override_model = True
 
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.model_resolution import (
+            prior_resolution_selections,
+            resolution_context,
+        )
+
+        fork_model_resolution: Any | None = None
+        fork_prior_mapped, fork_prior_fallbacks = prior_resolution_selections(source.labels)
+        fork_resolution_context = await resolution_context(
+            host=(source.host_id if continue_source else body.host_id) or source.host_id,
+            owner=user_id or RESERVED_USER_LOCAL,
+            preferences=prefs_for_fork,
+            catalogs=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            prior_mapped_notes=fork_prior_mapped,
+            prior_fallback_notes=fork_prior_fallbacks,
+        )
+
+        async def _resolve_fork_selection(
+            selected: str | None, catalog: dict[str, Any] | None = None
+        ) -> str | None:
+            nonlocal fork_model_resolution
+            if selected is None or not fork_model_harness:
+                return selected
+            if catalog is not None:
+                fork_resolution_context.records = {
+                    fork_model_harness: {"models": catalog.get("models", [])}
+                }
+            fork_model_resolution = fork_resolution_context.resolve(
+                fork_model_harness, selected, "fork"
+            )
+            return fork_model_resolution.model
+
         if source_configured:
             selected_model = (
                 (None if clear_override_model else override_model)
                 if model_override_set
                 else source.model_override
             )
-            override_model = await validate_saved_selection(request, source, selected_model)
+            override_model = await validate_saved_selection(
+                request,
+                source,
+                selected_model,
+                resolve_selection=_resolve_fork_selection,
+            )
             clear_override_model = False
             model_override_set = True
 
@@ -10016,21 +10126,6 @@ def register_core_routes(
         ):
             extra_labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = override_launch_args[1]
 
-        from dataclasses import replace
-
-        target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
-        target_harness = (
-            target_native.harness
-            if target_native is not None
-            else await asyncio.to_thread(
-                _resolve_harness,
-                replace(source, agent_id=base_agent.id, harness_override=None, sub_agent_name=None)
-                if switching_agent
-                else source,
-                agent_store=agent_store,
-                agent_cache=agent_cache,
-            )
-        )
         from omnigent.server.permission_tiers import (
             PERMISSION_LABEL_KEYS,
             TIER_HARNESSES,
@@ -10042,9 +10137,6 @@ def register_core_routes(
             source_permission_tier,
         )
 
-        source_harness = await asyncio.to_thread(
-            _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
-        )
         source_managed = permission_tier_active(source_harness, source.labels)
         target_acp = is_acp_permission_harness(target_harness)
         target_managed = target_harness in TIER_HARNESSES or (
@@ -10061,69 +10153,72 @@ def register_core_routes(
                 "The target harness does not support permission tiers",
                 code=ErrorCode.INVALID_INPUT,
             )
-        fork_controls_doc: dict[str, Any] | None = None
-        prefs_for_fork = getattr(request.app.state, "user_preferences_store", None)
-        if prefs_for_fork is not None:
-            from omnigent.server.auth import RESERVED_USER_LOCAL
-
-            raw_fork_doc, fork_unreadable = await asyncio.to_thread(
-                prefs_for_fork.read_agent_controls,
-                user_id or RESERVED_USER_LOCAL,
+        if not source_configured:
+            selected_model = (
+                (None if clear_override_model else override_model)
+                if model_override_set
+                else (source.model_override if copy_model_settings else None)
             )
-            if not fork_unreadable:
-                fork_controls_doc = raw_fork_doc
-        if override_model is not None and not clear_override_model and fork_controls_doc:
-            from omnigent.agent_controls import effective_controls as _fork_model_controls
+            if selected_model is None:
+                from omnigent.server.routes._sessions.helpers import _resolve_llm_model
+
+                selected_model = await asyncio.to_thread(
+                    _resolve_llm_model,
+                    replace(
+                        source,
+                        agent_id=base_agent.id,
+                        model_override=None,
+                        harness_override=None if switching_agent else source.harness_override,
+                        sub_agent_name=None,
+                    ),
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+            resolved_fork_model = await _resolve_fork_selection(selected_model)
+            if fork_model_resolution is not None and fork_model_resolution.outcome in {
+                "mapped",
+                "fallback",
+                "renamed",
+                "substituted",
+                "pinned",
+            }:
+                override_model = resolved_fork_model
+                clear_override_model = False
+                model_override_set = True
+        if (
+            fork_model_resolution is not None
+            and fork_model_resolution.outcome
+            in {"mapped", "fallback", "renamed", "substituted", "pinned"}
+            and (
+                model_override_set
+                or clear_override_model
+                or fork_model_resolution.model != source.model_override
+            )
+        ):
             from omnigent.server.model_resolution import (
                 ResolutionNote,
                 _resolution_label_keys,
                 resolution_labels,
             )
 
-            fork_model_harness = target_harness
-            if target_harness == "acp":
-                from omnigent.server.routes._sessions.orchestration import (
-                    _create_resolved_harness,
+            dropped_label_keys_set.update(_resolution_label_keys(source.labels))
+            extra_labels.update(
+                resolution_labels(
+                    [
+                        ResolutionNote(
+                            setting="fork",
+                            saved=fork_model_resolution.saved,
+                            model=fork_model_resolution.model,
+                            outcome=fork_model_resolution.outcome,
+                            host=(
+                                (source.host_id if continue_source else body.host_id)
+                                or source.host_id
+                                or ""
+                            ),
+                        ).payload()
+                    ]
                 )
-
-                fork_model_harness = await asyncio.to_thread(
-                    _create_resolved_harness,
-                    base_agent,
-                    None if switching_agent else source.harness_override,
-                    agent_cache,
-                )
-            if fork_model_harness:
-                candidate_fork_model = _fork_model_controls(
-                    fork_model_harness, fork_controls_doc
-                ).map_model(override_model)
-                if candidate_fork_model != override_model:
-                    try:
-                        candidate_fork_model = validate_model_override(candidate_fork_model)
-                    except ValueError as exc:
-                        raise OmnigentError(
-                            f"invalid mapped model_override: {exc}",
-                            code=ErrorCode.INVALID_INPUT,
-                        ) from exc
-                    dropped_label_keys_set.update(_resolution_label_keys(source.labels))
-                    fork_note_host = (
-                        (source.host_id if continue_source else body.host_id)
-                        or source.host_id
-                        or ""
-                    )
-                    extra_labels.update(
-                        resolution_labels(
-                            [
-                                ResolutionNote(
-                                    setting="fork",
-                                    saved=override_model,
-                                    model=candidate_fork_model,
-                                    outcome="mapped",
-                                    host=fork_note_host,
-                                ).payload()
-                            ]
-                        )
-                    )
-                    override_model = candidate_fork_model
+            )
         if model_override_set or switching_agent:
             from omnigent.server.model_resolution import _resolution_label_keys
 

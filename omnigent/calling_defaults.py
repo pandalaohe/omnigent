@@ -339,7 +339,7 @@ def resolve_calling(
     notes = ()
     if evidence is not None:
         model = evidence.model
-        if evidence.model != evidence.saved or evidence.outcome == "missing":
+        if evidence.model != evidence.saved or evidence.outcome in {"missing", "fallback"}:
             notes = (
                 {
                     "setting": model_source,
@@ -734,7 +734,7 @@ def check_calling_defaults(
             project_name=project_name,
             row_id=resolution.model_resolution.row_id if resolution.model_resolution else None,
             allow_unknown_model=resolution.model_resolution is not None
-            and resolution.model_resolution.outcome == "missing",
+            and resolution.model_resolution.outcome in {"missing", "fallback"},
         )
     )
     return problems
