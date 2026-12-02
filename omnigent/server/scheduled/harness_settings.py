@@ -295,10 +295,11 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
 
     A session may when its harness doesn't ask a person either: in a mode that skips
     approval, in an automatic mode, where the harness's own reviewer decides (Claude
-    Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a harness
-    with no tool approval of its own, such as Pi. Session origin adds no anti-tamper
-    review under the fork's default-allow permission baseline. The mode comes from the
-    launch settings, which only the owner or runner set, and where a confirmed switch
+    Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a confirmed
+    Pi ``auto`` or ``full`` tier. Pi's user-chosen asking tiers keep the review. Session
+    origin adds no anti-tamper review under the fork's default-allow permission baseline.
+    The mode comes from the launch settings, which only the owner or runner set, and where
+    a confirmed switch
     is pinned. A reported mode, which editors can write too, can only keep the review:
     one that keeps approval wins over stale launch flags, as
     :func:`session_permission_mode` reads it.
@@ -311,7 +312,7 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     if harness is None:
         return False
     if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return True
+        return session_permission_mode(session, harness) in {"auto", "full"}
     mode = _launch_permission_mode(session, harness)
     if mode is None or session_permission_mode(session, harness) != mode:
         return False

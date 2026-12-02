@@ -26,6 +26,7 @@ from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
     note_unrecorded_legacy_run_session,
     session_permission_mode,
+    session_skips_scheduled_task_review,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
@@ -706,6 +707,28 @@ def test_session_permission_mode_reports_tier_vendor_and_sdk_labels(
         )
         is None
     )
+
+
+@pytest.mark.parametrize("harness", ["pi", "pi-native"])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("auto", True),
+        ("full", True),
+        ("ask", False),
+        ("plan", False),
+        ("accept-edits", False),
+        (None, False),
+    ],
+)
+def test_pi_scheduled_review_follows_the_confirmed_tier(
+    harness: str, mode: str | None, expected: bool
+) -> None:
+    """Pi auto/full skip the review; asking or unconfirmed tiers keep it."""
+    labels = {} if mode is None else {"omnigent.pi.permission_tier": mode}
+    session = SimpleNamespace(labels=labels, terminal_launch_args=None)
+
+    assert session_skips_scheduled_task_review(session, harness) is expected
 
 
 _CUSTOM_HANDLER_CONFIG = yaml.dump(

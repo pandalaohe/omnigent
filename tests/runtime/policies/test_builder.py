@@ -185,9 +185,13 @@ def _required_policy_names(scheduled: str) -> list[str]:
         (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
         (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
         (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
-        # Pi has no tool approval of its own.
-        (_PI, {}, [], False),
-        (_SDK_PI, {}, [], False),
+        # Only confirmed Pi auto/full tiers skip; asking tiers keep the review.
+        (_PI, {}, [], True),
+        (_SDK_PI, {}, [], True),
+        (_PI, {"omnigent.pi.permission_tier": "auto"}, [], False),
+        (_SDK_PI, {"omnigent.pi.permission_tier": "full"}, [], False),
+        (_PI, {"omnigent.pi.permission_tier": "plan"}, [], True),
+        (_SDK_PI, {"omnigent.pi.permission_tier": "accept-edits"}, [], True),
         # Session origin adds no anti-tamper review under the fork baseline.
         (
             _CLAUDE,
@@ -204,7 +208,15 @@ def _required_policy_names(scheduled: str) -> list[str]:
             PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
             False,
         ),
-        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], False),
+        (
+            _PI,
+            {
+                CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+                "omnigent.pi.permission_tier": "auto",
+            },
+            [],
+            False,
+        ),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
@@ -223,9 +235,9 @@ def test_scheduled_task_review_follows_the_session_mode(
 ) -> None:
     """The scheduled-task review gives way to its check when the session's harness doesn't ask.
 
-    That is a mode that skips approval, an automatic mode, or Pi, which has no tool
-    approval of its own; any other mode keeps the review. Session origin adds no
-    anti-tamper review. Adding a policy always asks.
+    That is a mode that skips approval, an automatic mode, or a confirmed Pi auto/full
+    tier; any other mode keeps the review. Session origin adds no anti-tamper review.
+    Adding a policy always asks.
     """
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     conv = conversation_store.create_conversation(
