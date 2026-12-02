@@ -11,52 +11,32 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any, BinaryIO, Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.responses import RangeNotSatisfiable
+from starlette.types import Receive, Scope, Send
 
-from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner.native_attachments import (
-    CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
-    CAP_FILESYSTEM_ATTACHMENTS,
-)
 from omnigent.runner.resource_routes import _download_byte_range
-from omnigent.runtime.content_resolver import (
-    IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
-    ImageCompressionError,
-    _resolve_content_type,
-    attachment_delivery,
-    attachment_text_type_for_extension,
-    attachment_upload_limit,
-    compress_image_attachment,
-    image_filename_for_content_type,
-    image_needs_compression,
-)
 from omnigent.server.admin_list import AdminList
-from omnigent.server.auth import LEVEL_EDIT, AuthProvider, effective_admin
+from omnigent.server.auth import (
+    ADMIN_VIEW_COOKIE,
+    LEVEL_EDIT,
+    AuthProvider,
+    authentication_requires_identity,
+    effective_admin,
+)
 from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.routes._sessions.helpers import (
-    _attachment_disposition,
-    _enforce_filesystem_attachment_policy,
-    _filesystem_attachment_policy,
-    _publish_and_persist_resource_event,
-    _stored_file_to_resource,
-    require_filesystem_attachment_runtime,
-)
+from omnigent.server.routes._sessions.helpers import _attachment_disposition
 from omnigent.server.routes.sessions.routes_resources import (
     _FILE_STREAM_CHUNK_BYTES,
-    _attachment_upload_lock,
-    _delete_failed_upload,
     _UploadBodyLimitRoute,
+    store_session_attachment,
 )
-from omnigent.server.server_config import (
-    attachment_limits,
-    filesystem_attachment_upload_limit,
-)
-from omnigent.server.shared_folders import SharedFoldersService
+from omnigent.server.server_config import filesystem_attachment_upload_limit
+from omnigent.server.shared_folders import SharedFoldersService, StagedUpload, _etag_from_stat
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.file_store import FileStore
@@ -97,22 +77,6 @@ class _ImportAttachmentRequest(BaseModel):
     session_id: str
 
 
-def _configured_limit_for_type(
-    content_type: str,
-    limits: dict[str, int | None],
-    fallback: int | None,
-) -> int | None:
-    if content_type.startswith("image/"):
-        key = "image_bytes"
-    elif content_type == "application/pdf":
-        key = "pdf_bytes"
-    elif content_type.startswith("text/") or fallback is not None:
-        key = "text_bytes"
-    else:
-        return fallback
-    return limits.get(key, fallback)
-
-
 def _format_byte_limit(limit: int) -> str:
     if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
         return f"{limit // (1024 * 1024)} MiB"
@@ -126,17 +90,17 @@ def _download_etag(fobj: BinaryIO) -> str | None:
         st = os.fstat(fobj.fileno())
     except (AttributeError, OSError, ValueError):
         return None
-    return f'"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}"'
+    return _etag_from_stat(st)
 
 
-async def _stream_upload_to_temp(
+async def _stream_upload_to_staged(
     file: UploadFile,
-    temp_path: Path,
+    staged: StagedUpload,
+    shared_folders: SharedFoldersService,
     per_file_limit: int | None,
 ) -> int:
-    """Stream an uploaded multipart file to *temp_path* while enforcing *per_file_limit*."""
+    """Stream an uploaded multipart file into *staged*'s open descriptor."""
     bytes_written = 0
-    fh = temp_path.open("wb")
     try:
         while True:
             chunk = await file.read(_FILE_STREAM_CHUNK_BYTES)
@@ -151,17 +115,10 @@ async def _stream_upload_to_temp(
                         f"{_format_byte_limit(per_file_limit)}"
                     ),
                 )
-            await asyncio.to_thread(fh.write, chunk)
-        await asyncio.to_thread(fh.flush)
+            await asyncio.to_thread(staged.write_chunk, chunk)
     except BaseException:
-        try:
-            fh.close()
-        finally:
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(shared_folders.abort_upload, staged)
         raise
-    else:
-        fh.close()
     return bytes_written
 
 
@@ -188,7 +145,11 @@ async def _build_download_response(
             headers={"ETag": response_etag, "Cache-Control": "no-store"},
         )
 
-    headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+    headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
     if response_etag is not None:
         headers["ETag"] = response_etag
 
@@ -244,8 +205,6 @@ async def _build_download_response(
         {
             "Content-Length": str(length),
             "Content-Disposition": _attachment_disposition(resolved.name),
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
         }
     )
     return StreamingResponse(
@@ -254,190 +213,6 @@ async def _build_download_response(
         media_type=media_type,
         headers=headers,
     )
-
-
-async def _store_imported_file(
-    *,
-    request: Request,
-    conv: Conversation,
-    session_id: str,
-    fobj: BinaryIO,
-    resolved: Path,
-    st: os.stat_result,
-    file_store: FileStore,
-    artifact_store: ArtifactStore,
-    conversation_store: ConversationStore,
-) -> dict[str, Any]:
-    """Validate and copy an opened shared file into *session_id*'s attachments."""
-    filename = resolved.name
-    size = st.st_size
-    policy = _filesystem_attachment_policy(request.app.state)
-    guessed_type, _ = mimetypes.guess_type(filename)
-    content_type = _resolve_content_type(guessed_type, filename)
-    delivery = attachment_delivery(filename, guessed_type, policy)
-    if delivery is None:
-        raise HTTPException(
-            status_code=415,
-            detail=(
-                f"Unsupported file type {content_type!r}; "
-                "enable filesystem attachments or upload a supported image, PDF, or text file."
-            ),
-        )
-
-    limits = attachment_limits()
-    filesystem_required = delivery == "filesystem"
-    base_type_limit = None if filesystem_required else attachment_upload_limit(content_type)
-    type_limit = (
-        None
-        if filesystem_required
-        else _configured_limit_for_type(content_type, limits, base_type_limit)
-    )
-    if type_limit is None and not filesystem_required:
-        text_fallback = attachment_text_type_for_extension(filename)
-        if text_fallback is not None:
-            content_type = text_fallback
-            type_limit = _configured_limit_for_type(
-                content_type, limits, attachment_upload_limit(content_type)
-            )
-        elif policy.all_types:
-            filesystem_required = True
-        else:
-            raise HTTPException(
-                status_code=415,
-                detail=f"Unsupported file type {content_type!r}",
-            )
-
-    use_filesystem = type_limit is None
-    if not use_filesystem and type_limit is not None and size > type_limit:
-        if policy.all_types or policy.matches(filename):
-            use_filesystem = True
-        else:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"File exceeds the maximum attachment size of {_format_byte_limit(type_limit)}"
-                ),
-            )
-
-    if use_filesystem:
-        require_filesystem_attachment_runtime(
-            host_id=conv.host_id,
-            runner_id=conv.runner_id,
-            host_registry=getattr(request.app.state, "host_registry", None),
-            tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
-            runner_router=getattr(request.app.state, "runner_router", None),
-            capability=(
-                CAP_FILESYSTEM_ATTACHMENTS
-                if filesystem_required
-                else CAP_FILESYSTEM_ATTACHMENT_DELIVERY
-            ),
-        )
-        per_file_limit = filesystem_attachment_upload_limit()
-        if per_file_limit is not None and size > per_file_limit:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"File exceeds the maximum upload size of {_format_byte_limit(per_file_limit)}"
-                ),
-            )
-        async with _attachment_upload_lock(session_id):
-            await asyncio.to_thread(
-                _enforce_filesystem_attachment_policy,
-                [filename],
-                session_id=session_id,
-                file_store=file_store,
-                sizes=[size],
-            )
-            stored = await asyncio.to_thread(
-                file_store.create,
-                filename,
-                size,
-                content_type,
-                session_id,
-                None,
-                None,
-                {"delivery": "filesystem"},
-            )
-            try:
-                await asyncio.to_thread(
-                    artifact_store.put_stream,
-                    stored.id,
-                    fobj,
-                    max_bytes=per_file_limit,
-                )
-            except ValueError as exc:
-                await asyncio.to_thread(
-                    _delete_failed_upload,
-                    file_store,
-                    artifact_store,
-                    session_id=session_id,
-                    file_id=stored.id,
-                )
-                raise HTTPException(status_code=413, detail=str(exc)) from exc
-            except Exception as exc:
-                await asyncio.to_thread(
-                    _delete_failed_upload,
-                    file_store,
-                    artifact_store,
-                    session_id=session_id,
-                    file_id=stored.id,
-                )
-                raise OmnigentError(
-                    "Failed to import file. Please try again.",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
-    else:
-        raw = await asyncio.to_thread(fobj.read)
-        final_filename = filename
-        final_content = raw
-        final_content_type = content_type
-        if image_needs_compression(len(raw), content_type):
-            try:
-                compressed, compressed_type, _ = await asyncio.to_thread(
-                    compress_image_attachment, raw, content_type
-                )
-            except ImageCompressionError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from exc
-            final_content = compressed
-            final_content_type = compressed_type
-            final_filename = image_filename_for_content_type(filename, compressed_type)
-        elif content_type.startswith("image/") and len(raw) > (
-            limits.get("image_bytes") or IMAGE_UNCOMPRESSED_UPLOAD_BYTES
-        ):
-            raise HTTPException(status_code=413, detail="Image exceeds maximum upload size")
-
-        stored = await asyncio.to_thread(
-            file_store.create,
-            final_filename,
-            len(final_content),
-            final_content_type,
-            session_id,
-        )
-        try:
-            await asyncio.to_thread(artifact_store.put, stored.id, final_content)
-        except Exception as exc:
-            await asyncio.to_thread(
-                _delete_failed_upload,
-                file_store,
-                artifact_store,
-                session_id=session_id,
-                file_id=stored.id,
-            )
-            raise OmnigentError(
-                "Failed to import file. Please try again.",
-                code=ErrorCode.INTERNAL_ERROR,
-            ) from exc
-
-    resource = _stored_file_to_resource(session_id, stored)
-    _publish_and_persist_resource_event(
-        session_id,
-        "session.resource.created",
-        stored.id,
-        "file",
-        conversation_store,
-        resource,
-    )
-    return resource
 
 
 def create_server_folders_router(
@@ -451,8 +226,6 @@ def create_server_folders_router(
     artifact_store: ArtifactStore | None = None,
 ) -> APIRouter:
     """Build the ``/v1/server-folders`` router (mounted only when configured)."""
-    router = APIRouter()
-    upload_router = APIRouter(route_class=_UploadBodyLimitRoute)
 
     def _require_configured() -> None:
         if not shared_folders.is_configured:
@@ -461,11 +234,15 @@ def create_server_folders_router(
     async def _require_admin(request: Request) -> str | None:
         _require_configured()
         user_id = get_user_id(request, auth_provider)
+        requires_identity = authentication_requires_identity(auth_provider)
+        if requires_identity and request.cookies.get(ADMIN_VIEW_COOKIE) == "off":
+            raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
         if permission_store is None:
-            if auth_provider is not None:
+            if requires_identity:
                 if user_id is None:
                     raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
-                if admin_list is not None and effective_admin(admin_list.is_admin(user_id)):
+                listed = admin_list.is_admin(user_id) if admin_list is not None else False
+                if effective_admin(listed):
                     return user_id
                 raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
             return user_id
@@ -477,6 +254,19 @@ def create_server_folders_router(
         if not effective_admin(is_admin):
             raise OmnigentError("Admin privileges required", code=ErrorCode.FORBIDDEN)
         return user_id
+
+    class _AuthorizedUploadRoute(_UploadBodyLimitRoute):
+        """Enforce origin and admin checks before FastAPI parses multipart data."""
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                request = Request(scope)
+                require_trusted_origin(request)
+                await _require_admin(request)
+            await super().handle(scope, receive, send)
+
+    router = APIRouter()
+    upload_router = APIRouter(route_class=_AuthorizedUploadRoute)
 
     @router.get("/server-folders")
     async def list_server_folders(
@@ -597,16 +387,8 @@ def create_server_folders_router(
             },
         )
 
-    @upload_router.post(
-        "/server-folders/{folder_id}/upload",
-        status_code=201,
-        dependencies=[Depends(require_trusted_origin), Depends(_require_admin)],
-    )
-    @upload_router.post(
-        "/server-folders/{folder_id}/upload/{relative_path:path}",
-        status_code=201,
-        dependencies=[Depends(require_trusted_origin), Depends(_require_admin)],
-    )
+    @upload_router.post("/server-folders/{folder_id}/upload", status_code=201)
+    @upload_router.post("/server-folders/{folder_id}/upload/{relative_path:path}", status_code=201)
     async def upload_to_server_folder(
         folder_id: str,
         file: Annotated[UploadFile, File()],
@@ -614,7 +396,7 @@ def create_server_folders_router(
         overwrite: Annotated[bool, Query()] = True,
     ) -> JSONResponse:
         try:
-            folder, rel_dest, temp_path, dest_path, created = await asyncio.to_thread(
+            staged = await asyncio.to_thread(
                 shared_folders.prepare_upload_target,
                 folder_id,
                 relative_path,
@@ -622,16 +404,16 @@ def create_server_folders_router(
                 overwrite=overwrite,
             )
             per_file_limit = filesystem_attachment_upload_limit()
-            bytes_written = await _stream_upload_to_temp(file, temp_path, per_file_limit)
-            entry = await asyncio.to_thread(
-                shared_folders.finalize_upload, folder, rel_dest, temp_path, dest_path
+            bytes_written = await _stream_upload_to_staged(
+                file, staged, shared_folders, per_file_limit
             )
+            entry, created = await asyncio.to_thread(shared_folders.finalize_upload, staged)
             return JSONResponse(
                 status_code=201,
                 content={
                     "object": "server_folder.upload_result",
                     "folder_id": folder_id,
-                    "path": rel_dest,
+                    "path": staged.rel_dest,
                     "created": created,
                     "bytes_written": bytes_written,
                     "entry": entry.to_dict(),
@@ -765,6 +547,11 @@ def create_server_folders_router(
                 status_code=503,
                 detail="Session attachment stores are unavailable",
             )
+        if authentication_requires_identity(auth_provider) and permission_store is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Session permission store is unavailable",
+            )
         access = await require_access_and_level(
             user_id,
             body.session_id,
@@ -782,16 +569,17 @@ def create_server_folders_router(
             shared_folders.open_download, folder_id, body.path
         )
         try:
-            resource = await _store_imported_file(
+            resource = await store_session_attachment(
                 request=request,
                 conv=conv,
                 session_id=body.session_id,
-                fobj=fobj,
-                resolved=resolved,
-                st=st,
+                filename=resolved.name,
+                declared_content_type=None,
+                stream=fobj,
                 file_store=file_store,
                 artifact_store=artifact_store,
                 conversation_store=conversation_store,
+                initial_size=st.st_size,
             )
         finally:
             with contextlib.suppress(OSError):

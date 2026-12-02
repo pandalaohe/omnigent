@@ -491,3 +491,220 @@ async def test_import_attachment_requires_admin_and_session_send_permission(
         listed = await env_admin.get("/v1/server-folders")
         assert listed.status_code == 200
         assert [item["alias"] for item in listed.json()["data"]] == ["env-share"]
+
+
+@pytest.mark.asyncio
+async def test_storeless_auth_view_cookie_and_import_permission_guard(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    (share_dir / "note.txt").write_text("hi", encoding="utf-8")
+
+    # Auth provider without permission_store: listed admin passes route gate, cookie off blocks it,
+    # and import-attachment refuses cleanly instead of skipping session ACLs.
+    app, conversation_store, file_store, _, _ = _build_test_app(
+        db_uri,
+        tmp_path,
+        shared_folders=[str(share_dir)],
+        admins=[_LISTED_ADMIN],
+        with_auth=False,
+    )
+    conv = conversation_store.create_conversation(title="storeless-session")
+    # Rebuild app carrying UnifiedAuthProvider without permission_store via direct create_app.
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts2"))
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    storeless_app = create_app(
+        agent_store=agent_store,
+        file_store=file_store,
+        conversation_store=conversation_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache2"),
+        permission_store=None,
+        auth_provider=UnifiedAuthProvider(source="header"),
+        admins=[_LISTED_ADMIN],
+        server_config={"shared_folders": [str(share_dir)]},
+    )
+    del app
+    fid = folder_id_for_root(share_dir.resolve())
+
+    async with _client(storeless_app, _LISTED_ADMIN) as listed:
+        assert (await listed.get("/v1/server-folders")).status_code == 200
+        denied_import = await listed.post(
+            f"/v1/server-folders/{fid}/import-attachment",
+            json={"path": "note.txt", "session_id": conv.id},
+        )
+        assert denied_import.status_code == 503
+
+    async with _client(
+        storeless_app,
+        _LISTED_ADMIN,
+        cookies={"omnigent_admin_view": "off"},
+    ) as view_off:
+        assert (await view_off.get("/v1/server-folders")).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_upload_rejects_unauth_and_origin_before_consuming_body(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    app, _, _, _, _ = _build_test_app(db_uri, tmp_path, shared_folders=[str(share_dir)])
+    fid = folder_id_for_root(share_dir.resolve())
+
+    # Set a tiny upload cap (32 B): if auth/origin ran after body checks or multipart parsing,
+    # this 2048 B body would fail with 413 instead of 401/403.
+    monkeypatch.setattr(
+        "omnigent.server.server_config.load_server_config",
+        lambda: {"attachment_max_upload_bytes": 32},
+    )
+    payload = {"file": ("huge.bin", b"z" * 2048, "application/octet-stream")}
+
+    async with _client(app, None) as anon:
+        assert (
+            await anon.post(f"/v1/server-folders/{fid}/upload", files=payload)
+        ).status_code == 401
+
+    async with _client(app, _USER) as member:
+        assert (
+            await member.post(f"/v1/server-folders/{fid}/upload", files=payload)
+        ).status_code == 403
+
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "https://trusted.example")
+    async with _client(app, _ADMIN) as admin:
+        bad_origin = await admin.post(
+            f"/v1/server-folders/{fid}/upload",
+            files=payload,
+            headers={"Origin": "https://evil.example"},
+        )
+        assert bad_origin.status_code == 403
+
+    assert list(share_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_download_416_carries_no_store_and_nosniff_headers(
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    (share_dir / "tiny.txt").write_text("abc", encoding="utf-8")
+    app, _, _, _, _ = _build_test_app(db_uri, tmp_path, shared_folders=[str(share_dir)])
+    fid = folder_id_for_root(share_dir.resolve())
+
+    async with _client(app, _ADMIN) as admin:
+        resp = await admin.get(
+            f"/v1/server-folders/{fid}/content/tiny.txt?download=true",
+            headers={"Range": "bytes=9999-"},
+        )
+        assert resp.status_code == 416
+        assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("content-range") == "bytes */3"
+
+
+@pytest.mark.asyncio
+async def test_import_attachment_unifies_animated_gif_file_cap_and_growing_quota(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import BinaryIO
+
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    # Two-frame GIF89a must route to filesystem delivery even when tiny.
+    anim_gif = (
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00"
+        b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00"
+        b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00"
+        b";"
+    )
+    (share_dir / "anim.gif").write_bytes(anim_gif)
+    (share_dir / "small.txt").write_text("0123456789", encoding="utf-8")
+    growing_path = share_dir / "growing.bin"
+    growing_path.write_bytes(b"A" * 10)
+    growing2_path = share_dir / "growing2.bin"
+    growing2_path.write_bytes(b"C" * 10)
+
+    app, conversation_store, file_store, artifact_store, permission_store = _build_test_app(
+        db_uri,
+        tmp_path,
+        shared_folders=[str(share_dir)],
+    )
+    assert permission_store is not None
+    conv = conversation_store.create_conversation(title="unified-import")
+    fid = folder_id_for_root(share_dir.resolve())
+
+    async with _client(app, _ADMIN) as admin:
+        # Animated GIF routes to filesystem (409 without runner, never inlined).
+        gif_resp = await admin.post(
+            f"/v1/server-folders/{fid}/import-attachment",
+            json={"path": "anim.gif", "session_id": conv.id},
+        )
+        assert gif_resp.status_code == 409
+
+        # Unified per-file cap applies to inline files too.
+        monkeypatch.setattr(
+            "omnigent.server.server_config.load_server_config",
+            lambda: {"filesystem_attachment_max_bytes": 5},
+        )
+        capped = await admin.post(
+            f"/v1/server-folders/{fid}/import-attachment",
+            json={"path": "small.txt", "session_id": conv.id},
+        )
+        assert capped.status_code == 413
+
+    # Bypass runtime runner check to exercise filesystem quota cap & growing-file accounting.
+    async def _allow_fs(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources.require_filesystem_attachment_support",
+        _allow_fs,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.server_config.load_server_config",
+        lambda: {"filesystem_attachment_max_total_bytes": 50},
+    )
+    real_put_stream = LocalArtifactStore.put_stream
+    append_bytes = b"B" * 22
+    active_path = growing_path
+
+    def _grow_during_stream(
+        store: LocalArtifactStore, key: str, fileobj: BinaryIO, *, max_bytes: int | None
+    ) -> int:
+        with active_path.open("ab") as fh:
+            fh.write(append_bytes)
+        return real_put_stream(store, key, fileobj, max_bytes=max_bytes)
+
+    monkeypatch.setattr(LocalArtifactStore, "put_stream", _grow_during_stream)
+
+    async with _client(app, _ADMIN) as admin:
+        # Grows 10 -> 32 bytes (<= 50 byte session quota): succeeds and records actual 32 bytes.
+        ok = await admin.post(
+            f"/v1/server-folders/{fid}/import-attachment",
+            json={"path": "growing.bin", "session_id": conv.id},
+        )
+        assert ok.status_code == 201, ok.text
+        stored_files = file_store.list(conv.id).data
+        assert len(stored_files) == 1
+        assert stored_files[0].bytes == 32
+        assert len(artifact_store.get(stored_files[0].id)) == 32
+
+        # Second import starts at 10 B (fits remaining 18 B pre-check) then grows to 32 B during
+        # put_stream: capped by remaining-byte quota (413) with no orphan blob or row kept.
+        active_path = growing2_path
+        too_big = await admin.post(
+            f"/v1/server-folders/{fid}/import-attachment",
+            json={"path": "growing2.bin", "session_id": conv.id},
+        )
+        assert too_big.status_code == 413
+        assert len(file_store.list(conv.id).data) == 1

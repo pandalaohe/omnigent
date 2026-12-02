@@ -4009,7 +4009,9 @@ def create_app(
     admin_view_supported = (
         authentication_requires_identity(auth_provider) and permission_store is not None
     )
-    if admin_view_supported:
+    if admin_view_supported or (
+        shared_folders_service.is_configured and authentication_requires_identity(auth_provider)
+    ):
         app.add_middleware(AdminViewMiddleware)
     # Give the tool-policy ASK gate (which forwards the native-terminal
     # approval popup from a parked-gate background task, off any

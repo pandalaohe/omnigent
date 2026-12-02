@@ -503,6 +503,31 @@ def _parse_shared_folder_entries(
     return parsed
 
 
+def _dir_and_ancestor_ids(path: Path) -> tuple[tuple[int, int] | None, frozenset[tuple[int, int]]]:
+    """Return ``((st_dev, st_ino), ancestor_ids)`` for existing path components."""
+    self_id: tuple[int, int] | None = None
+    try:
+        st = os.stat(path)
+    except OSError:
+        st = None
+    if st is not None and st.st_ino != 0:
+        self_id = (st.st_dev, st.st_ino)
+
+    ancestors: set[tuple[int, int]] = set()
+    cur = path.parent
+    while True:
+        try:
+            parent_st = os.stat(cur)
+        except OSError:
+            parent_st = None
+        if parent_st is not None and parent_st.st_ino != 0:
+            ancestors.add((parent_st.st_dev, parent_st.st_ino))
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return self_id, frozenset(ancestors)
+
+
 def resolve_shared_folders(
     config: Mapping[str, Any] | None = None,
     *,
@@ -514,7 +539,7 @@ def resolve_shared_folders(
     falling back to ``OMNIGENT_SHARED_FOLDERS`` (``os.pathsep`` or newline
     delimited) when the key is unset. Canonicalizes each path via
     ``os.path.realpath`` and refuses duplicate or overlapping (mutually
-    containing) roots.
+    containing) roots, comparing both canonical paths and filesystem identities.
 
     :param config: Resolved server configuration mapping.
     :param env: Optional environment mapping (defaults to ``os.environ``).
@@ -523,7 +548,7 @@ def resolve_shared_folders(
         overlaps another configured root.
     """
     raw_entries = _parse_shared_folder_entries(config, env=os.environ if env is None else env)
-    accepted: list[tuple[str, Path]] = []
+    accepted: list[tuple[str, Path, tuple[int, int] | None, frozenset[tuple[int, int]]]] = []
     for entry in raw_entries:
         if "\x00" in entry:
             raise ValueError("shared_folders root cannot contain NUL bytes")
@@ -535,17 +560,21 @@ def resolve_shared_folders(
         canonical = Path(os.path.realpath(expanded))
         if canonical.exists() and not canonical.is_dir():
             raise ValueError(f"shared_folders root is not a directory: {entry!r}")
-        for prev_raw, prev_canonical in accepted:
-            if canonical == prev_canonical:
+        self_id, ancestor_ids = _dir_and_ancestor_ids(canonical)
+        for prev_raw, prev_canonical, prev_id, prev_ancestors in accepted:
+            if canonical == prev_canonical or (self_id is not None and self_id == prev_id):
                 raise ValueError(
                     f"Duplicate shared_folders root {entry!r} (resolves to {canonical})"
                 )
-            if canonical.is_relative_to(prev_canonical) or prev_canonical.is_relative_to(
-                canonical
+            if (
+                canonical.is_relative_to(prev_canonical)
+                or prev_canonical.is_relative_to(canonical)
+                or (self_id is not None and self_id in prev_ancestors)
+                or (prev_id is not None and prev_id in ancestor_ids)
             ):
                 raise ValueError(f"Overlapping shared_folders roots: {prev_raw!r} and {entry!r}")
-        accepted.append((entry, canonical))
-    return tuple(canonical for _, canonical in accepted)
+        accepted.append((entry, canonical, self_id, ancestor_ids))
+    return tuple(canonical for _, canonical, _, _ in accepted)
 
 
 def automation_trigger_poll_minutes(config: Mapping[str, Any]) -> int:

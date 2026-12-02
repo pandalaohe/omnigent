@@ -1,26 +1,35 @@
-"""Server shared folders: settings storage, path confinement, ownership, and file ops."""
+"""Server shared folders: settings storage, descriptor-confined access, ownership, and file ops."""
 
 from __future__ import annotations
 
 import base64
 import codecs
 import contextlib
+import ctypes
 import errno
 import hashlib
 import json
+import logging
 import mimetypes
 import ntpath
 import os
 import re
 import stat
-import tempfile
+import sys
 import threading
 import time
+import uuid
+import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.environment_filesystem import (
@@ -31,6 +40,7 @@ from omnigent.runner.environment_filesystem import (
     split_glob_list,
 )
 from omnigent.server.admin_list import resolve_data_dir
+from omnigent.util.atomic_json import atomic_write_json
 from omnigent.util.http_etag import if_none_match_matches, workspace_file_etag
 
 AccessLevel = Literal["none", "read", "write"]
@@ -40,12 +50,23 @@ VALID_ACCESS_LEVELS: frozenset[str] = frozenset({"none", "read", "write"})
 FOLDER_SETTINGS_FILENAME = "shared_folders.json"
 
 _FOLDER_ID_PREFIX = "sf_"
+_SETTINGS_LOCK_FILENAME = ".shared_folders.lock"
 _SETTINGS_VERSION = 1
 _MAX_SYMLINK_HOPS = 40
 _MAX_SEARCH_LIMIT = 500
 _BINARY_SNIFF_BYTES = 8192
 _COPY_CHUNK_BYTES = 64 * 1024
 _TEMP_FILE_PREFIX = ".omnigent-tmp-"
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+_MACOS_RENAME_EXCL = 0x00000004
+_LINUX_RENAME_NOREPLACE = 1
+
+_logger = logging.getLogger(__name__)
 
 IsRootFn = Callable[[], bool]
 ChownFn = Callable[[Path, int, int], None]
@@ -74,13 +95,18 @@ def _default_alias(root: Path) -> str:
     return root.name or "/"
 
 
-def _download_etag(fobj: BinaryIO) -> str | None:
+def _etag_from_stat(st: os.stat_result) -> str:
     """Strong validator for ranged downloads (mirrors runner resource downloads)."""
+    return f'"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}"'
+
+
+def _download_etag(fobj: BinaryIO) -> str | None:
+    """Compute a fresh strong validator from an open file object."""
     try:
         st = os.fstat(fobj.fileno())
     except (AttributeError, OSError, ValueError):
         return None
-    return f'"{st.st_dev:x}-{st.st_ino:x}-{st.st_size:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}"'
+    return _etag_from_stat(st)
 
 
 def _entry_type_from_stat(st: os.stat_result) -> EntryType:
@@ -91,6 +117,253 @@ def _entry_type_from_stat(st: os.stat_result) -> EntryType:
     if stat.S_ISREG(st.st_mode):
         return "file"
     return "other"
+
+
+def _close_fd(fd: int | None) -> None:
+    if fd is None:
+        return
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _close_fd_dict(open_fds: dict[str, int]) -> None:
+    for fid in list(open_fds):
+        _close_fd(open_fds.pop(fid, None))
+
+
+def _open_dir_fd(
+    path_or_name: str | Path,
+    *,
+    dir_fd: int | None = None,
+    follow_symlinks: bool = False,
+) -> int:
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC | (0 if follow_symlinks else _O_NOFOLLOW)
+    if dir_fd is None:
+        return os.open(path_or_name, flags)
+    return os.open(path_or_name, flags, dir_fd=dir_fd)
+
+
+def _open_regular_fd_at(dir_fd: int, name: str) -> tuple[int, os.stat_result]:
+    """Open *name* inside *dir_fd* non-blockingly and verify it is a regular file."""
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise OmnigentError(f"Path not found: {name!r}", code=ErrorCode.NOT_FOUND) from exc
+        if exc.errno == errno.EISDIR:
+            raise OmnigentError(
+                f"Path {name!r} is a directory", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        raise OmnigentError(
+            f"Cannot open path {name!r}: {exc}", code=ErrorCode.INVALID_INPUT
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise OmnigentError(f"Path {name!r} is a directory", code=ErrorCode.INVALID_INPUT)
+        if not stat.S_ISREG(st.st_mode):
+            raise OmnigentError(
+                f"Path {name!r} is not a regular file",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _lstat_at(dir_fd: int, name: str) -> os.stat_result:
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        written = os.write(fd, view[offset:])
+        if written <= 0:  # pragma: no cover - defensive POSIX guard
+            raise OSError(errno.EIO, "Short write while staging file")
+        offset += written
+
+
+def _create_temp_file_at(
+    dir_fd: int, parent_dir: Path, *, mode: int = 0o600
+) -> tuple[int, str, Path]:
+    """Create a unique staging file relative to verified *dir_fd*."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC
+    for _ in range(32):
+        name = f"{_TEMP_FILE_PREFIX}{uuid.uuid4().hex[:12]}"
+        try:
+            fd = os.open(name, flags, mode, dir_fd=dir_fd)
+            return fd, name, parent_dir / name
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "Failed to allocate unique staging filename")
+
+
+def _rename_no_replace(
+    src_dir_fd: int,
+    src_name: str,
+    dst_dir_fd: int,
+    dst_name: str,
+) -> None:
+    """Atomically rename *src_name* to *dst_name*, failing with EEXIST if target exists."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    src_b = os.fsencode(src_name)
+    dst_b = os.fsencode(dst_name)
+    if sys.platform == "darwin":
+        fn = getattr(libc, "renameatx_np", None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            fn.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            rc = fn(src_dir_fd, src_b, dst_dir_fd, dst_b, _MACOS_RENAME_EXCL)
+            if rc == 0:
+                return
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), src_name, None, dst_name)
+    elif sys.platform.startswith("linux"):
+        fn = getattr(libc, "renameat2", None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
+            fn.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            rc = fn(src_dir_fd, src_b, dst_dir_fd, dst_b, _LINUX_RENAME_NOREPLACE)
+            if rc == 0:
+                return
+            err = ctypes.get_errno()
+            if err != errno.ENOSYS:
+                raise OSError(err, os.strerror(err), src_name, None, dst_name)
+    raise RuntimeError("Atomic no-clobber directory rename is unsupported on this platform")
+
+
+def _publish_file_atomic(
+    dir_fd: int,
+    temp_name: str,
+    dest_name: str,
+    *,
+    overwrite: bool,
+) -> bool:
+    """Atomically publish *temp_name* -> *dest_name* in *dir_fd*; return ``created``."""
+    try:
+        os.link(temp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except FileExistsError:
+        if not overwrite:
+            raise OmnigentError(
+                f"Destination {dest_name!r} already exists",
+                code=ErrorCode.CONFLICT,
+            ) from None
+        try:
+            existing_st = _lstat_at(dir_fd, dest_name)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISDIR(existing_st.st_mode):
+                raise OmnigentError(
+                    f"Destination {dest_name!r} is a directory",
+                    code=ErrorCode.CONFLICT,
+                ) from None
+        try:
+            os.rename(temp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.EISDIR, errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR):
+                raise OmnigentError(
+                    f"Cannot replace destination {dest_name!r}: {exc}",
+                    code=ErrorCode.CONFLICT,
+                ) from exc
+            raise
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP):
+            if not overwrite:
+                try:
+                    _rename_no_replace(dir_fd, temp_name, dir_fd, dest_name)
+                    return True
+                except FileExistsError as dup_exc:
+                    raise OmnigentError(
+                        f"Destination {dest_name!r} already exists",
+                        code=ErrorCode.CONFLICT,
+                    ) from dup_exc
+                except OSError as rn_exc:
+                    if rn_exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                        raise OmnigentError(
+                            f"Destination {dest_name!r} already exists",
+                            code=ErrorCode.CONFLICT,
+                        ) from rn_exc
+                    raise
+            existed = False
+            try:
+                existing_st = _lstat_at(dir_fd, dest_name)
+            except FileNotFoundError:
+                existing_st = None
+            if existing_st is not None:
+                if stat.S_ISDIR(existing_st.st_mode):
+                    raise OmnigentError(
+                        f"Destination {dest_name!r} is a directory",
+                        code=ErrorCode.CONFLICT,
+                    ) from exc
+                existed = True
+            os.rename(temp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return not existed
+        raise
+    else:
+        os.unlink(temp_name, dir_fd=dir_fd)
+        return True
+
+
+def _rmtree_at(parent_fd: int, dir_name: str) -> tuple[int, int]:
+    """Iteratively remove *dir_name* inside verified *parent_fd* without re-resolving paths."""
+    top_fd = _open_dir_fd(dir_name, dir_fd=parent_fd, follow_symlinks=False)
+    frames: list[tuple[int, int, str, list[str] | None]] = [(parent_fd, top_fd, dir_name, None)]
+    bytes_deleted = 0
+    entries_deleted = 0
+    try:
+        while frames:
+            p_fd, cur_fd, cur_name, pending = frames[-1]
+            if pending is None:
+                subdirs: list[str] = []
+                with os.scandir(cur_fd) as it:
+                    for item in it:
+                        item_st = item.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(item_st.st_mode):
+                            subdirs.append(item.name)
+                        else:
+                            if stat.S_ISREG(item_st.st_mode):
+                                bytes_deleted += item_st.st_size
+                            os.unlink(item.name, dir_fd=cur_fd)
+                            entries_deleted += 1
+                frames[-1] = (p_fd, cur_fd, cur_name, subdirs)
+                continue
+
+            if pending:
+                child_name = pending.pop()
+                child_fd = _open_dir_fd(child_name, dir_fd=cur_fd, follow_symlinks=False)
+                frames.append((cur_fd, child_fd, child_name, None))
+                continue
+
+            frames.pop()
+            os.close(cur_fd)
+            os.rmdir(cur_name, dir_fd=p_fd)
+            entries_deleted += 1
+    except BaseException:
+        while frames:
+            _, open_fd, _, _ = frames.pop()
+            _close_fd(open_fd)
+        raise
+    return bytes_deleted, entries_deleted
 
 
 @dataclass(frozen=True)
@@ -228,6 +501,88 @@ class ResolvedTarget:
     stat_result: os.stat_result | None
 
 
+@dataclass
+class StagedUpload:
+    """Open descriptor-anchored staging upload awaiting final ownership and commit."""
+
+    folder: ConfiguredSharedFolder
+    rel_dest: str
+    dest_dir_fd: int
+    temp_fd: int
+    temp_name: str
+    temp_path: Path
+    dest_name: str
+    dest_path: Path
+    overwrite: bool
+    _closed: bool = False
+
+    def write_chunk(self, data: bytes) -> None:
+        """Write *data* directly into the open staging descriptor."""
+        _write_all_fd(self.temp_fd, data)
+
+    def close_fds(self) -> None:
+        """Release open staging and parent directory descriptors."""
+        if self._closed:
+            return
+        self._closed = True
+        _close_fd(self.temp_fd)
+        _close_fd(self.dest_dir_fd)
+
+
+class _ResolvedHandle:
+    """Descriptor-anchored resolution result holding verified open directory descriptors."""
+
+    def __init__(
+        self,
+        *,
+        rel_path: str,
+        parts: tuple[str, ...],
+        real_root: Path,
+        logical_path: Path,
+        resolved_path: Path,
+        resolved_parts: tuple[str, ...],
+        leaf_parent_fd: int | None,
+        leaf_parent_dir: Path | None,
+        leaf_name: str,
+        leaf_st: os.stat_result | None,
+        resolved_dir_fd: int | None,
+        resolved_parent_fd: int | None,
+        resolved_name: str,
+        resolved_st: os.stat_result | None,
+    ) -> None:
+        self.rel_path = rel_path
+        self.parts = parts
+        self.real_root = real_root
+        self.logical_path = logical_path
+        self.resolved_path = resolved_path
+        self.resolved_parts = resolved_parts
+        self.leaf_parent_fd = leaf_parent_fd
+        self.leaf_parent_dir = leaf_parent_dir
+        self.leaf_name = leaf_name
+        self.leaf_st = leaf_st
+        self.resolved_dir_fd = resolved_dir_fd
+        self.resolved_parent_fd = resolved_parent_fd
+        self.resolved_name = resolved_name
+        self.resolved_st = resolved_st
+        self._closed = False
+
+    def __enter__(self) -> _ResolvedHandle:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close every held file descriptor without double-closing."""
+        if self._closed:
+            return
+        self._closed = True
+        fds = {self.leaf_parent_fd, self.resolved_dir_fd, self.resolved_parent_fd}
+        fds.discard(None)
+        for fd in fds:
+            _close_fd(fd)
+
+
 def validate_relative_path(raw_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
     """Validate that *raw_path* is strictly root-relative without escapes.
 
@@ -278,12 +633,12 @@ def validate_upload_filename(filename: str | None) -> str:
     return filename
 
 
-def _rel_stack_for_symlink(
+def _expand_symlink_tokens(
     real_root: Path,
-    parent_dir: Path,
+    dir_stack: list[tuple[int, str, Path]],
     link_raw: str,
-) -> tuple[str, ...]:
-    """Convert *link_raw* relative to *parent_dir* without escaping *real_root*."""
+) -> list[str]:
+    """Validate *link_raw* shape and return uncollapsed path tokens to walk next."""
     if "\x00" in link_raw or "\\" in link_raw or ntpath.splitdrive(link_raw)[0]:
         raise OmnigentError(
             "Symlink resolves outside shared folder root",
@@ -297,118 +652,333 @@ def _rel_stack_for_symlink(
                 "Symlink resolves outside shared folder root",
                 code=ErrorCode.INVALID_INPUT,
             )
-        stack: list[str] = []
-        tail_parts = link_parts[len(root_parts) :]
-    else:
-        stack = list(parent_dir.relative_to(real_root).parts)
-        tail_parts = tuple(link_raw.split("/"))
+        while len(dir_stack) > 1:
+            popped_fd, _, _ = dir_stack.pop()
+            os.close(popped_fd)
+        return [part for part in link_parts[len(root_parts) :] if part and part != "."]
 
-    for part in tail_parts:
-        if not part or part == ".":
+    # Preserve ".." ordering verbatim: collapsing lexically before walking can bypass
+    # intermediate symlinks or redirect above the root.
+    return [part for part in link_raw.split("/") if part and part != "."]
+
+
+def _step_to_dir(
+    real_root: Path,
+    dir_stack: list[tuple[int, str, Path]],
+    initial_tokens: Sequence[str],
+    *,
+    hops: int,
+) -> int:
+    """Descend *dir_stack* across *initial_tokens*, resolving symlinks in filesystem order."""
+    tokens: deque[str] = deque(initial_tokens)
+    while tokens:
+        seg = tokens.popleft()
+        if seg == ".":
             continue
-        if part == "..":
-            if not stack:
+        if seg == "..":
+            if len(dir_stack) <= 1:
                 raise OmnigentError(
                     "Symlink resolves outside shared folder root",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            stack.pop()
-        else:
-            stack.append(part)
-    return tuple(stack)
+            popped_fd, _, _ = dir_stack.pop()
+            os.close(popped_fd)
+            continue
 
-
-def _walk_confined_segments(
-    real_root: Path,
-    segments: Sequence[str],
-    *,
-    hops: int,
-    must_exist: bool,
-    allow_missing_ancestors: bool,
-    allow_dangling_target: bool,
-) -> tuple[Path, Path, os.stat_result | None]:
-    """Walk *segments* component-wise from *real_root*, confining symlinks."""
-    current = real_root
-    if not segments:
+        cur_fd, _, cur_path = dir_stack[-1]
         try:
-            root_st = os.lstat(real_root)
-        except OSError as exc:
-            raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND) from exc
-        return real_root, real_root, root_st
-
-    for index, segment in enumerate(segments):
-        is_last = index == len(segments) - 1
-        candidate = current / segment
-        try:
-            st = os.lstat(candidate)
+            st = _lstat_at(cur_fd, seg)
         except FileNotFoundError as exc:
-            if allow_missing_ancestors:
-                unresolved = (
-                    candidate.joinpath(*segments[index + 1 :]) if not is_last else candidate
-                )
-                return unresolved, unresolved, None
-            if is_last and not must_exist:
-                return candidate, candidate, None
-            missing_rel = "/".join(segments[: index + 1])
-            raise OmnigentError(
-                f"Path not found: {missing_rel!r}", code=ErrorCode.NOT_FOUND
-            ) from exc
+            raise OmnigentError(f"Path not found: {seg!r}", code=ErrorCode.NOT_FOUND) from exc
         except OSError as exc:
             raise OmnigentError(
-                f"Cannot access path {'/'.join(segments[: index + 1])!r}: {exc}",
-                code=ErrorCode.INVALID_INPUT,
+                f"Cannot access path {seg!r}: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
 
         if stat.S_ISLNK(st.st_mode):
             if hops >= _MAX_SYMLINK_HOPS:
                 raise OmnigentError(
-                    "Too many levels of symbolic links",
-                    code=ErrorCode.INVALID_INPUT,
+                    "Too many levels of symbolic links", code=ErrorCode.INVALID_INPUT
                 )
             try:
-                link_raw = os.readlink(candidate)
+                link_raw = os.readlink(seg, dir_fd=cur_fd)
             except OSError as exc:
                 raise OmnigentError(
-                    f"Cannot read symbolic link {segment!r}",
-                    code=ErrorCode.INVALID_INPUT,
+                    f"Cannot read symbolic link {seg!r}", code=ErrorCode.INVALID_INPUT
                 ) from exc
-            target_segments = _rel_stack_for_symlink(real_root, current, link_raw)
-            resolved_logical, resolved_target, resolved_st = _walk_confined_segments(
-                real_root,
-                target_segments,
-                hops=hops + 1,
-                must_exist=not (is_last and allow_dangling_target),
-                allow_missing_ancestors=False,
-                allow_dangling_target=allow_dangling_target if is_last else False,
-            )
-            del resolved_logical
-            if not is_last:
-                if resolved_st is None:
-                    raise OmnigentError(
-                        f"Path not found: {'/'.join(segments[: index + 1])!r}",
-                        code=ErrorCode.NOT_FOUND,
-                    )
-                if not stat.S_ISDIR(resolved_st.st_mode):
-                    raise OmnigentError(
-                        f"Path component is not a directory: {segment!r}",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                current = resolved_target
-                continue
-            return candidate, resolved_target, st
-
-        if not is_last:
-            if not stat.S_ISDIR(st.st_mode):
-                raise OmnigentError(
-                    f"Path component is not a directory: {segment!r}",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            current = candidate
+            hops += 1
+            tokens.extendleft(reversed(_expand_symlink_tokens(real_root, dir_stack, link_raw)))
             continue
 
-        return candidate, candidate, st
+        try:
+            child_fd = _open_dir_fd(seg, dir_fd=cur_fd, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                raise OmnigentError(
+                    f"Path component is not a directory: {seg!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            raise OmnigentError(
+                f"Cannot access path {seg!r}: {exc}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        dir_stack.append((child_fd, seg, cur_path / seg))
+    return hops
 
-    raise AssertionError("unreachable")  # pragma: no cover
+
+def _resolve_target_tokens(
+    real_root: Path,
+    base_stack: list[tuple[int, str, Path]],
+    link_raw: str,
+    *,
+    hops: int,
+    must_exist: bool,
+    allow_dangling_target: bool,
+) -> tuple[int | None, str, Path, tuple[str, ...], os.stat_result | None]:
+    """Walk symlink target *link_raw* token-by-token; caller owns returned parent_fd."""
+    work_stack: list[tuple[int, str, Path]] = [
+        (os.dup(fd), seg, path) for fd, seg, path in base_stack
+    ]
+    try:
+        tokens: deque[str] = deque(_expand_symlink_tokens(real_root, work_stack, link_raw))
+        while tokens:
+            seg = tokens.popleft()
+            is_last = not tokens
+            if seg == ".":
+                continue
+            if seg == "..":
+                if len(work_stack) <= 1:
+                    raise OmnigentError(
+                        "Symlink resolves outside shared folder root",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                popped_fd, _, _ = work_stack.pop()
+                os.close(popped_fd)
+                continue
+
+            cur_fd, _, cur_path = work_stack[-1]
+            try:
+                st = _lstat_at(cur_fd, seg)
+            except FileNotFoundError as exc:
+                if is_last and (allow_dangling_target or not must_exist):
+                    rel_parts = (*tuple(seg_name for _, seg_name, _ in work_stack[1:]), seg)
+                    parent_fd = os.dup(cur_fd)
+                    return parent_fd, seg, cur_path / seg, rel_parts, None
+                raise OmnigentError(f"Path not found: {seg!r}", code=ErrorCode.NOT_FOUND) from exc
+            except OSError as exc:
+                raise OmnigentError(
+                    f"Cannot access path {seg!r}: {exc}", code=ErrorCode.INVALID_INPUT
+                ) from exc
+
+            if stat.S_ISLNK(st.st_mode):
+                if hops >= _MAX_SYMLINK_HOPS:
+                    raise OmnigentError(
+                        "Too many levels of symbolic links", code=ErrorCode.INVALID_INPUT
+                    )
+                try:
+                    nested_raw = os.readlink(seg, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise OmnigentError(
+                        f"Cannot read symbolic link {seg!r}", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+                hops += 1
+                tokens.extendleft(
+                    reversed(_expand_symlink_tokens(real_root, work_stack, nested_raw))
+                )
+                continue
+
+            if not is_last:
+                try:
+                    child_fd = _open_dir_fd(seg, dir_fd=cur_fd, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                        raise OmnigentError(
+                            f"Path component is not a directory: {seg!r}",
+                            code=ErrorCode.INVALID_INPUT,
+                        ) from exc
+                    raise OmnigentError(
+                        f"Cannot access path {seg!r}: {exc}", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+                work_stack.append((child_fd, seg, cur_path / seg))
+                continue
+
+            rel_parts = (*tuple(seg_name for _, seg_name, _ in work_stack[1:]), seg)
+            return os.dup(cur_fd), seg, cur_path / seg, rel_parts, st
+
+        # Expansion ended on "." or ".." landing directly on a directory.
+        top_fd, top_seg, top_path = work_stack[-1]
+        if len(work_stack) <= 1:
+            return os.dup(top_fd), "", real_root, (), os.fstat(top_fd)
+        parent_fd, _, _ = work_stack[-2]
+        rel_parts = tuple(seg_name for _, seg_name, _ in work_stack[1:])
+        return os.dup(parent_fd), top_seg, top_path, rel_parts, os.fstat(top_fd)
+    finally:
+        for fd, _, _ in work_stack:
+            _close_fd(fd)
+
+
+def _open_confined_from_root_fd(
+    root_fd: int,
+    real_root: Path,
+    parts: tuple[str, ...],
+    *,
+    allow_root: bool,
+    must_exist: bool,
+    allow_dangling_target: bool,
+) -> _ResolvedHandle:
+    """Walk *parts* relative to verified *root_fd*, returning open verified descriptors."""
+    rel_path = "/".join(parts)
+    if not parts:
+        root_st = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND)
+        return _ResolvedHandle(
+            rel_path="",
+            parts=(),
+            real_root=real_root,
+            logical_path=real_root,
+            resolved_path=real_root,
+            resolved_parts=(),
+            leaf_parent_fd=None,
+            leaf_parent_dir=None,
+            leaf_name="",
+            leaf_st=root_st,
+            resolved_dir_fd=os.dup(root_fd),
+            resolved_parent_fd=None,
+            resolved_name="",
+            resolved_st=root_st,
+        )
+
+    dir_stack: list[tuple[int, str, Path]] = [(os.dup(root_fd), "", real_root)]
+    leaf_parent_fd: int | None = None
+    resolved_parent_fd: int | None = None
+    resolved_dir_fd: int | None = None
+    try:
+        hops = _step_to_dir(real_root, dir_stack, parts[:-1], hops=0)
+        top_fd, _, top_path = dir_stack[-1]
+        leaf_name = parts[-1]
+        logical_path = top_path / leaf_name
+
+        try:
+            leaf_st = _lstat_at(top_fd, leaf_name)
+        except FileNotFoundError as exc:
+            if must_exist:
+                raise OmnigentError(
+                    f"Path not found: {rel_path!r}", code=ErrorCode.NOT_FOUND
+                ) from exc
+            leaf_parent_fd = os.dup(top_fd)
+            return _ResolvedHandle(
+                rel_path=rel_path,
+                parts=parts,
+                real_root=real_root,
+                logical_path=logical_path,
+                resolved_path=logical_path,
+                resolved_parts=(*tuple(seg for _, seg, _ in dir_stack[1:]), leaf_name),
+                leaf_parent_fd=leaf_parent_fd,
+                leaf_parent_dir=top_path,
+                leaf_name=leaf_name,
+                leaf_st=None,
+                resolved_dir_fd=None,
+                resolved_parent_fd=os.dup(leaf_parent_fd),
+                resolved_name=leaf_name,
+                resolved_st=None,
+            )
+        except OSError as exc:
+            raise OmnigentError(
+                f"Cannot access path {rel_path!r}: {exc}", code=ErrorCode.INVALID_INPUT
+            ) from exc
+
+        if stat.S_ISLNK(leaf_st.st_mode):
+            if hops >= _MAX_SYMLINK_HOPS:
+                raise OmnigentError(
+                    "Too many levels of symbolic links", code=ErrorCode.INVALID_INPUT
+                )
+            try:
+                link_raw = os.readlink(leaf_name, dir_fd=top_fd)
+            except OSError as exc:
+                raise OmnigentError(
+                    f"Cannot read symbolic link {leaf_name!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            (
+                resolved_parent_fd,
+                resolved_name,
+                resolved_path,
+                resolved_parts,
+                resolved_st,
+            ) = _resolve_target_tokens(
+                real_root,
+                dir_stack,
+                link_raw,
+                hops=hops + 1,
+                must_exist=not allow_dangling_target,
+                allow_dangling_target=allow_dangling_target,
+            )
+            if not allow_root and resolved_parts == ():
+                raise OmnigentError(
+                    "Operation cannot target the shared folder root",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if resolved_st is not None and stat.S_ISDIR(resolved_st.st_mode):
+                resolved_dir_fd = (
+                    os.dup(resolved_parent_fd)
+                    if resolved_parts == () and resolved_parent_fd is not None
+                    else _open_dir_fd(
+                        resolved_name,
+                        dir_fd=resolved_parent_fd,
+                        follow_symlinks=False,
+                    )
+                )
+            leaf_parent_fd = os.dup(top_fd)
+            return _ResolvedHandle(
+                rel_path=rel_path,
+                parts=parts,
+                real_root=real_root,
+                logical_path=logical_path,
+                resolved_path=resolved_path,
+                resolved_parts=resolved_parts,
+                leaf_parent_fd=leaf_parent_fd,
+                leaf_parent_dir=top_path,
+                leaf_name=leaf_name,
+                leaf_st=leaf_st,
+                resolved_dir_fd=resolved_dir_fd,
+                resolved_parent_fd=resolved_parent_fd,
+                resolved_name=resolved_name,
+                resolved_st=resolved_st,
+            )
+
+        leaf_parent_fd = os.dup(top_fd)
+        resolved_parts = (*tuple(seg for _, seg, _ in dir_stack[1:]), leaf_name)
+        if not allow_root and resolved_parts == ():
+            raise OmnigentError(
+                "Operation cannot target the shared folder root",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if stat.S_ISDIR(leaf_st.st_mode):
+            resolved_dir_fd = _open_dir_fd(leaf_name, dir_fd=leaf_parent_fd, follow_symlinks=False)
+        return _ResolvedHandle(
+            rel_path=rel_path,
+            parts=parts,
+            real_root=real_root,
+            logical_path=logical_path,
+            resolved_path=logical_path,
+            resolved_parts=resolved_parts,
+            leaf_parent_fd=leaf_parent_fd,
+            leaf_parent_dir=top_path,
+            leaf_name=leaf_name,
+            leaf_st=leaf_st,
+            resolved_dir_fd=resolved_dir_fd,
+            resolved_parent_fd=os.dup(leaf_parent_fd),
+            resolved_name=leaf_name,
+            resolved_st=leaf_st,
+        )
+    except BaseException:
+        _close_fd(leaf_parent_fd)
+        _close_fd(resolved_parent_fd)
+        _close_fd(resolved_dir_fd)
+        raise
+    finally:
+        for fd, _, _ in dir_stack:
+            _close_fd(fd)
 
 
 def resolve_confined_path(
@@ -420,37 +990,32 @@ def resolve_confined_path(
     allow_missing_ancestors: bool = False,
     allow_dangling_target: bool = False,
 ) -> ResolvedTarget:
-    """Resolve *raw_path* relative to *folder_root* with strict symlink confinement."""
+    """Resolve *raw_path* relative to *folder_root* with descriptor-anchored confinement."""
+    del allow_missing_ancestors  # Callers needing recursive creation walk via mkdir.
     parts = validate_relative_path(raw_path, allow_root=allow_root)
-    rel_path = "/".join(parts)
     try:
         real_root = Path(os.path.realpath(folder_root))
-        root_st = os.lstat(real_root)
+        root_fd = _open_dir_fd(real_root, follow_symlinks=False)
     except OSError as exc:
         raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND) from exc
-    if not stat.S_ISDIR(root_st.st_mode):
-        raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND)
-
-    logical_path, resolved_path, st = _walk_confined_segments(
-        real_root,
-        parts,
-        hops=0,
-        must_exist=must_exist,
-        allow_missing_ancestors=allow_missing_ancestors,
-        allow_dangling_target=allow_dangling_target,
-    )
-    if not allow_root and resolved_path == real_root:
-        raise OmnigentError(
-            "Operation cannot target the shared folder root",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return ResolvedTarget(
-        rel_path=rel_path,
-        parts=parts,
-        logical_path=logical_path,
-        resolved_path=resolved_path,
-        stat_result=st,
-    )
+    try:
+        with _open_confined_from_root_fd(
+            root_fd,
+            real_root,
+            parts,
+            allow_root=allow_root,
+            must_exist=must_exist,
+            allow_dangling_target=allow_dangling_target,
+        ) as handle:
+            return ResolvedTarget(
+                rel_path=handle.rel_path,
+                parts=handle.parts,
+                logical_path=handle.logical_path,
+                resolved_path=handle.resolved_path,
+                stat_result=handle.leaf_st,
+            )
+    finally:
+        _close_fd(root_fd)
 
 
 def _entry_from_stat(rel_path: str, name: str, st: os.stat_result) -> SharedFolderEntry:
@@ -484,23 +1049,6 @@ def _decode_file_bytes(
             pass
     del total_size
     return "base64", base64.b64encode(raw).decode("ascii")
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Persist JSON atomically via temp file in *path.parent* then ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".shared_folders-", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _validate_access_level(value: Any, *, field_name: str) -> AccessLevel:
@@ -618,6 +1166,24 @@ def _intent_stays_valid(
     return isinstance(root, str) or isinstance(folder_id, str)
 
 
+def _open_no_symlinks_from_root(root_fd: int, parts: Sequence[str]) -> int:
+    """Re-open *parts* beneath verified *root_fd* following zero symlinks."""
+    cur_fd = os.dup(root_fd)
+    try:
+        for seg in parts:
+            next_fd = _open_dir_fd(seg, dir_fd=cur_fd, follow_symlinks=False)
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        _close_fd(cur_fd)
+        raise
+    return cur_fd
+
+
+def _has_git_segment(parts: Sequence[str]) -> bool:
+    return any(part == ".git" for part in parts)
+
+
 class SharedFoldersService:
     """Manages allow-listed shared folder settings, confinement, and file operations."""
 
@@ -631,30 +1197,65 @@ class SharedFoldersService:
     ) -> None:
         self._lock = threading.RLock()
         self._is_root: IsRootFn = is_root_fn or default_is_root
+        self._chown_is_custom = chown_fn is not None
         self._chown: ChownFn = chown_fn or default_chown
         self._data_dir = data_dir if data_dir is not None else resolve_data_dir()
         self._settings_path = self._data_dir / FOLDER_SETTINGS_FILENAME
+        self._settings_lock_path = self._data_dir / _SETTINGS_LOCK_FILENAME
 
         folders: dict[str, ConfiguredSharedFolder] = {}
         ordered_ids: list[str] = []
-        for raw_root in roots:
-            canonical = Path(os.path.realpath(raw_root))
-            fid = folder_id_for_root(canonical)
-            if fid in folders:
-                raise RuntimeError(
-                    f"Shared folder id collision between {folders[fid].root} and {canonical}"
+        root_fds: dict[str, int] = {}
+        root_identities: dict[str, tuple[int, int] | None] = {}
+        seen_inodes: dict[tuple[int, int], Path] = {}
+        try:
+            for raw_root in roots:
+                canonical = Path(os.path.realpath(raw_root))
+                fid = folder_id_for_root(canonical)
+                if fid in folders:
+                    raise RuntimeError(
+                        f"Shared folder id collision between {folders[fid].root} and {canonical}"
+                    )
+                root_fd: int | None = None
+                root_id: tuple[int, int] | None = None
+                if os.path.lexists(canonical):
+                    root_fd = _open_dir_fd(canonical, follow_symlinks=False)
+                    st = os.fstat(root_fd)
+                    if st.st_ino != 0:
+                        root_id = (st.st_dev, st.st_ino)
+                        if root_id in seen_inodes:
+                            _close_fd(root_fd)
+                            raise RuntimeError(
+                                f"Duplicate shared folder inode between {seen_inodes[root_id]} "
+                                f"and {canonical}"
+                            )
+                        seen_inodes[root_id] = canonical
+                    root_fds[fid] = root_fd
+                root_identities[fid] = root_id
+                folder = ConfiguredSharedFolder(
+                    folder_id=fid,
+                    root=canonical,
+                    default_alias=_default_alias(canonical),
                 )
-            folder = ConfiguredSharedFolder(
-                folder_id=fid,
-                root=canonical,
-                default_alias=_default_alias(canonical),
-            )
-            folders[fid] = folder
-            ordered_ids.append(fid)
+                folders[fid] = folder
+                ordered_ids.append(fid)
+        except BaseException:
+            _close_fd_dict(root_fds)
+            raise
 
         self._folders = folders
         self._ordered_ids = tuple(ordered_ids)
+        self._root_fds = root_fds
+        self._root_identities = root_identities
+        self._finalizer = weakref.finalize(self, _close_fd_dict, self._root_fds)
         self.reconcile_settings()
+
+    def close(self) -> None:
+        """Close open root anchor file descriptors held by this service."""
+        if self._finalizer.alive:
+            self._finalizer()
+        else:
+            _close_fd_dict(self._root_fds)
 
     @property
     def is_configured(self) -> bool:
@@ -677,8 +1278,88 @@ class SharedFoldersService:
             raise OmnigentError(f"Shared folder {folder_id!r} not found", code=ErrorCode.NOT_FOUND)
         return folder
 
+    def _borrow_root_fd(self, folder: ConfiguredSharedFolder) -> int:
+        """Validate the configured root anchor and return a duplicated open fd."""
+        try:
+            cur_lstat = os.lstat(folder.root)
+        except OSError as exc:
+            raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND) from exc
+        if stat.S_ISLNK(cur_lstat.st_mode) or not stat.S_ISDIR(cur_lstat.st_mode):
+            raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND)
+
+        stored_fd = self._root_fds.get(folder.folder_id)
+        if stored_fd is not None:
+            try:
+                anchor_st = os.fstat(stored_fd)
+            except OSError as exc:
+                raise OmnigentError(
+                    "Shared folder is unavailable", code=ErrorCode.NOT_FOUND
+                ) from exc
+            if (cur_lstat.st_dev, cur_lstat.st_ino) != (
+                anchor_st.st_dev,
+                anchor_st.st_ino,
+            ) or anchor_st.st_nlink == 0:
+                raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND)
+            return os.dup(stored_fd)
+
+        try:
+            return _open_dir_fd(folder.root, follow_symlinks=False)
+        except OSError as exc:
+            raise OmnigentError("Shared folder is unavailable", code=ErrorCode.NOT_FOUND) from exc
+
+    def _resolve_open(
+        self,
+        folder: ConfiguredSharedFolder,
+        raw_path: str,
+        *,
+        allow_root: bool = False,
+        must_exist: bool = False,
+        allow_dangling_target: bool = False,
+    ) -> _ResolvedHandle:
+        parts = validate_relative_path(raw_path, allow_root=allow_root)
+        root_fd = self._borrow_root_fd(folder)
+        try:
+            return _open_confined_from_root_fd(
+                root_fd,
+                folder.root,
+                parts,
+                allow_root=allow_root,
+                must_exist=must_exist,
+                allow_dangling_target=allow_dangling_target,
+            )
+        finally:
+            _close_fd(root_fd)
+
+    @contextlib.contextmanager
+    def _settings_lock(self, *, create_dir: bool) -> Iterator[None]:
+        """Acquire both the in-process thread lock and cross-process flock."""
+        with self._lock:
+            if not create_dir and not self._data_dir.exists():
+                yield
+                return
+            if _fcntl is None:  # pragma: no cover - non-POSIX fallback
+                yield
+                return
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(
+                self._settings_lock_path,
+                os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC,
+                0o600,
+            )
+            try:
+                _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
+            finally:
+                _close_fd(lock_fd)
+
     def _read_storage_unlocked(self) -> tuple[dict[str, Any], bool]:
-        if not self._settings_path.exists():
+        if os.path.islink(self._settings_path):
+            raise RuntimeError(f"Refusing symlinked settings file {self._settings_path}")
+        if not os.path.lexists(self._settings_path):
             return {"version": _SETTINGS_VERSION, "folders": {}, "delete_intents": {}}, False
         try:
             loaded = json.loads(self._settings_path.read_text(encoding="utf-8"))
@@ -690,8 +1371,22 @@ class SharedFoldersService:
 
     def reconcile_settings(self) -> None:
         """Sync ``shared_folders.json`` with configured roots, dropping removed ones."""
-        with self._lock:
-            storage, existed = self._read_storage_unlocked()
+        if not self._ordered_ids and not os.path.lexists(self._settings_path):
+            return
+
+        with self._settings_lock(create_dir=bool(self._ordered_ids)):
+            try:
+                storage, existed = self._read_storage_unlocked()
+            except (OSError, ValueError, RuntimeError) as exc:
+                if not self._ordered_ids:
+                    _logger.warning(
+                        "Preserving unreadable %s while shared_folders is disabled: %s",
+                        self._settings_path,
+                        exc,
+                    )
+                    return
+                raise
+
             if not self._ordered_ids and not existed:
                 return
 
@@ -725,19 +1420,22 @@ class SharedFoldersService:
                 changed = True
 
             if changed:
-                _atomic_write_json(
+                atomic_write_json(
                     self._settings_path,
-                    {
-                        "version": _SETTINGS_VERSION,
-                        "folders": reconciled_folders,
-                        "delete_intents": reconciled_intents,
-                    },
+                    cast(
+                        dict[str, object],
+                        {
+                            "version": _SETTINGS_VERSION,
+                            "folders": reconciled_folders,
+                            "delete_intents": reconciled_intents,
+                        },
+                    ),
                 )
 
     def get_settings(self, folder_id: str) -> SharedFolderSettings:
         """Read current persisted settings for *folder_id*."""
         folder = self.get_folder(folder_id)
-        with self._lock:
+        with self._settings_lock(create_dir=False):
             storage, _ = self._read_storage_unlocked()
             folders_map = storage.get("folders")
             raw = folders_map.get(str(folder.root)) if isinstance(folders_map, dict) else None
@@ -745,7 +1443,7 @@ class SharedFoldersService:
 
     def list_folders(self, *, host_id: str | None = None) -> list[dict[str, Any]]:
         """List all configured folders with opaque IDs, aliases, and host access."""
-        with self._lock:
+        with self._settings_lock(create_dir=False):
             storage, _ = self._read_storage_unlocked()
             folders_map = storage.get("folders")
             raw_map = folders_map if isinstance(folders_map, dict) else {}
@@ -798,7 +1496,7 @@ class SharedFoldersService:
                 raw_level, field_name=f"hosts[{raw_host_id!r}]"
             )
 
-        with self._lock:
+        with self._settings_lock(create_dir=True):
             storage, _ = self._read_storage_unlocked()
             raw_folders = storage.get("folders")
             folders_map: dict[str, Any] = (
@@ -827,49 +1525,74 @@ class SharedFoldersService:
                 updated_by=updated_by,
             )
             folders_map[key] = _settings_to_storage(updated)
-            next_storage = {
+            next_storage: dict[str, object] = {
                 "version": _SETTINGS_VERSION,
                 "folders": folders_map,
                 "delete_intents": storage.get("delete_intents", {}),
             }
-            _atomic_write_json(self._settings_path, next_storage)
+            atomic_write_json(self._settings_path, next_storage)
             return updated
 
-    def _apply_ownership(self, created_path: Path, folder_root: Path) -> None:
+    def _root_uid_gid(self, folder: ConfiguredSharedFolder) -> tuple[int, int]:
+        root_fd = self._borrow_root_fd(folder)
+        try:
+            st = os.fstat(root_fd)
+            return st.st_uid, st.st_gid
+        finally:
+            _close_fd(root_fd)
+
+    def _apply_ownership_fd(
+        self,
+        *,
+        fd: int | None,
+        seam_path: Path,
+        uid: int,
+        gid: int,
+    ) -> None:
         if not self._is_root():
             return
-        root_stat = os.stat(folder_root)
-        self._chown(created_path, root_stat.st_uid, root_stat.st_gid)
+        if self._chown_is_custom:
+            self._chown(seam_path, uid, gid)
+            return
+        if fd is not None and hasattr(os, "fchown"):
+            os.fchown(fd, uid, gid)
+            return
+        self._chown(seam_path, uid, gid)
 
-    def _make_temp_file(self, directory: Path) -> Path:
-        fd, raw_name = tempfile.mkstemp(dir=directory, prefix=_TEMP_FILE_PREFIX)
-        os.close(fd)
-        return Path(raw_name)
-
-    def _copy_regular_file_atomic(
+    def _copy_regular_fd_staged(
         self,
-        source_file: Path,
-        dest_file: Path,
-        folder_root: Path,
+        src_fd: int,
+        dst_dir_fd: int,
+        dst_dir_path: Path,
+        dest_name: str,
+        *,
+        uid: int,
+        gid: int,
+        overwrite: bool,
     ) -> int:
-        tmp_path = self._make_temp_file(dest_file.parent)
+        """Stage a regular file copy inside *dst_dir_fd*, chown via fd, and publish atomically."""
+        tmp_fd, tmp_name, tmp_path = _create_temp_file_at(dst_dir_fd, dst_dir_path)
         bytes_written = 0
+        published = False
         try:
-            with source_file.open("rb") as src_fh, tmp_path.open("wb") as dst_fh:
-                while True:
-                    chunk = src_fh.read(_COPY_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    dst_fh.write(chunk)
-                    bytes_written += len(chunk)
-                dst_fh.flush()
-            self._apply_ownership(tmp_path, folder_root)
-            os.replace(tmp_path, dest_file)
+            while True:
+                chunk = os.read(src_fd, _COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                _write_all_fd(tmp_fd, chunk)
+                bytes_written += len(chunk)
+            self._apply_ownership_fd(fd=tmp_fd, seam_path=tmp_path, uid=uid, gid=gid)
+            os.close(tmp_fd)
+            tmp_fd = -1
+            _publish_file_atomic(dst_dir_fd, tmp_name, dest_name, overwrite=overwrite)
+            published = True
             return bytes_written
-        except BaseException:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-            raise
+        finally:
+            if tmp_fd >= 0:
+                _close_fd(tmp_fd)
+            if not published:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=dst_dir_fd)
 
     def list_entries(
         self,
@@ -883,41 +1606,31 @@ class SharedFoldersService:
     ) -> SharedFolderPage:
         """List directory entries inside a shared folder with cursor pagination."""
         folder = self.get_folder(folder_id)
-        target = resolve_confined_path(folder.root, raw_path, allow_root=True, must_exist=True)
-        resolved_dir = target.resolved_path
-        try:
-            dir_st = os.stat(resolved_dir)
-        except FileNotFoundError as exc:
-            raise OmnigentError(f"Path not found: {raw_path!r}", code=ErrorCode.NOT_FOUND) from exc
-        except OSError as exc:
-            raise OmnigentError(
-                f"Cannot access directory {raw_path!r}: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        if not stat.S_ISDIR(dir_st.st_mode):
-            raise OmnigentError(
-                f"Path {raw_path!r} is not a directory",
-                code=ErrorCode.INVALID_INPUT,
-            )
-
-        entries: list[SharedFolderEntry] = []
-        prefix = f"{target.rel_path}/" if target.rel_path else ""
-        try:
-            with os.scandir(resolved_dir) as it:
-                for dir_entry in it:
-                    if dir_entry.name.startswith(_TEMP_FILE_PREFIX):
-                        continue
-                    try:
-                        st = dir_entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    rel_child = f"{prefix}{dir_entry.name}"
-                    entries.append(_entry_from_stat(rel_child, dir_entry.name, st))
-        except OSError as exc:
-            raise OmnigentError(
-                f"Failed to list directory {raw_path!r}: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
+        with self._resolve_open(folder, raw_path, allow_root=True, must_exist=True) as target:
+            if target.resolved_st is None or not stat.S_ISDIR(target.resolved_st.st_mode):
+                raise OmnigentError(
+                    f"Path {raw_path!r} is not a directory",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            assert target.resolved_dir_fd is not None
+            entries: list[SharedFolderEntry] = []
+            prefix = f"{target.rel_path}/" if target.rel_path else ""
+            try:
+                with os.scandir(target.resolved_dir_fd) as it:
+                    for dir_entry in it:
+                        if dir_entry.name.startswith(_TEMP_FILE_PREFIX):
+                            continue
+                        try:
+                            st = dir_entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        rel_child = f"{prefix}{dir_entry.name}"
+                        entries.append(_entry_from_stat(rel_child, dir_entry.name, st))
+            except OSError as exc:
+                raise OmnigentError(
+                    f"Failed to list directory {raw_path!r}: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
 
         reverse = order == "desc"
         entries.sort(key=lambda item: item.id, reverse=reverse)
@@ -945,42 +1658,14 @@ class SharedFoldersService:
         self,
         folder: ConfiguredSharedFolder,
         raw_path: str,
-    ) -> tuple[ResolvedTarget, BinaryIO, os.stat_result]:
-        target = resolve_confined_path(folder.root, raw_path, allow_root=False, must_exist=True)
-        resolved = target.resolved_path
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            fd = os.open(resolved, flags)
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
+    ) -> tuple[str, Path, BinaryIO, os.stat_result]:
+        with self._resolve_open(folder, raw_path, allow_root=False, must_exist=True) as target:
+            if target.resolved_parent_fd is None:
                 raise OmnigentError(
-                    f"Path not found: {raw_path!r}", code=ErrorCode.NOT_FOUND
-                ) from exc
-            if exc.errno == errno.EISDIR:
-                raise OmnigentError(
-                    f"Path {raw_path!r} is a directory",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
-            raise OmnigentError(
-                f"Cannot open path {raw_path!r}: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        try:
-            st = os.fstat(fd)
-            if stat.S_ISDIR(st.st_mode):
-                raise OmnigentError(
-                    f"Path {raw_path!r} is a directory",
-                    code=ErrorCode.INVALID_INPUT,
+                    f"Path {raw_path!r} is a directory", code=ErrorCode.INVALID_INPUT
                 )
-            if not stat.S_ISREG(st.st_mode):
-                raise OmnigentError(
-                    f"Path {raw_path!r} is not a regular file",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-        except BaseException:
-            os.close(fd)
-            raise
-        return target, os.fdopen(fd, "rb"), st
+            fd, st = _open_regular_fd_at(target.resolved_parent_fd, target.resolved_name)
+            return target.rel_path, target.resolved_path, os.fdopen(fd, "rb"), st
 
     def read_content(
         self,
@@ -992,13 +1677,13 @@ class SharedFoldersService:
     ) -> SharedFolderContent:
         """Read a confined file for JSON preview with ETag short-circuit."""
         folder = self.get_folder(folder_id)
-        target, fobj, st = self._open_confined_regular_file(folder, raw_path)
+        rel_path, resolved_path, fobj, st = self._open_confined_regular_file(folder, raw_path)
         try:
             etag = workspace_file_etag(st)
             if etag is not None and if_none_match_matches(if_none_match, etag):
                 return SharedFolderContent(
                     folder_id=folder_id,
-                    path=target.rel_path,
+                    path=rel_path,
                     content_type=None,
                     bytes=st.st_size,
                     encoding="utf-8",
@@ -1018,10 +1703,10 @@ class SharedFoldersService:
             total_size=st.st_size,
             truncated=truncated,
         )
-        content_type, _ = mimetypes.guess_type(target.resolved_path.name)
+        content_type, _ = mimetypes.guess_type(resolved_path.name)
         return SharedFolderContent(
             folder_id=folder_id,
-            path=target.rel_path,
+            path=rel_path,
             content_type=content_type,
             bytes=len(capped),
             encoding=encoding,
@@ -1035,15 +1720,15 @@ class SharedFoldersService:
         folder_id: str,
         raw_path: str,
     ) -> tuple[BinaryIO, Path, os.stat_result, str | None, str | None]:
-        """Open a confined file descriptor and validators for streaming download."""
+        """Open a confined file descriptor and validators from one stat snapshot."""
         folder = self.get_folder(folder_id)
-        target, fobj, st = self._open_confined_regular_file(folder, raw_path)
+        _, resolved_path, fobj, st = self._open_confined_regular_file(folder, raw_path)
         return (
             fobj,
-            target.resolved_path,
+            resolved_path,
             st,
             workspace_file_etag(st),
-            _download_etag(fobj),
+            _etag_from_stat(st),
         )
 
     def prepare_upload_target(
@@ -1053,61 +1738,89 @@ class SharedFoldersService:
         filename: str | None,
         *,
         overwrite: bool = True,
-    ) -> tuple[ConfiguredSharedFolder, str, Path, Path, bool]:
-        """Validate upload destination directory and filename, returning temp path."""
+    ) -> StagedUpload:
+        """Validate destination dir and return an open descriptor-anchored staging upload."""
         folder = self.get_folder(folder_id)
         safe_name = validate_upload_filename(filename)
-        dest_dir = resolve_confined_path(
-            folder.root, dir_rel_path, allow_root=True, must_exist=True
-        )
-        resolved_dir = dest_dir.resolved_path
-        if not resolved_dir.is_dir():
-            raise OmnigentError(
-                f"Upload destination {dir_rel_path!r} is not a directory",
-                code=ErrorCode.INVALID_INPUT,
-            )
-
-        rel_dest = f"{dest_dir.rel_path}/{safe_name}" if dest_dir.rel_path else safe_name
-        dest_target = resolve_confined_path(
-            folder.root,
-            rel_dest,
-            allow_root=False,
-            must_exist=False,
-            allow_dangling_target=True,
-        )
-        existing_st = dest_target.stat_result
-        if existing_st is not None:
-            if stat.S_ISDIR(existing_st.st_mode):
+        with self._resolve_open(
+            folder, dir_rel_path, allow_root=True, must_exist=True
+        ) as dest_dir:
+            if dest_dir.resolved_st is None or not stat.S_ISDIR(dest_dir.resolved_st.st_mode):
                 raise OmnigentError(
-                    f"Destination {rel_dest!r} is a directory",
-                    code=ErrorCode.CONFLICT,
+                    f"Upload destination {dir_rel_path!r} is not a directory",
+                    code=ErrorCode.INVALID_INPUT,
                 )
-            if not overwrite:
-                raise OmnigentError(
-                    f"Destination {rel_dest!r} already exists",
-                    code=ErrorCode.CONFLICT,
-                )
-        temp_path = self._make_temp_file(resolved_dir)
-        created = existing_st is None
-        return folder, rel_dest, temp_path, dest_target.logical_path, created
+            assert dest_dir.resolved_dir_fd is not None
+            dest_dir_fd = os.dup(dest_dir.resolved_dir_fd)
+            resolved_dir_path = dest_dir.resolved_path
+            dir_rel = dest_dir.rel_path
 
-    def finalize_upload(
-        self,
-        folder: ConfiguredSharedFolder,
-        rel_dest: str,
-        temp_path: Path,
-        dest_path: Path,
-    ) -> SharedFolderEntry:
-        """Apply root ownership if needed and atomically replace *dest_path*."""
+        rel_dest = f"{dir_rel}/{safe_name}" if dir_rel else safe_name
         try:
-            self._apply_ownership(temp_path, folder.root)
-            os.replace(temp_path, dest_path)
-            st = os.lstat(dest_path)
+            with contextlib.suppress(FileNotFoundError):
+                existing_st = _lstat_at(dest_dir_fd, safe_name)
+                if stat.S_ISDIR(existing_st.st_mode):
+                    raise OmnigentError(
+                        f"Destination {rel_dest!r} is a directory",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if not overwrite:
+                    raise OmnigentError(
+                        f"Destination {rel_dest!r} already exists",
+                        code=ErrorCode.CONFLICT,
+                    )
+            temp_fd, temp_name, temp_path = _create_temp_file_at(dest_dir_fd, resolved_dir_path)
         except BaseException:
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
+            _close_fd(dest_dir_fd)
             raise
-        return _entry_from_stat(rel_dest, dest_path.name, st)
+
+        return StagedUpload(
+            folder=folder,
+            rel_dest=rel_dest,
+            dest_dir_fd=dest_dir_fd,
+            temp_fd=temp_fd,
+            temp_name=temp_name,
+            temp_path=temp_path,
+            dest_name=safe_name,
+            dest_path=resolved_dir_path / safe_name,
+            overwrite=overwrite,
+        )
+
+    def abort_upload(self, staged: StagedUpload) -> None:
+        """Unlink a staged upload relative to its verified directory descriptor."""
+        try:
+            with contextlib.suppress(OSError):
+                os.unlink(staged.temp_name, dir_fd=staged.dest_dir_fd)
+        finally:
+            staged.close_fds()
+
+    def finalize_upload(self, staged: StagedUpload) -> tuple[SharedFolderEntry, bool]:
+        """Apply ownership on the open staging descriptor and atomically publish."""
+        uid, gid = self._root_uid_gid(staged.folder)
+        published = False
+        try:
+            self._apply_ownership_fd(
+                fd=staged.temp_fd,
+                seam_path=staged.temp_path,
+                uid=uid,
+                gid=gid,
+            )
+            os.close(staged.temp_fd)
+            staged.temp_fd = -1
+            created = _publish_file_atomic(
+                staged.dest_dir_fd,
+                staged.temp_name,
+                staged.dest_name,
+                overwrite=staged.overwrite,
+            )
+            published = True
+            st = _lstat_at(staged.dest_dir_fd, staged.dest_name)
+            return _entry_from_stat(staged.rel_dest, staged.dest_name, st), created
+        finally:
+            if not published:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged.temp_name, dir_fd=staged.dest_dir_fd)
+            staged.close_fds()
 
     def mkdir(
         self,
@@ -1116,82 +1829,106 @@ class SharedFoldersService:
         *,
         parents: bool = False,
     ) -> tuple[str, SharedFolderEntry]:
-        """Create directory *raw_path* inside *folder_id*."""
+        """Create directory *raw_path* inside *folder_id* using verified descriptors."""
         folder = self.get_folder(folder_id)
-        target = resolve_confined_path(
-            folder.root,
-            raw_path,
-            allow_root=False,
-            must_exist=False,
-            allow_missing_ancestors=parents,
-        )
-        if target.stat_result is not None:
-            raise OmnigentError(
-                f"Path {target.rel_path!r} already exists",
-                code=ErrorCode.ALREADY_EXISTS,
-            )
-
-        if not parents:
-            try:
-                os.mkdir(target.logical_path)
-            except FileExistsError as exc:
-                raise OmnigentError(
-                    f"Path {target.rel_path!r} already exists",
-                    code=ErrorCode.ALREADY_EXISTS,
-                ) from exc
-            except FileNotFoundError as exc:
-                raise OmnigentError(
-                    f"Parent directory for {target.rel_path!r} does not exist",
-                    code=ErrorCode.NOT_FOUND,
-                ) from exc
-            except OSError as exc:
-                raise OmnigentError(
-                    f"Failed to create directory {target.rel_path!r}: {exc}",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
-            self._apply_ownership(target.logical_path, folder.root)
-        else:
-            current = Path(os.path.realpath(folder.root))
-            for segment in target.parts:
-                next_dir = current / segment
+        parts = validate_relative_path(raw_path, allow_root=False)
+        rel_path = "/".join(parts)
+        uid, gid = self._root_uid_gid(folder)
+        root_fd = self._borrow_root_fd(folder)
+        dir_stack: list[tuple[int, str, Path]] = [(root_fd, "", folder.root)]
+        try:
+            if not parents:
+                _step_to_dir(folder.root, dir_stack, parts[:-1], hops=0)
+                parent_fd, _, parent_path = dir_stack[-1]
+                leaf = parts[-1]
                 try:
-                    st = os.lstat(next_dir)
+                    os.mkdir(leaf, dir_fd=parent_fd)
+                except FileExistsError as exc:
+                    raise OmnigentError(
+                        f"Path {rel_path!r} already exists",
+                        code=ErrorCode.ALREADY_EXISTS,
+                    ) from exc
+                except FileNotFoundError as exc:
+                    raise OmnigentError(
+                        f"Parent directory for {rel_path!r} does not exist",
+                        code=ErrorCode.NOT_FOUND,
+                    ) from exc
+                except OSError as exc:
+                    raise OmnigentError(
+                        f"Failed to create directory {rel_path!r}: {exc}",
+                        code=ErrorCode.INVALID_INPUT,
+                    ) from exc
+                new_fd = _open_dir_fd(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                try:
+                    self._apply_ownership_fd(
+                        fd=new_fd, seam_path=parent_path / leaf, uid=uid, gid=gid
+                    )
+                    st_final = os.fstat(new_fd)
+                finally:
+                    _close_fd(new_fd)
+                return rel_path, _entry_from_stat(rel_path, leaf, st_final)
+
+            hops = 0
+            created_target = False
+            for index, segment in enumerate(parts):
+                is_last = index == len(parts) - 1
+                cur_fd, _, cur_path = dir_stack[-1]
+                try:
+                    st = _lstat_at(cur_fd, segment)
                 except FileNotFoundError:
                     try:
-                        os.mkdir(next_dir)
+                        os.mkdir(segment, dir_fd=cur_fd)
+                        created_target = is_last
                     except FileExistsError:
-                        st = os.lstat(next_dir)
+                        st = _lstat_at(cur_fd, segment)
                     else:
-                        self._apply_ownership(next_dir, folder.root)
-                        current = next_dir
+                        child_fd = _open_dir_fd(segment, dir_fd=cur_fd, follow_symlinks=False)
+                        self._apply_ownership_fd(
+                            fd=child_fd,
+                            seam_path=cur_path / segment,
+                            uid=uid,
+                            gid=gid,
+                        )
+                        dir_stack.append((child_fd, segment, cur_path / segment))
                         continue
-                if stat.S_ISLNK(st.st_mode):
-                    # Re-check symlink confinement before descending.
-                    resolved_seg = resolve_confined_path(
-                        folder.root,
-                        str(next_dir.relative_to(Path(os.path.realpath(folder.root)))),
-                        allow_root=False,
-                        must_exist=True,
+
+                if is_last:
+                    raise OmnigentError(
+                        f"Path {rel_path!r} already exists",
+                        code=ErrorCode.ALREADY_EXISTS,
                     )
-                    if resolved_seg.stat_result is None or not resolved_seg.resolved_path.is_dir():
+                if stat.S_ISLNK(st.st_mode):
+                    if hops >= _MAX_SYMLINK_HOPS:
                         raise OmnigentError(
-                            f"Path component {segment!r} is not a directory",
+                            "Too many levels of symbolic links",
                             code=ErrorCode.INVALID_INPUT,
                         )
-                    current = resolved_seg.resolved_path
-                elif not stat.S_ISDIR(st.st_mode):
+                    link_raw = os.readlink(segment, dir_fd=cur_fd)
+                    hops += 1
+                    hops = _step_to_dir(
+                        folder.root,
+                        dir_stack,
+                        _expand_symlink_tokens(folder.root, dir_stack, link_raw),
+                        hops=hops,
+                    )
+                elif stat.S_ISDIR(st.st_mode):
+                    child_fd = _open_dir_fd(segment, dir_fd=cur_fd, follow_symlinks=False)
+                    dir_stack.append((child_fd, segment, cur_path / segment))
+                else:
                     raise OmnigentError(
                         f"Path component {segment!r} is not a directory",
                         code=ErrorCode.INVALID_INPUT,
                     )
-                else:
-                    current = next_dir
 
-        st_final = os.lstat(target.logical_path)
-        return (
-            target.rel_path,
-            _entry_from_stat(target.rel_path, target.logical_path.name, st_final),
-        )
+            if not created_target:  # pragma: no cover - guarded above
+                raise OmnigentError(
+                    f"Path {rel_path!r} already exists", code=ErrorCode.ALREADY_EXISTS
+                )
+            leaf_fd, leaf_name, _ = dir_stack[-1]
+            return rel_path, _entry_from_stat(rel_path, leaf_name, os.fstat(leaf_fd))
+        finally:
+            for fd, _, _ in dir_stack:
+                _close_fd(fd)
 
     def move(
         self,
@@ -1203,137 +1940,216 @@ class SharedFoldersService:
     ) -> tuple[str, str, SharedFolderEntry]:
         """Move or rename *source* to *destination* inside *folder_id*."""
         folder = self.get_folder(folder_id)
-        src = resolve_confined_path(
-            folder.root,
-            source,
-            allow_root=False,
-            must_exist=True,
-            allow_dangling_target=True,
-        )
-        dst = resolve_confined_path(
-            folder.root,
-            destination,
-            allow_root=False,
-            must_exist=False,
-            allow_dangling_target=True,
-        )
-        assert src.stat_result is not None
-        dst_parent_target = (
-            resolve_confined_path(
-                folder.root,
-                "/".join(dst.parts[:-1]),
-                allow_root=True,
-                must_exist=True,
-            )
-            if len(dst.parts) > 1
-            else resolve_confined_path(folder.root, "", allow_root=True, must_exist=True)
-        )
-        if not dst_parent_target.resolved_path.is_dir():
-            raise OmnigentError(
-                "Destination parent is not a directory",
-                code=ErrorCode.INVALID_INPUT,
-            )
-
-        src_is_dir = stat.S_ISDIR(src.stat_result.st_mode)
-        if src_is_dir and (
-            dst_parent_target.resolved_path == src.resolved_path
-            or dst_parent_target.resolved_path.is_relative_to(src.resolved_path)
+        with (
+            self._resolve_open(
+                folder, source, allow_root=False, must_exist=True, allow_dangling_target=True
+            ) as src,
+            self._resolve_open(
+                folder,
+                destination,
+                allow_root=False,
+                must_exist=False,
+                allow_dangling_target=True,
+            ) as dst,
         ):
-            raise OmnigentError(
-                "Cannot move a directory inside itself",
-                code=ErrorCode.INVALID_INPUT,
+            assert src.leaf_parent_fd is not None and src.leaf_st is not None
+            assert dst.leaf_parent_fd is not None
+            src_is_dir = stat.S_ISDIR(src.leaf_st.st_mode)
+            if src_is_dir:
+                dst_parent_rel = dst.resolved_parts[:-1]
+                src_resolved_parts = src.resolved_parts
+                if dst_parent_rel[: len(src_resolved_parts)] == src_resolved_parts:
+                    raise OmnigentError(
+                        "Cannot move a directory inside itself",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+
+            if on_conflict == "fail":
+                if dst.leaf_st is not None:
+                    raise OmnigentError(
+                        f"Destination {dst.rel_path!r} already exists",
+                        code=ErrorCode.CONFLICT,
+                    )
+                try:
+                    _rename_no_replace(
+                        src.leaf_parent_fd,
+                        src.leaf_name,
+                        dst.leaf_parent_fd,
+                        dst.leaf_name,
+                    )
+                except OSError as exc:
+                    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                        raise OmnigentError(
+                            f"Destination {dst.rel_path!r} already exists",
+                            code=ErrorCode.CONFLICT,
+                        ) from exc
+                    raise OmnigentError(
+                        f"Failed to move entry: {exc}", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+            else:
+                if dst.leaf_st is not None:
+                    dst_is_dir = stat.S_ISDIR(dst.leaf_st.st_mode)
+                    if src_is_dir != dst_is_dir:
+                        raise OmnigentError(
+                            "Cannot overwrite entry with a different type",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    if dst_is_dir:
+                        check_fd = _open_dir_fd(
+                            dst.leaf_name, dir_fd=dst.leaf_parent_fd, follow_symlinks=False
+                        )
+                        try:
+                            with os.scandir(check_fd) as it:
+                                if any(True for _ in it):
+                                    raise OmnigentError(
+                                        f"Cannot replace non-empty directory {dst.rel_path!r}",
+                                        code=ErrorCode.CONFLICT,
+                                    )
+                        finally:
+                            _close_fd(check_fd)
+                try:
+                    os.rename(
+                        src.leaf_name,
+                        dst.leaf_name,
+                        src_dir_fd=src.leaf_parent_fd,
+                        dst_dir_fd=dst.leaf_parent_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EISDIR, errno.ENOTDIR):
+                        raise OmnigentError(
+                            f"Cannot replace destination {dst.rel_path!r}: {exc}",
+                            code=ErrorCode.CONFLICT,
+                        ) from exc
+                    raise OmnigentError(
+                        f"Failed to move entry: {exc}", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+
+            st_final = _lstat_at(dst.leaf_parent_fd, dst.leaf_name)
+            return (
+                src.rel_path,
+                dst.rel_path,
+                _entry_from_stat(dst.rel_path, dst.leaf_name, st_final),
             )
 
-        if dst.stat_result is not None:
-            if on_conflict == "fail":
-                raise OmnigentError(
-                    f"Destination {dst.rel_path!r} already exists",
-                    code=ErrorCode.CONFLICT,
-                )
-            dst_is_dir = stat.S_ISDIR(dst.stat_result.st_mode)
-            if src_is_dir != dst_is_dir:
-                raise OmnigentError(
-                    "Cannot overwrite entry with a different type",
-                    code=ErrorCode.CONFLICT,
-                )
-            if dst_is_dir and any(os.scandir(dst.logical_path)):
-                raise OmnigentError(
-                    f"Cannot replace non-empty directory {dst.rel_path!r}",
-                    code=ErrorCode.CONFLICT,
-                )
-
-        try:
-            os.replace(src.logical_path, dst.logical_path)
-        except OSError as exc:
-            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EISDIR, errno.ENOTDIR):
-                raise OmnigentError(
-                    f"Cannot replace destination {dst.rel_path!r}: {exc}",
-                    code=ErrorCode.CONFLICT,
-                ) from exc
-            raise OmnigentError(
-                f"Failed to move entry: {exc}", code=ErrorCode.INVALID_INPUT
-            ) from exc
-
-        st_final = os.lstat(dst.logical_path)
-        return (
-            src.rel_path,
-            dst.rel_path,
-            _entry_from_stat(dst.rel_path, dst.logical_path.name, st_final),
-        )
-
-    def _validate_subtree_confined(
+    def _copy_dir_tree_staged(
         self,
-        real_root: Path,
-        src_dir: Path,
+        folder: ConfiguredSharedFolder,
+        root_fd: int,
+        src_dir_fd: int,
+        src_parts: tuple[str, ...],
+        dst_dir_fd: int,
+        dst_dir_path: Path,
         *,
+        uid: int,
+        gid: int,
         visited: set[tuple[int, int]],
-    ) -> list[tuple[Path, Path, Literal["file", "dir"]]]:
-        """Validate a directory subtree contains no escaping symlinks and build copy plan."""
-        plan: list[tuple[Path, Path, Literal["file", "dir"]]] = []
-        dir_st = os.stat(src_dir)
+    ) -> None:
+        """Recursively copy a verified directory subtree into an already-created staging dir."""
+        dir_st = os.fstat(src_dir_fd)
         key = (dir_st.st_dev, dir_st.st_ino)
         if key in visited:
             raise OmnigentError(
                 "Cannot copy directory containing symbolic link cycle",
                 code=ErrorCode.INVALID_INPUT,
             )
-        visited = {*visited, key}
+        next_visited = {*visited, key}
+        self._apply_ownership_fd(fd=dst_dir_fd, seam_path=dst_dir_path, uid=uid, gid=gid)
 
-        with os.scandir(src_dir) as it:
-            entries = sorted(it, key=lambda e: e.name)
+        with os.scandir(src_dir_fd) as it:
+            entries = sorted(it, key=lambda item: item.name)
         for entry in entries:
             if entry.name.startswith(_TEMP_FILE_PREFIX):
                 continue
-            item_path = Path(entry.path)
-            l_st = os.lstat(item_path)
+            l_st = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(l_st.st_mode):
-                rel_from_root = item_path.relative_to(real_root)
-                resolved = resolve_confined_path(
-                    real_root,
-                    rel_from_root.as_posix(),
+                child_rel = "/".join((*src_parts, entry.name))
+                with _open_confined_from_root_fd(
+                    root_fd,
+                    folder.root,
+                    validate_relative_path(child_rel, allow_root=False),
                     allow_root=False,
                     must_exist=True,
-                )
-                target = resolved.resolved_path
-                t_st = os.stat(target)
-                if stat.S_ISDIR(t_st.st_mode):
-                    plan.append((target, Path(entry.name), "dir"))
-                    for sub_src, sub_rel, kind in self._validate_subtree_confined(
-                        real_root, target, visited=visited
-                    ):
-                        plan.append((sub_src, Path(entry.name) / sub_rel, kind))
-                elif stat.S_ISREG(t_st.st_mode):
-                    plan.append((target, Path(entry.name), "file"))
-                continue
-            if stat.S_ISDIR(l_st.st_mode):
-                plan.append((item_path, Path(entry.name), "dir"))
-                for sub_src, sub_rel, kind in self._validate_subtree_confined(
-                    real_root, item_path, visited=visited
-                ):
-                    plan.append((sub_src, Path(entry.name) / sub_rel, kind))
+                    allow_dangling_target=False,
+                ) as target:
+                    if target.resolved_st is None:  # pragma: no cover
+                        raise OmnigentError(
+                            f"Path not found: {child_rel!r}", code=ErrorCode.NOT_FOUND
+                        )
+                    if stat.S_ISDIR(target.resolved_st.st_mode):
+                        assert target.resolved_dir_fd is not None
+                        os.mkdir(entry.name, dir_fd=dst_dir_fd)
+                        sub_dst_fd = _open_dir_fd(
+                            entry.name, dir_fd=dst_dir_fd, follow_symlinks=False
+                        )
+                        try:
+                            self._copy_dir_tree_staged(
+                                folder,
+                                root_fd,
+                                target.resolved_dir_fd,
+                                target.resolved_parts,
+                                sub_dst_fd,
+                                dst_dir_path / entry.name,
+                                uid=uid,
+                                gid=gid,
+                                visited=next_visited,
+                            )
+                        finally:
+                            _close_fd(sub_dst_fd)
+                    else:
+                        assert target.resolved_parent_fd is not None
+                        src_file_fd, _ = _open_regular_fd_at(
+                            target.resolved_parent_fd, target.resolved_name
+                        )
+                        try:
+                            self._copy_regular_fd_staged(
+                                src_file_fd,
+                                dst_dir_fd,
+                                dst_dir_path,
+                                entry.name,
+                                uid=uid,
+                                gid=gid,
+                                overwrite=False,
+                            )
+                        finally:
+                            _close_fd(src_file_fd)
+            elif stat.S_ISDIR(l_st.st_mode):
+                sub_src_fd = _open_dir_fd(entry.name, dir_fd=src_dir_fd, follow_symlinks=False)
+                os.mkdir(entry.name, dir_fd=dst_dir_fd)
+                sub_dst_fd = _open_dir_fd(entry.name, dir_fd=dst_dir_fd, follow_symlinks=False)
+                try:
+                    self._copy_dir_tree_staged(
+                        folder,
+                        root_fd,
+                        sub_src_fd,
+                        (*src_parts, entry.name),
+                        sub_dst_fd,
+                        dst_dir_path / entry.name,
+                        uid=uid,
+                        gid=gid,
+                        visited=next_visited,
+                    )
+                finally:
+                    _close_fd(sub_src_fd)
+                    _close_fd(sub_dst_fd)
             elif stat.S_ISREG(l_st.st_mode):
-                plan.append((item_path, Path(entry.name), "file"))
-        return plan
+                src_file_fd, _ = _open_regular_fd_at(src_dir_fd, entry.name)
+                try:
+                    self._copy_regular_fd_staged(
+                        src_file_fd,
+                        dst_dir_fd,
+                        dst_dir_path,
+                        entry.name,
+                        uid=uid,
+                        gid=gid,
+                        overwrite=False,
+                    )
+                finally:
+                    _close_fd(src_file_fd)
+            else:
+                raise OmnigentError(
+                    f"Cannot copy special entry {entry.name!r}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
     def copy(
         self,
@@ -1345,84 +2161,160 @@ class SharedFoldersService:
     ) -> tuple[str, str, SharedFolderEntry]:
         """Copy file or directory from *source* to *destination* inside *folder_id*."""
         folder = self.get_folder(folder_id)
-        src = resolve_confined_path(folder.root, source, allow_root=False, must_exist=True)
-        dst = resolve_confined_path(
-            folder.root,
-            destination,
-            allow_root=False,
-            must_exist=False,
-            allow_dangling_target=True,
-        )
-        dst_parent_target = (
-            resolve_confined_path(
-                folder.root,
-                "/".join(dst.parts[:-1]),
-                allow_root=True,
-                must_exist=True,
-            )
-            if len(dst.parts) > 1
-            else resolve_confined_path(folder.root, "", allow_root=True, must_exist=True)
-        )
-        if not dst_parent_target.resolved_path.is_dir():
-            raise OmnigentError(
-                "Destination parent is not a directory",
-                code=ErrorCode.INVALID_INPUT,
-            )
-
+        uid, gid = self._root_uid_gid(folder)
+        root_fd = self._borrow_root_fd(folder)
         try:
-            src_resolved_st = os.stat(src.resolved_path)
-        except FileNotFoundError as exc:
-            raise OmnigentError(f"Path not found: {source!r}", code=ErrorCode.NOT_FOUND) from exc
+            with (
+                _open_confined_from_root_fd(
+                    root_fd,
+                    folder.root,
+                    validate_relative_path(source, allow_root=False),
+                    allow_root=False,
+                    must_exist=True,
+                    allow_dangling_target=False,
+                ) as src,
+                _open_confined_from_root_fd(
+                    root_fd,
+                    folder.root,
+                    validate_relative_path(destination, allow_root=False),
+                    allow_root=False,
+                    must_exist=False,
+                    allow_dangling_target=True,
+                ) as dst,
+            ):
+                if src.resolved_st is None:  # pragma: no cover
+                    raise OmnigentError(f"Path not found: {source!r}", code=ErrorCode.NOT_FOUND)
+                assert dst.leaf_parent_fd is not None and dst.leaf_parent_dir is not None
 
-        src_is_dir = stat.S_ISDIR(src_resolved_st.st_mode)
-        if src_is_dir and (
-            dst_parent_target.resolved_path == src.resolved_path
-            or dst_parent_target.resolved_path.is_relative_to(src.resolved_path)
-        ):
-            raise OmnigentError(
-                "Cannot copy a directory inside itself",
-                code=ErrorCode.INVALID_INPUT,
-            )
+                src_is_dir = stat.S_ISDIR(src.resolved_st.st_mode)
+                if src_is_dir:
+                    dst_parent_rel = dst.resolved_parts[:-1]
+                    if dst_parent_rel[: len(src.resolved_parts)] == src.resolved_parts:
+                        raise OmnigentError(
+                            "Cannot copy a directory inside itself",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
 
-        if dst.stat_result is not None:
-            if on_conflict == "fail":
-                raise OmnigentError(
-                    f"Destination {dst.rel_path!r} already exists",
-                    code=ErrorCode.CONFLICT,
-                )
-            dst_is_dir = stat.S_ISDIR(dst.stat_result.st_mode)
-            if src_is_dir or dst_is_dir:
-                raise OmnigentError(
-                    "Directory conflict replacement is not supported in copy",
-                    code=ErrorCode.CONFLICT,
-                )
+                if dst.leaf_st is not None:
+                    if on_conflict == "fail":
+                        raise OmnigentError(
+                            f"Destination {dst.rel_path!r} already exists",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    dst_is_dir = stat.S_ISDIR(dst.leaf_st.st_mode)
+                    if src_is_dir != dst_is_dir:
+                        raise OmnigentError(
+                            "Cannot overwrite entry with a different type",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    if dst_is_dir:
+                        check_fd = _open_dir_fd(
+                            dst.leaf_name, dir_fd=dst.leaf_parent_fd, follow_symlinks=False
+                        )
+                        try:
+                            with os.scandir(check_fd) as it:
+                                if any(True for _ in it):
+                                    raise OmnigentError(
+                                        f"Cannot replace non-empty directory {dst.rel_path!r}",
+                                        code=ErrorCode.CONFLICT,
+                                    )
+                        finally:
+                            _close_fd(check_fd)
 
-        if not src_is_dir:
-            if not stat.S_ISREG(src_resolved_st.st_mode):
-                raise OmnigentError(
-                    f"Path {src.rel_path!r} is not a regular file or directory",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            self._copy_regular_file_atomic(src.resolved_path, dst.logical_path, folder.root)
-        else:
-            real_root = Path(os.path.realpath(folder.root))
-            plan = self._validate_subtree_confined(real_root, src.resolved_path, visited=set())
-            os.mkdir(dst.logical_path)
-            self._apply_ownership(dst.logical_path, folder.root)
-            for src_item, rel_item, kind in plan:
-                dst_item = dst.logical_path / rel_item
-                if kind == "dir":
-                    os.mkdir(dst_item)
-                    self._apply_ownership(dst_item, folder.root)
+                if not src_is_dir:
+                    assert src.resolved_parent_fd is not None
+                    src_file_fd, _ = _open_regular_fd_at(src.resolved_parent_fd, src.resolved_name)
+                    try:
+                        self._copy_regular_fd_staged(
+                            src_file_fd,
+                            dst.leaf_parent_fd,
+                            dst.leaf_parent_dir,
+                            dst.leaf_name,
+                            uid=uid,
+                            gid=gid,
+                            overwrite=on_conflict == "replace",
+                        )
+                    finally:
+                        _close_fd(src_file_fd)
                 else:
-                    self._copy_regular_file_atomic(src_item, dst_item, folder.root)
+                    assert src.resolved_dir_fd is not None
+                    staging_name = f"{_TEMP_FILE_PREFIX}dir-{uuid.uuid4().hex[:12]}"
+                    os.mkdir(staging_name, dir_fd=dst.leaf_parent_fd)
+                    staging_fd = _open_dir_fd(
+                        staging_name, dir_fd=dst.leaf_parent_fd, follow_symlinks=False
+                    )
+                    published = False
+                    try:
+                        self._copy_dir_tree_staged(
+                            folder,
+                            root_fd,
+                            src.resolved_dir_fd,
+                            src.resolved_parts,
+                            staging_fd,
+                            dst.leaf_parent_dir / staging_name,
+                            uid=uid,
+                            gid=gid,
+                            visited=set(),
+                        )
+                        _close_fd(staging_fd)
+                        staging_fd = -1
+                        if on_conflict == "fail":
+                            try:
+                                _rename_no_replace(
+                                    dst.leaf_parent_fd,
+                                    staging_name,
+                                    dst.leaf_parent_fd,
+                                    dst.leaf_name,
+                                )
+                            except OSError as exc:
+                                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                                    raise OmnigentError(
+                                        f"Destination {dst.rel_path!r} already exists",
+                                        code=ErrorCode.CONFLICT,
+                                    ) from exc
+                                raise OmnigentError(
+                                    f"Failed to publish copied directory: {exc}",
+                                    code=ErrorCode.INVALID_INPUT,
+                                ) from exc
+                        else:
+                            try:
+                                os.rename(
+                                    staging_name,
+                                    dst.leaf_name,
+                                    src_dir_fd=dst.leaf_parent_fd,
+                                    dst_dir_fd=dst.leaf_parent_fd,
+                                )
+                            except OSError as exc:
+                                if exc.errno in (
+                                    errno.ENOTEMPTY,
+                                    errno.EEXIST,
+                                    errno.EISDIR,
+                                    errno.ENOTDIR,
+                                ):
+                                    raise OmnigentError(
+                                        f"Cannot replace destination {dst.rel_path!r}: {exc}",
+                                        code=ErrorCode.CONFLICT,
+                                    ) from exc
+                                raise OmnigentError(
+                                    f"Failed to publish copied directory: {exc}",
+                                    code=ErrorCode.INVALID_INPUT,
+                                ) from exc
+                        published = True
+                    finally:
+                        if staging_fd >= 0:
+                            _close_fd(staging_fd)
+                        if not published:
+                            with contextlib.suppress(OSError):
+                                _rmtree_at(dst.leaf_parent_fd, staging_name)
 
-        st_final = os.lstat(dst.logical_path)
-        return (
-            src.rel_path,
-            dst.rel_path,
-            _entry_from_stat(dst.rel_path, dst.logical_path.name, st_final),
-        )
+                st_final = _lstat_at(dst.leaf_parent_fd, dst.leaf_name)
+                return (
+                    src.rel_path,
+                    dst.rel_path,
+                    _entry_from_stat(dst.rel_path, dst.leaf_name, st_final),
+                )
+        finally:
+            _close_fd(root_fd)
 
     def delete_entry(
         self,
@@ -1431,86 +2323,71 @@ class SharedFoldersService:
         *,
         recursive: bool = False,
     ) -> SharedFolderDeleteResult:
-        """Delete a confined file, symlink, or directory inside *folder_id*."""
+        """Delete a confined file, symlink, or directory via descriptor-relative ops."""
         folder = self.get_folder(folder_id)
-        target = resolve_confined_path(
-            folder.root,
+        with self._resolve_open(
+            folder,
             raw_path,
             allow_root=False,
             must_exist=True,
             allow_dangling_target=True,
-        )
-        assert target.stat_result is not None
-        st = target.stat_result
-        entry_type = _entry_type_from_stat(st)
+        ) as target:
+            assert target.leaf_parent_fd is not None and target.leaf_st is not None
+            st = target.leaf_st
+            entry_type = _entry_type_from_stat(st)
 
-        if entry_type != "directory":
-            try:
-                os.unlink(target.logical_path)
-            except FileNotFoundError as exc:
-                raise OmnigentError(
-                    f"Path not found: {target.rel_path!r}",
-                    code=ErrorCode.NOT_FOUND,
-                ) from exc
-            except OSError as exc:
-                raise OmnigentError(
-                    f"Failed to delete {target.rel_path!r}: {exc}",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
-            return SharedFolderDeleteResult(
-                folder_id=folder_id,
-                path=target.rel_path,
-                entry_type=entry_type,
-                bytes_deleted=st.st_size if entry_type == "file" else None,
-                entries_deleted=1,
-            )
-
-        if not recursive:
-            with os.scandir(target.logical_path) as it:
-                if any(True for _ in it):
+            if entry_type != "directory":
+                try:
+                    os.unlink(target.leaf_name, dir_fd=target.leaf_parent_fd)
+                except FileNotFoundError as exc:
                     raise OmnigentError(
-                        f"Directory {target.rel_path!r} is not empty; "
-                        "pass recursive=true to delete",
-                        code=ErrorCode.CONFLICT,
-                    )
-            os.rmdir(target.logical_path)
+                        f"Path not found: {target.rel_path!r}",
+                        code=ErrorCode.NOT_FOUND,
+                    ) from exc
+                except OSError as exc:
+                    raise OmnigentError(
+                        f"Failed to delete {target.rel_path!r}: {exc}",
+                        code=ErrorCode.INVALID_INPUT,
+                    ) from exc
+                return SharedFolderDeleteResult(
+                    folder_id=folder_id,
+                    path=target.rel_path,
+                    entry_type=entry_type,
+                    bytes_deleted=st.st_size if entry_type == "file" else None,
+                    entries_deleted=1,
+                )
+
+            if not recursive:
+                assert target.resolved_dir_fd is not None
+                with os.scandir(target.resolved_dir_fd) as it:
+                    if any(True for _ in it):
+                        raise OmnigentError(
+                            f"Directory {target.rel_path!r} is not empty; "
+                            "pass recursive=true to delete",
+                            code=ErrorCode.CONFLICT,
+                        )
+                os.close(target.resolved_dir_fd)
+                target.resolved_dir_fd = None
+                os.rmdir(target.leaf_name, dir_fd=target.leaf_parent_fd)
+                return SharedFolderDeleteResult(
+                    folder_id=folder_id,
+                    path=target.rel_path,
+                    entry_type="directory",
+                    bytes_deleted=0,
+                    entries_deleted=1,
+                )
+
+            if target.resolved_dir_fd is not None:
+                os.close(target.resolved_dir_fd)
+                target.resolved_dir_fd = None
+            bytes_deleted, entries_deleted = _rmtree_at(target.leaf_parent_fd, target.leaf_name)
             return SharedFolderDeleteResult(
                 folder_id=folder_id,
                 path=target.rel_path,
                 entry_type="directory",
-                bytes_deleted=0,
-                entries_deleted=1,
+                bytes_deleted=bytes_deleted,
+                entries_deleted=entries_deleted,
             )
-
-        bytes_deleted = 0
-        entries_deleted = 0
-        stack: list[tuple[Path, bool]] = [(target.logical_path, False)]
-        while stack:
-            current_dir, expanded = stack.pop()
-            if expanded:
-                os.rmdir(current_dir)
-                entries_deleted += 1
-                continue
-            stack.append((current_dir, True))
-            with os.scandir(current_dir) as it:
-                for item in it:
-                    item_path = Path(item.path)
-                    item_st = item.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(item_st.st_mode):
-                        stack.append((item_path, False))
-                    else:
-                        if stat.S_ISREG(item_st.st_mode):
-                            bytes_deleted += item_st.st_size
-                        os.unlink(item_path)
-                        entries_deleted += 1
-
-        return SharedFolderDeleteResult(
-            folder_id=folder_id,
-            path=target.rel_path,
-            entry_type="directory",
-            bytes_deleted=bytes_deleted,
-            entries_deleted=entries_deleted,
-        )
 
     def search_entries(
         self,
@@ -1524,163 +2401,216 @@ class SharedFoldersService:
     ) -> SharedFolderSearchResult:
         """Search recursively by name/path substring and glob filters (folders included)."""
         folder = self.get_folder(folder_id)
-        base_target = resolve_confined_path(
-            folder.root, raw_path, allow_root=True, must_exist=True
-        )
-        start_dir = base_target.resolved_path
-        if not start_dir.is_dir():
-            raise OmnigentError(
-                f"Search path {raw_path!r} is not a directory",
-                code=ErrorCode.INVALID_INPUT,
-            )
-
-        q = query.strip().lower()
-        clamped_limit = max(1, min(limit, _MAX_SEARCH_LIMIT))
-        if not q:
-            return SharedFolderSearchResult(
-                folder_id=folder_id,
-                base=base_target.rel_path,
-                data=(),
-                has_more=False,
-                truncated=False,
-            )
-
-        include_globs = [glob for item in (include or ()) for glob in split_glob_list(item)]
-        exclude_globs = [glob for item in (exclude or ()) for glob in split_glob_list(item)]
-        include_regexes = [re.compile(_glob_to_regex(pat), re.IGNORECASE) for pat in include_globs]
-        exclude_regexes = [re.compile(_glob_to_regex(pat), re.IGNORECASE) for pat in exclude_globs]
-
-        real_root = Path(os.path.realpath(folder.root))
-        base_prefix = f"{base_target.rel_path}/" if base_target.rel_path else ""
-        results: list[SharedFolderEntry] = []
-        deferred: deque[tuple[Path, str]] = deque()
-        scanned = 0
-        truncated = False
-        stop = False
-        visited: set[tuple[int, int]] = set()
-
+        root_fd = self._borrow_root_fd(folder)
         try:
-            start_st = os.stat(start_dir)
-            visited.add((start_st.st_dev, start_st.st_ino))
-        except OSError:
-            pass
+            with _open_confined_from_root_fd(
+                root_fd,
+                folder.root,
+                validate_relative_path(raw_path, allow_root=True),
+                allow_root=True,
+                must_exist=True,
+                allow_dangling_target=False,
+            ) as base_target:
+                if base_target.resolved_st is None or not stat.S_ISDIR(
+                    base_target.resolved_st.st_mode
+                ):
+                    raise OmnigentError(
+                        f"Search path {raw_path!r} is not a directory",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                base_rel = base_target.rel_path
+                base_parts = base_target.parts
+                base_resolved_parts = base_target.resolved_parts
+                base_inode = (base_target.resolved_st.st_dev, base_target.resolved_st.st_ino)
 
-        def _record_if_match(
-            rel_from_base: str, name: str, st: os.stat_result, is_dir: bool
-        ) -> None:
-            if exclude_regexes and any(rx.match(rel_from_base) for rx in exclude_regexes):
-                return
-            if include_regexes and not any(rx.match(rel_from_base) for rx in include_regexes):
-                return
-            if q not in rel_from_base.lower():
-                return
-            folder_rel = f"{base_prefix}{rel_from_base}"
-            entry_type: EntryType = "directory" if is_dir else _entry_type_from_stat(st)
-            results.append(
-                SharedFolderEntry(
-                    id=folder_rel,
-                    name=name,
-                    path=folder_rel,
-                    type=entry_type,
-                    bytes=st.st_size if entry_type == "file" else None,
-                    modified_at=int(st.st_mtime),
+            q = query.strip().lower()
+            clamped_limit = max(1, min(limit, _MAX_SEARCH_LIMIT))
+            if not q or _has_git_segment(base_parts) or _has_git_segment(base_resolved_parts):
+                return SharedFolderSearchResult(
+                    folder_id=folder_id,
+                    base=base_rel,
+                    data=(),
+                    has_more=False,
+                    truncated=False,
                 )
-            )
 
-        def _scan(walk_dir: Path, rel_prefix: str, *, defer_depri: bool) -> None:
-            nonlocal scanned, truncated, stop
-            queue: deque[tuple[Path, str]] = deque([(walk_dir, rel_prefix)])
-            while queue and not stop:
-                cur_dir, cur_rel_prefix = queue.popleft()
-                try:
-                    with os.scandir(cur_dir) as it:
-                        items = sorted(it, key=lambda item: item.name)
-                except OSError:
-                    continue
+            include_globs = [glob for item in (include or ()) for glob in split_glob_list(item)]
+            exclude_globs = [glob for item in (exclude or ()) for glob in split_glob_list(item)]
+            include_regexes = [
+                re.compile(_glob_to_regex(pat), re.IGNORECASE) for pat in include_globs
+            ]
+            exclude_regexes = [
+                re.compile(_glob_to_regex(pat), re.IGNORECASE) for pat in exclude_globs
+            ]
 
-                subdirs: list[tuple[Path, str, str, os.stat_result, bool]] = []
-                files: list[tuple[Path, str, str, os.stat_result]] = []
-                for item in items:
-                    if item.name.startswith(_TEMP_FILE_PREFIX):
-                        continue
+            base_prefix = f"{base_rel}/" if base_rel else ""
+            results: list[SharedFolderEntry] = []
+            deferred: deque[tuple[tuple[str, ...], tuple[int, int], str]] = deque()
+            scanned = 0
+            truncated = False
+            stop = False
+            visited: set[tuple[int, int]] = {base_inode}
+
+            def _record_if_match(
+                rel_from_base: str, name: str, st: os.stat_result, is_dir: bool
+            ) -> None:
+                if exclude_regexes and any(rx.match(rel_from_base) for rx in exclude_regexes):
+                    return
+                if include_regexes and not any(rx.match(rel_from_base) for rx in include_regexes):
+                    return
+                if q not in rel_from_base.lower():
+                    return
+                folder_rel = f"{base_prefix}{rel_from_base}"
+                entry_type: EntryType = "directory" if is_dir else _entry_type_from_stat(st)
+                results.append(
+                    SharedFolderEntry(
+                        id=folder_rel,
+                        name=name,
+                        path=folder_rel,
+                        type=entry_type,
+                        bytes=st.st_size if entry_type == "file" else None,
+                        modified_at=int(st.st_mtime),
+                    )
+                )
+
+            def _scan(
+                start_parts: tuple[str, ...],
+                start_inode: tuple[int, int],
+                start_prefix: str,
+                *,
+                defer_depri: bool,
+            ) -> None:
+                nonlocal scanned, truncated, stop
+                queue: deque[tuple[tuple[str, ...], tuple[int, int], str]] = deque(
+                    [(start_parts, start_inode, start_prefix)]
+                )
+                while queue and not stop:
+                    cur_parts, cur_inode, cur_rel_prefix = queue.popleft()
                     try:
-                        l_st = item.stat(follow_symlinks=False)
+                        cur_fd = _open_no_symlinks_from_root(root_fd, cur_parts)
                     except OSError:
                         continue
-                    item_rel = f"{cur_rel_prefix}{item.name}"
-                    item_path = Path(item.path)
-
-                    if stat.S_ISLNK(l_st.st_mode):
-                        try:
-                            resolved_item = resolve_confined_path(
-                                real_root,
-                                f"{base_prefix}{item_rel}",
-                                allow_root=False,
-                                must_exist=True,
-                            )
-                            t_st = os.stat(resolved_item.resolved_path)
-                        except (OmnigentError, OSError):
+                    try:
+                        cur_st = os.fstat(cur_fd)
+                        if (cur_st.st_dev, cur_st.st_ino) != cur_inode:
                             continue
-                        if stat.S_ISDIR(t_st.st_mode):
-                            if item.name == ".git":
+                        with os.scandir(cur_fd) as it:
+                            raw_items = sorted(it, key=lambda item: item.name)
+                        items: list[tuple[str, os.stat_result]] = []
+                        for item in raw_items:
+                            if item.name.startswith(_TEMP_FILE_PREFIX):
+                                continue
+                            with contextlib.suppress(OSError):
+                                items.append((item.name, item.stat(follow_symlinks=False)))
+                    except OSError:
+                        continue
+                    finally:
+                        _close_fd(cur_fd)
+
+                    subdirs: list[
+                        tuple[tuple[str, ...], tuple[int, int], str, str, os.stat_result, bool]
+                    ] = []
+                    files: list[tuple[str, str, os.stat_result]] = []
+                    for item_name, l_st in items:
+                        item_rel = f"{cur_rel_prefix}{item_name}"
+
+                        if stat.S_ISLNK(l_st.st_mode):
+                            try:
+                                link_parts = (*cur_parts, item_name)
+                                with _open_confined_from_root_fd(
+                                    root_fd,
+                                    folder.root,
+                                    link_parts,
+                                    allow_root=False,
+                                    must_exist=True,
+                                    allow_dangling_target=False,
+                                ) as resolved_item:
+                                    if resolved_item.resolved_st is None:
+                                        continue
+                                    t_st = resolved_item.resolved_st
+                                    target_parts = resolved_item.resolved_parts
+                            except (OmnigentError, OSError):
+                                continue
+                            if stat.S_ISDIR(t_st.st_mode):
+                                if item_name == ".git" or _has_git_segment(target_parts):
+                                    continue
+                                if exclude_regexes and any(
+                                    rx.match(item_rel) for rx in exclude_regexes
+                                ):
+                                    continue
+                                key = (t_st.st_dev, t_st.st_ino)
+                                if key in visited:
+                                    continue
+                                visited.add(key)
+                                subdirs.append(
+                                    (target_parts, key, item_rel, item_name, t_st, True)
+                                )
+                            else:
+                                files.append((item_rel, item_name, t_st))
+                        elif stat.S_ISDIR(l_st.st_mode):
+                            if item_name == ".git":
                                 continue
                             if exclude_regexes and any(
                                 rx.match(item_rel) for rx in exclude_regexes
                             ):
                                 continue
-                            key = (t_st.st_dev, t_st.st_ino)
+                            key = (l_st.st_dev, l_st.st_ino)
                             if key in visited:
                                 continue
                             visited.add(key)
                             subdirs.append(
-                                (resolved_item.resolved_path, item_rel, item.name, t_st, True)
+                                ((*cur_parts, item_name), key, item_rel, item_name, l_st, False)
                             )
                         else:
-                            files.append((resolved_item.resolved_path, item_rel, item.name, t_st))
-                    elif stat.S_ISDIR(l_st.st_mode):
-                        if item.name == ".git":
-                            continue
-                        if exclude_regexes and any(rx.match(item_rel) for rx in exclude_regexes):
-                            continue
-                        visited.add((l_st.st_dev, l_st.st_ino))
-                        subdirs.append((item_path, item_rel, item.name, l_st, False))
-                    else:
-                        files.append((item_path, item_rel, item.name, l_st))
+                            files.append((item_rel, item_name, l_st))
 
-                for sub_path, sub_rel, sub_name, sub_st, is_symlink in subdirs:
-                    scanned += 1
-                    if scanned > _SEARCH_SCAN_BUDGET:
-                        truncated = True
-                        stop = True
-                        return
-                    _record_if_match(sub_rel, sub_name, sub_st, True)
-                    if defer_depri and sub_name in _DEFAULT_DEPRIORITIZED_DIRS and not is_symlink:
-                        deferred.append((sub_path, f"{sub_rel}/"))
-                    else:
-                        queue.append((sub_path, f"{sub_rel}/"))
+                    for (
+                        sub_parts,
+                        sub_inode,
+                        sub_rel,
+                        sub_name,
+                        sub_st,
+                        is_symlink,
+                    ) in subdirs:
+                        scanned += 1
+                        if scanned > _SEARCH_SCAN_BUDGET:
+                            truncated = True
+                            stop = True
+                            return
+                        _record_if_match(sub_rel, sub_name, sub_st, True)
+                        if (
+                            defer_depri
+                            and sub_name in _DEFAULT_DEPRIORITIZED_DIRS
+                            and not is_symlink
+                        ):
+                            deferred.append((sub_parts, sub_inode, f"{sub_rel}/"))
+                        else:
+                            queue.append((sub_parts, sub_inode, f"{sub_rel}/"))
 
-                for _file_path, file_rel, file_name, file_st in files:
-                    scanned += 1
-                    if scanned > _SEARCH_SCAN_BUDGET:
-                        truncated = True
-                        stop = True
-                        return
-                    _record_if_match(file_rel, file_name, file_st, False)
+                    for file_rel, file_name, file_st in files:
+                        scanned += 1
+                        if scanned > _SEARCH_SCAN_BUDGET:
+                            truncated = True
+                            stop = True
+                            return
+                        _record_if_match(file_rel, file_name, file_st, False)
 
-        _scan(start_dir, "", defer_depri=True)
-        while deferred and not stop:
-            depri_dir, depri_prefix = deferred.popleft()
-            _scan(depri_dir, depri_prefix, defer_depri=False)
+            _scan(base_resolved_parts, base_inode, "", defer_depri=True)
+            while deferred and not stop:
+                depri_parts, depri_inode, depri_prefix = deferred.popleft()
+                _scan(depri_parts, depri_inode, depri_prefix, defer_depri=False)
 
-        results.sort(key=lambda item: item.path)
-        over_limit = len(results) > clamped_limit
-        if over_limit:
-            truncated = True
-        page = tuple(results[:clamped_limit])
-        return SharedFolderSearchResult(
-            folder_id=folder_id,
-            base=base_target.rel_path,
-            data=page,
-            has_more=over_limit,
-            truncated=truncated,
-        )
+            results.sort(key=lambda item: item.path)
+            over_limit = len(results) > clamped_limit
+            if over_limit:
+                truncated = True
+            page = tuple(results[:clamped_limit])
+            return SharedFolderSearchResult(
+                folder_id=folder_id,
+                base=base_rel,
+                data=page,
+                has_more=over_limit,
+                truncated=truncated,
+            )
+        finally:
+            _close_fd(root_fd)

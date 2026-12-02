@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -152,3 +153,61 @@ def test_unconfigured_startup_does_not_create_settings_file_when_absent(tmp_path
     service = SharedFoldersService([], data_dir=data_dir)
     assert not service.is_configured
     assert not service.settings_path.exists()
+
+
+def test_case_insensitive_alias_and_overlap_fail_startup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    share = tmp_path / "ShareDir"
+    nested = share / "Nested"
+    nested.mkdir(parents=True)
+
+    # On case-insensitive filesystems (e.g. macOS APFS), mixed-case aliases resolve to the
+    # same inode immediately; verify directly when present, and also verify inode matching
+    # deterministically via os.stat on case-sensitive filesystems.
+    alias_same = tmp_path / "sharedir"
+    alias_nested = alias_same / "nested"
+    if alias_same.exists():
+        with pytest.raises(ValueError, match="Duplicate"):
+            resolve_shared_folders({"shared_folders": [str(share), str(alias_same)]})
+        with pytest.raises(ValueError, match="Overlapping"):
+            resolve_shared_folders({"shared_folders": [str(share), str(alias_nested)]})
+
+    other = tmp_path / "OtherMount"
+    other.mkdir()
+    other_resolved = str(other.resolve())
+    real_stat = os.stat
+    share_stat = real_stat(share)
+
+    def _alias_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if (
+            not args
+            and not kwargs
+            and isinstance(path, (str, os.PathLike))
+            and os.fspath(path) == other_resolved
+        ):
+            return share_stat
+        return real_stat(path, *args, **kwargs)  # type: ignore[arg-type,call-overload]
+
+    monkeypatch.setattr(os, "stat", _alias_stat)
+    with pytest.raises(ValueError, match="Duplicate"):
+        resolve_shared_folders({"shared_folders": [str(share), str(other)]})
+
+
+def test_disabled_startup_preserves_malformed_settings_file(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    settings_file = data_dir / "shared_folders.json"
+    corrupt_payload = "{not valid json"
+    settings_file.write_text(corrupt_payload, encoding="utf-8")
+
+    service = SharedFoldersService([], data_dir=data_dir)
+    assert not service.is_configured
+    assert settings_file.read_text(encoding="utf-8") == corrupt_payload
+
+    root = tmp_path / "share"
+    root.mkdir()
+    with pytest.raises(RuntimeError):
+        SharedFoldersService([root], data_dir=data_dir)
+    assert settings_file.read_text(encoding="utf-8") == corrupt_payload
