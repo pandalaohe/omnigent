@@ -3354,6 +3354,7 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
 
     source_by_name = {tool["name"]: tool for tool in full_tools}
     fitted_by_name = {tool["name"]: tool for tool in fitted}
+    assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(source_by_name)
     # Independent core expectation — never derived from the classifier under test.
     expected_core = {
         "load_skill",
@@ -3451,6 +3452,8 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
         assert child_by_name[name]["parameters"] == source_by_name[name]["parameters"]
     assert "sys_agent_list" in child_by_name
+    assert "sys_keep_warm_read" in child_by_name
+    assert "sys_keep_warm_update" in child_by_name
     assert "sys_os_read" not in child_by_name
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.

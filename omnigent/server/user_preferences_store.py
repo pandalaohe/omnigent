@@ -11,6 +11,7 @@ defence-in-depth boundary for non-HTTP callers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -1991,6 +1992,16 @@ def _convert_keep_warm_cells(
 WORKTREE_LOCATION_NAMESPACE = "worktree_location"
 
 
+def keep_warm_revision(document: Any) -> str:
+    """Return a stable content-hash revision for the stored keep_warm namespace."""
+    if document is None:
+        return "empty"
+    encoded = json.dumps(
+        document, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def _check_keep_warm_stale_shape(existing: Any, value: Any) -> None:
     if (
         isinstance(existing, dict)
@@ -2006,6 +2017,29 @@ def _check_keep_warm_stale_shape(existing: Any, value: Any) -> None:
     ):
         raise UserPreferencesValidationError(
             "This page is out of date. Reload it to change keep-warm settings."
+        )
+
+
+def validate_keep_warm_patch(value: Any, *, existing: Any = None) -> None:
+    """Validate one keep_warm patch payload using the shared preferences rules."""
+    if existing is not None:
+        _check_keep_warm_stale_shape(existing, value)
+    if value is None:
+        return
+    _validate_json(value)
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise UserPreferencesValidationError("preferences strings must be valid UTF-8") from exc
+    if len(serialized) > USER_PREFERENCES_MAX_BYTES:
+        raise UserPreferencesValidationError(
+            f"preferences exceed the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
         )
 
 
@@ -2746,7 +2780,7 @@ class SqlAlchemyUserPreferencesStore:
             settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
             existing = settings.get(namespace)
             if namespace == KEEP_WARM_NAMESPACE:
-                _check_keep_warm_stale_shape(existing, value)
+                validate_keep_warm_patch(value, existing=existing)
             if value is None:
                 if (
                     namespace == SESSION_COLLAB_NAMESPACE
@@ -3154,11 +3188,19 @@ class SqlAlchemyUserPreferencesStore:
     def update_keep_warm(
         self,
         user_id: str,
-        transform: Callable[[Any], dict[str, Any]],
+        patch: Mapping[str, Any],
         *,
+        merge_fn: Callable[[Any, Mapping[str, Any], dict[str, Any] | None], dict[str, Any]],
+        expected_revision: str | None = None,
         create_if_missing: bool = True,
+        identities: Iterable[KeepWarmIdentity] = (),
+        hosts: Iterable[str] = (),
+        legacy_native_agents: Iterable[tuple[str, str]] = (),
     ) -> tuple[Any, dict[str, Any]]:
-        """Atomically read, merge, validate, and persist keep_warm under the owner lock."""
+        """Atomically validate, losslessly convert if needed, merge, and persist keep_warm."""
+        identities = tuple(identities)
+        hosts = tuple(hosts)
+        legacy_native_agents = tuple(legacy_native_agents)
 
         def write(session: Session) -> tuple[Any, dict[str, Any]]:
             _require_user_row(session, user_id, create_if_missing)
@@ -3168,13 +3210,38 @@ class SqlAlchemyUserPreferencesStore:
                 key=_ENVELOPE_VERSION_KEY,
                 value=_encode_value(USER_PREFERENCE_VERSION),
             )
-            settings, _ = _read_settings(session, user_id)
-            previous = deepcopy(settings.get(KEEP_WARM_NAMESPACE))
-            updated = transform(deepcopy(previous))
-            _validate_json(updated)
-            _check_keep_warm_stale_shape(previous, updated)
-            settings[KEEP_WARM_NAMESPACE] = updated
-            merged = _assemble_envelope(settings, validate_choice_size=False)
+            namespaces, _ = _read_settings(session, user_id)
+            previous = deepcopy(namespaces.get(KEEP_WARM_NAMESPACE))
+            if expected_revision is not None and keep_warm_revision(previous) != expected_revision:
+                raise KeepWarmRevisionConflict(
+                    "Keep-warm preferences changed. Read them again before saving."
+                )
+            validate_keep_warm_patch(patch, existing=previous)
+            base_namespace: Any = deepcopy(previous)
+            converted_layers: dict[str, Any] | None = None
+            if "layers" in patch and isinstance(patch["layers"], Mapping):
+                if not (
+                    isinstance(base_namespace, dict)
+                    and isinstance(base_namespace.get("layers"), dict)
+                ):
+                    if not isinstance(base_namespace, dict):
+                        base_namespace = {}
+                    had_prior = bool(base_namespace)
+                    if KEEP_WARM_NAMESPACE not in namespaces:
+                        collab = _parse_collab_settings(namespaces.get(SESSION_COLLAB_NAMESPACE))
+                        if collab.enabled and collab.keep_warm_enabled:
+                            base_namespace = _legacy_keep_warm_namespace(
+                                collab, legacy_native_agents, int(time.time())
+                            )
+                            had_prior = True
+                    parsed = _parse_keep_warm_settings(base_namespace)
+                    converted_layers = _convert_keep_warm_layers(parsed, identities, hosts)
+                    if had_prior:
+                        base_namespace.setdefault("migratedToLayersAt", int(time.time()))
+            updated = merge_fn(base_namespace, patch, converted_layers)
+            validate_keep_warm_patch(updated, existing=previous)
+            namespaces[KEEP_WARM_NAMESPACE] = updated
+            merged = _assemble_envelope(namespaces, validate_choice_size=False)
             saved = merged["settings"][KEEP_WARM_NAMESPACE]
             self._upsert_row(
                 session,

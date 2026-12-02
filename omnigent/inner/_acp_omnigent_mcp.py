@@ -128,6 +128,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     _CatalogTier(
         (
             "sys_agent_list",
+            "sys_keep_warm_*",
             "sys_list_models",
             "sys_advise_models",
             "sys_host_load",
@@ -163,7 +164,6 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_instruction_layer*",
             "sys_project_settings_*",
             "sys_session_choice_*",
-            "sys_keep_warm_*",
             "sys_session_get_startup_observation_v1",
         )
     ),

@@ -5373,18 +5373,12 @@ def create_app(
             )
         return user_preferences_store
 
-    from omnigent.server.routes.keep_warm import create_keep_warm_router
     from omnigent.server.routes.session_choice import create_session_choice_router
 
     app.include_router(
         create_session_choice_router(user_preferences_store, auth_provider),
         prefix="/v1",
         tags=["session_choice"],
-    )
-    app.include_router(
-        create_keep_warm_router(user_preferences_store, auth_provider),
-        prefix="/v1",
-        tags=["keep_warm"],
     )
 
     def _preferences_owner(request: Request) -> tuple[str, bool]:
@@ -5736,6 +5730,18 @@ def create_app(
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
+
+    from omnigent.server.routes.keep_warm import create_keep_warm_router
+
+    app.include_router(
+        create_keep_warm_router(
+            user_preferences_store,
+            auth_provider,
+            conversion_snapshot=_keep_warm_conversion_snapshot,
+        ),
+        prefix="/v1",
+        tags=["keep_warm"],
+    )
 
     @app.post(
         "/v1/me/preferences/worktree_archive/migrate",

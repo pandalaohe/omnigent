@@ -1,9 +1,10 @@
-"""Owner keep-warm sys tools: routes, validation, isolation, dispatch, and approval."""
+"""Owner keep-warm sys tools: routes, lossless merge, parity validation, dispatch, and approval."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -38,7 +39,9 @@ from omnigent.server.user_preferences_store import (
     KEEP_WARM_DEFAULT_HOST_OFFLINE_ARCHIVE_S,
     KEEP_WARM_DEFAULT_MAX_S,
     KEEP_WARM_MAX_BOUNDS_S,
+    ResolvedAgentKeepWarm,
     SqlAlchemyUserPreferencesStore,
+    keep_warm_for_agent,
     keep_warm_row,
     read_keep_warm_settings,
 )
@@ -75,6 +78,13 @@ def _app(db_uri: str, tmp_path: Path):
         user_preferences_store=SqlAlchemyUserPreferencesStore(db_uri),
         auth_provider=_HeaderAuth(),
     )
+
+
+def _deep_nested(depth: int) -> dict[str, Any]:
+    node: dict[str, Any] = {"leaf": True}
+    for _ in range(depth):
+        node = {"nested": node}
+    return node
 
 
 @pytest.fixture(autouse=True)
@@ -141,7 +151,6 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
             },
         }
 
-        # Seed layered preferences via the existing preferences route.
         seeded_layers = {
             "corner": {"main": False, "child": False, "maxSeconds": 14400},
             "hosts": {"host-a": {"child": True}},
@@ -167,7 +176,6 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
         assert read_seeded["layers"] == seeded_layers
         assert read_seeded["hostOfflineArchiveSeconds"] == 7200
 
-        # Apply a partial update for ag-acp across hosts; untouched entries survive.
         patch_resp = await client.patch(
             "/v1/me/keep-warm",
             headers=headers,
@@ -209,11 +217,11 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
         assert saved["layers"]["hosts"] == seeded_layers["hosts"]
         assert (
             saved["layers"]["agents"]["harness:claude-native"]
-            == (seeded_layers["agents"]["harness:claude-native"])
+            == seeded_layers["agents"]["harness:claude-native"]
         )
         assert (
             saved["layers"]["agents"]["harness:codex-native"]
-            == (seeded_layers["agents"]["harness:codex-native"])
+            == seeded_layers["agents"]["harness:codex-native"]
         )
         assert saved["layers"]["agents"]["harness:ag-acp"] == {
             "main": False,
@@ -234,7 +242,6 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
         assert saved["layers"]["hostWins"] == {"host-a": True}
         assert saved["hostOfflineArchiveSeconds"] == 7200
 
-        # Stale expected_revision returns 409 without mutating storage.
         stale_resp = await client.patch(
             "/v1/me/keep-warm",
             headers=headers,
@@ -245,7 +252,6 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
         )
         assert stale_resp.status_code == 409
 
-        # Read back matches saved document and runtime resolver reads cold_after_s=0.
         reread = (await client.get("/v1/me/keep-warm", headers=headers)).json()
         assert reread["document"] == saved["document"]
         assert reread["revision"] == saved["revision"]
@@ -258,7 +264,6 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
             assert row.child is False
             assert row.cold_after_s == 0
 
-        # Clear overrides and flip hostWins / coldAfterSeconds=null (platform rule).
         clear_resp = await client.patch(
             "/v1/me/keep-warm",
             headers=headers,
@@ -280,50 +285,275 @@ async def test_keep_warm_read_and_partial_update_roundtrip_and_undo(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "payload,expected_fragment",
-    [
-        ({}, "at least one"),
-        ({"user_id": OTHER, "hostOfflineArchiveSeconds": 0}, "user_id"),
-        ({"hostOfflineArchiveSeconds": -1}, "hostOfflineArchiveSeconds"),
-        ({"hostOfflineArchiveSeconds": 100}, "3600"),
-        ({"hostOfflineArchiveSeconds": True}, "integer"),
-        ({"layers": {}}, "non-empty"),
-        ({"layers": {"unknown": {}}}, "unsupported keys"),
-        ({"layers": {"corner": {"intervalSeconds": 600}}}, "intervalSeconds"),
-        ({"layers": {"hosts": {"host-a": {"intervalSeconds": 600}}}}, "intervalSeconds"),
-        ({"layers": {"agents": {"harness:ag-acp": {"intervalSeconds": 299}}}}, "300"),
-        ({"layers": {"agents": {"harness:codex-native": {"intervalSeconds": 1741}}}}, "1740"),
-        ({"layers": {"agents": {"harness:pi": {"intervalSeconds": 600}}}}, "pi"),
-        ({"layers": {"agents": {"harness:pi": {"coldAfterSeconds": 0}}}}, "pi"),
-        ({"layers": {"agents": {"agent-a": {"maxSeconds": 3599}}}}, "3600"),
-        ({"layers": {"agents": {"agent-a": {"coldAfterSeconds": -1}}}}, "coldAfterSeconds"),
-        ({"layers": {"agents": {"agent-a": {"coldAfterSeconds": 30}}}}, "60"),
-        ({"layers": {"agents": {"agent-a": {"main": "yes"}}}}, "boolean"),
-        ({"layers": {"hostWins": {"host-a": "yes"}}}, "boolean"),
-        ({"expected_revision": 123, "hostOfflineArchiveSeconds": 0}, "expected_revision"),
-    ],
-)
-async def test_keep_warm_update_refuses_invalid_values_with_route_error(
+async def test_partial_update_preserves_legacy_cells_and_unknown_layered_fields(
     db_uri: str,
     runtime_init: None,
     tmp_path: Path,
-    payload: dict[str, object],
-    expected_fragment: str,
 ) -> None:
-    """Invalid values fail with 422 and the exact shared validator error."""
+    """Patching one AG cell preserves unrelated routes on legacy, cells, and unknown-field docs."""
     app = _app(db_uri, tmp_path)
-    headers = {"x-test-user": OWNER}
-    expected_error = keep_warm_update_error(payload)
-    assert expected_error is not None
-    assert expected_fragment in expected_error
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    ag_cell_patch = {
+        "layers": {
+            "cells": {
+                "host-a": {
+                    "harness:ag-acp": {
+                        "main": False,
+                        "child": False,
+                        "coldAfterSeconds": 0,
+                    }
+                }
+            }
+        }
+    }
+
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        resp = await client.patch("/v1/me/keep-warm", headers=headers, json=payload)
+        # 1. Legacy doc: untouched Claude row and default survive lossless conversion.
+        legacy_user = "legacy@example.test"
+        legacy_headers = {"x-test-user": legacy_user}
+        legacy_doc = {
+            "default": {"main": False, "child": True, "maxSeconds": 7200},
+            "agents": {
+                "harness:claude-native": {
+                    "main": True,
+                    "child": True,
+                    "intervalSeconds": 3000,
+                    "maxSeconds": 28800,
+                }
+            },
+            "hostOfflineArchiveSeconds": 7200,
+        }
+        assert (
+            await client.patch(
+                "/v1/me/preferences/keep_warm", headers=legacy_headers, json={"value": legacy_doc}
+            )
+        ).status_code == 200
+        before_legacy = read_keep_warm_settings(store, legacy_user)
+        before_claude = keep_warm_row(before_legacy, host_id="host-a", harness="claude-native")
+        before_codex = keep_warm_row(before_legacy, host_id="host-a", harness="codex-native")
+
+        patched_legacy = await client.patch(
+            "/v1/me/keep-warm", headers=legacy_headers, json=ag_cell_patch
+        )
+        assert patched_legacy.status_code == 200, patched_legacy.text
+        after_legacy = read_keep_warm_settings(store, legacy_user)
+        assert after_legacy.layers is not None
+        assert keep_warm_row(after_legacy, host_id="host-a", harness="claude-native") == (
+            before_claude
+        )
+        assert keep_warm_row(after_legacy, host_id="host-a", harness="codex-native") == (
+            before_codex
+        )
+        ag_after = keep_warm_row(after_legacy, host_id="host-a", harness="ag-acp")
+        assert ag_after.main is False
+        assert ag_after.child is False
+        assert ag_after.cold_after_s == 0
+        assert after_legacy.host_offline_archive_s == 7200
+
+        # 2. Cells-only doc: untouched Claude cell on host-a survives lossless conversion.
+        cells_user = "cells@example.test"
+        cells_headers = {"x-test-user": cells_user}
+        cells_doc = {
+            "cells": {
+                "host-a": {
+                    "harness:claude-native": {
+                        "main": True,
+                        "child": True,
+                        "intervalSeconds": 3100,
+                        "maxSeconds": 21600,
+                    }
+                },
+                "host-b": {
+                    "harness:codex-native": {
+                        "main": True,
+                        "child": False,
+                        "intervalSeconds": 1200,
+                    }
+                },
+            },
+            "migratedToCellsAt": 1700000000,
+        }
+        assert (
+            await client.patch(
+                "/v1/me/preferences/keep_warm", headers=cells_headers, json={"value": cells_doc}
+            )
+        ).status_code == 200
+        before_cells = read_keep_warm_settings(store, cells_user)
+        before_cells_claude = keep_warm_row(
+            before_cells, host_id="host-a", harness="claude-native"
+        )
+        before_cells_codex = keep_warm_row(before_cells, host_id="host-b", harness="codex-native")
+
+        patched_cells = await client.patch(
+            "/v1/me/keep-warm", headers=cells_headers, json=ag_cell_patch
+        )
+        assert patched_cells.status_code == 200, patched_cells.text
+        after_cells = read_keep_warm_settings(store, cells_user)
+        assert after_cells.layers is not None
+        assert keep_warm_row(after_cells, host_id="host-a", harness="claude-native") == (
+            before_cells_claude
+        )
+        assert keep_warm_row(after_cells, host_id="host-b", harness="codex-native") == (
+            before_cells_codex
+        )
+        ag_cells = keep_warm_row(after_cells, host_id="host-a", harness="ag-acp")
+        assert ag_cells.main is False
+        assert ag_cells.child is False
+        assert ag_cells.cold_after_s == 0
+
+        # 3. Layered doc with unknown fields: every unknown field and other row survive verbatim.
+        layered_user = "layered@example.test"
+        layered_headers = {"x-test-user": layered_user}
+        layered_doc = {
+            "topUnknown": "keep-top",
+            "layers": {
+                "layersUnknown": ["keep-layers"],
+                "corner": {"main": False, "cornerUnknown": 42},
+                "hosts": {"host-a": {"child": True, "hostUnknown": "h-meta"}},
+                "agents": {
+                    "harness:claude-native": {
+                        "main": True,
+                        "child": True,
+                        "agentUnknown": {"nested": True},
+                    }
+                },
+                "cells": {
+                    "host-a": {
+                        "harness:ag-acp": {"main": True, "cellUnknown": "keep-cell"},
+                        "harness:codex-native": {"main": True, "codexUnknown": 9},
+                    }
+                },
+                "hostWins": {"host-a": True},
+            },
+        }
+        assert (
+            await client.patch(
+                "/v1/me/preferences/keep_warm",
+                headers=layered_headers,
+                json={"value": layered_doc},
+            )
+        ).status_code == 200
+        before_layered = read_keep_warm_settings(store, layered_user)
+        before_l_claude = keep_warm_row(before_layered, host_id="host-a", harness="claude-native")
+        before_l_codex = keep_warm_row(before_layered, host_id="host-a", harness="codex-native")
+
+        patched_layered = await client.patch(
+            "/v1/me/keep-warm", headers=layered_headers, json=ag_cell_patch
+        )
+        assert patched_layered.status_code == 200, patched_layered.text
+        doc = patched_layered.json()["document"]
+        assert doc["topUnknown"] == "keep-top"
+        assert doc["layers"]["layersUnknown"] == ["keep-layers"]
+        assert doc["layers"]["corner"]["cornerUnknown"] == 42
+        assert doc["layers"]["hosts"]["host-a"]["hostUnknown"] == "h-meta"
+        assert doc["layers"]["agents"]["harness:claude-native"]["agentUnknown"] == {"nested": True}
+        assert doc["layers"]["cells"]["host-a"]["harness:codex-native"]["codexUnknown"] == 9
+        assert doc["layers"]["cells"]["host-a"]["harness:ag-acp"] == {
+            "main": False,
+            "child": False,
+            "coldAfterSeconds": 0,
+            "cellUnknown": "keep-cell",
+        }
+        after_layered = read_keep_warm_settings(store, layered_user)
+        assert keep_warm_row(after_layered, host_id="host-a", harness="claude-native") == (
+            before_l_claude
+        )
+        assert keep_warm_row(after_layered, host_id="host-a", harness="codex-native") == (
+            before_l_codex
+        )
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_route_and_preferences_route_share_identical_validation(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+) -> None:
+    """Both routes accept and refuse the exact same keep-warm bodies with no stricter rules."""
+    app = _app(db_uri, tmp_path)
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    prefs_user = "prefs-parity@example.test"
+    tool_user = "tool-parity@example.test"
+    prefs_headers = {"x-test-user": prefs_user}
+    tool_headers = {"x-test-user": tool_user}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Accepted identically: AG intervalSeconds=299 (clamped to 300 on resolve).
+        clamped_body = {
+            "layers": {
+                "agents": {
+                    "harness:ag-acp": {
+                        "main": True,
+                        "child": False,
+                        "intervalSeconds": 299,
+                        "maxSeconds": 100,
+                        "coldAfterSeconds": 30,
+                    }
+                }
+            }
+        }
+        r_prefs = await client.patch(
+            "/v1/me/preferences/keep_warm", headers=prefs_headers, json={"value": clamped_body}
+        )
+        r_tool = await client.patch("/v1/me/keep-warm", headers=tool_headers, json=clamped_body)
+        assert r_prefs.status_code == 200, r_prefs.text
+        assert r_tool.status_code == 200, r_tool.text
+        assert keep_warm_for_agent(
+            read_keep_warm_settings(store, prefs_user), None, "antigravity", harness="ag-acp"
+        ) == ResolvedAgentKeepWarm(main=True, child=False, interval_s=300, max_s=3600)
+        assert keep_warm_for_agent(
+            read_keep_warm_settings(store, tool_user), None, "antigravity", harness="ag-acp"
+        ) == ResolvedAgentKeepWarm(main=True, child=False, interval_s=300, max_s=3600)
+
+        # 2. Refused identically: stale shape against a layered doc, deep nesting, oversized body.
+        oversized_in_http_cap = {"layers": {"agents": {"a": {"blob": "x" * (257 * 1024)}}}}
+        for bad_body in (
+            {"default": {"main": False}},
+            {"agents": {"harness:ag-acp": {"main": False}}},
+            {"cells": {"host-a": {"harness:ag-acp": {"main": False}}}},
+            {"layers": {"agents": {"deep": _deep_nested(35)}}},
+            oversized_in_http_cap,
+        ):
+            r_prefs = await client.patch(
+                "/v1/me/preferences/keep_warm", headers=prefs_headers, json={"value": bad_body}
+            )
+            r_tool = await client.patch("/v1/me/keep-warm", headers=tool_headers, json=bad_body)
+            assert r_prefs.status_code == 422, r_prefs.text
+            assert r_tool.status_code == 422, r_tool.text
+            assert r_tool.json()["detail"] == r_prefs.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        '"hello"',
+        r'"{\"hostOfflineArchiveSeconds\": 0}"',
+        "[]",
+        "42",
+        "true",
+        "null",
+        "{not-json",
+    ],
+)
+async def test_keep_warm_patch_non_object_or_malformed_body_returns_422(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    raw_body: str,
+) -> None:
+    """Non-object JSON bodies (including JSON strings) and malformed JSON return 422, never 500."""
+    app = _app(db_uri, tmp_path)
+    headers = {"x-test-user": OWNER, "content-type": "application/json"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.patch("/v1/me/keep-warm", headers=headers, content=raw_body)
         assert resp.status_code == 422, resp.text
-        assert resp.json()["detail"] == expected_error
-        assert (await client.get("/v1/me/keep-warm", headers=headers)).json()["present"] is False
 
 
 @pytest.mark.asyncio
@@ -343,6 +573,13 @@ async def test_keep_warm_routes_are_owner_only(
         assert (
             await client.patch("/v1/me/keep-warm", json={"hostOfflineArchiveSeconds": 0})
         ).status_code == 401
+        assert (
+            await client.patch(
+                "/v1/me/keep-warm",
+                headers=owner_headers,
+                json={"user_id": OTHER, "hostOfflineArchiveSeconds": 0},
+            )
+        ).status_code == 422
 
         saved = await client.patch(
             "/v1/me/keep-warm",
@@ -363,7 +600,6 @@ async def test_keep_warm_routes_are_owner_only(
         )
         assert other_write.status_code == 200
 
-        # Owner's stored document is untouched by other user's write.
         owner_read = (await client.get("/v1/me/keep-warm", headers=owner_headers)).json()
         assert owner_read["layers"]["agents"]["harness:ag-acp"] == {"coldAfterSeconds": 0}
 
@@ -432,19 +668,21 @@ async def test_keep_warm_approval_denies_invalid_before_asking_and_blocks_sessio
         conversation_store=conversation_store,
         policy_store=policies,
     )
+    # Clamped interval values are accepted (ASK, not DENY), matching preferences route parity.
     asked = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_CALL,
             tool_name="sys_keep_warm_update",
             content={
                 "name": "sys_keep_warm_update",
-                "arguments": {"hostOfflineArchiveSeconds": 0},
+                "arguments": {"layers": {"agents": {"harness:ag-acp": {"intervalSeconds": 299}}}},
             },
         )
     )
     assert asked.action == PolicyAction.ASK
 
-    bad_args = {"layers": {"agents": {"harness:ag-acp": {"intervalSeconds": 10}}}}
+    bad_args = {"layers": {"agents": {"deep": _deep_nested(35)}}}
+    assert keep_warm_update_error(bad_args) == "preferences nesting exceeds 32 levels"
     denied = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_CALL,
@@ -453,9 +691,8 @@ async def test_keep_warm_approval_denies_invalid_before_asking_and_blocks_sessio
         )
     )
     assert denied.action == PolicyAction.DENY
-    assert denied.reason is not None and "300" in denied.reason
+    assert denied.reason is not None and "32 levels" in denied.reason
 
-    # Even if an admin disables the default ASK policy, invalid payloads are still denied.
     invalidate_default_policy_specs_cache()
     policies.create_default(
         "9" * 32, "disable keep-warm approval", "python", _APPROVAL_HANDLER, enabled=False
@@ -474,7 +711,7 @@ async def test_keep_warm_approval_denies_invalid_before_asking_and_blocks_sessio
         )
     )
     assert denied_disabled.action == PolicyAction.DENY
-    assert denied_disabled.reason is not None and "300" in denied_disabled.reason
+    assert denied_disabled.reason is not None and "32 levels" in denied_disabled.reason
 
 
 @pytest.mark.asyncio
@@ -527,10 +764,9 @@ async def test_keep_warm_tools_registered_dispatched_and_timeout_reread(tmp_path
     async with httpx.AsyncClient(
         base_url="http://server", transport=httpx.MockTransport(receive)
     ) as client:
-        # Invalid update fails locally before contacting server.
         bad = await execute_tool(
             tool_name="sys_keep_warm_update",
-            arguments=json.dumps({"layers": {"corner": {"intervalSeconds": 600}}}),
+            arguments=json.dumps({"user_id": OTHER, "hostOfflineArchiveSeconds": 0}),
             server_client=client,
         )
         assert "error" in json.loads(bad)
@@ -555,7 +791,6 @@ async def test_keep_warm_tools_registered_dispatched_and_timeout_reread(tmp_path
         ("PATCH", "/v1/me/keep-warm", update_args),
     ]
 
-    # Timeout on PATCH re-reads GET /v1/me/keep-warm without replaying PATCH.
     timeout_reqs: list[tuple[str, str]] = []
 
     def timeout_handler(request: httpx.Request) -> httpx.Response:
