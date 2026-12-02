@@ -40,6 +40,7 @@ from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.codex_home_lock import (
@@ -109,6 +110,7 @@ from omnigent.harnesses.codex_native.process_registry import (
     codex_model_probe_session_tag,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
+    reap_windows_tagged_processes,
     reconcile_codex_native_process_registry,
     register_codex_native_process,
     unregister_codex_native_process,
@@ -2170,6 +2172,7 @@ async def _capture_codex_discovery_stderr_tail(
 
 async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryProcess) -> None:
     """Terminate a discovery process and finish draining its stderr pipe."""
+    used_kill_tree = False
     try:
         if discovery.liveness_fd is not None:
             liveness_fd, discovery.liveness_fd = discovery.liveness_fd, None
@@ -2187,6 +2190,7 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
                 await asyncio.wait_for(process.wait(), timeout=5.0)
             except TimeoutError:
                 if os.name != "posix":
+                    used_kill_tree = True
                     _proc.kill_tree(process)
                     await process.wait()
     finally:
@@ -2198,6 +2202,20 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
             group_empty = await _reap_process_group_survivors(
                 discovery.process_group_id, discovery.session_tag
             )
+            if (
+                os.name != "posix"
+                and IS_WINDOWS
+                and discovery.session_tag is not None
+                and discovery.process.returncode is not None
+                and not (used_kill_tree and _proc.has_unresolved_identities(discovery.process))
+            ):
+                group_empty = await asyncio.to_thread(
+                    reap_windows_tagged_processes,
+                    discovery.session_tag,
+                    owner_lock_path=(
+                        discovery.owner_lock.path if discovery.owner_lock is not None else None
+                    ),
+                )
         finally:
             try:
                 if (
@@ -3935,6 +3953,8 @@ class CodexNativeAppServer:
         :returns: None.
         """
         group_empty = False
+        windows_reaped = False
+        used_kill_tree = False
         process = self.proc
         try:
             if self.proc is not None and self.proc.returncode is None:
@@ -3948,6 +3968,7 @@ class CodexNativeAppServer:
                     await asyncio.wait_for(self.proc.wait(), timeout=5.0)
                 except TimeoutError:
                     if os.name != "posix":
+                        used_kill_tree = True
                         _kill_process_tree(self.proc)
                         await self.proc.wait()
             # The npm wrapper can exit while the tree it started survives, so
@@ -3955,9 +3976,26 @@ class CodexNativeAppServer:
             group_empty = await _reap_process_group_survivors(
                 self.process_group_id, self.process_registry_tag
             )
+            if (
+                os.name != "posix"
+                and IS_WINDOWS
+                and self.process_registry_tag is not None
+                and process is not None
+                and process.returncode is not None
+                and not (used_kill_tree and _proc.has_unresolved_identities(process))
+            ):
+                windows_reaped = await asyncio.to_thread(
+                    reap_windows_tagged_processes,
+                    self.process_registry_tag,
+                    owner_lock_path=(
+                        self.process_owner_lock.path
+                        if self.process_owner_lock is not None
+                        else None
+                    ),
+                )
         finally:
             group_exit_confirmed = os.name == "posix" and group_empty
-            if self.process_registry_tag is not None and group_exit_confirmed:
+            if self.process_registry_tag is not None and (group_exit_confirmed or windows_reaped):
                 unregister_codex_native_process(self.process_registry_tag)
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
@@ -3994,7 +4032,7 @@ class CodexNativeAppServer:
                     self.context_catalog_task = None
                     self.process_owner_lock = None
                     # Retain the exact recorded target while its exit is unknown.
-                    if group_exit_confirmed:
+                    if group_exit_confirmed or windows_reaped:
                         self.process_registry_tag = None
                         self.process_group_id = None
                     self.agent_pid = None
