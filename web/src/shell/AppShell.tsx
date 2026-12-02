@@ -83,6 +83,7 @@ import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarVi
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
+import { clearClassicViewingTarget, publishClassicViewingTarget } from "@/lib/activeViewingTarget";
 import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
@@ -3391,6 +3392,17 @@ function AppShellImpl() {
         : undefined,
     [canShare, shareableFilePath],
   );
+  const classicViewingSourceRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    const source = (classicViewingSourceRef.current ??= Symbol("AppShellClassicViewing"));
+    if (tabsSidebar || canvasMode || !conversationId) {
+      clearClassicViewingTarget(source);
+      return;
+    }
+    publishClassicViewingTarget(source, conversationId, selectedFilePath);
+    return () => clearClassicViewingTarget(source);
+  }, [tabsSidebar, canvasMode, conversationId, selectedFilePath]);
+
   const fileViewerContextValue = useMemo(
     () => ({
       openFile: openFileViewer,

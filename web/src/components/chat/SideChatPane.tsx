@@ -1,5 +1,5 @@
 import { SelectionPopup } from "./SelectionPopup";
-import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
+import { EditSentMessageContext, useEditSentMessage, type SentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
 import {
   useCallback,
@@ -75,7 +75,6 @@ import {
   gridCellComposerKey,
   holdsInitialDraft,
   isCompactControl,
-  type QueuedMessage,
   rejectBusyCompact,
   restoredSendDraftUnchanged,
   takeFailedSendDraft,
@@ -109,6 +108,7 @@ import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
   nativeShellHarness,
   ownerOnlyShellHarness,
+  splitKnownSlashCommand,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
@@ -129,22 +129,26 @@ import {
   snapshotReplyDraft,
 } from "@/lib/replyDraft";
 import {
+  applyViewingMarkerToOutgoing,
   buildOutgoingMessage,
   carriesMessageContext,
+  recallDraftRecord,
   type ComposerSendContext,
 } from "@/lib/outgoingComposerMessage";
 import {
   composerInlineMentions,
   detectMentionAt,
   harnessSupportsFileMentions,
-  mergeTaggedDrafts,
   presentTaggedMentions,
-  recallFileMentions,
-  recallSessionMentions,
   type MentionState,
   type TaggedMentions,
 } from "@/lib/composerMentions";
-import { stripTrailingViewingMarkerFromDraft } from "@/lib/activeViewingTarget";
+import {
+  clearViewingTargetDismissalIfMatching,
+  dismissViewingTargetKeyIfCurrent,
+  readViewingDismissalRecord,
+} from "@/lib/activeViewingTarget";
+import { restoreRecordDraft } from "@/lib/composerTokens";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
 import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
 import { ComposerViewingChip } from "@/components/composer/ComposerViewingChip";
@@ -170,75 +174,8 @@ function isPendingSideChat(id: string): boolean {
   return id.startsWith("pending:");
 }
 
-/**
- * A grid cell's message text with its session and file tags recalled as tokens, as the
- * full-screen composer does; `quoteBefores` recalls quote cards' text the same way. Used
- * by every grid path that restores a sent or queued message.
- */
-function recallGridDraft(
-  text: string,
-  quoteBefores: readonly string[] = [],
-): { text: string; quoteBefores: string[]; mentions: TaggedMentions | undefined } {
-  const sessions = recallSessionMentions(text, quoteBefores);
-  const sessionTokens = sessions.sessions.map((session) => session.token!);
-  // One tag list across the segments, so a file named in two of them keeps one token.
-  let mentions: TaggedMentions = { files: [], sessions: sessions.sessions };
-  const segments = [sessions.main, ...sessions.others].map((segment) => {
-    const files = recallFileMentions(segment, sessionTokens);
-    const merged = mergeTaggedDrafts(mentions, {
-      text: files.text,
-      mentions: { files: files.files, sessions: [] },
-    });
-    mentions = merged.mentions!;
-    return merged.text;
-  });
-  const tagged = mentions.files.length > 0 || mentions.sessions.length > 0;
-  return {
-    text: segments[0]!,
-    quoteBefores: segments.slice(1),
-    mentions: tagged ? mentions : undefined,
-  };
-}
-
-/**
- * A grid cell's edited message: its session tags come back as tokens, as in the
- * full-screen composer, and the tags the cell held before are dropped.
- */
-function loadRecalledGridText(childId: string, text: string): void {
-  const composerKey = gridCellComposerKey(childId);
-  const recalled = recallGridDraft(text);
-  // Text first: the shared draft keeps only tags whose token the new text has.
-  useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
-    ...current,
-    text: recalled.text,
-    files: [],
-    quotes: [],
-    autoFocus: true,
-  }));
-  setSessionMentions(childId, recalled.mentions);
-}
-
-/**
- * A queued grid message as its composer draft: quote cards kept, tags recalled as tokens.
- * The caller writes `mentions` with `setSessionMentions` after the draft's text.
- */
-function recallGridQueuedDraft(message: Pick<QueuedMessage, "text" | "replyDraft">) {
-  const stripped = stripTrailingViewingMarkerFromDraft(message.text, message.replyDraft);
-  const restored = restoreReplyDraft(stripped.text, stripped.replyDraft);
-  const recalled = recallGridDraft(
-    restored.text,
-    restored.quotes.map((quote) => quote.before),
-  );
-  return {
-    draft: {
-      text: recalled.text,
-      quotes: restored.quotes.map((quote, index) => ({
-        ...quote,
-        before: recalled.quoteBefores[index]!,
-      })),
-    },
-    mentions: recalled.mentions,
-  };
+function recalledMentionsOrUndefined(mentions: TaggedMentions): TaggedMentions | undefined {
+  return mentions.files.length > 0 || mentions.sessions.length > 0 ? mentions : undefined;
 }
 
 const TEXT_INPUT_TYPES = new Set(["text", "search", "email", "url", "password", "number", "tel"]);
@@ -400,9 +337,18 @@ export function SideChatPane({
         draftReviewComments.length > 0,
       );
     },
-    loadText: (text) => {
+    loadText: (text: string, message?: SentMessage) => {
       if (gridComposer) {
-        loadRecalledGridText(childId, text);
+        const source = message?.viewingSource ?? { text };
+        const recalled = recallDraftRecord(source, { recallFileMentions: true });
+        const restored = restoreReplyDraft(recalled.text, recalled.replyDraft);
+        useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
+          ...current,
+          ...restored,
+          files: [],
+          autoFocus: true,
+        }));
+        setSessionMentions(childId, recalledMentionsOrUndefined(recalled.mentions));
         return;
       }
       useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
@@ -974,13 +920,22 @@ function SideChatComposer({
       !!(current.text.trim() || current.files.length || current.quotes?.length),
     );
     if (!failed) return;
+    if (failed.viewingDismissedKey) {
+      dismissViewingTargetKeyIfCurrent(childId, failed.viewingDismissedKey);
+    }
     if (failed.replaceComposer) {
-      const recalled = restoreReplyDraft(failed.text, failed.replyDraft);
+      const recalled = gridCell ? recallDraftRecord(failed, { recallFileMentions: true }) : null;
+      const restored = recalled
+        ? restoreReplyDraft(recalled.text, recalled.replyDraft)
+        : restoreRecordDraft(failed);
       updateComposer(composerKey, (composerDraft) => ({
         ...composerDraft,
-        ...recalled,
+        ...restored,
         files: failed.files,
       }));
+      if (gridCell && recalled) {
+        setSessionMentions(childId, recalledMentionsOrUndefined(recalled.mentions));
+      }
       setAttachmentError(null);
       failed.onRestored?.();
       return;
@@ -991,16 +946,33 @@ function SideChatComposer({
       info === "loading" ? undefined : info.attachment_limits,
     );
     errors.forEach((message) => toast.error(message));
-    // A grid cell restores its tags as tokens, as its edit-and-resend does.
-    const recalled = gridCell ? recallGridDraft(failed.text) : null;
-    updateComposer(composerKey, () => ({ text: recalled?.text ?? failed.text, files: accepted }));
-    if (recalled) setSessionMentions(childId, recalled.mentions);
+    const composerPartsForAccepted =
+      accepted.length === failed.files.length ? failed.composerParts : undefined;
+    if (gridCell) {
+      const recalled = recallDraftRecord(
+        {
+          ...failed,
+          files: accepted,
+          composerParts: composerPartsForAccepted,
+        },
+        { recallFileMentions: true },
+      );
+      const restoredDraft = restoreReplyDraft(recalled.text, recalled.replyDraft);
+      updateComposer(composerKey, () => ({ ...restoredDraft, files: accepted }));
+      setSessionMentions(childId, recalledMentionsOrUndefined(recalled.mentions));
+    } else {
+      updateComposer(composerKey, () => ({ text: failed.text, files: accepted }));
+    }
     // Track the displayed draft for delivery; filtered files require a fresh send ID.
     const entry = conversationRegistry.peek(childId)!;
     const restoredSend = entry.getState().restoredSendDraft;
     if (restoredSend)
       entry.setState({
-        restoredSendDraft: { ...restoredSend, files: accepted, replyDraft: undefined },
+        restoredSendDraft: {
+          ...restoredSend,
+          files: accepted,
+          ...(gridCell ? { composerParts: composerPartsForAccepted } : { replyDraft: undefined }),
+        },
         pendingRetryStableId: errors.length > 0 ? null : entry.getState().pendingRetryStableId,
       });
   }, [
@@ -1023,11 +995,38 @@ function SideChatComposer({
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
     entry!.setState({ restoredSendDraft: null });
-    if (current.quotes?.length) return;
-    // A grid cell shows the restored text with its tags as tokens, as it restored it.
-    const shown = gridCell ? { ...restored, text: recallGridDraft(restored.text).text } : restored;
+    if (!gridCell) {
+      if (current.quotes?.length) return;
+      if (
+        restoredSendDraftUnchanged(
+          restored,
+          restored.stableId,
+          current.text,
+          current.files,
+          undefined,
+        )
+      )
+        clearComposer(composerKey);
+      return;
+    }
+    const shownRecalled = recallDraftRecord(restored, { recallFileMentions: true });
+    const shownReply = restoreReplyDraft(shownRecalled.text, shownRecalled.replyDraft);
+    const shown = {
+      ...restored,
+      text: serializeReplyDraft(shownReply),
+      replyDraft: snapshotReplyDraft(shownReply),
+    };
+    const currentReply = { quotes: current.quotes ?? [], text: current.text };
+    const currentText = serializeReplyDraft(currentReply);
+    const currentReplyDraft = snapshotReplyDraft(currentReply);
     if (
-      restoredSendDraftUnchanged(shown, restored.stableId, current.text, current.files, undefined)
+      restoredSendDraftUnchanged(
+        shown,
+        restored.stableId,
+        currentText,
+        current.files,
+        currentReplyDraft,
+      )
     )
       clearComposer(composerKey);
   }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
@@ -1437,15 +1436,27 @@ function SideChatComposer({
       runSkill(skill);
       return;
     }
+    // Gate `[Viewing: ...]` on command classification (`!`, `/compact`, `/side`,
+    // `/btw`, `/goal`, and any recognized slash command or skill) and decide
+    // whether the send queues before attaching the marker.
+    const hasContext = carriesMessageContext({ quotes, text }, files, sendContext);
+    const recognizedCommand =
+      highlight.kind === "shell" ||
+      (!hasContext &&
+        (highlight.kind === "command" ||
+          isCompactControl(harness, trimmed, files) ||
+          (usesNativeSideChatFork(harness) && isSideChatCommand(trimmed, files.length > 0)) ||
+          (harness === "claude-native" && splitKnownSlashCommand(trimmed, ["/btw"]) !== null) ||
+          splitKnownSlashCommand(trimmed, [], ["/goal"]) !== null));
+    const viewingEligible = gridCell && !recognizedCommand;
+    const tagsSessions =
+      gridCell && sendContext.mentions.some((item) => item.marker.startsWith("[Session: "));
     // A grid cell sends what the full-screen composer sends: tags expanded, review comments kept.
-    const composed = gridCell
+    const base = gridCell
       ? buildOutgoingMessage(
           { quotes, text },
           trimmed,
-          {
-            ...sendContext,
-            viewingTarget: highlight.kind === "shell" ? null : viewing.activeTarget,
-          },
+          { ...sendContext, viewingTarget: null },
           files,
         )
       : {
@@ -1454,10 +1465,8 @@ function SideChatComposer({
           sendFiles: files.length > 0 ? files : undefined,
           parts: undefined,
         };
-    const message = composed.text;
-    const { replyDraft, parts, sendFiles: outgoing } = composed;
     const child = conversationRegistry.peek(childId)?.getState();
-    if (
+    const willQueue =
       queues &&
       child !== undefined &&
       shouldQueueSend(
@@ -1467,32 +1476,61 @@ function SideChatComposer({
         useChatStore.getState().queuedMessages,
         readAlwaysSteer() && !queue,
         // A codex /side command posts now even mid-turn, as the full-screen composer does.
-        gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(message.trim()),
+        gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(base.text.trim()),
         holdsInitialDraft(child),
-      )
-    ) {
+      );
+    const dismissal = gridCell ? readViewingDismissalRecord(childId) : null;
+    if (willQueue) {
       clearComposer(composerKey);
       if (gridCell) {
         clearLocalReviewContexts(childId);
-        viewing.consumeAfterSend();
+        if (dismissal) {
+          clearViewingTargetDismissalIfMatching(childId, dismissal.key, dismissal.nonce);
+        }
       }
       onSend();
-      enqueueMessage(message, outgoing, parts, replyDraft, childId);
+      const queueMeta =
+        gridCell || tagsSessions || dismissal
+          ? {
+              ...(gridCell ? { viewingEligible } : {}),
+              ...(tagsSessions ? { viewingTagsSessions: true } : {}),
+              ...(dismissal ? { viewingDismissedKey: dismissal.key } : {}),
+            }
+          : undefined;
+      enqueueMessage(base.text, base.sendFiles, base.parts, base.replyDraft, childId, queueMeta);
       return;
     }
     // A running Codex chat refuses a steered /compact; keep the draft as the main composer does.
-    if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
+    if (isCompactControl(harness, base.text, base.sendFiles) && rejectBusyCompact(childId)) return;
+    const { outgoing: immediate, viewingBaseDraft } = viewingEligible
+      ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions })
+      : { outgoing: base, viewingBaseDraft: undefined };
     clearComposer(composerKey);
     if (gridCell) {
       clearLocalReviewContexts(childId);
-      viewing.consumeAfterSend();
     }
     onSend();
-    void send(message, agentId, outgoing, {
+    void send(immediate.text, agentId, immediate.sendFiles, {
       pinnedConversationId: childId,
-      ...(replyDraft && (gridCell || outgoing) ? { replyDraft } : {}),
-      ...(parts ? { composerParts: parts } : {}),
-    }).finally(refreshLabels);
+      ...(immediate.replyDraft && (gridCell || immediate.sendFiles)
+        ? { replyDraft: immediate.replyDraft }
+        : {}),
+      ...(immediate.parts ? { composerParts: immediate.parts } : {}),
+      ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
+      ...(viewingBaseDraft && tagsSessions ? { viewingTagsSessions: true } : {}),
+      ...(dismissal
+        ? {
+            viewingDismissedKey: dismissal.key,
+            viewingDismissalNonce: dismissal.nonce,
+          }
+        : {}),
+    })
+      .then((accepted) => {
+        if (accepted !== false && dismissal) {
+          clearViewingTargetDismissalIfMatching(childId, dismissal.key, dismissal.nonce);
+        }
+      })
+      .finally(refreshLabels);
   };
 
   const handleKeyDown = (event: ComposerKeyboardEvent, intent: ComposerKeyIntent) => {
@@ -1585,14 +1623,18 @@ function SideChatComposer({
               const target = queuedMessages.find((message) => message.queueId === queueId);
               if (!target) return;
               if (gridCell) {
-                const recalled = recallGridQueuedDraft(target);
+                const recalled = recallDraftRecord(target, { recallFileMentions: true });
+                const restored = restoreReplyDraft(recalled.text, recalled.replyDraft);
                 updateComposer(composerKey, () => ({
-                  ...recalled.draft,
+                  ...restored,
                   files: target.files ?? [],
                 }));
-                setSessionMentions(childId, recalled.mentions);
+                setSessionMentions(childId, recalledMentionsOrUndefined(recalled.mentions));
+                if (target.viewingDismissedKey) {
+                  dismissViewingTargetKeyIfCurrent(childId, target.viewingDismissedKey);
+                }
               } else {
-                const restored = restoreReplyDraft(target.text, target.replyDraft);
+                const restored = restoreRecordDraft(target);
                 updateComposer(composerKey, () => ({ ...restored, files: target.files ?? [] }));
               }
               dequeueMessage(queueId);

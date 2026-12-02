@@ -78,6 +78,14 @@ import {
 import type { Session } from "@/lib/types";
 import { reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+import {
+  dismissViewingTargetForMessage,
+  dismissViewingTargetKeyIfCurrent,
+  publishActiveViewingTarget,
+  readEffectiveViewingTarget,
+  resetActiveViewingTargetsForTests,
+} from "@/lib/activeViewingTarget";
+import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import {
@@ -31656,5 +31664,176 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
+  });
+});
+
+describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
+  afterEach(() => {
+    resetActiveViewingTargetsForTests();
+    localStorage.clear();
+  });
+
+  it("defers viewing markers for queued messages until delivery from live foreground or background state", async () => {
+    const convId = "conv_view_queue";
+    const bgId = "conv_view_bg";
+    const posted: { id: string; text: string }[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const match = /\/v1\/sessions\/([^/]+)\/events$/.exec(url);
+      if (match && init?.method === "POST") {
+        const body = JSON.parse(init.body as string);
+        const text = (body.data?.content ?? []).find(
+          (block: { type: string }) => block.type === "input_text",
+        )?.text;
+        posted.push({ id: match[1]!, text });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    bindConversationForTest(convId, {
+      status: "streaming",
+      sessionStatus: "running",
+      boundAgentId: "agent_xyz",
+    });
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/open.ts" });
+
+    useChatStore.getState().enqueueMessage("closed before send", undefined, undefined, undefined, {
+      viewingEligible: true,
+    });
+    useChatStore
+      .getState()
+      .enqueueMessage("setting off before send", undefined, undefined, undefined, {
+        viewingEligible: true,
+      });
+    useChatStore
+      .getState()
+      .enqueueMessage("switched before send", undefined, undefined, undefined, {
+        viewingEligible: true,
+      });
+    useChatStore.getState().enqueueMessage("/side why?", undefined, undefined, undefined, {
+      viewingEligible: false,
+    });
+
+    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+      "closed before send",
+      "setting off before send",
+      "switched before send",
+      "/side why?",
+    ]);
+
+    // 1. File closes before delivery -> no marker.
+    publishActiveViewingTarget(convId, null);
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+
+    // 2. Setting turns off before delivery -> no marker.
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/open.ts" });
+    writeSendViewingMarker(false);
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(2));
+
+    // 3. Setting on + file switches before delivery -> new file path.
+    writeSendViewingMarker(true);
+    publishActiveViewingTarget(convId, { kind: "workspace", path: "src/switched.ts" });
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(3));
+
+    // 4. Native slash command stays unmarked even with an open file.
+    useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() => expect(posted).toHaveLength(4));
+
+    expect(posted).toEqual([
+      { id: convId, text: "closed before send" },
+      { id: convId, text: "setting off before send" },
+      { id: convId, text: "switched before send\n\n[Viewing: src/switched.ts]" },
+      { id: convId, text: "/side why?" },
+    ]);
+
+    // 5. Background flush also resolves from live target at delivery time.
+    seedConversationsCache([conv(convId, "running"), conv(bgId, "idle")]);
+    publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/old.ts" });
+    useChatStore.setState({
+      queuedMessages: [
+        {
+          queueId: "q_bg_view",
+          conversationId: bgId,
+          text: "background follow up",
+          viewingEligible: true,
+        },
+      ],
+    });
+    publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/bg-live.ts" });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() => expect(posted).toHaveLength(5));
+    expect(posted[4]).toEqual({
+      id: bgId,
+      text: "background follow up\n\n[Viewing: src/bg-live.ts]",
+    });
+  });
+
+  it("preserves ✕ dismissal across failed and denied sends and clears it only after acceptance", async () => {
+    const convId = "conv_dismiss_lifecycle";
+    bindConversationForTest(convId, {
+      status: "idle",
+      sessionStatus: "idle",
+      boundAgentId: "agent_xyz",
+    });
+    const target = { kind: "workspace", path: "src/a.ts" } as const;
+    publishActiveViewingTarget(convId, target);
+    const dismissal = dismissViewingTargetForMessage(convId, target);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // POST error keeps dismissal alive and attaches key to failedSendDraft.
+    let mode: "fail" | "deny" | "ok" = "fail";
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/events") && init?.method === "POST") {
+        if (mode === "fail") {
+          return mockResponse({ detail: "network down" }, { ok: false, status: 500 });
+        }
+        if (mode === "deny") {
+          return mockResponse(
+            { queued: false, forwarded: false, denied: true },
+            { ok: true, status: 200 },
+          );
+        }
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const failedOk = await useChatStore.getState().send("first attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissedKey: dismissal.key,
+      viewingDismissalNonce: dismissal.nonce,
+    });
+    expect(failedOk).toBe(false);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+    expect(useChatStore.getState().failedSendDraft?.viewingDismissedKey).toBe("src/a.ts");
+
+    const restored = takeFailedSendDraft(convId, false);
+    dismissViewingTargetKeyIfCurrent(convId, restored?.viewingDismissedKey);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // Policy denial also keeps the dismissal active.
+    mode = "deny";
+    const deniedOk = await useChatStore.getState().send("denied attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissedKey: dismissal.key,
+      viewingDismissalNonce: dismissal.nonce,
+    });
+    expect(deniedOk).toBe(false);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
+
+    // Accepted retry clears dismissal so the chip returns.
+    mode = "ok";
+    const retryOk = await useChatStore.getState().send("retry attempt", "agent_xyz", undefined, {
+      viewingEligible: true,
+      viewingDismissedKey: dismissal.key,
+      viewingDismissalNonce: dismissal.nonce,
+    });
+    expect(retryOk).toBe(true);
+    expect(readEffectiveViewingTarget(convId)).toEqual(target);
   });
 });

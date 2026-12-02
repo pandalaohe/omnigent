@@ -1,3 +1,4 @@
+import type { SentViewingSource } from "./activeViewingTarget";
 import type { AssistantMessagePhase } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
 import type { McpAppResource } from "./mcpAppResource";
@@ -264,6 +265,8 @@ export interface UserMessageBlock {
    * Absent on blocks hydrated from history (`items`), which mount fresh.
    */
   stableKey?: string;
+  /** Pre-marker authored payload recorded when a `[Viewing: ...]` suffix was appended at send. */
+  viewingSource?: SentViewingSource;
   /** The server marked this message as a runtime notice (`runtime_notice`). */
   runtimeNotice?: true;
 }
@@ -517,6 +520,14 @@ export interface ErrorBlock {
     text: string;
     parts: ComposerDraftPart[];
     replyDraft?: StoredReplyDraft;
+    viewingBaseDraft?: {
+      text: string;
+      replyDraft?: StoredReplyDraft;
+      composerParts?: ComposerDraftPart[];
+      generatedMarker: string;
+    };
+    viewingDismissedKey?: string;
+    viewingDismissalNonce?: number;
     /** The server rejected the input itself, so let the user edit it before retrying. */
     restoreToComposer?: true;
   };

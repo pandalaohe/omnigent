@@ -2,14 +2,21 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  clearClassicViewingTarget,
+  clearViewingTargetDismissalIfMatching,
+  dismissViewingTargetForMessage,
+  dismissViewingTargetKeyIfCurrent,
   formatViewingMarker,
   formatViewingTargetPath,
+  lookupSentViewingSource,
   normalizeViewingTarget,
   publishActiveViewingTarget,
+  publishClassicViewingTarget,
+  readEffectiveViewingTarget,
   readPublishedViewingTarget,
+  readViewingDismissalRecord,
+  recordSentViewingSource,
   resetActiveViewingTargetsForTests,
-  stripTrailingViewingMarker,
-  stripTrailingViewingMarkerFromDraft,
   usePublishedViewingTarget,
   viewingTargetFromWorkspacePlace,
 } from "./activeViewingTarget";
@@ -69,25 +76,52 @@ describe("activeViewingTarget", () => {
     expect(result.current).toBeNull();
   });
 
-  it("strips only trailing Viewing markers when recalling messages", () => {
-    expect(stripTrailingViewingMarker("explain this\n\n[Viewing: src/a.ts]")).toBe("explain this");
-    expect(stripTrailingViewingMarker("[Viewing: src/a.ts]")).toBe("");
-    expect(stripTrailingViewingMarker("note [Viewing: src/a.ts] mid sentence")).toBe(
-      "note [Viewing: src/a.ts] mid sentence",
-    );
+  it("treats classic viewer null as authoritative over stale tabs state", () => {
+    const source = Symbol("classic");
+    publishActiveViewingTarget("conv_1", { kind: "workspace", path: "src/stale.ts" });
+    publishClassicViewingTarget(source, "conv_1", null);
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+
+    publishClassicViewingTarget(source, "conv_1", "README.md");
+    expect(readEffectiveViewingTarget("conv_1")).toEqual({ kind: "workspace", path: "README.md" });
+
+    clearClassicViewingTarget(source);
+    expect(readEffectiveViewingTarget("conv_1")).toEqual({
+      kind: "workspace",
+      path: "src/stale.ts",
+    });
+  });
+
+  it("scopes dismissal by session+file+nonce and stores sent viewing sources by alias ids", () => {
+    const target = { kind: "workspace", path: "src/a.ts" } as const;
+    publishActiveViewingTarget("conv_1", target);
+    const dismissal = dismissViewingTargetForMessage("conv_1", target);
+    expect(readViewingDismissalRecord("conv_1")).toEqual(dismissal);
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+    expect(readEffectiveViewingTarget("conv_1", { ignoreComposerDismissal: true })).toEqual(target);
     expect(
-      stripTrailingViewingMarkerFromDraft("> quote\n\ncheck this\n\n[Viewing: src/a.ts]", {
-        version: 1,
-        quotes: [{ before: "", text: "quote" }],
-        text: "check this\n\n[Viewing: src/a.ts]",
+      readEffectiveViewingTarget("conv_1", {
+        ignoreComposerDismissal: true,
+        suppressedKey: "src/a.ts",
       }),
-    ).toEqual({
-      text: "> quote\n\ncheck this",
-      replyDraft: {
-        version: 1,
-        quotes: [{ before: "", text: "quote" }],
-        text: "check this",
-      },
+    ).toBeNull();
+
+    clearViewingTargetDismissalIfMatching("conv_1", "src/a.ts", dismissal.nonce + 99);
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+
+    clearViewingTargetDismissalIfMatching("conv_1", "src/a.ts", dismissal.nonce);
+    expect(readEffectiveViewingTarget("conv_1")).toEqual(target);
+
+    dismissViewingTargetKeyIfCurrent("conv_1", "src/a.ts");
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+
+    recordSentViewingSource("conv_1", ["stable-1", "item-1"], {
+      text: "explain [Viewing: example.md]",
+      generatedMarker: "[Viewing: src/a.ts]",
+    });
+    expect(lookupSentViewingSource("conv_1", ["item-1"])).toEqual({
+      text: "explain [Viewing: example.md]",
+      generatedMarker: "[Viewing: src/a.ts]",
     });
   });
 });

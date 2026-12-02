@@ -125,4 +125,71 @@ describe("useSessionViewingTarget", () => {
     });
     expect(result.current.activeTarget).toBeNull();
   });
+
+  it("does not resurrect a stale tabs target when switching to the classic viewer with null path", async () => {
+    const tabsInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+    };
+    const classicInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: false },
+    };
+    const { store } = workspaceTabsSession("conv_1");
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/stale.ts" } }, { opener: "user" });
+    });
+
+    let currentInfo = tabsInfo;
+    let currentViewingPath: string | null | undefined = null;
+    function DynamicWrapper({
+      children,
+      info,
+      viewingPath,
+    }: {
+      children: ReactNode;
+      info: typeof tabsInfo;
+      viewingPath: string | null | undefined;
+    }) {
+      const viewerContext = useMemo(
+        () => ({
+          openFile: () => {},
+          openGithubTab: () => {},
+          isChangedPath: () => false,
+          conversationId: "conv_1",
+          workspaceRoot: "/opt/work/omnigent",
+          workspaceHome: "/opt/work",
+          viewingFilePath: viewingPath,
+        }),
+        [viewingPath],
+      );
+      return (
+        <CapabilitiesProvider info={info}>
+          <FileViewerContext.Provider value={viewerContext}>{children}</FileViewerContext.Provider>
+        </CapabilitiesProvider>
+      );
+    }
+
+    const { result, rerender } = renderHook(() => useSessionViewingTarget("conv_1"), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <DynamicWrapper info={currentInfo} viewingPath={currentViewingPath}>
+          {children}
+        </DynamicWrapper>
+      ),
+    });
+    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/stale.ts" });
+
+    currentInfo = classicInfo;
+    currentViewingPath = null;
+    act(() => rerender());
+    expect(result.current.activeTarget).toBeNull();
+
+    currentViewingPath = "docs/guide.md";
+    act(() => rerender());
+    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "docs/guide.md" });
+
+    currentViewingPath = null;
+    act(() => rerender());
+    expect(result.current.activeTarget).toBeNull();
+  });
 });

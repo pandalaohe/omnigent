@@ -5,7 +5,12 @@ import { composerPartsToText } from "@/lib/composerContent";
 import { assignLabels } from "@/lib/composerTokens";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import { serializeReplyDraft } from "@/lib/replyDraft";
-import { buildOutgoingMessage, carriesMessageContext } from "./outgoingComposerMessage";
+import {
+  applyViewingMarkerToOutgoing,
+  buildOutgoingMessage,
+  carriesMessageContext,
+  recallDraftRecord,
+} from "./outgoingComposerMessage";
 
 const file = { token: "@a.ts", marker: "[Attached: a.ts]" };
 const session = { token: "@auth", marker: '[Session: "auth" id=s1 subagent=no]' };
@@ -127,6 +132,50 @@ describe("buildOutgoingMessage", () => {
       [],
     );
     expect(outgoing.text).toBe("summarize\n\n[Viewing: shared:sharebox/outbox/note.md]");
+  });
+
+  it("tracks viewingBaseDraft separately and recalls authored [Viewing: ...] text, quotes and attachments", () => {
+    const photo = new File([new Uint8Array(1)], "shot.png", { type: "image/png" });
+    assignLabels([photo], []);
+    const baseDraft = {
+      quotes: [{ id: "q", before: `per ${session.token}`, text: "quoted" }],
+      text: `look at [image 1] and keep\n\n[Viewing: example.md]`,
+    };
+    const base = buildOutgoingMessage(
+      baseDraft,
+      "ignored",
+      { mentions: [file, session], reviewComments: [], viewingTarget: null },
+      [photo],
+    );
+    const { outgoing, viewingBaseDraft } = applyViewingMarkerToOutgoing(
+      base,
+      { kind: "workspace", path: "src/live.ts" },
+      { tagsSessions: true },
+    );
+
+    expect(outgoing.text).toContain("[Viewing: example.md]\n\n[Viewing: src/live.ts]\n\n");
+    expect(outgoing.text.endsWith(SESSION_MENTION_HINT)).toBe(true);
+    expect(composerPartsToText(outgoing.parts!)).toBe(outgoing.text);
+    expect(viewingBaseDraft).toEqual({
+      text: base.text,
+      replyDraft: base.replyDraft,
+      composerParts: base.parts,
+      generatedMarker: "[Viewing: src/live.ts]",
+    });
+
+    const recalled = recallDraftRecord(
+      {
+        text: viewingBaseDraft!.text,
+        replyDraft: viewingBaseDraft!.replyDraft,
+        composerParts: viewingBaseDraft!.composerParts,
+        files: [photo],
+      },
+      { recallFileMentions: true },
+    );
+    expect(recalled.replyDraft?.quotes[0]?.before).toBe("per @auth");
+    expect(recalled.text).toContain("look at [image 1] and keep\n\n[Viewing: example.md]");
+    expect(recalled.text).not.toContain("[Viewing: src/live.ts]");
+    expect(recalled.text).not.toContain(SESSION_MENTION_HINT);
   });
 });
 

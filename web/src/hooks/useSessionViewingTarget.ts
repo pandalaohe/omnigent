@@ -44,15 +44,22 @@ export function useSessionViewingTarget(conversationId: string | undefined): Ses
     void ensureWorkspaceViewingSync(conversationId);
   }, [enabled, tabsSidebar, conversationId]);
 
-  const classicTarget =
-    !tabsSidebar && fileViewer?.conversationId === conversationId
-      ? normalizeViewingTarget(fileViewer?.viewingFilePath)
-      : null;
+  const hasClassicContext =
+    !tabsSidebar &&
+    fileViewer?.conversationId === conversationId &&
+    fileViewer?.viewingFilePath !== undefined;
+  const classicTarget = hasClassicContext
+    ? normalizeViewingTarget(fileViewer.viewingFilePath)
+    : null;
 
-  // Prefer the tabs place when tabsSidebar is on; outside tabsSidebar (or in
-  // isolated component tests without AppShell's classic FileViewerContext), keep
-  // listening to any workspace-tabs session store already active in memory.
-  const rawTarget = tabsSidebar ? publishedTarget : (classicTarget ?? publishedTarget);
+  // Prefer the tabs place when tabsSidebar is on; when the classic viewer is
+  // mounted for this session its state (even `null`) is authoritative, while
+  // isolated component tests without FileViewerContext fall back to tabs.
+  const rawTarget = tabsSidebar
+    ? publishedTarget
+    : hasClassicContext
+      ? classicTarget
+      : publishedTarget;
   const rawKey = rawTarget ? formatViewingTargetPath(rawTarget) : null;
 
   // Clear one-shot dismissal if the file closed or switched to another file.
