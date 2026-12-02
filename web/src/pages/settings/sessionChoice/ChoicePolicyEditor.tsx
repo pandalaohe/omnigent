@@ -808,8 +808,8 @@ export function ChoicePolicyEditor({
           )}
         </div>
         <details className="border-t border-border pt-3">
-          <summary className="flex cursor-pointer items-center gap-2 text-sm font-medium">
-            <span>Ability order · Delegation ceiling</span>
+          <summary className="cursor-pointer text-sm font-medium">
+            Ability order · Delegation ceiling
           </summary>
           <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
             {document.abilityOrder.some((level) => level.length)
