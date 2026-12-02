@@ -113,6 +113,7 @@ from omnigent.harnesses.codex_native.process_registry import (
     codex_model_probe_session_tag,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
+    log_registry_lock_timeout,
     reap_windows_tagged_processes,
     reconcile_codex_native_process_registry,
     register_codex_native_process,
@@ -182,6 +183,16 @@ from omnigent.util.reasoning_effort import (
 )
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_RECONCILE_PROCESS_REGISTRY = reconcile_codex_native_process_registry
+
+
+def _close_unregistered_owner_lock(owner_lock: CodexNativeProcessOwnerLock) -> None:
+    """Release an owner lock whose entry was never written to the shared registry."""
+    try:
+        owner_lock.close(check_registry=False)
+    except TypeError:
+        owner_lock.close()
+
 
 CodexMessage: TypeAlias = _JsonObject
 CodexParams: TypeAlias = _JsonObject
@@ -3294,6 +3305,8 @@ class CodexNativeAppServer:
     _context_inventory: CodexContextInventory | None = field(default=None, init=False, repr=False)
     _context_closing: bool = field(default=False, init=False, repr=False)
     _context_history_unknown: bool = field(default=False, init=False, repr=False)
+    _skip_launch_registry: bool = field(default=False, init=False, repr=False)
+    _process_registered: bool = field(default=True, init=False, repr=False)
 
     def bind_context_client(self, client: CodexAppServerClient) -> None:
         incarnation, generation = self.resident_incarnation_id, self._start_generation
@@ -3390,7 +3403,12 @@ class CodexNativeAppServer:
             # An inherited value would point at a different app-server.
             app_server_env[CODEX_AUTO_TITLE_SOCKET_ENV] = str(self.socket_path)
         proc_env = codex_app_server_diagnostic_env(app_server_env)
-        self.process_owner_lock = acquire_codex_native_process_owner_lock()
+        self._process_registered = False
+        self.process_owner_lock = (
+            None
+            if self._skip_launch_registry
+            else await asyncio.to_thread(acquire_codex_native_process_owner_lock)
+        )
         self.process_start_stamp = None
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -3413,17 +3431,33 @@ class CodexNativeAppServer:
             self.process_exit_confirmed = False
         except BaseException:
             if self.process_owner_lock is not None:
-                self.process_owner_lock.close()
+                _close_unregistered_owner_lock(self.process_owner_lock)
                 self.process_owner_lock = None
             raise
         self.process_group_id = _process_group_id(self.proc)
         if self.process_owner_lock is not None:
-            register_codex_native_process(
-                pid=self.proc.pid,
-                pgid=self.process_group_id,
-                session_tag=self.process_registry_tag,
-                owner_lock_path=self.process_owner_lock.path,
-            )
+            registered = False
+            try:
+                registered = bool(
+                    await asyncio.to_thread(
+                        register_codex_native_process,
+                        pid=self.proc.pid,
+                        pgid=self.process_group_id,
+                        session_tag=self.process_registry_tag,
+                        owner_lock_path=self.process_owner_lock.path,
+                    )
+                )
+            except TimeoutError as error:
+                log_registry_lock_timeout("registration", error)
+                registered = False
+            except BaseException:
+                await self._close_locked()
+                raise
+            if registered:
+                self._process_registered = True
+            else:
+                await asyncio.to_thread(_close_unregistered_owner_lock, self.process_owner_lock)
+                self.process_owner_lock = None
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
             self._stderr_loop(),
@@ -3447,6 +3481,7 @@ class CodexNativeAppServer:
         :raises OmnigentError: ``WORKSPACE_MISSING`` when the session's working
             directory was removed, e.g. a deleted git worktree.
         """
+        self._skip_launch_registry = False
         self.codex_path = await asyncio.to_thread(
             snapshot_codex_binary, self.codex_path, env=self.env
         )
@@ -3625,7 +3660,17 @@ class CodexNativeAppServer:
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
         if self.reconcile_process_registry:
-            reconcile_codex_native_process_registry()
+            if reconcile_codex_native_process_registry is _DEFAULT_RECONCILE_PROCESS_REGISTRY:
+                try:
+                    await asyncio.to_thread(
+                        reconcile_codex_native_process_registry,
+                        raise_on_lock_timeout=True,
+                    )
+                except TimeoutError as error:
+                    log_registry_lock_timeout("launch", error)
+                    self._skip_launch_registry = True
+            else:
+                await asyncio.to_thread(reconcile_codex_native_process_registry)
         # Off the loop: sqlite reads plus, only when a lease is found, one
         # machine-wide ps scan.
         await asyncio.to_thread(
@@ -4144,10 +4189,14 @@ class CodexNativeAppServer:
                 )
         finally:
             group_exit_confirmed = os.name == "posix" and group_empty
-            if self.process_registry_tag is not None and (group_exit_confirmed or windows_reaped):
-                unregister_codex_native_process(self.process_registry_tag)
+            if (
+                self.process_registry_tag is not None
+                and self._process_registered
+                and (group_exit_confirmed or windows_reaped)
+            ):
+                await asyncio.to_thread(unregister_codex_native_process, self.process_registry_tag)
             if self.process_owner_lock is not None:
-                self.process_owner_lock.close()
+                await asyncio.to_thread(self.process_owner_lock.close)
             if self.auto_title_relay is not None:
                 self.auto_title_relay.close()
                 with contextlib.suppress(asyncio.TimeoutError):

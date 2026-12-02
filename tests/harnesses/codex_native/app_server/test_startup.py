@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import socket
+import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1810,3 +1812,116 @@ async def test_disabled_mcp_live_initialize_failure_does_not_retry(
         await harness.server.start()
     assert len(harness.spawn_calls) == 1
     assert disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
+
+
+_STALLED_REGISTRY_LOCK_HOLDER = """
+import os, pathlib, sys, time
+from omnigent.harnesses.codex_native import process_registry as registry
+
+reg_path = pathlib.Path(sys.argv[1])
+ready_path = pathlib.Path(sys.argv[2])
+with registry._registry_lock(reg_path):
+    ready_path.write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(60)
+"""
+
+
+@(pytest.mark.timeout(5, method="signal") if os.name == "posix" else pytest.mark.timeout(30))
+@pytest.mark.parametrize("reconcile_process_registry", [False, True])
+async def test_native_launch_proceeds_when_registry_lock_stalled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reconcile_process_registry: bool,
+) -> None:
+    """A stalled registry lock holder bounds launch wait, warns, skips bookkeeping, and starts."""
+    from omnigent.harnesses.codex_native import app_server as module
+    from omnigent.harnesses.codex_native import process_registry
+    from tests._helpers.polling import poll_until
+
+    _disable_codex_startup_rpc(monkeypatch)
+    monkeypatch.setattr(module, "_codex_cli_version", AsyncMock(return_value=(0, 164, 0)))
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(state_dir))
+    reg_path = process_registry.codex_native_process_registry_path()
+    lock_path = Path(f"{reg_path}.lock")
+    ready_path = tmp_path / "holder-ready"
+    repo_root = str(Path(process_registry.__file__).resolve().parents[3])
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _STALLED_REGISTRY_LOCK_HOLDER,
+            str(reg_path),
+            str(ready_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": repo_root},
+    )
+    holder_pid: int | None = None
+    ticks = 0
+    stop_heartbeat = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop_heartbeat.is_set():
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    server.reconcile_process_registry = reconcile_process_registry
+    heartbeat_task: asyncio.Task[None] | None = None
+    try:
+        poll_until(
+            lambda: ready_path.exists() or holder.poll() is not None,
+            timeout_s=10.0,
+            interval_s=0.02,
+        )
+        if not ready_path.exists():
+            _, stderr = holder.communicate(timeout=5.0)
+            pytest.fail(f"lock holder exited early ({holder.returncode}): {stderr}")
+        holder_pid = int(ready_path.read_text(encoding="utf-8").strip())
+
+        monkeypatch.setattr(process_registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2, raising=False)
+        heartbeat_task = asyncio.create_task(_heartbeat())
+        with caplog.at_level(logging.WARNING, logger=process_registry._logger.name):
+            started = time.monotonic()
+            await asyncio.wait_for(server.start(), timeout=2.0)
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 1.5
+        assert server.proc is not None
+        assert server._resident_spawned is True
+        assert ticks >= 3
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert str(holder_pid) in warnings[0]
+        assert not reg_path.exists()
+    finally:
+        stop_heartbeat.set()
+        if heartbeat_task is not None:
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+        try:
+            await asyncio.wait_for(server.close(), timeout=2.0)
+        finally:
+            if holder_pid is not None:
+                try:
+                    proc = psutil.Process(holder_pid)
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except psutil.Error:
+                    pass
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=5.0)
