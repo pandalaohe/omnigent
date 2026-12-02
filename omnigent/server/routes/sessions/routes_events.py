@@ -327,6 +327,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _DEFAULT_ENSURE_NATIVE_TERMINAL_READY,
     SteerRefusedError,
     _append_pending_deferred_approvals,
     _archive_close_in_progress,
@@ -338,6 +339,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner,
     _enrich_terminal_status_with_subagent_output,
     _ensure_native_terminal_ready,
+    _ensure_native_terminal_with_model_fallback,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
     _evaluate_input_policy,
@@ -1358,16 +1360,29 @@ async def _recover_retry_session(
         require_success=True,
         trigger="retry_session",
     )
+    refreshed_after_init = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if refreshed_after_init is not None:
+        conv = refreshed_after_init
 
     if await asyncio.to_thread(_is_native_terminal_session, conv):
         # A cached init response cannot prove that a connected runner's pane still exists.
         if was_connected or not terminal_ready_from_init:
-            terminal_outcome = await _ensure_native_terminal_ready(
+            conv, terminal_outcome = await _ensure_native_terminal_with_model_fallback(
                 runner_client,
                 session_id,
                 conv,
+                conversation_store,
                 persist_resource_event=False,
                 runner_router=runner_router,
+                preferences_store=getattr(request.app.state, "user_preferences_store", None),
+                permission_store=permission_store,
+                agent_store=getattr(request.app.state, "agent_store", None),
+                agent_cache=getattr(request.app.state, "agent_cache", None),
+                ensure_ready=(
+                    _ensure_native_terminal_ready
+                    if _ensure_native_terminal_ready is not _DEFAULT_ENSURE_NATIVE_TERMINAL_READY
+                    else None
+                ),
             )
             if terminal_outcome.error is not None:
                 raise OmnigentError(

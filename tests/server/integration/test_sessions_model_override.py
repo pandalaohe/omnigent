@@ -1399,7 +1399,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
                     "model": {
                         "map": {
                             "claude-opus": "gpt-6.2-sol",
-                            "gpt-6.2-sol": "gpt-should-not-chain",
+                            "claude-haiku": "gpt-5.4-mini",
                             "broken-alias": "nonexistent-model",
                         }
                     }

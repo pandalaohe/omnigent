@@ -3667,6 +3667,84 @@ def register_hooks_routes(
             media_type="application/json",
         )
 
+    @router.post(
+        "/sessions/{session_id}/hooks/model-fallback",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def model_fallback_hook(
+        request: Request,
+        session_id: str,
+    ) -> Response:
+        """Restore the original model selection after a mapped native launch is rejected."""
+        from omnigent.server.model_resolution import (
+            record_mapped_model_failure,
+            restore_mapped_model,
+        )
+        from omnigent.server.routes._errors import session_not_found as _session_not_found
+
+        user_id = _get_user_id(request, auth_provider)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        _require_bound_runner_or_local_owner(request, conv, user_id)
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                f"Invalid JSON in model fallback hook body: {exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise OmnigentError(
+                "model fallback hook body must be a JSON object.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        raw_message = payload.get("message")
+        message = (
+            str(raw_message).strip()
+            if isinstance(raw_message, str) and raw_message.strip()
+            else "The agent rejected the mapped model."
+        )[:512]
+        prefs_store = user_preferences_store or getattr(
+            request.app.state, "user_preferences_store", None
+        )
+        if prefs_store is not None:
+            try:
+                await asyncio.to_thread(
+                    record_mapped_model_failure,
+                    conv,
+                    conversations=conversation_store,
+                    permissions=permission_store,
+                    preferences=prefs_store,
+                    agents=agent_store,
+                    agent_cache=agent_cache,
+                    message=message,
+                )
+            except Exception:
+                _logger.warning(
+                    "Could not mark the refused mapped model before restoring the original",
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        restored = await asyncio.to_thread(
+            restore_mapped_model,
+            conv,
+            conversations=conversation_store,
+            reason=message,
+        )
+        return Response(
+            content=json.dumps(
+                {
+                    "restored": restored,
+                    "model_override": conv.model_override,
+                    "labels": dict(conv.labels),
+                }
+            ),
+            media_type="application/json",
+        )
+
     # ── POST /sessions/{session_id}/hooks/cursor-permission-request ─
 
     @router.post(

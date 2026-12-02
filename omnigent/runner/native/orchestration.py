@@ -10487,6 +10487,26 @@ def _native_terminal_configuration_message(exc: BaseException) -> str | None:
     return None
 
 
+def _native_launch_error_code_and_message(exc: BaseException) -> tuple[str | None, str]:
+    """Return the normalized code and client-safe message for a launch failure."""
+    lifecycle_code = (
+        exc.code
+        if isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES
+        else None
+    )
+    configuration_message = _native_terminal_configuration_message(exc)
+    if configuration_message is not None:
+        return ErrorCode.HARNESS_NOT_CONFIGURED, configuration_message
+    if lifecycle_code is not None:
+        code: str | None = lifecycle_code
+    elif isinstance(exc, OmnigentError) and exc.code:
+        code = exc.code
+    else:
+        code = _NATIVE_TERMINAL_START_FAILED_CODE
+    message = exc.message if isinstance(exc, OmnigentError) else str(exc)
+    return code, message
+
+
 def _native_terminal_start_error_payload(
     exc: BaseException, runtime_name: str, *, session_id: str
 ) -> dict[str, str]:
@@ -13078,6 +13098,7 @@ class NativeLaunchContext:
     startup_required: bool = False
     admit_cold: Callable[[], Awaitable[None]] | None = None
     settle_empty: Callable[[], Awaitable[None]] | None = None
+    on_model_fallback: Callable[[str, str, Mapping[str, str]], Awaitable[None]] | None = None
 
 
 async def _admit_native_cold(ctx: NativeLaunchContext) -> None:
@@ -13377,6 +13398,113 @@ def _start_claude_relay_after_launch(ctx: NativeLaunchContext) -> None:
     task.add_done_callback(_CLAUDE_RELAY_START_TASKS.discard)
 
 
+def _has_model_resolution_labels(labels: Mapping[str, object] | None) -> bool:
+    if not labels:
+        return False
+    return any(
+        key == "omnigent.model_resolution" or key.startswith("omnigent.model_resolution.")
+        for key in labels
+    )
+
+
+def _merge_model_resolution_labels(
+    existing: Mapping[str, str],
+    updated: Mapping[str, str],
+) -> dict[str, str]:
+    merged = {
+        key: value
+        for key, value in existing.items()
+        if key != "omnigent.model_resolution" and not key.startswith("omnigent.model_resolution.")
+    }
+    merged.update(updated)
+    return merged
+
+
+async def _retry_mapped_native_launch_on_model_rejection(
+    ctx: NativeLaunchContext,
+    *,
+    terminal_name: str,
+    exc: BaseException,
+) -> NativeLaunchContext | None:
+    """Clean up and prepare a single retry with original model when a mapped launch is rejected."""
+    from omnigent.runner.launch_failure import is_native_model_rejection_error_parts
+
+    if ctx.server_client is None:
+        return None
+    if ctx.session_init is not None and not _has_model_resolution_labels(
+        ctx.session_init.snapshot.labels
+    ):
+        return None
+    code, message = _native_launch_error_code_and_message(exc)
+    if not is_native_model_rejection_error_parts(code, message):
+        return None
+
+    quoted_id = urllib.parse.quote(ctx.session_id, safe="")
+    try:
+        resp = await ctx.server_client.post(
+            f"/v1/sessions/{quoted_id}/hooks/model-fallback",
+            json={"message": (message or str(exc))[:512]},
+            timeout=15.0,
+        )
+    except (httpx.HTTPError, RuntimeError):
+        _logger.warning(
+            "model-fallback hook failed for session=%s",
+            ctx.session_id,
+            exc_info=True,
+            extra={"session_id": ctx.session_id},
+        )
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    restored = payload.get("restored")
+    if not isinstance(restored, str) or not restored.strip():
+        return None
+    restored_model = restored.strip()
+    raw_labels = payload.get("labels")
+    updated_labels = (
+        {
+            str(key): str(value)
+            for key, value in raw_labels.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
+        if isinstance(raw_labels, Mapping)
+        else {}
+    )
+
+    terminal_id = terminal_resource_id(terminal_name, "main")
+    with contextlib.suppress(Exception):
+        await ctx.resource_registry.close_terminal(ctx.session_id, terminal_id)
+    if ctx.resource_registry.terminal_registry is not None:
+        with contextlib.suppress(Exception):
+            await ctx.resource_registry.terminal_registry.cleanup_conversation(ctx.session_id)
+
+    if ctx.on_model_fallback is not None:
+        with contextlib.suppress(Exception):
+            await ctx.on_model_fallback(ctx.session_id, restored_model, updated_labels)
+
+    if ctx.session_init is None:
+        return ctx
+    snapshot = ctx.session_init.snapshot.model_copy(
+        update={
+            "model_override": restored_model,
+            "labels": _merge_model_resolution_labels(
+                ctx.session_init.snapshot.labels,
+                updated_labels,
+            ),
+        }
+    )
+    return dataclasses.replace(
+        ctx,
+        session_init=ctx.session_init.model_copy(update={"snapshot": snapshot}),
+    )
+
+
 async def _launch_native_terminal(
     harness_name: str,
     ctx: NativeLaunchContext,
@@ -13476,7 +13604,18 @@ async def _launch_native_terminal(
                     stage="native_input",
                 ),
             )
-            await adapter(ctx)
+            try:
+                await adapter(ctx)
+            except Exception as exc:
+                retried_ctx = await _retry_mapped_native_launch_on_model_rejection(
+                    ctx,
+                    terminal_name=agent.terminal_name,
+                    exc=exc,
+                )
+                if retried_ctx is None:
+                    raise
+                ctx = retried_ctx
+                await adapter(ctx)
             if ctx.settle_empty is not None:
                 await ctx.settle_empty()
             _logger.info(
@@ -13647,7 +13786,18 @@ async def _ensure_native_terminal(
                     stage="native_input",
                 ),
             )
-            view = await adapter(ctx)
+            try:
+                view = await adapter(ctx)
+            except Exception as exc:
+                retried_ctx = await _retry_mapped_native_launch_on_model_rejection(
+                    ctx,
+                    terminal_name=terminal_name,
+                    exc=exc,
+                )
+                if retried_ctx is None:
+                    raise
+                ctx = retried_ctx
+                view = await adapter(ctx)
             if ctx.settle_empty is not None:
                 await ctx.settle_empty()
             _logger.info(

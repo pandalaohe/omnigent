@@ -49,15 +49,19 @@ def test_missing_mapped_target_keeps_original_and_does_not_remap_on_resume():
     result = context.resolve("codex", "original-model", "session")
     assert (result.model, result.outcome) == ("original-model", "fallback")
     assert context.notes[0].saved == context.notes[0].model == "original-model"
+    assert context.notes[0].attempted == "retired-model"
+    assert context.warnings() == [
+        "Mapping original-model to retired-model failed "
+        "(retired-model is not in this host's model catalog.); keeping original-model."
+    ]
 
-    from omnigent.server.model_resolution import prior_resolution_selections
+    from omnigent.server.model_resolution import prior_fallback_selections
 
-    mapped, fallbacks = prior_resolution_selections(context.labels())
+    fallbacks = prior_fallback_selections(context.labels())
     resumed = ResolutionContext(
         "host-a",
         {"codex": {"models": [{"id": "original-model"}]}},
         controls=context.controls,
-        prior_mapped_notes=mapped,
         prior_fallback_notes=fallbacks,
     )
     assert resumed.resolve("codex", "original-model", "session").outcome == "fallback"
@@ -995,6 +999,8 @@ async def test_native_model_rejection_retries_once_with_original_selection(
             "model": "original-model",
             "outcome": "fallback",
             "host": host_id,
+            "attempted": "retired-model",
+            "reason": "The agent rejected the mapped model",
         }
     ]
     controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
@@ -1119,3 +1125,359 @@ async def test_native_non_model_failure_skips_retry_restore_and_failure_record(
     controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
     assert controls is not None
     assert controls.get("failures", {}) == {}
+
+
+async def test_runner_launch_and_ensure_retry_mapped_model_once_and_clean_up(
+    db_uri, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.runner.native.orchestration import (
+        NativeLaunchContext,
+        _ensure_native_terminal,
+        _launch_native_terminal,
+    )
+    from omnigent.runner.session_init_protocol import (
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.bundles import bundle_location
+    from omnigent.server.model_resolution import notes_from_labels, resolution_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from tests.server.helpers import build_agent_bundle
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    app = create_app(
+        conversation_store=store,
+        agent_store=agent_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=agent_cache,
+        user_preferences_store=prefs,
+    )
+
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="pi-native-runner-fallback",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    loc = bundle_location(agent_id, bundle)
+    artifact_store.put(loc, bundle)
+    agent_store.create_user_agent(agent_id, "pi-native-runner-fallback", loc, RESERVED_USER_LOCAL)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"pi-native": {"model": {"map": {"original-model": "retired-model"}}}},
+        },
+    )
+
+    host_id = "2" * 32
+    note = {
+        "setting": "session",
+        "saved": "original-model",
+        "model": "retired-model",
+        "outcome": "mapped",
+        "host": host_id,
+    }
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/opt/work/example",
+        model_override="retired-model",
+        labels=resolution_labels([note]),
+    )
+
+    cleanups: list[tuple[str, str]] = []
+
+    class _FakeTerminalRegistry:
+        def get_native(self, _sid: str, _name: str, _key: str):
+            return None
+
+        async def cleanup_conversation(self, sid: str) -> None:
+            cleanups.append(("cleanup_conversation", sid))
+
+    class _FakeResourceRegistry:
+        terminal_registry = _FakeTerminalRegistry()
+
+        async def get_terminal_resource(self, _sid: str, _tid: str):
+            return None
+
+        async def close_terminal(self, sid: str, tid: str) -> bool:
+            cleanups.append(("close_terminal", f"{sid}:{tid}"))
+            return True
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Init (_launch_native_terminal): rejects retired-model -> cleans up & retries once.
+        launch_models: list[str | None] = []
+        launch_events: list[dict[str, object]] = []
+
+        async def _adapter_launch(ctx: NativeLaunchContext):
+            model = ctx.session_init.snapshot.model_override if ctx.session_init else None
+            launch_models.append(model)
+            if model == "retired-model":
+                raise RuntimeError("The agent rejected the mapped model 'retired-model'")
+            return SimpleNamespace()
+
+        monkeypatch.setattr("omnigent.runner.native._launch_pi", _adapter_launch)
+        init_env = RunnerSessionInitEnvelope(
+            protocol_version=2,
+            server_version="1",
+            session_id=conv.id,
+            agent_id=agent_id,
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=1,
+                updated_at=1,
+                host_id=host_id,
+                workspace="/opt/work/example",
+                model_override="retired-model",
+                labels=dict(conv.labels),
+            ),
+        )
+        ok = await _launch_native_terminal(
+            "pi-native",
+            NativeLaunchContext(
+                session_id=conv.id,
+                resource_registry=_FakeResourceRegistry(),  # type: ignore[arg-type]
+                publish_event=lambda _sid, ev: launch_events.append(ev),
+                server_client=client,
+                session_init=init_env,
+            ),
+            ensure_locks={},
+        )
+        assert ok is True
+        assert launch_models == ["retired-model", "original-model"]
+        assert ("close_terminal", f"{conv.id}:terminal_pi_main") in cleanups
+        assert ("cleanup_conversation", conv.id) in cleanups
+        assert all(ev.get("status") != "failed" for ev in launch_events)
+        saved = store.get_conversation(conv.id)
+        assert saved is not None and saved.model_override == "original-model"
+        assert notes_from_labels(saved.labels) == [
+            {
+                "setting": "session",
+                "saved": "original-model",
+                "model": "original-model",
+                "outcome": "fallback",
+                "host": host_id,
+                "attempted": "retired-model",
+                "reason": "The agent rejected the mapped model 'retired-model'",
+            }
+        ]
+        controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
+        assert controls is not None
+        assert "model:original-model" in controls["failures"]["pi-native"]
+
+        # 2. Ensure path (_ensure_native_terminal): rejects -> restores & retries original once,
+        # and does not retry B a second time even if retry also rejects.
+        conv2 = store.create_conversation(
+            agent_id=agent_id,
+            host_id=host_id,
+            workspace="/opt/work/example",
+            model_override="retired-model",
+            labels=resolution_labels([note]),
+        )
+        ensure_calls = 0
+
+        async def _adapter_ensure(ctx: NativeLaunchContext):
+            nonlocal ensure_calls
+            ensure_calls += 1
+            if ensure_calls == 1:
+                raise RuntimeError("unsupported model")
+            return SessionResourceView(
+                id="terminal_pi_main",
+                type="terminal",
+                session_id=ctx.session_id,
+                name="pi",
+            )
+
+        monkeypatch.setattr("omnigent.runner.native._launch_pi", _adapter_ensure)
+        resp = await _ensure_native_terminal(
+            "pi",
+            NativeLaunchContext(
+                session_id=conv2.id,
+                resource_registry=_FakeResourceRegistry(),  # type: ignore[arg-type]
+                publish_event=lambda *_args: None,
+                server_client=client,
+            ),
+            ensure_locks={},
+        )
+        assert resp is not None and resp.status_code == 200
+        assert ensure_calls == 2
+
+        # Second call after fallback already recorded must NOT call hook or retry twice on failure.
+        ensure_fail_calls = 0
+
+        async def _adapter_always_fail(_ctx: NativeLaunchContext):
+            nonlocal ensure_fail_calls
+            ensure_fail_calls += 1
+            raise RuntimeError("unsupported model")
+
+        monkeypatch.setattr("omnigent.runner.native._launch_pi", _adapter_always_fail)
+        fail_resp = await _ensure_native_terminal(
+            "pi",
+            NativeLaunchContext(
+                session_id=conv2.id,
+                resource_registry=_FakeResourceRegistry(),  # type: ignore[arg-type]
+                publish_event=lambda *_args: None,
+                server_client=client,
+            ),
+            ensure_locks={},
+        )
+        assert fail_resp is not None and fail_resp.status_code == 500
+        assert ensure_fail_calls == 1
+
+
+async def test_retry_session_and_wake_runner_use_model_fallback_retry(
+    db_uri, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.entities import ErrorData
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.bundles import bundle_location
+    from omnigent.server.model_resolution import notes_from_labels, resolution_labels
+    from omnigent.server.routes._sessions.orchestration import _NativeTerminalEnsureOutcome
+    from omnigent.server.routes.sessions.routes_core import _wake_runner_for_model_change
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from tests.server.helpers import build_agent_bundle
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    app = create_app(
+        conversation_store=store,
+        agent_store=agent_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=agent_cache,
+        user_preferences_store=prefs,
+    )
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="codex-wake-fallback",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    loc = bundle_location(agent_id, bundle)
+    artifact_store.put(loc, bundle)
+    agent_store.create_user_agent(agent_id, "codex-wake-fallback", loc, RESERVED_USER_LOCAL)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex-native": {"model": {"map": {"original-model": "retired-model"}}}},
+        },
+    )
+    host_id = "3" * 32
+    note = {
+        "setting": "session",
+        "saved": "original-model",
+        "model": "retired-model",
+        "outcome": "mapped",
+        "host": host_id,
+    }
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/opt/work/example",
+        model_override="retired-model",
+        labels={**resolution_labels([note]), "omnigent.wrapper": "codex-native-ui"},
+    )
+    attempted: list[str | None] = []
+
+    async def _ensure(_client, _sid, current, **_kwargs):
+        attempted.append(current.model_override)
+        if len(attempted) == 1:
+            return _NativeTerminalEnsureOutcome(
+                error=ErrorData(
+                    source="execution",
+                    code="model_not_found",
+                    message="Model 'retired-model' rejected",
+                )
+            )
+        return _NativeTerminalEnsureOutcome(error=None)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready", _ensure
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._get_runner_client",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core.ensure_runner_connected",
+        AsyncMock(return_value=(object(), conv)),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._ensure_runner_session_initialized",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._ensure_runner_relay_ready",
+        AsyncMock(return_value=None),
+    )
+    fake_request = type("Req", (), {"app": app})()
+    woke = await _wake_runner_for_model_change(fake_request, conv, store, None)  # type: ignore[arg-type]
+    assert attempted == ["retired-model", "original-model"]
+    assert woke.model_override == "original-model"
+    assert notes_from_labels(woke.labels)[0]["attempted"] == "retired-model"
+
+    # Explicit recovery (/retry) also retries mapped rejection once.
+    conv2 = store.create_conversation(
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/opt/work/example",
+        model_override="retired-model",
+        labels={**resolution_labels([note]), "omnigent.wrapper": "codex-native-ui"},
+    )
+    attempted.clear()
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._get_runner_client",
+        AsyncMock(return_value=object()),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
+        AsyncMock(return_value=None),
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"/v1/sessions/{conv2.id}/events", json={"type": "retry_session"})
+    assert resp.status_code == 202, resp.text
+    assert attempted == ["retired-model", "original-model"]
+    saved2 = store.get_conversation(conv2.id)
+    assert saved2 is not None and saved2.model_override == "original-model"
+    assert notes_from_labels(saved2.labels)[0]["reason"] == "Model 'retired-model' rejected"

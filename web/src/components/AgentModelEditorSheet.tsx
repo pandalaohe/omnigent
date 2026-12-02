@@ -308,9 +308,12 @@ export function AgentModelEditorSheet({
     defaultHostIdForModelSheet(hosts, harness, initialHostId),
   );
   const [localSyncing, setLocalSyncing] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<{ kind: "saved" | "error"; text: string } | null>(
-    null,
-  );
+  const [syncStatus, setSyncStatus] = useState<{
+    hostId: string;
+    harness: string;
+    kind: "saved" | "error";
+    text: string;
+  } | null>(null);
   const [resetting, setResetting] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [draftRequested, setDraftRequested] = useState("");
@@ -402,13 +405,15 @@ export function AgentModelEditorSheet({
 
   const handleSync = async () => {
     if (!onSyncModels || syncUnavailable) return;
+    const startedHostId = selectedHostId;
+    const startedHarness = harness;
     setLocalSyncing(true);
     setSyncStatus(null);
     const previousFetchedAt = selectedCatalog?.fetched_at ?? null;
     try {
-      const rows = await onSyncModels(selectedHostId || undefined, harness);
+      const rows = await onSyncModels(startedHostId || undefined, startedHarness);
       const refreshed = rows.find(
-        (row) => row.host_id === selectedHostId && row.harness === harness,
+        (row) => row.host_id === startedHostId && row.harness === startedHarness,
       );
       const didRefresh =
         refreshed !== undefined &&
@@ -416,13 +421,18 @@ export function AgentModelEditorSheet({
         !refreshed.error &&
         refreshed.fetched_at !== null &&
         (previousFetchedAt === null || refreshed.fetched_at > previousFetchedAt);
-      setSyncStatus(
-        didRefresh
-          ? { kind: "saved", text: interfaceText("agentControlsModelSynced") }
-          : { kind: "error", text: interfaceText("agentControlsModelSyncFailed") },
-      );
+      setSyncStatus({
+        hostId: startedHostId,
+        harness: startedHarness,
+        kind: didRefresh ? "saved" : "error",
+        text: interfaceText(
+          didRefresh ? "agentControlsModelSynced" : "agentControlsModelSyncFailed",
+        ),
+      });
     } catch (error) {
       setSyncStatus({
+        hostId: startedHostId,
+        harness: startedHarness,
         kind: "error",
         text: error instanceof Error ? error.message : String(error),
       });
@@ -575,7 +585,7 @@ export function AgentModelEditorSheet({
               {selectedCatalog.error}
             </p>
           )}
-          {syncStatus && (
+          {syncStatus && syncStatus.hostId === selectedHostId && syncStatus.harness === harness && (
             <p
               role={syncStatus.kind === "error" ? "alert" : "status"}
               className={cn(

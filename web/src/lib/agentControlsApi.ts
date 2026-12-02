@@ -211,6 +211,38 @@ export function useAgentControlsMutations() {
   };
 }
 
+export function mappedModelForHarness(
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): string | null {
+  if (!model) return null;
+  if (!harness || !snapshot?.agents) return model;
+  const canonical = canonicalNativeHarness(harness);
+  const map = snapshot.agents[harness]?.model_map ?? snapshot.agents[canonical]?.model_map;
+  const mapped = map?.[model];
+  return typeof mapped === "string" && mapped.trim() ? mapped : model;
+}
+
+export function effectiveCatalogModelFor(
+  rows: readonly { id?: string | null; model?: string | null }[],
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): string {
+  if (!model) return "";
+  const target = mappedModelForHarness(snapshot, harness, model);
+  if (!target || target === model) return model;
+  if (
+    rows.length > 0 &&
+    !rows.some((row) => row.id === target || row.model === target) &&
+    rows.some((row) => row.id === model || row.model === model)
+  ) {
+    return model;
+  }
+  return target;
+}
+
 export function effectivePermissionOptions(
   harness: string | null | undefined,
   snapshot: AgentControlsSnapshot | null | undefined,

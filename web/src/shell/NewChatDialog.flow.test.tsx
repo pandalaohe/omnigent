@@ -4145,6 +4145,90 @@ describe("NewChatLandingScreen create flow", () => {
     expect(body.labels).not.toHaveProperty("omnigent.speed_tier");
   });
 
+  it("keeps fast tier and effort from mapped target B while submitting requested model A", async () => {
+    const { useAgentControls } = await import("@/lib/agentControlsApi");
+    vi.mocked(useAgentControls).mockReturnValue({
+      data: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        agents: {
+          "codex-native": {
+            harness: "codex-native",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: { "gpt-a": "gpt-b" },
+          },
+        },
+      },
+      isLoading: false,
+      isError: false,
+    } as unknown as ReturnType<typeof useAgentControls>);
+
+    setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [
+        { id: "gpt-a", displayName: "GPT A", isDefault: true },
+        {
+          id: "gpt-b",
+          displayName: "GPT B",
+          serviceTiers: [{ id: "priority", name: "Fast" }],
+          supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "Extra high" }],
+        },
+      ],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    vi.mocked(resolveCallingDefaults).mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex-native",
+      model: "gpt-b",
+      effort: null,
+      speed: "fast",
+      permission: "approve-for-me",
+      sources: { agent: "master", model: "master", speed: "master" },
+      problems: [],
+      notes: [
+        {
+          setting: "master",
+          saved: "gpt-a",
+          model: "gpt-b",
+          outcome: "mapped",
+          host: "host_1",
+        },
+      ],
+    });
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_codex_mapped" }),
+    } as Response);
+
+    try {
+      renderLanding();
+      await waitForWorkspaceSeed();
+      const trigger = await screen.findByRole("button", { name: "Speed: Fast" });
+      expect(trigger).toHaveAttribute("aria-pressed", "true");
+      typeMessage("go");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+      const body = JSON.parse(
+        (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
+      );
+      expect(body.model_override).toBe("gpt-a");
+      expect(body.labels["omnigent.speed_tier"]).toBe("fast");
+    } finally {
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+    }
+  });
+
   it("auto refreshes the model menu and retains rows after a failed manual refresh", async () => {
     setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
     vi.mocked(useHostModelOptions).mockReturnValue({

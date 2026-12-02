@@ -163,4 +163,37 @@ describe("ModelResolutionChip", () => {
     expect(screen.getAllByText("claude-opus").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("gpt-6.2-sol").length).toBeGreaterThanOrEqual(1);
   });
+
+  it("renders failed mapping target and reason on fallback instead of resolved automatically", () => {
+    render(
+      <ModelResolutionChip
+        session={{
+          harness: "codex-native",
+          requested: "claude-opus",
+          launched: "claude-opus",
+          running: "claude-opus",
+          labels: {
+            "omnigent.model_resolution": JSON.stringify([
+              {
+                setting: "session",
+                saved: "claude-opus",
+                model: "claude-opus",
+                outcome: "fallback",
+                host: "host-a",
+                attempted: "gpt-6.2-sol",
+                reason: "The agent rejected the mapped model",
+              },
+            ]),
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("model-resolution-warning"));
+    expect(screen.getByText("claude-opus → gpt-6.2-sol (kept claude-opus)")).toBeInTheDocument();
+    expect(
+      screen.getByText("Mapping to gpt-6.2-sol failed: The agent rejected the mapped model"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Resolved automatically for this host.")).toBeNull();
+  });
 });

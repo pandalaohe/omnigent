@@ -849,3 +849,60 @@ def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
         finally:
             set_runner_client(None)
             set_server_runner_router(None)
+
+
+def test_agent_controls_patch_refuses_chained_and_cyclic_model_maps(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        chain_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+                }
+            },
+        )
+        assert chain_resp.status_code == 422, chain_resp.text
+        assert "B is itself mapped; map A straight to the final model" in chain_resp.text
+
+        cycle_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "A"}}}},
+                }
+            },
+        )
+        assert cycle_resp.status_code == 422, cycle_resp.text
+        assert "cycle" in cycle_resp.text
+
+        # Legacy stored chains written directly to DB are skipped when reading controls.
+        seed_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}}},
+        )
+        assert seed_resp.status_code == 200
+        with prefs._write_session("legacy_chain_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(
+                    value=json.dumps(
+                        {
+                            "version": 1,
+                            "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+                        }
+                    )
+                )
+            )
+
+        snapshot = client.get("/v1/agent-controls").json()
+        assert snapshot["agents"]["codex-native"]["model_map"] == {"B": "C"}
+        assert any("Ignored chained" in w for w in snapshot["warnings"])

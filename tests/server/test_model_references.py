@@ -450,7 +450,6 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
 
     env = references_env
     env.catalogs.upsert(HOST, "codex", [{"id": "new/x"}, {"id": "other/y"}], 2)
-    # Chain candidate new/x -> other/y must never trigger after claude-opus -> new/x.
     env.prefs.patch_namespace(
         OWNER,
         "agent_controls",
@@ -461,7 +460,7 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
                     "model": {
                         "map": {
                             "claude-opus": "new/x",
-                            "new/x": "other/y",
+                            "claude-haiku": "other/y",
                             "missing-target-key": "not/on-host",
                         }
                     }
@@ -524,7 +523,7 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
     assert current.model_override == "new/x"
     assert notes_from_labels(current.labels) == [
         {
-            "setting": "session",
+            "setting": "explicit",
             "saved": "claude-opus",
             "model": "new/x",
             "outcome": "mapped",
@@ -581,7 +580,11 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
     )
     assert missing_res.model == "missing-target-key"
     assert missing_res.model_resolution.outcome == "fallback"
-    assert missing_warnings == []
+    assert missing_res.model_resolution.attempted == "not/on-host"
+    assert missing_warnings == [
+        "Mapping missing-target-key to not/on-host failed "
+        "(not/on-host is not in this host's model catalog.); keeping missing-target-key."
+    ]
 
 
 def test_user_preferences_preserves_model_failure_until_rule_changes(references_env):
@@ -859,11 +862,7 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(referenc
         "agent_controls",
         {
             "version": 1,
-            "agents": {
-                "acp:ag-acp": {
-                    "model": {"map": {"requested/a": "resolved/b", "resolved/b": "final/c"}}
-                }
-            },
+            "agents": {"acp:ag-acp": {"model": {"map": {"requested/a": "resolved/b"}}}},
         },
     )
     env.catalogs.upsert(HOST, "acp:ag-acp", [{"id": "resolved/b"}, {"id": "final/c"}], 4)
@@ -917,16 +916,13 @@ async def test_child_session_with_host_id_none_resolves_prior_labels_against_eff
                     "model": {
                         "map": {
                             "requested/a": "resolved/b",
-                            "resolved/b": "final/c",
                         }
                     }
                 }
             },
         },
     )
-    env.catalogs.upsert(
-        HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}, {"id": "final/c"}], 5
-    )
+    env.catalogs.upsert(HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}], 5)
 
     parent = conversations.create_conversation(
         agent_id=env.agent,
@@ -995,5 +991,96 @@ async def test_child_session_with_host_id_none_resolves_prior_labels_against_eff
             "model": "requested/a",
             "outcome": "fallback",
             "host": HOST,
+            "attempted": "resolved/b",
+            "reason": "resolved/b is not in this host's model catalog.",
         }
     ]
+
+
+async def test_resolved_model_stays_idempotent_across_fork_joint_and_calling_dispatch(
+    references_env, db_uri
+):
+    from omnigent.member_snapshot import (
+        MEMBER_LABEL_PREFIX,
+        encode_member_entry,
+        parse_member_entry,
+    )
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import (
+        ResolutionNote,
+        notes_from_labels,
+        resolution_labels,
+        resolve_session_model,
+    )
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    conversations = env.app.state.conversation_store
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.catalogs.upsert(HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}], 6)
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"requested/a": "resolved/b"}}}},
+        },
+    )
+    env.prefs.patch_namespace(
+        OWNER,
+        "calling_defaults",
+        {HOST: None, "*": {"codex": {"model": "requested/a"}}},
+    )
+
+    # 1. Calling-defaults resolve maps requested/a -> resolved/b; creating with resolved/b holds.
+    preview = await env.client.get(
+        "/v1/calling-defaults/resolve",
+        params={"host_id": HOST, "agent_id": env.agent},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["model"] == "resolved/b"
+    assert preview.json()["notes"][0]["saved"] == "requested/a"
+
+    source = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+        model_override="resolved/b",
+        labels={
+            **resolution_labels(
+                [ResolutionNote("session", "requested/a", "resolved/b", "mapped", HOST).payload()]
+            ),
+            f"{MEMBER_LABEL_PREFIX}worker": encode_member_entry(
+                {"harness": "codex", "host": HOST, "model": "resolved/b", "lead": False}
+            ),
+        },
+    )
+    permissions.grant(OWNER, source.id, LEVEL_OWNER)
+
+    # 2. Joint member resolution keeps resolved/b as resolved/b.
+    await resolve_session_model(
+        source,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    refreshed = conversations.get_conversation(source.id)
+    assert refreshed is not None
+    assert (
+        parse_member_entry(refreshed.labels[f"{MEMBER_LABEL_PREFIX}worker"])["model"]
+        == "resolved/b"
+    )
+
+    # 3. Fork inheriting resolved/b keeps resolved/b and original provenance note.
+    forked = await env.client.post(f"/v1/sessions/{source.id}/fork", json={})
+    assert forked.status_code == 201, forked.text
+    assert forked.json()["model_override"] == "resolved/b"
+    assert forked.json()["requested"] == "requested/a"
+    assert any(
+        n["saved"] == "requested/a" and n["model"] == "resolved/b" and n["outcome"] == "mapped"
+        for n in notes_from_labels(forked.json()["labels"])
+    )

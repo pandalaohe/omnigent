@@ -79,6 +79,37 @@ def selected_catalog_model(catalog: dict[str, Any], model: str | None) -> str:
     return selected
 
 
+def _managed_model_candidate(
+    *,
+    model_override: str | None,
+    default_model: str | None,
+    labels: dict[str, str] | None,
+) -> tuple[str | None, str, dict[str, str] | None]:
+    """Recover the unmapped candidate before validating against the managed catalog."""
+    if model_override is None:
+        return (
+            default_model if isinstance(default_model, str) and default_model.strip() else None,
+            "provider_default",
+            None,
+        )
+    if labels:
+        from omnigent.server.model_resolution import notes_from_labels
+
+        for note in reversed(notes_from_labels(labels)):
+            setting = note.get("setting")
+            if isinstance(setting, str) and setting.startswith("member:"):
+                continue
+            saved = note.get("saved")
+            if (
+                note.get("outcome") == "mapped"
+                and note.get("model") == model_override
+                and isinstance(saved, str)
+                and saved.strip()
+            ):
+                return saved.strip(), setting or "explicit", note
+    return model_override, "explicit", None
+
+
 async def prepare_create_inference(
     request: Request,
     body: Any,
@@ -88,6 +119,8 @@ async def prepare_create_inference(
     *,
     harness_override: str | None = None,
     model_override: str | None = None,
+    labels: dict[str, str] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Capture the accepted configuration before a session or sandbox exists."""
     harness = actual_harness(spec, harness_override)
@@ -144,7 +177,61 @@ async def prepare_create_inference(
         )
     catalog = await inference_service(request).catalog(snapshot)
     snapshot["catalog"] = catalog
-    selected = selected_catalog_model(catalog, model_override)
+    if catalog.get("status") != "ready":
+        return snapshot, selected_catalog_model(catalog, model_override)
+
+    effective_harness = snapshot.get("harness") or harness
+    candidate, setting, prior_note = _managed_model_candidate(
+        model_override=model_override,
+        default_model=catalog.get("default_model"),
+        labels=labels,
+    )
+    resolved_model = candidate
+    prefs_store = getattr(request.app.state, "user_preferences_store", None)
+    if candidate and (prefs_store is not None or prior_note is not None):
+        from omnigent.agent_controls import effective_controls
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.model_resolution import (
+            notes_from_labels,
+            prior_fallback_selections,
+            resolution_context,
+            resolution_labels,
+        )
+
+        context = await resolution_context(
+            host=getattr(body, "host_id", None),
+            owner=user_id or RESERVED_USER_LOCAL,
+            preferences=prefs_store,
+            catalogs=None,
+            prior_fallback_notes=prior_fallback_selections(labels or {}),
+        )
+        context.records = {effective_harness: {"models": catalog.get("models", [])}}
+        mapped_target = effective_controls(effective_harness, context.controls).map_model(
+            candidate
+        )
+        if mapped_target != candidate or prior_note is not None:
+            resolution = context.resolve(effective_harness, candidate, setting)
+            resolved_model = resolution.model
+            if labels is not None:
+                kept_member_notes = [
+                    note
+                    for note in notes_from_labels(labels)
+                    if isinstance(note.get("setting"), str)
+                    and note["setting"].startswith("member:")
+                ]
+                for key in list(labels):
+                    if key == "omnigent.model_resolution" or key.startswith(
+                        "omnigent.model_resolution."
+                    ):
+                        labels.pop(key, None)
+                merged_notes = [*kept_member_notes, *(note.payload() for note in context.notes)]
+                if merged_notes:
+                    labels.update(resolution_labels(merged_notes))
+            if warnings is not None:
+                for text in context.warnings():
+                    if text not in warnings:
+                        warnings.append(text)
+    selected = selected_catalog_model(catalog, resolved_model)
     return snapshot, selected
 
 
@@ -161,7 +248,7 @@ async def validate_saved_selection(
         return model
     catalog = await inference_service(request).catalog(snapshot)
     selected = model or catalog.get("default_model")
-    if resolve_selection is not None:
+    if catalog.get("status") == "ready" and resolve_selection is not None:
         selected = await resolve_selection(selected, catalog)
     return selected_catalog_model(catalog, selected)
 

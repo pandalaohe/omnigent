@@ -357,7 +357,11 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import { sdkInitialPermissionMode, sdkPermissionOptions } from "@/lib/sdkPermissionModes";
-import { effectivePermissionOptions, useAgentControls } from "@/lib/agentControlsApi";
+import {
+  effectiveCatalogModelFor,
+  effectivePermissionOptions,
+  useAgentControls,
+} from "@/lib/agentControlsApi";
 import {
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
   normalizeAgyPermissionTier,
@@ -4884,22 +4888,30 @@ function NewChatLandingContent({
       selectedAgent?.harness != null &&
       selectedAgent.harness in brainHarnessLabelsAll);
   const baseConfigSummary = useMemo((): { label: string; value: string }[] => {
+    const findOption = (options: readonly NativeModelOption[], targetId: string) =>
+      options.find((option) => option.id === targetId) ??
+      options.find(
+        (option) =>
+          option.id ===
+          effectiveCatalogModelFor(options, agentControls, selectionHarness, targetId),
+      );
     const sourceRows = (options: readonly NativeModelOption[]) => {
       if (routingOn) return [];
       if (sandboxHasModelCatalog && sandboxModels.data?.provider_label) {
         return [{ label: "Connection", value: sandboxModels.data.provider_label }];
       }
       const source =
-        options.find((option) => option.id === pickedModel)?.source ??
-        options.find((option) => option.source)?.source;
+        findOption(options, pickedModel)?.source ?? options.find((option) => option.source)?.source;
       return modelConfigurationSourceRows(source);
     };
     if (sandboxHasModelCatalog && selectedNativeHarness === null) {
-      const model = sandboxCatalog?.find((row) => row.id === pickedModel);
+      const model = findOption(sandboxCatalog ?? [], pickedModel);
       return [
         {
           label: "Model",
-          value: model ? nativeModelLabel(model) : defaultModelLabel(sandboxCatalog ?? []),
+          value: model
+            ? nativeModelLabel(model)
+            : pickedModel || defaultModelLabel(sandboxCatalog ?? []),
         },
         ...(pickedEffort ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }] : []),
         ...(sandboxModels.data?.provider_label
@@ -4913,8 +4925,8 @@ function NewChatLandingContent({
     }
     if (supportsModelPicker && !supportsPermissionMode) {
       const modelValue =
-        piModelOptions.find((model) => model.id === pickedModel)?.displayName ??
-        defaultModelLabel(piModelOptions);
+        findOption(piModelOptions, pickedModel)?.displayName ??
+        (pickedModel || defaultModelLabel(piModelOptions));
       const thinkingLevelValue = normalizeEffortLabel(pickedEffort);
       return [
         { label: "Model", value: modelValue },
@@ -4928,8 +4940,8 @@ function NewChatLandingContent({
       const modelValue = visibleModelLabel(
         routingOn
           ? SMART_ROUTING_LABEL
-          : (claudeModelOptions.find((m) => m.id === pickedModel)?.displayName ??
-              defaultModelLabel(claudeModelOptions)),
+          : (findOption(claudeModelOptions, pickedModel)?.displayName ??
+              (pickedModel || defaultModelLabel(claudeModelOptions))),
       );
       // Routing owns effort per turn, so the summary shows an em-dash.
       const effortValue = routingOn
@@ -4959,7 +4971,7 @@ function NewChatLandingContent({
           : ((isCodex ? codexCreateApprovalOptions() : CODEX_NATIVE_APPROVAL_MODES).find(
               (m) => m.value === approvalMode,
             )?.label ?? approvalMode);
-      const pickedCodexRow = codexModelOptions.find((m) => m.id === pickedModel);
+      const pickedCodexRow = findOption(codexModelOptions, pickedModel);
       const modelRows =
         routingOn || !isCodex
           ? routingRow
@@ -4969,7 +4981,7 @@ function NewChatLandingContent({
                 value: visibleModelLabel(
                   pickedCodexRow
                     ? nativeModelLabel(pickedCodexRow)
-                    : defaultModelLabel(codexModelOptions),
+                    : pickedModel || defaultModelLabel(codexModelOptions),
                 ),
               },
             ];
@@ -5372,7 +5384,10 @@ function NewChatLandingContent({
           : selectedNativeHarness === "devin-native"
             ? devinModelOptions
             : codexModelOptions;
-  const pickerEffortModel = pickedModel || pickerEffortRows.find((option) => option.isDefault)?.id;
+  const pickerEffortModel =
+    (pickedModel
+      ? effectiveCatalogModelFor(pickerEffortRows, agentControls, selectionHarness, pickedModel)
+      : "") || pickerEffortRows.find((option) => option.isDefault)?.id;
   const pickerEffortOptions = (
     sandboxHasModelCatalog
       ? sandboxEffortLevels(pickerEffortRows, pickerEffortModel)
@@ -5388,7 +5403,9 @@ function NewChatLandingContent({
   const speedHarness = selectionHarness === "codex" || selectionHarness === "codex-native";
   const leadMember = selectedAgent?.members?.find((member) => member.lead);
   const presetSpeedModel =
-    pickedModel ||
+    (pickedModel
+      ? effectiveCatalogModelFor(pickerModelOptions, agentControls, selectionHarness, pickedModel)
+      : "") ||
     (leadMember?.harness === selectionHarness ? leadMember.model : null) ||
     (effectiveAgentId === PENDING_AGENT_ID && pendingAgent?.harness === selectionHarness
       ? pendingAgent.model
@@ -6011,6 +6028,18 @@ function NewChatLandingContent({
       ...readHarnessOptions(selectionHarness),
       ...editedOptions,
     };
+    const effectiveFor = (
+      rows: readonly NativeModelOption[],
+      candidate: string | null | undefined,
+    ) => effectiveCatalogModelFor(rows, agentControls, selectionHarness, candidate);
+    const hasCatalogModel = (
+      rows: readonly NativeModelOption[],
+      candidate: string | null | undefined,
+    ) => {
+      if (!candidate) return false;
+      const mapped = effectiveFor(rows, candidate);
+      return rows.some((row) => row.id === candidate || row.id === mapped);
+    };
     if (sdkHarness === "codex" || selectedNativeHarness === "codex-native") {
       const rows = sdkHarness === "codex" ? sdkModelOptions : codexModelOptions;
       if (!projectVisit) {
@@ -6024,7 +6053,7 @@ function NewChatLandingContent({
           reconcileSpeed(
             seededSpeed ?? stored.speed,
             rows,
-            seededSpeed ? pickedModel : stored.model,
+            effectiveFor(rows, seededSpeed ? pickedModel : stored.model),
           ) ?? "",
         );
       }
@@ -6063,8 +6092,7 @@ function NewChatLandingContent({
       if (!projectVisit) {
         const model =
           stored.model != null &&
-          (hostSdkModelOptions === undefined ||
-            sdkModelOptions.some((row) => row.id === stored.model))
+          (hostSdkModelOptions === undefined || hasCatalogModel(sdkModelOptions, stored.model))
             ? stored.model
             : "";
         setPickedModel(model);
@@ -6074,7 +6102,8 @@ function NewChatLandingContent({
               effortLevelsFor(
                 sdkHarness,
                 sdkModelOptions,
-                model || sdkModelOptions.find((row) => row.isDefault)?.id,
+                (model ? effectiveFor(sdkModelOptions, model) : "") ||
+                  sdkModelOptions.find((row) => row.isDefault)?.id,
               )?.includes(stored.effort))
             ? stored.effort
             : "",
@@ -6082,9 +6111,7 @@ function NewChatLandingContent({
       }
     } else if (selectedNativeHarness === "pi-native" && !projectVisit) {
       setPickedModel(
-        stored.model != null && piModelOptions.some((model) => model.id === stored.model)
-          ? stored.model
-          : "",
+        stored.model != null && hasCatalogModel(piModelOptions, stored.model) ? stored.model : "",
       );
       setPickedEffort(
         stored.effort != null && PI_NATIVE_EFFORTS.some((e) => e.value === stored.effort)
@@ -6105,7 +6132,7 @@ function NewChatLandingContent({
         setPickedModel(
           !storedRoutingOn &&
             stored.model != null &&
-            claudeModelOptions.some((m) => m.id === stored.model)
+            hasCatalogModel(claudeModelOptions, stored.model)
             ? stored.model
             : "",
         );
@@ -6139,7 +6166,7 @@ function NewChatLandingContent({
           !storedRoutingOn &&
           selectedNativeHarness === "codex-native" &&
           stored.model != null &&
-          codexModelOptions.some((m) => m.id === stored.model)
+          hasCatalogModel(codexModelOptions, stored.model)
             ? stored.model
             : "";
         setPickedModel(seededCodexModel);
@@ -6153,7 +6180,8 @@ function NewChatLandingContent({
             stored.effort != null &&
             codexEffortLevelsForModel(
               codexModelOptions,
-              seededCodexModel || (codexModelOptions.find((m) => m.isDefault)?.id ?? null),
+              (seededCodexModel ? effectiveFor(codexModelOptions, seededCodexModel) : "") ||
+                (codexModelOptions.find((m) => m.isDefault)?.id ?? null),
             ).includes(stored.effort)
             ? stored.effort
             : "",
@@ -6176,7 +6204,7 @@ function NewChatLandingContent({
       );
       if (!projectVisit && selectedNativeHarness === "antigravity-native") {
         const model =
-          stored.model && agyModelOptions.some((row) => row.id === stored.model)
+          stored.model != null && hasCatalogModel(agyModelOptions, stored.model)
             ? stored.model
             : "";
         setPickedModel(model);
@@ -6185,7 +6213,8 @@ function NewChatLandingContent({
             effortLevelsFor(
               "antigravity-native",
               agyModelOptions,
-              model || agyModelOptions.find((row) => row.isDefault)?.id,
+              (model ? effectiveFor(agyModelOptions, model) : "") ||
+                agyModelOptions.find((row) => row.isDefault)?.id,
             )?.includes(stored.effort)
             ? stored.effort
             : "",
@@ -6201,8 +6230,7 @@ function NewChatLandingContent({
     if (genericModelHarness !== null && !projectVisit) {
       const model =
         stored.model &&
-        (genericModelOptions.length === 0 ||
-          genericModelOptions.some((row) => row.id === stored.model))
+        (genericModelOptions.length === 0 || hasCatalogModel(genericModelOptions, stored.model))
           ? stored.model
           : "";
       setPickedModel(model);
@@ -6211,7 +6239,8 @@ function NewChatLandingContent({
           startEffortLevelsFor(
             genericModelHarness,
             genericModelOptions,
-            model || genericModelOptions.find((row) => row.isDefault)?.id,
+            (model ? effectiveFor(genericModelOptions, model) : "") ||
+              genericModelOptions.find((row) => row.isDefault)?.id,
           )?.includes(stored.effort)
           ? stored.effort
           : "",
@@ -6234,6 +6263,7 @@ function NewChatLandingContent({
     agyModelOptions,
     configProjectId,
     harnessCapabilities,
+    agentControls,
   ]);
   useEffect(() => {
     if (!sandboxDefaultModelsEnabled || !previewHarness || projectVisit) return;
@@ -6243,9 +6273,15 @@ function NewChatLandingContent({
         : {};
     const saved = { ...readHarnessOptions(previewHarness), ...edited };
     const candidate = saved.model;
-    const model = sandboxCatalog?.find((row) => row.id === candidate);
-    setPickedModel(model?.id ?? "");
-    const effortLevels = sandboxEffortLevels(sandboxCatalog ?? [], model?.id);
+    const rows = sandboxCatalog ?? [];
+    const effective = candidate
+      ? effectiveCatalogModelFor(rows, agentControls, previewHarness, candidate)
+      : "";
+    const model = candidate
+      ? rows.find((row) => row.id === candidate || row.id === effective)
+      : undefined;
+    setPickedModel(model && candidate ? candidate : "");
+    const effortLevels = sandboxEffortLevels(rows, model?.id);
     const effortCandidate = saved.effort;
     setPickedEffort(
       effortCandidate && effortLevels.includes(effortCandidate) ? effortCandidate : "",
@@ -6259,10 +6295,15 @@ function NewChatLandingContent({
     pickerEdits,
     projectVisit,
     setPickedModel,
+    agentControls,
   ]);
   useEffect(() => {
     if (!sandboxInferenceConfigured || sandboxModels.data?.status !== "ready") return;
-    if (pickedModel && !sandboxCatalog?.some((row) => row.id === pickedModel)) {
+    const rows = sandboxCatalog ?? [];
+    const effective = pickedModel
+      ? effectiveCatalogModelFor(rows, agentControls, selectionHarness, pickedModel)
+      : "";
+    if (pickedModel && !rows.some((row) => row.id === pickedModel || row.id === effective)) {
       setPickedModel("");
       setPickedEffort("");
     }
@@ -6273,6 +6314,8 @@ function NewChatLandingContent({
     sandboxCatalog,
     pickedModel,
     setPickedModel,
+    agentControls,
+    selectionHarness,
   ]);
   // Smart Routing is remembered per harness alongside the mode/model
   // knobs, in its own effect because eligibility depends on the server flag
@@ -6768,6 +6811,7 @@ function NewChatLandingContent({
       harnessOverride: sdkHarness,
       carryEnabled,
       carry,
+      agentControls,
       isAgentUsable: (agentId) => {
         if (projectBlockedIds.has(agentId)) return false;
         const entry = agentList.find((candidate) => candidate.id === agentId);

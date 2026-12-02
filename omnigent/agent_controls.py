@@ -295,6 +295,36 @@ def _extract_valid_model_map(
             continue
         if clean_target != clean_requested:
             clean_map[clean_requested] = clean_target
+    chained = [
+        (requested, target) for requested, target in clean_map.items() if target in clean_map
+    ]
+    if chained:
+        if strict:
+            requested, target = chained[0]
+            seen = {requested, target}
+            cursor = clean_map.get(target)
+            is_cycle = False
+            while cursor is not None:
+                if cursor in seen:
+                    is_cycle = True
+                    break
+                seen.add(cursor)
+                cursor = clean_map.get(cursor)
+            if is_cycle:
+                raise ValueError(
+                    f"{target} is itself mapped and forms a cycle with {requested}; "
+                    f"map {requested} straight to the final model"
+                )
+            raise ValueError(
+                f"{target} is itself mapped; map {requested} straight to the final model"
+            )
+        for requested, target in chained:
+            clean_map.pop(requested, None)
+            if warnings is not None:
+                warnings.append(
+                    f"Ignored chained agent_controls.agents[{harness!r}].model.map"
+                    f"[{requested!r}] -> {target!r}."
+                )
     return clean_map
 
 

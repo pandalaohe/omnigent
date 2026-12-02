@@ -712,7 +712,7 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
                     "model": {
                         "map": {
                             "  claude-opus  ": "  claude-opus-5-5-high  ",
-                            "claude-opus-5-5-high": "gemini-4-neon-high",
+                            "claude-sonnet": "gemini-4-neon-high",
                             "same-model": "same-model",
                         }
                     }
@@ -741,7 +741,7 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
                 "model": {
                     "map": {
                         "claude-opus": "claude-opus-5-5-high",
-                        "claude-opus-5-5-high": "gemini-4-neon-high",
+                        "claude-sonnet": "gemini-4-neon-high",
                     }
                 }
             },
@@ -758,6 +758,25 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
     assert effective_controls("agy-native", doc).map_model("claude-opus") == "claude-opus-5-5-high"
     assert effective_controls("acp:custom-agent", doc).map_model("smart") == "vendor/model-x"
     assert effective_controls("acp:other-agent", doc).map_model("smart") == "smart"
+
+    # Refuse chained rules and cycles with clear messages.
+    with pytest.raises(ValueError, match="B is itself mapped; map A straight to the final model"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+            }
+        )
+    with pytest.raises(
+        ValueError,
+        match="B is itself mapped and forms a cycle with A; map A straight to the final model",
+    ):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "A"}}}},
+            }
+        )
 
     # Reject bad model sections / keys / targets / duplicate keys after trim.
     bad_docs = [
@@ -776,7 +795,7 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
         with pytest.raises(ValueError):
             validate_agent_controls(bad)
 
-    # Lenient parse keeps good mappings while warning on bad ones.
+    # Lenient parse keeps good mappings while warning on bad ones and legacy chains.
     parsed, warnings = parse_agent_controls_lenient(
         {
             "version": 1,
@@ -785,6 +804,7 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
                     "model": {
                         "map": {
                             "fast": "model-fast",
+                            "alias-a": "fast",
                             "bad id": "model-x",
                             "other": "--inject",
                         }
@@ -795,7 +815,10 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
         }
     )
     assert parsed["agents"] == {"pi-native": {"model": {"map": {"fast": "model-fast"}}}}
-    assert len(warnings) >= 3
+    assert effective_controls("pi-native", parsed).map_model("alias-a") == "alias-a"
+    assert effective_controls("pi-native", parsed).map_model("fast") == "model-fast"
+    assert any("Ignored chained" in warning for warning in warnings)
+    assert len(warnings) >= 4
 
     # Snapshot exposes model_map, model_customized, model_failures
     # separately from permission customized.
@@ -822,7 +845,7 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
     assert ag_snap["model_customized"] is True
     assert ag_snap["model_map"] == {
         "claude-opus": "claude-opus-5-5-high",
-        "claude-opus-5-5-high": "gemini-4-neon-high",
+        "claude-sonnet": "gemini-4-neon-high",
     }
     assert ag_snap["model_failures"] == {
         "claude-opus": {

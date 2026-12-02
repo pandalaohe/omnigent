@@ -299,4 +299,39 @@ describe("AgentModelEditorSheet", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset to default: claude-opus" }));
     await waitFor(() => expect(onSave).toHaveBeenCalledWith({ version: 1 }));
   });
+
+  it("keys Sync status to the host and harness that started the refresh", async () => {
+    const user = userEvent.setup();
+    let finishSync!: (rows: CallingDefaultsCatalogRow[]) => void;
+    const pendingSync = new Promise<CallingDefaultsCatalogRow[]>((resolve) => {
+      finishSync = resolve;
+    });
+    const onSync = vi.fn().mockReturnValueOnce(pendingSync);
+    render(
+      <AgentModelEditorSheet
+        open
+        onOpenChange={() => {}}
+        harness="antigravity-native"
+        agentName="Antigravity"
+        agent={{ ...SAMPLE_AGENT, model_map: {}, model_customized: false, model_failures: {} }}
+        document={{ version: 1 }}
+        hosts={HOSTS}
+        catalogs={CATALOGS}
+        onSyncModels={onSync}
+        onSaveDocument={async () => {}}
+      />,
+    );
+
+    await user.click(screen.getByTestId("agent-model-sync-button"));
+    await user.click(screen.getByRole("combobox", { name: "Host model list" }));
+    await user.click(await screen.findByText("Beta"));
+
+    finishSync([{ ...CATALOGS[0]!, fetched_at: 1700009999 }, ...CATALOGS.slice(1)]);
+    await waitFor(() => expect(onSync).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText("Model list updated")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("combobox", { name: "Host model list" }));
+    await user.click(await screen.findByText("Alpha"));
+    expect(await screen.findByText("Model list updated")).toBeInTheDocument();
+  });
 });

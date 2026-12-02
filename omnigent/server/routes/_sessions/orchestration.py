@@ -10490,60 +10490,14 @@ async def _ensure_native_terminal_ready(
     return _native_terminal_failure_from_runner_response(resp, display_name=display_name)
 
 
-_NATIVE_MODEL_REJECTION_CODES = frozenset(
-    {
-        "model_not_found",
-        "unsupported_model",
-        "model_not_allowed",
-        "invalid_model",
-        "claude_native_model_unsupported",
-    }
-)
-_NATIVE_NON_MODEL_ERROR_CODES = frozenset(
-    {
-        ErrorCode.WORKSPACE_MISSING.lower(),
-        ErrorCode.SESSION_AGENT_MISSING.lower(),
-        ErrorCode.NOT_FOUND.lower(),
-        ErrorCode.RUNNER_UNAVAILABLE.lower(),
-        ErrorCode.HOST_OFFLINE.lower(),
-        ErrorCode.UNAUTHORIZED.lower(),
-        ErrorCode.FORBIDDEN.lower(),
-        ErrorCode.RUNNER_CAPABILITY_MISMATCH.lower(),
-        _NATIVE_TERMINAL_ENSURE_FAILED_CODE.lower(),
-    }
-)
-_NATIVE_MODEL_REJECTION_RE = re.compile(
-    r"\bmodel\b[^\n]{0,120}\b(?:rejected|unsupported|"
-    r"not\s+(?:supported|offered|available|found|allowed|in\s+the\s+configured)|"
-    r"unknown|invalid|unavailable|denied)\b"
-    r"|\b(?:rejected|unsupported|unknown|invalid|unavailable|unrecognized|cannot\s+use)\b"
-    r"[^\n]{0,120}\bmodel\b"
-    r"|claude_native_model_unsupported",
-    re.IGNORECASE,
-)
-
-
 def _is_native_model_rejection_error(error: ErrorData) -> bool:
     """Return True only when a native ensure failure is a model rejection."""
-    code = (error.code or "").strip().lower()
-    if code in _NATIVE_NON_MODEL_ERROR_CODES:
-        return False
-    if code in _NATIVE_MODEL_REJECTION_CODES:
-        return True
-    message = (error.message or "").strip()
-    if not message:
-        return False
-    lowered = message.lower()
-    if "is not in the configured model list" in lowered or "does not offer model" in lowered:
-        return True
-    from omnigent.runner.launch_failure import (
-        _is_model_unavailable,
-        diagnose_codex_model_rejection,
-    )
+    from omnigent.runner.launch_failure import is_native_model_rejection_error_parts
 
-    if _is_model_unavailable(message) or diagnose_codex_model_rejection(message) is not None:
-        return True
-    return bool(_NATIVE_MODEL_REJECTION_RE.search(message))
+    return is_native_model_rejection_error_parts(error.code, error.message)
+
+
+_DEFAULT_ENSURE_NATIVE_TERMINAL_READY = _ensure_native_terminal_ready
 
 
 async def _ensure_native_terminal_with_model_fallback(
@@ -10552,17 +10506,21 @@ async def _ensure_native_terminal_with_model_fallback(
     conv: Conversation,
     conversation_store: ConversationStore,
     *,
+    persist_resource_event: bool = True,
     runner_router: RunnerRouter | None,
     preferences_store: Any | None,
     permission_store: Any | None,
     agent_store: Any | None,
     agent_cache: Any | None,
+    ensure_ready: Callable[..., Awaitable[_NativeTerminalEnsureOutcome]] | None = None,
 ) -> tuple[Conversation, _NativeTerminalEnsureOutcome]:
     """Retry one refused mapped launch with its original model selection."""
-    outcome = await _ensure_native_terminal_ready(
+    ensure_fn = ensure_ready or _ensure_native_terminal_ready
+    outcome = await ensure_fn(
         runner_client,
         session_id,
         conv,
+        persist_resource_event=persist_resource_event,
         runner_router=runner_router,
     )
     if outcome.error is None or not _is_native_model_rejection_error(outcome.error):
@@ -10591,17 +10549,23 @@ async def _ensure_native_terminal_with_model_fallback(
                 extra={"session_id": session_id},
             )
     restored = await asyncio.to_thread(
-        restore_mapped_model, conv, conversations=conversation_store
+        restore_mapped_model,
+        conv,
+        conversations=conversation_store,
+        reason=outcome.error.message,
     )
     if restored is None:
         return conv, outcome
-    retry = await _ensure_native_terminal_ready(
+    refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    updated_conv = refreshed if refreshed is not None else conv
+    retry = await ensure_fn(
         runner_client,
         session_id,
-        conv,
+        updated_conv,
+        persist_resource_event=persist_resource_event,
         runner_router=runner_router,
     )
-    return conv, retry
+    return updated_conv, retry
 
 
 async def _persist_native_terminal_failure(
@@ -18454,6 +18418,7 @@ async def _create_session_from_existing_agent_impl(
                     code=ErrorCode.INVALID_INPUT,
                 )
         if selection_spec is not None:
+            inference_labels = dict(body.labels or {})
             inference_snapshot, model_override = await prepare_create_inference(
                 request,
                 body,
@@ -18462,7 +18427,11 @@ async def _create_session_from_existing_agent_impl(
                 conversation_store,
                 harness_override=harness_override,
                 model_override=model_override,
+                labels=inference_labels,
+                warnings=calling_warnings,
             )
+            if inference_labels != (body.labels or {}):
+                body = body.model_copy(update={"labels": inference_labels})
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)

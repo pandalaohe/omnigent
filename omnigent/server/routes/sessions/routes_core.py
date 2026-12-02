@@ -313,6 +313,7 @@ from omnigent.server.routes._sessions.helpers import (
     reconcile_orphaned_running_status,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _DEFAULT_ENSURE_NATIVE_TERMINAL_READY,
     HOST_OFFLINE_HOLD_S,
     _best_effort_stop,
     _build_session_list_item,
@@ -321,6 +322,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _create_session_from_bundle,
     _create_session_from_existing_agent,
     _ensure_native_terminal_ready,
+    _ensure_native_terminal_with_model_fallback,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
     _get_session_snapshot,
@@ -504,13 +506,26 @@ async def _wake_runner_for_model_change(
         suppress_recovery_turn=True,
         require_success=True,
     )
+    refreshed_after_init = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+    if refreshed_after_init is not None:
+        conv = refreshed_after_init
     if not terminal_ready:
-        outcome = await _ensure_native_terminal_ready(
+        conv, outcome = await _ensure_native_terminal_with_model_fallback(
             runner_client,
             conv.id,
             conv,
+            conversation_store,
             persist_resource_event=False,
             runner_router=runner_router,
+            preferences_store=getattr(request.app.state, "user_preferences_store", None),
+            permission_store=getattr(request.app.state, "permission_store", None),
+            agent_store=getattr(request.app.state, "agent_store", None),
+            agent_cache=getattr(request.app.state, "agent_cache", None),
+            ensure_ready=(
+                _ensure_native_terminal_ready
+                if _ensure_native_terminal_ready is not _DEFAULT_ENSURE_NATIVE_TERMINAL_READY
+                else None
+            ),
         )
         if outcome.error is not None:
             raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
@@ -4557,10 +4572,14 @@ def register_core_routes(
                 "agent_id": None,
                 "harness_override": spec.executor.harness_kind,
             }
-            explicit_fields = request_fields_set | {"agent_id", "harness_override"}
+            explicit_fields = set(request_fields_set) | {"agent_id", "harness_override"}
             if spec.executor.model is not None:
+                if "model_override" not in explicit_fields:
+                    explicit["model_override"] = spec.executor.model
                 explicit_fields.add("model_override")
             if spec.executor.reasoning_effort is not None:
+                if "reasoning_effort" not in explicit_fields:
+                    explicit["reasoning_effort"] = spec.executor.reasoning_effort
                 explicit_fields.add("reasoning_effort")
             resolution = await resolve_create_calling(
                 request=request,
@@ -4574,28 +4593,34 @@ def register_core_routes(
                 warnings=calling_warnings,
             )
             bundle_calling_permission = resolution.permission
-            updates = {}
-            if "model_override" not in explicit_fields and resolution.model is not None:
-                updates["model_override"] = resolution.model
+            updates: dict[str, Any] = {}
+            if resolution.model is not None:
+                if "model_override" not in request_fields_set:
+                    if spec.executor.model is None or (
+                        resolution.model != spec.executor.model
+                        or (
+                            resolution.model_resolution is not None
+                            and resolution.model_resolution.outcome == "fallback"
+                        )
+                    ):
+                        updates["model_override"] = resolution.model
+                elif resolution.model != parsed_metadata.model_override:
+                    updates["model_override"] = resolution.model
             if "reasoning_effort" not in explicit_fields and resolution.effort is not None:
                 updates["reasoning_effort"] = resolution.effort
-            if updates:
-                # The calling-defaults resolver already applied model.map when
-                # it supplied this value. Carry its provenance onto the row so
-                # the shared post-create resolver cannot apply a chained rule.
-                if "model_override" in updates and resolution.notes:
-                    from omnigent.server.model_resolution import resolution_labels
+            if resolution.notes:
+                from omnigent.server.model_resolution import resolution_labels
 
-                    parsed_metadata = parsed_metadata.model_copy(
-                        update={
-                            "labels": {
-                                **parsed_metadata.labels,
-                                **resolution_labels(resolution.notes),
-                            }
-                        }
-                    )
+                updates["labels"] = {
+                    **parsed_metadata.labels,
+                    **resolution_labels(resolution.notes),
+                }
+            if updates:
                 parsed_metadata = parsed_metadata.model_copy(update=updates)
 
+        from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+        bundle_labels = dict(parsed_metadata.labels or {})
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
@@ -4603,7 +4628,19 @@ def register_core_routes(
             user_id,
             conversation_store,
             model_override=parsed_metadata.model_override,
+            labels=bundle_labels,
+            warnings=calling_warnings,
         )
+        if bundle_labels != parsed_metadata.labels:
+            parsed_metadata = parsed_metadata.model_copy(update={"labels": bundle_labels})
+        if (
+            configured_snapshot(inference_snapshot)
+            and inference_model is not None
+            and is_acp_permission_harness(spec.executor.harness_kind)
+        ):
+            parsed_metadata = parsed_metadata.model_copy(
+                update={"model_override": inference_model}
+            )
         from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,
@@ -7885,6 +7922,17 @@ def register_core_routes(
                 nonlocal model_override, mapped_requested_model, patch_model_resolution
                 if selected is None or patch_resolution_context is None:
                     return selected
+                from omnigent.agent_controls import effective_controls
+
+                mapped = (
+                    effective_controls(
+                        mapped_model_harness, patch_resolution_context.controls
+                    ).map_model(selected)
+                    if mapped_model_harness
+                    else selected
+                )
+                if mapped == selected:
+                    return selected
                 if catalog is not None:
                     patch_resolution_context.records = {
                         mapped_model_harness or "": {"models": catalog.get("models", [])}
@@ -7897,37 +7945,37 @@ def register_core_routes(
                     mapped_requested_model = resolution.saved
                 return resolution.model
 
-            if not clear_model:
-                mapped_model_harness = await asyncio.to_thread(
-                    _resolve_harness,
-                    conv_for_model,
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
-                    preserve_acp_namespace=True,
+            mapped_model_harness = await asyncio.to_thread(
+                _resolve_harness,
+                conv_for_model,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                preserve_acp_namespace=True,
+            )
+            mapped_model_prefs = getattr(request.app.state, "user_preferences_store", None)
+            if mapped_model_prefs is not None and mapped_model_harness:
+                from omnigent.server.auth import RESERVED_USER_LOCAL
+                from omnigent.server.model_resolution import resolution_context
+                from omnigent.server.session_collab import (
+                    collab_owner_for as _patch_collab_owner,
                 )
-                mapped_model_prefs = getattr(request.app.state, "user_preferences_store", None)
-                if mapped_model_prefs is not None and mapped_model_harness:
-                    from omnigent.server.auth import RESERVED_USER_LOCAL
-                    from omnigent.server.model_resolution import resolution_context
-                    from omnigent.server.session_collab import (
-                        collab_owner_for as _patch_collab_owner,
-                    )
 
-                    owner_id_for_map = await asyncio.to_thread(
-                        _patch_collab_owner,
-                        conv_for_model,
-                        conversation_store,
-                        permission_store,
-                    )
-                    mapped_model_owner = owner_id_for_map or user_id or RESERVED_USER_LOCAL
-                    patch_resolution_context = await resolution_context(
-                        host=conv_for_model.host_id,
-                        owner=mapped_model_owner,
-                        preferences=mapped_model_prefs,
-                        catalogs=getattr(
-                            request.app.state, "host_model_catalog_cache_store", None
-                        ),
-                    )
+                owner_id_for_map = await asyncio.to_thread(
+                    _patch_collab_owner,
+                    conv_for_model,
+                    conversation_store,
+                    permission_store,
+                )
+                mapped_model_owner = owner_id_for_map or user_id or RESERVED_USER_LOCAL
+                patch_host = conv_for_model.host_id or await asyncio.to_thread(
+                    effective_host_id, conversation_store, conv_for_model
+                )
+                patch_resolution_context = await resolution_context(
+                    host=patch_host,
+                    owner=mapped_model_owner,
+                    preferences=mapped_model_prefs,
+                    catalogs=getattr(request.app.state, "host_model_catalog_cache_store", None),
+                )
 
             from omnigent.server.routes.sandbox_inference import (
                 configured_snapshot,
@@ -7939,7 +7987,7 @@ def register_core_routes(
                     request,
                     conv_for_model,
                     None if clear_model else model_override,
-                    resolve_selection=(_resolve_patch_selection if not clear_model else None),
+                    resolve_selection=_resolve_patch_selection,
                 )
                 clear_model = False
             else:
@@ -9473,6 +9521,13 @@ def register_core_routes(
                                     model=patch_model_resolution.model,
                                     outcome=patch_model_resolution.outcome,
                                     host=updated.host_id or "",
+                                    attempted=patch_model_resolution.attempted,
+                                    reason=(
+                                        f"{patch_model_resolution.attempted} is not in this host's model catalog."
+                                        if patch_model_resolution.outcome == "fallback"
+                                        and patch_model_resolution.attempted
+                                        else None
+                                    ),
                                 ).payload()
                             )
                         return kept
@@ -9937,6 +9992,7 @@ def register_core_routes(
         # terminal launch, so a bad value must never create an orphan fork.
         fields_set = body.model_fields_set
         model_override_set = "model_override" in fields_set
+        explicit_model_override_set = model_override_set
         effort_set = "reasoning_effort" in fields_set
         launch_args_set = "terminal_launch_args" in fields_set
         workspace_set = "workspace" in fields_set
@@ -9962,18 +10018,17 @@ def register_core_routes(
 
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.model_resolution import (
-            prior_resolution_selections,
+            prior_fallback_selections,
             resolution_context,
         )
 
         fork_model_resolution: Any | None = None
-        fork_prior_mapped, fork_prior_fallbacks = prior_resolution_selections(source.labels)
+        fork_prior_fallbacks = prior_fallback_selections(source.labels)
         fork_resolution_context = await resolution_context(
             host=(source.host_id if continue_source else body.host_id) or source.host_id,
             owner=user_id or RESERVED_USER_LOCAL,
             preferences=prefs_for_fork,
             catalogs=getattr(request.app.state, "host_model_catalog_cache_store", None),
-            prior_mapped_notes=fork_prior_mapped,
             prior_fallback_notes=fork_prior_fallbacks,
         )
 
@@ -10215,11 +10270,18 @@ def register_core_routes(
                                 or source.host_id
                                 or ""
                             ),
+                            attempted=fork_model_resolution.attempted,
+                            reason=(
+                                f"{fork_model_resolution.attempted} is not in this host's model catalog."
+                                if fork_model_resolution.outcome == "fallback"
+                                and fork_model_resolution.attempted
+                                else None
+                            ),
                         ).payload()
                     ]
                 )
             )
-        if model_override_set or switching_agent:
+        if explicit_model_override_set or switching_agent:
             from omnigent.server.model_resolution import _resolution_label_keys
 
             if not any(k.startswith("omnigent.model_resolution") for k in extra_labels):

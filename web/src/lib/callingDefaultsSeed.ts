@@ -17,6 +17,7 @@ import {
   type CallingDefaultsProblem,
   type CallingDefaultsResolution,
 } from "./callingDefaultsApi";
+import { effectiveCatalogModelFor, type AgentControlsSnapshot } from "./agentControlsApi";
 import { readCallingLast, type CallingLastHostEntry } from "./callingDefaults";
 import { effortLevelsFor, findPiModelRow } from "./modelEffortOptions";
 import { reconcileSpeed } from "./speedTiers";
@@ -64,6 +65,8 @@ export interface CallingSeedInput {
   carryEnabled: boolean;
   /** Last-used entry for this project × host, when carry-over is on. */
   carry: CallingLastHostEntry | null;
+  /** Agent model mapping rules, so catalog/effort/speed checks inspect the target model. */
+  agentControls?: AgentControlsSnapshot | null;
   /** Whether an agent is selectable and ready on this host. */
   isAgentUsable: (agentId: string) => boolean;
   /** Display label for an agent id; `null` names the resolved default. */
@@ -214,17 +217,36 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
         : rows.find((row) => row.host_id === hostId && row.harness === resolution.harness);
   }
 
+  const effectiveModelFor = (candidate: string | null): string | null => {
+    if (!candidate) return candidate;
+    return effectiveCatalogModelFor(
+      catalog?.models ?? [],
+      input.agentControls,
+      resolution.harness,
+      candidate,
+    );
+  };
+
   let model: string | null;
   let modelFromResolution = false;
   if (touched.model || (input.preserveAgent && current.model !== "")) {
-    if (current.model === "" || isModelOffered(catalog, current.model)) {
+    const mappedCurrent = effectiveModelFor(current.model);
+    if (
+      current.model === "" ||
+      isModelOffered(catalog, mappedCurrent ?? current.model) ||
+      isModelOffered(catalog, current.model)
+    ) {
       model = current.model === "" ? null : current.model;
     } else {
       model = requestedCallingModel(resolution);
       modelFromResolution = true;
       notices.push(modelNotice(current.model, model, hostLabel));
     }
-  } else if (carryModel !== null && isModelOffered(catalog, carryModel)) {
+  } else if (
+    carryModel !== null &&
+    (isModelOffered(catalog, effectiveModelFor(carryModel) ?? carryModel) ||
+      isModelOffered(catalog, carryModel))
+  ) {
     model = carryModel;
   } else {
     model = requestedCallingModel(resolution);
@@ -232,7 +254,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   }
   // Effort and speed belong to the concrete catalog row, while the visible
   // and submitted model remains the requested id resolved above.
-  const catalogSelectionModel = modelFromResolution ? resolution.model : model;
+  const catalogSelectionModel = modelFromResolution ? resolution.model : effectiveModelFor(model);
 
   let effort: string | null;
   let effortFromResolution = false;
@@ -249,7 +271,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     }
   } else if (
     carryEffort !== null &&
-    isEffortOffered(catalog, resolution.harness, model, carryEffort)
+    isEffortOffered(catalog, resolution.harness, catalogSelectionModel, carryEffort)
   ) {
     effort = carryEffort;
   } else {

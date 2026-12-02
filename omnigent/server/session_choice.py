@@ -1569,15 +1569,18 @@ def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...
         result.model == result.saved and result.outcome not in {"missing", "fallback"}
     ):
         return ()
-    return (
-        {
-            "setting": "session_choice",
-            "saved": result.saved,
-            "model": result.model,
-            "outcome": result.outcome,
-            "host": request.host,
-        },
-    )
+    note = {
+        "setting": "session_choice",
+        "saved": result.saved,
+        "model": result.model,
+        "outcome": result.outcome,
+        "host": request.host,
+    }
+    if result.attempted:
+        note["attempted"] = result.attempted
+        if result.outcome == "fallback":
+            note["reason"] = f"{result.attempted} is not in this host's model catalog."
+    return (note,)
 
 
 @dataclass(frozen=True)
@@ -1881,7 +1884,7 @@ def plan_choice(
             for slot in order:
                 link = _candidate_link(settings, row.links[slot], request)
                 evidence = link._model_resolution
-                if evidence and evidence.outcome in {"substituted", "missing"}:
+                if evidence and evidence.outcome in {"substituted", "missing", "fallback"}:
                     from omnigent.server.model_resolution import ResolutionNote
 
                     warning = ResolutionNote(
@@ -1890,6 +1893,12 @@ def plan_choice(
                         evidence.model,
                         evidence.outcome,
                         request.host,
+                        attempted=evidence.attempted,
+                        reason=(
+                            f"{evidence.attempted} is not in this host's model catalog."
+                            if evidence.outcome == "fallback" and evidence.attempted
+                            else None
+                        ),
                     ).warning()
                     if warning not in warnings:
                         warnings += (warning,)

@@ -91,14 +91,29 @@ function ModelResolutionWarningButton({
               <li key={JSON.stringify(note)} className="space-y-1">
                 <p className="break-all font-mono text-xs">
                   {note.saved}
-                  {note.model !== note.saved && <> → {note.model}</>}
+                  {note.outcome === "fallback" && note.attempted ? (
+                    <>
+                      {" "}
+                      → {note.attempted} (kept {note.model})
+                    </>
+                  ) : (
+                    note.model !== note.saved && <> → {note.model}</>
+                  )}
                 </p>
                 <p className="text-muted-foreground">
                   {note.outcome === "missing"
                     ? "Not listed by this host; tried as unknown."
                     : note.outcome === "mapped"
                       ? "Mapped by agent model rules for this host."
-                      : "Resolved automatically for this host."}
+                      : note.outcome === "fallback"
+                        ? note.attempted
+                          ? note.reason
+                            ? `Mapping to ${note.attempted} failed: ${note.reason}`
+                            : `Mapping to ${note.attempted} failed; kept ${note.model}.`
+                          : note.reason
+                            ? `Mapped model failed: ${note.reason}`
+                            : `Mapped model failed; kept ${note.model}.`
+                        : "Resolved automatically for this host."}
                 </p>
               </li>
             ))}

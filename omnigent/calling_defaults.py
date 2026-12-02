@@ -340,15 +340,18 @@ def resolve_calling(
     if evidence is not None:
         model = evidence.model
         if evidence.model != evidence.saved or evidence.outcome in {"missing", "fallback"}:
-            notes = (
-                {
-                    "setting": model_source,
-                    "saved": evidence.saved,
-                    "model": evidence.model,
-                    "outcome": evidence.outcome,
-                    "host": host_id or "",
-                },
-            )
+            note = {
+                "setting": model_source,
+                "saved": evidence.saved,
+                "model": evidence.model,
+                "outcome": evidence.outcome,
+                "host": host_id or "",
+            }
+            if evidence.attempted:
+                note["attempted"] = evidence.attempted
+                if evidence.outcome == "fallback":
+                    note["reason"] = f"{evidence.attempted} is not in this host's model catalog."
+            notes = (note,)
     return CallingResolution(
         agent_id=agent_id,
         harness=harness,

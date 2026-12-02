@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from omnigent.calling_defaults import CallingResolution, _catalog_model_ids
@@ -153,9 +153,17 @@ def resolve_catalog_model(
                 groups,
                 allow_substitution=allow_substitution,
             )
-            return replace(original, saved=saved, outcome="fallback")
+            return replace(original, saved=saved, outcome="fallback", attempted=mapped)
         return replace(result, saved=saved, outcome="mapped")
     return replace(result, saved=saved)
+
+
+def _fallback_reason(attempted: str | None, reason: str | None) -> str | None:
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    if attempted:
+        return f"{attempted} is not in this host's model catalog."
+    return None
 
 
 @dataclass(frozen=True)
@@ -165,9 +173,22 @@ class ResolutionNote:
     model: str
     outcome: str
     host: str
+    attempted: str | None = None
+    reason: str | None = None
 
     def payload(self) -> dict[str, str]:
-        return asdict(self)
+        data = {
+            "setting": self.setting,
+            "saved": self.saved,
+            "model": self.model,
+            "outcome": self.outcome,
+            "host": self.host,
+        }
+        if self.attempted:
+            data["attempted"] = self.attempted
+        if self.reason:
+            data["reason"] = self.reason
+        return data
 
     def warning(self) -> str:
         if self.outcome == "missing":
@@ -175,6 +196,14 @@ class ResolutionNote:
                 f"{self.saved} is not in this host's model catalog; "
                 "passing it to the host unchanged."
             )
+        if self.outcome == "fallback":
+            target = f" to {self.attempted}" if self.attempted else ""
+            suffix = (
+                f" ({self.reason})"
+                if self.reason
+                else " because the mapped model is not available on this host"
+            )
+            return f"Mapping {self.saved}{target} failed{suffix}; keeping {self.model}."
         return f"{self.saved} resolved to {self.model} on this host."
 
 
@@ -185,10 +214,19 @@ class ResolutionContext:
     groups: ProviderGroups = field(default_factory=dict)
     notes: list[ResolutionNote] = field(default_factory=list)
     controls: Mapping[str, Any] | None = None
-    prior_mapped_notes: Mapping[tuple[str, str, str], str] = field(default_factory=dict)
-    prior_fallback_notes: frozenset[tuple[str, str, str]] = frozenset()
+    prior_fallback_notes: Mapping[tuple[str, str, str], tuple[str | None, str | None]] = field(
+        default_factory=dict
+    )
 
-    def keep_original(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
+    def keep_original(
+        self,
+        harness: str | None,
+        saved: str,
+        setting: str,
+        *,
+        attempted: str | None = None,
+        reason: str | None = None,
+    ) -> ModelResolution:
         """Keep one unmapped selection and replace any contradictory note."""
         result = resolve_saved_model(
             saved,
@@ -198,27 +236,39 @@ class ResolutionContext:
         self.notes = [
             note for note in self.notes if not (note.setting == setting and note.host == self.host)
         ]
-        note = ResolutionNote(setting, saved, result.model, "fallback", self.host)
+        note = ResolutionNote(
+            setting,
+            saved,
+            result.model,
+            "fallback",
+            self.host,
+            attempted=attempted,
+            reason=_fallback_reason(attempted, reason),
+        )
         self.notes.append(note)
-        return replace(result, saved=saved, outcome="fallback")
+        return replace(result, saved=saved, outcome="fallback", attempted=attempted)
 
     def resolve(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
-        selection_key = (setting, self.host, saved)
-        if selection_key in self.prior_fallback_notes:
-            return self.keep_original(harness, saved, setting)
-        prior_saved = self.prior_mapped_notes.get(selection_key)
-        if prior_saved is not None:
-            result = resolve_saved_model(
-                saved,
-                usable_catalog(self.records.get(harness or "")),
-                self.groups,
-            )
-            if result.outcome == "missing":
-                return self.keep_original(harness, prior_saved, setting)
-            note = ResolutionNote(setting, prior_saved, result.model, "mapped", self.host)
-            if note not in self.notes:
-                self.notes.append(note)
-            return replace(result, saved=prior_saved, outcome="mapped")
+        normalized_setting = setting if setting.startswith("member:") else "session"
+        prior_fallback = self.prior_fallback_notes.get((normalized_setting, self.host, saved))
+        if prior_fallback is not None:
+            prior_attempted, prior_reason = prior_fallback
+            current_target = saved
+            if harness:
+                from omnigent.agent_controls import effective_controls
+
+                current_target = effective_controls(harness, self.controls).map_model(saved)
+            if (prior_attempted is None and current_target != saved) or (
+                prior_attempted is not None and current_target == prior_attempted
+            ):
+                return self.keep_original(
+                    harness,
+                    saved,
+                    setting,
+                    attempted=prior_attempted
+                    or (current_target if current_target != saved else None),
+                    reason=prior_reason,
+                )
         result = resolve_catalog_model(
             saved,
             usable_catalog(self.records.get(harness or "")),
@@ -227,7 +277,17 @@ class ResolutionContext:
             agent_controls=self.controls,
         )
         if result.model != saved or result.outcome in {"missing", "fallback"}:
-            note = ResolutionNote(setting, saved, result.model, result.outcome, self.host)
+            note = ResolutionNote(
+                setting,
+                saved,
+                result.model,
+                result.outcome,
+                self.host,
+                attempted=result.attempted,
+                reason=_fallback_reason(result.attempted, None)
+                if result.outcome == "fallback"
+                else None,
+            )
             if note not in self.notes:
                 self.notes.append(note)
         return result
@@ -247,7 +307,9 @@ class ResolutionContext:
 
     def warnings(self) -> list[str]:
         return [
-            note.warning() for note in self.notes if note.outcome in {"substituted", "missing"}
+            note.warning()
+            for note in self.notes
+            if note.outcome in {"substituted", "missing", "fallback"}
         ]
 
 
@@ -257,8 +319,8 @@ async def resolution_context(
     owner: str,
     preferences: Any = None,
     catalogs: Any = None,
-    prior_mapped_notes: Mapping[tuple[str, str, str], str] | None = None,
-    prior_fallback_notes: frozenset[tuple[str, str, str]] = frozenset(),
+    prior_fallback_notes: Mapping[tuple[str, str, str], tuple[str | None, str | None]]
+    | None = None,
 ) -> ResolutionContext:
     groups = await asyncio.to_thread(read_provider_groups, preferences, owner)
     records = await asyncio.to_thread(catalogs.list, [host]) if host and catalogs else []
@@ -275,23 +337,18 @@ async def resolution_context(
         {row["harness"]: row for row in records},
         groups,
         controls=controls_doc,
-        prior_mapped_notes=prior_mapped_notes or {},
-        prior_fallback_notes=prior_fallback_notes,
+        prior_fallback_notes=prior_fallback_notes or {},
     )
 
 
-def prior_resolution_selections(
+def prior_fallback_selections(
     labels: Mapping[str, str],
-) -> tuple[
-    dict[tuple[str, str, str], str],
-    frozenset[tuple[str, str, str]],
-]:
-    """Index selections whose server-side mapping already ran exactly once."""
-    mapped: dict[tuple[str, str, str], str] = {}
-    fallbacks: set[tuple[str, str, str]] = set()
+) -> dict[tuple[str, str, str], tuple[str | None, str | None]]:
+    """Index prior failed mappings so stale rules do not re-apply to the restored model."""
+    fallbacks: dict[tuple[str, str, str], tuple[str | None, str | None]] = {}
     for note in notes_from_labels(labels):
         if (
-            note.get("outcome") not in {"mapped", "fallback"}
+            note.get("outcome") != "fallback"
             or not isinstance(note.get("model"), str)
             or not isinstance(note.get("saved"), str)
             or not isinstance(note.get("host"), str)
@@ -299,12 +356,16 @@ def prior_resolution_selections(
         ):
             continue
         setting = note["setting"] if note["setting"].startswith("member:") else "session"
-        key = (setting, note["host"], note["model"])
-        if note["outcome"] == "mapped":
-            mapped[key] = note["saved"]
-        else:
-            fallbacks.add(key)
-    return mapped, frozenset(fallbacks)
+        raw_attempted = note.get("attempted")
+        attempted = (
+            raw_attempted.strip()
+            if isinstance(raw_attempted, str) and raw_attempted.strip()
+            else None
+        )
+        raw_reason = note.get("reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        fallbacks[(setting, note["host"], note["model"])] = (attempted, reason)
+    return fallbacks
 
 
 async def resolve_session_model(
@@ -338,14 +399,13 @@ async def resolve_session_model(
     if not session_host and not has_members and not conversation.model_override:
         return conversation
     owner = await asyncio.to_thread(collab_owner_for, conversation, conversations, permissions)
-    prior_mapped, prior_fallbacks = prior_resolution_selections(conversation.labels)
+    prior_fallbacks = prior_fallback_selections(conversation.labels)
 
     context = await resolution_context(
         host=session_host,
         owner=owner,
         preferences=preferences,
         catalogs=catalogs,
-        prior_mapped_notes=prior_mapped,
         prior_fallback_notes=prior_fallbacks,
     )
     harness = await asyncio.to_thread(
@@ -391,7 +451,6 @@ async def resolve_session_model(
                 owner=owner,
                 preferences=preferences,
                 catalogs=catalogs,
-                prior_mapped_notes=prior_mapped,
                 prior_fallback_notes=prior_fallbacks,
             )
         member_setting = f"member:{key[len(MEMBER_LABEL_PREFIX) :]}"
@@ -405,7 +464,13 @@ async def resolve_session_model(
             if len(encoded) > MEMBER_LABEL_VALUE_MAX_CHARS:
                 # The label cap is a persistence boundary, not a reason to break
                 # the joint launch. Retain the already-valid original snapshot.
-                contexts[host].keep_original(entry["harness"], original_model, member_setting)
+                contexts[host].keep_original(
+                    entry["harness"],
+                    original_model,
+                    member_setting,
+                    attempted=evidence.model,
+                    reason="mapped snapshot exceeded the member label limit",
+                )
             else:
                 entry = candidate
                 labels[key] = encoded
@@ -589,12 +654,18 @@ def _mapped_session_note(conversation: Any) -> dict[str, str] | None:
     return None
 
 
-def restore_mapped_model(conversation: Any, *, conversations: Any) -> str | None:
+def restore_mapped_model(
+    conversation: Any,
+    *,
+    conversations: Any,
+    reason: str | None = None,
+) -> str | None:
     """Restore the original selection after a mapped native launch was refused.
 
     The fallback note prevents the next resume from applying the stale rule to
-    the restored request a second time. Returns the restored model id, or
-    ``None`` when this session has no active mapped selection to restore.
+    the restored request a second time while keeping the rejected target and
+    reason visible to the user. Returns the restored model id, or ``None`` when
+    this session has no active mapped selection to restore.
     """
     if conversation is None or not callable(getattr(conversations, "mutate_label_group", None)):
         return None
@@ -610,6 +681,8 @@ def restore_mapped_model(conversation: Any, *, conversations: Any) -> str | None
         original,
         "fallback",
         matched.get("host") or getattr(conversation, "host_id", None) or "",
+        attempted=matched.get("model"),
+        reason=reason.strip() if isinstance(reason, str) and reason.strip() else None,
     ).payload()
 
     def _replace(notes: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -658,6 +731,7 @@ def record_mapped_model_failure(
         return False
     from omnigent.agent_controls import _canonical_agent_lookup_key
     from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions.helpers import effective_host_id
     from omnigent.server.session_collab import collab_owner_for
 
     owner = (
@@ -666,7 +740,12 @@ def record_mapped_model_failure(
         else None
     )
     control_key = _canonical_agent_lookup_key(effective_harness)
-    host = getattr(conversation, "host_id", None) or matched.get("host") or "host"
+    host = (
+        getattr(conversation, "host_id", None)
+        or (effective_host_id(conversations, conversation) if conversations is not None else None)
+        or matched.get("host")
+        or "host"
+    )
     recorder(
         owner or RESERVED_USER_LOCAL,
         harness=control_key,
