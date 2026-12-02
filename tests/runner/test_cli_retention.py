@@ -108,7 +108,7 @@ async def test_idle_release_checks_own_codex_close(
             "_tagged_process_group_members",
             lambda *_: [] if census_available else None,
         )
-        monkeypatch.setattr(codex_module, "unregister_codex_native_process", lambda *_: None)
+        monkeypatch.setattr(codex_module, "unregister_codex_native_process", lambda *_, **_k: None)
     else:
         backend = OpenCodeNativeServer(
             bridge_dir=home, workspace=tmp_path, opencode_path=sys.executable
@@ -193,7 +193,7 @@ async def test_idle_release_keeps_exit_evidence_after_real_teardown(
     monkeypatch.setattr(
         app_server, "_tagged_process_group_members", lambda *_: [] if census_available else None
     )
-    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_: None)
+    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_, **_k: None)
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", {session_id: backend})
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_BRIDGE_DIRS", {session_id: home})
     bridge.write_bridge_state(
@@ -298,7 +298,7 @@ async def test_codex_release_does_not_pin_a_completed_or_abandoned_incarnation(
 
     old = await create_backend()
     monkeypatch.setattr(app_server, "_tagged_process_group_members", lambda *_: [])
-    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_: None)
+    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_, **_k: None)
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", {session_id: old})
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_BRIDGE_DIRS", {session_id: home})
     terminals = TerminalRegistry()

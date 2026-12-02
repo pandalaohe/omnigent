@@ -51,9 +51,12 @@ def _isolated_discovery_registry(
     real_unregister = codex_process_registry.unregister_codex_native_process
     calls: dict[str, object] = {"reconciled": 0}
 
-    def _reconcile() -> None:
+    def _reconcile(*_args: object, **_kwargs: object) -> None:
         calls["reconciled"] = int(calls["reconciled"]) + 1
-        real_reconcile(registry_path=registry_path)
+        real_reconcile(
+            registry_path=registry_path,
+            raise_on_lock_timeout=bool(_kwargs.get("raise_on_lock_timeout", False)),
+        )
 
     def _register(
         *,
@@ -64,7 +67,6 @@ def _isolated_discovery_registry(
         lock_deadline: float | None = None,
         **kwargs: object,
     ) -> bool:
-        del kwargs
         calls["pid"] = pid
         calls["pgid"] = pgid
         calls["session_tag"] = session_tag
@@ -75,11 +77,16 @@ def _isolated_discovery_registry(
             owner_lock_path=owner_lock_path,  # type: ignore[arg-type]
             registry_path=registry_path,
             lock_deadline=lock_deadline,
+            raise_on_lock_timeout=kwargs.get("raise_on_lock_timeout"),  # type: ignore[arg-type]
         )
 
     def _unregister(session_tag: str, **kwargs: object) -> None:
-        del kwargs
-        real_unregister(session_tag, registry_path=registry_path)
+        real_unregister(
+            session_tag,
+            owner_lock_path=kwargs.get("owner_lock_path"),  # type: ignore[arg-type]
+            registry_path=registry_path,
+            raise_on_lock_timeout=bool(kwargs.get("raise_on_lock_timeout", False)),
+        )
 
     monkeypatch.setattr(
         codex_native_app_server, "reconcile_codex_native_process_registry", _reconcile
@@ -434,7 +441,9 @@ async def test_app_server_close_escalates_recorded_group_before_unregister(
         ),
     )
     monkeypatch.setattr(
-        codex_native_app_server, "unregister_codex_native_process", unregistered.append
+        codex_native_app_server,
+        "unregister_codex_native_process",
+        lambda tag, **_kwargs: unregistered.append(tag),
     )
 
     class _ExitedProcess:
@@ -511,7 +520,7 @@ async def test_discovery_stop_reaps_before_bounded_stderr_drain(monkeypatch) -> 
         session_tag="test-tag",
     )
     monkeypatch.setattr(
-        codex_native_app_server, "unregister_codex_native_process", lambda _tag: None
+        codex_native_app_server, "unregister_codex_native_process", lambda _tag, **_k: None
     )
 
     await asyncio.wait_for(
@@ -603,9 +612,10 @@ async def test_close_surviving_posix_child_finishes_cleanup(
             await asyncio.Event().wait()
 
     class OwnerLock:
+        path = tmp_path / "owner.lock"
         closed = False
 
-        def close(self):
+        def close(self, **_kwargs: object) -> None:
             self.closed = True
 
     async def surviving_group(*_args):
@@ -613,7 +623,9 @@ async def test_close_surviving_posix_child_finishes_cleanup(
 
     monkeypatch.setattr(module, "_reap_process_group_survivors", surviving_group)
     unregistered: list[str] = []
-    monkeypatch.setattr(module, "unregister_codex_native_process", unregistered.append)
+    monkeypatch.setattr(
+        module, "unregister_codex_native_process", lambda tag, **_k: unregistered.append(tag)
+    )
     monkeypatch.setattr(module, "_kill_process_tree", lambda _proc: pytest.fail("unverified kill"))
     process, lock = SurvivingProcess(), OwnerLock()
     server = CodexNativeAppServer(
@@ -686,7 +698,9 @@ async def test_close_live_process_uses_verified_group_signal(
     )
     unregistered: list[str] = []
     monkeypatch.setattr(
-        codex_native_app_server, "unregister_codex_native_process", unregistered.append
+        codex_native_app_server,
+        "unregister_codex_native_process",
+        lambda tag, **_kwargs: unregistered.append(tag),
     )
     server = CodexNativeAppServer(
         codex_path="/test/codex",
@@ -732,7 +746,9 @@ async def test_close_cancellation_cleans_stderr_and_context_tasks(
     unregistered: list[str] = []
     monkeypatch.setattr(codex_native_app_server, "_reap_process_group_survivors", _reap)
     monkeypatch.setattr(
-        codex_native_app_server, "unregister_codex_native_process", unregistered.append
+        codex_native_app_server,
+        "unregister_codex_native_process",
+        lambda tag, **_kwargs: unregistered.append(tag),
     )
     server = CodexNativeAppServer(
         codex_path="/test/codex",
@@ -745,7 +761,11 @@ async def test_close_cancellation_cleans_stderr_and_context_tasks(
         proc=_Process(),  # type: ignore[arg-type]
         process_registry_tag="test-tag",
         process_group_id=456,
-        process_owner_lock=type("Lock", (), {"close": lambda _self: closed.append(True)})(),  # type: ignore[arg-type]
+        process_owner_lock=type(
+            "Lock",
+            (),
+            {"path": tmp_path / "owner.lock", "close": lambda _self, **_k: closed.append(True)},
+        )(),  # type: ignore[arg-type]
     )
     stderr_task = asyncio.create_task(_pending())
     context_task = asyncio.create_task(_pending())
@@ -841,7 +861,9 @@ async def test_unconfirmed_close_retries_the_same_recorded_group(monkeypatch, tm
             raise ProcessLookupError
 
     monkeypatch.setattr(module.os, "killpg", probe)
-    monkeypatch.setattr(module, "unregister_codex_native_process", unregistered.append)
+    monkeypatch.setattr(
+        module, "unregister_codex_native_process", lambda tag, **_k: unregistered.append(tag)
+    )
     await server.close()
     assert server.process_exit_confirmed and not server.exit_confirmed
     assert (server.process_group_id, server.process_registry_tag) == (456, "fixture-tag")
@@ -900,7 +922,9 @@ async def test_real_owned_group_keeps_context_work_unknown_through_close_and_ret
     incarnation = backend.resident_incarnation_id
     tag, pgid = backend.process_registry_tag, backend.process_group_id
     unregistered = []
-    monkeypatch.setattr(module, "unregister_codex_native_process", unregistered.append)
+    monkeypatch.setattr(
+        module, "unregister_codex_native_process", lambda tag, **_k: unregistered.append(tag)
+    )
     entered = asyncio.Event()
     requests = []
     delayed = closing = None
@@ -1036,7 +1060,9 @@ async def test_real_tagged_group_exit_keeps_context_work_unknown(
     processes = []
     groups = []
     unregistered = []
-    monkeypatch.setattr(module, "unregister_codex_native_process", unregistered.append)
+    monkeypatch.setattr(
+        module, "unregister_codex_native_process", lambda tag, **_k: unregistered.append(tag)
+    )
 
     async def respond(raw):
         request = json.loads(raw)
@@ -1257,7 +1283,7 @@ async def test_cancelled_probe_spawn_closes_its_liveness_pipe(
     from omnigent.harnesses.codex_native import app_server
 
     monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(app_server, "reconcile_codex_native_process_registry", lambda: None)
+    monkeypatch.setattr(app_server, "reconcile_codex_native_process_registry", lambda **_k: None)
     ready = tmp_path / "ready"
     fake = tmp_path / "codex"
     fake.write_text(

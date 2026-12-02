@@ -658,7 +658,7 @@ async def test_discovery_process_captures_stderr_in_memory(
     # Registry side effects are covered by the dedicated tests below; this
     # stderr-shape test stays hermetic.
     monkeypatch.setattr(
-        codex_native_app_server, "reconcile_codex_native_process_registry", lambda: None
+        codex_native_app_server, "reconcile_codex_native_process_registry", lambda **_k: None
     )
     monkeypatch.setattr(
         codex_native_app_server, "acquire_codex_native_process_owner_lock", lambda: None

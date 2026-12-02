@@ -373,7 +373,7 @@ def _respawn_harness(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.unregister_codex_native_process",
-        lambda *args: None,
+        lambda *args, **kwargs: None,
     )
     return harness
 
@@ -1240,7 +1240,7 @@ async def test_start_can_delegate_global_process_reconciliation(
     _disable_codex_startup_rpc(monkeypatch)
     reconcile_calls = 0
 
-    def _record_reconcile() -> int:
+    def _record_reconcile(**_kwargs: object) -> int:
         nonlocal reconcile_calls
         reconcile_calls += 1
         return 0
@@ -1915,7 +1915,8 @@ async def test_native_launch_proceeds_when_registry_lock_stalled(
             if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
         ]
         assert len(warnings) == 1
-        assert str(holder_pid) in warnings[0]
+        expected_op = "launch" if reconcile_process_registry else "registration"
+        assert expected_op in warnings[0]
         assert not reg_path.exists()
     finally:
         try:
@@ -2028,7 +2029,8 @@ async def test_launch_bookkeeping_timeout_skips_rest_of_launch_across_respawns(
             if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
         ]
         assert len(warnings) == 1
-        assert str(holder_pid) in warnings[0]
+        expected_op = "launch" if mode == "launch-reconcile" else "registration"
+        assert expected_op in warnings[0]
         assert attempt == 2
         assert server.process_owner_lock is None
         assert unregister_calls == 0
@@ -2038,6 +2040,113 @@ async def test_launch_bookkeeping_timeout_skips_rest_of_launch_across_respawns(
         else:
             assert acquire_calls == 1
             assert register_calls == 1
+    finally:
+        try:
+            await asyncio.wait_for(server.close(), timeout=2.0)
+        finally:
+            if holder is not None:
+                _stop_stalled_registry_holder(holder, holder_pid)
+
+
+@(pytest.mark.timeout(5, method="signal") if os.name == "posix" else pytest.mark.timeout(30))
+async def test_unregister_timeout_retains_evidence_and_skips_respawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeout during teardown unregistration keeps evidence and skips respawn registration."""
+    from omnigent.harnesses.codex_native import app_server as module
+    from omnigent.harnesses.codex_native import process_registry
+
+    _disable_codex_startup_rpc(monkeypatch)
+    monkeypatch.setattr(module, "_codex_cli_version", AsyncMock(return_value=(0, 164, 0)))
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(state_dir))
+    reg_path = process_registry.codex_native_process_registry_path()
+    lock_path = Path(f"{reg_path}.lock")
+    repo_root = str(Path(process_registry.__file__).resolve().parents[3])
+
+    acquire_calls = 0
+    register_calls = 0
+    unregister_calls = 0
+    owner_lock_paths: list[Path] = []
+    orig_acquire = module.acquire_codex_native_process_owner_lock
+    orig_register = module.register_codex_native_process
+    orig_unregister = module.unregister_codex_native_process
+    orig_close_locked = CodexNativeAppServer._close_locked
+
+    def _counting_acquire() -> process_registry.CodexNativeProcessOwnerLock | None:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        lock = orig_acquire()
+        if lock is not None:
+            owner_lock_paths.append(lock.path)
+        return lock
+
+    def _counting_register(*args: object, **kwargs: object) -> bool:
+        nonlocal register_calls
+        register_calls += 1
+        return orig_register(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _counting_unregister(*args: object, **kwargs: object) -> None:
+        nonlocal unregister_calls
+        unregister_calls += 1
+        orig_unregister(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def _confirming_close(self_server: CodexNativeAppServer) -> None:
+        await orig_close_locked(self_server)
+        self_server.exit_confirmed = True
+
+    monkeypatch.setattr(module, "acquire_codex_native_process_owner_lock", _counting_acquire)
+    monkeypatch.setattr(module, "register_codex_native_process", _counting_register)
+    monkeypatch.setattr(module, "unregister_codex_native_process", _counting_unregister)
+    monkeypatch.setattr(CodexNativeAppServer, "_close_locked", _confirming_close)
+
+    attempt = 0
+    holder: subprocess.Popen[str] | None = None
+    holder_pid: int | None = None
+
+    async def _ready(_self_server: CodexNativeAppServer) -> _FakeStartupClient:
+        nonlocal attempt, holder, holder_pid
+        attempt += 1
+        if attempt == 1:
+            assert len(owner_lock_paths) == 1
+            holder, holder_pid = _spawn_stalled_registry_holder(tmp_path, reg_path, repo_root)
+            raise CodexAppServerSilentStartTimeout(
+                "silent start", recent_stderr_bytes=0, last_error_type=None
+            )
+        return _FakeStartupClient()
+
+    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", _ready)
+
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    server.reconcile_process_registry = False
+    try:
+        monkeypatch.setattr(process_registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2, raising=False)
+        with caplog.at_level(logging.WARNING, logger=process_registry._logger.name):
+            await asyncio.wait_for(server.start(), timeout=5.0)
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "unregistration" in warnings[0]
+        assert attempt == 2
+        assert acquire_calls == 1
+        assert register_calls == 1
+        assert unregister_calls == 1
+        assert server._skip_launch_registry is True
+        assert server._process_registered is False
+        assert server.process_owner_lock is None
+        if process_registry.IS_WINDOWS:
+            owner_path = owner_lock_paths[0]
+            assert (owner_path.parent / f"{owner_path.name}.owner").exists()
     finally:
         try:
             await asyncio.wait_for(server.close(), timeout=2.0)

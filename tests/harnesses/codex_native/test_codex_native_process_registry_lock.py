@@ -42,7 +42,6 @@ fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     os.lseek(fd, 0, os.SEEK_SET)
     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-    os.write(fd, f" {os.getpid()}\\n".encode("ascii"))
     ready_path.write_text(str(os.getpid()), encoding="utf-8")
     time.sleep(60)
 finally:
@@ -60,9 +59,6 @@ lock_path.parent.mkdir(parents=True, exist_ok=True)
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    os.write(fd, f" {os.getpid()}\\n".encode("ascii"))
     ready_path.write_text(str(os.getpid()), encoding="utf-8")
     time.sleep(60)
 finally:
@@ -109,14 +105,22 @@ def _stop_lock_holder(holder: subprocess.Popen[str], holder_pid: int) -> None:
 
 
 @_HANG_GUARD
-@pytest.mark.parametrize("operation", ["register", "reconcile", "unregister"])
-def test_registry_operations_bound_wait_and_warn_with_holder_pid(
+@pytest.mark.parametrize(
+    ("operation", "warning_op"),
+    [
+        ("register", "registration"),
+        ("reconcile", "reconciliation"),
+        ("unregister", "unregistration"),
+    ],
+)
+def test_registry_operations_bound_wait_and_warn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     operation: str,
+    warning_op: str,
 ) -> None:
-    """Registry operations hit the bound on a stalled holder, warn with path + pid, and return."""
+    """Registry operations hit the bound on a stalled holder, warn with op + path, and return."""
     reg_path = tmp_path / "registry.json"
     registry.register_codex_native_process(
         pid=100,
@@ -157,7 +161,7 @@ def test_registry_operations_bound_wait_and_warn_with_holder_pid(
             if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
         ]
         assert len(warnings) == 1
-        assert str(holder_pid) in warnings[0]
+        assert warning_op in warnings[0]
         remaining = registry._read_registry(reg_path)
         assert remaining is not None
         assert [entry.session_tag for entry in remaining] == ["existing-tag"]
@@ -166,8 +170,34 @@ def test_registry_operations_bound_wait_and_warn_with_holder_pid(
 
 
 @_HANG_GUARD
+def test_registry_lock_supplied_deadline_capped_by_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A supplied deadline longer than _REGISTRY_LOCK_TIMEOUT_S never extends the wait."""
+    reg_path = tmp_path / "registry.json"
+    holder, holder_pid = _spawn_lock_holder(tmp_path, _REGISTRY_LOCK_HOLDER_SCRIPT, reg_path)
+    try:
+        monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2, raising=False)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            registry.register_codex_native_process(
+                pid=200,
+                pgid=200,
+                session_tag="new-tag",
+                owner_lock_path=tmp_path / "new.lock",
+                registry_path=reg_path,
+                lock_deadline=time.monotonic() + 12.0,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+    finally:
+        _stop_lock_holder(holder, holder_pid)
+
+
+@_HANG_GUARD
 @pytest.mark.skipif(not registry.IS_WINDOWS, reason="exercises Windows msvcrt lock contention")
-def test_windows_msvcrt_lock_holder_respects_bound_and_logs_holder_pid(
+def test_windows_msvcrt_lock_holder_respects_bound_and_logs_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -196,14 +226,14 @@ def test_windows_msvcrt_lock_holder_respects_bound_and_logs_holder_pid(
             if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
         ]
         assert len(warnings) == 1
-        assert str(holder_pid) in warnings[0]
+        assert "registration" in warnings[0]
     finally:
         _stop_lock_holder(holder, holder_pid)
 
 
 @_HANG_GUARD
 @pytest.mark.posix_only
-def test_posix_flock_holder_respects_bound_and_logs_holder_pid(
+def test_posix_flock_holder_respects_bound_and_logs_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -232,7 +262,7 @@ def test_posix_flock_holder_respects_bound_and_logs_holder_pid(
             if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
         ]
         assert len(warnings) == 1
-        assert str(holder_pid) in warnings[0]
+        assert "registration" in warnings[0]
         assert not reg_path.exists()
     finally:
         _stop_lock_holder(holder, holder_pid)

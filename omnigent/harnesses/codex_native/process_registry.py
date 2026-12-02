@@ -47,65 +47,18 @@ _REGISTRY_LOCK_POLL_S = 0.01
 class _RegistryLockTimeout(TimeoutError):
     """Raised when the shared process registry lock stays contended past its deadline."""
 
-    def __init__(self, lock_path: Path, holder_pid: int | None) -> None:
+    def __init__(self, lock_path: Path) -> None:
         self.lock_path = lock_path
-        self.holder_pid = holder_pid
-        holder_detail = f" (holder pid={holder_pid})" if holder_pid is not None else ""
-        super().__init__(f"Codex process registry lock timed out: {lock_path}{holder_detail}")
+        super().__init__(f"Codex process registry lock timed out: {lock_path}")
 
 
-def _write_registry_lock_holder_pid(fd: int) -> None:
-    with contextlib.suppress(OSError):
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        os.write(fd, f" {os.getpid()}\n".encode("ascii"))
-
-
-def _clear_registry_lock_holder_pid(fd: int) -> None:
-    with contextlib.suppress(OSError):
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-
-
-def _read_registry_lock_holder_pid(lock_path: Path) -> int | None:
-    try:
-        with open(lock_path, "rb", buffering=0) as handle:
-            try:
-                raw = handle.read(64)
-            except OSError:
-                # Windows mandatory byte-0 lock allows reading the PID written at offset 1+.
-                handle.seek(1)
-                raw = handle.read(64)
-    except OSError:
-        return None
-    text = raw.decode("ascii", errors="ignore").strip()
-    if not text or not text.isdigit():
-        return None
-    pid = int(text)
-    return pid if pid > 0 else None
-
-
-def log_registry_lock_timeout(operation: str, error: TimeoutError) -> None:
-    """Log one warning naming the lock path and holder PID when a registry lock times out."""
-    if isinstance(error, _RegistryLockTimeout):
-        lock_path = error.lock_path
-        holder_pid = error.holder_pid
-    else:
-        lock_path = Path(f"{codex_native_process_registry_path()}.lock")
-        holder_pid = _read_registry_lock_holder_pid(lock_path)
-    if holder_pid is not None:
-        _logger.warning(
-            "codex-native process registry %s skipped: lock %s busy (holder pid=%d)",
-            operation,
-            lock_path,
-            holder_pid,
-        )
-    else:
-        _logger.warning(
-            "codex-native process registry %s skipped: lock %s busy (holder pid=unknown)",
-            operation,
-            lock_path,
-        )
+def log_registry_lock_timeout(operation: str, error: _RegistryLockTimeout) -> None:
+    """Log one warning naming the operation and lock path when a registry lock times out."""
+    _logger.warning(
+        "codex-native process registry %s skipped: lock %s busy",
+        operation,
+        error.lock_path,
+    )
 
 
 def _model_probe_tag_prefix() -> str:
@@ -167,15 +120,15 @@ class CodexNativeProcessOwnerLock:
         self,
         *,
         check_registry: bool = True,
-        keep_owner_evidence: bool = False,
+        remove_owner_evidence: bool = False,
     ) -> None:
         """
         Release the owner lock.
 
         :param check_registry: Whether Windows teardown checks the registry
             before removing ``.owner`` evidence.
-        :param keep_owner_evidence: Preserve ``.lock`` and ``.owner`` files
-            without checking the registry when unregistration timed out.
+        :param remove_owner_evidence: Remove Windows ``.owner`` and
+            ``.tree.json`` files directly without checking the registry.
         :returns: None.
         """
         if fcntl is not None:
@@ -183,24 +136,26 @@ class CodexNativeProcessOwnerLock:
                 fcntl.flock(self.fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             os.close(self.fd)
-        if not (IS_WINDOWS and keep_owner_evidence):
-            with contextlib.suppress(OSError):
-                self.path.unlink()
-        if IS_WINDOWS and not keep_owner_evidence:
-            if not check_registry:
-                _unlink_windows_owner_evidence(self.path)
-                return
-            # Keep ownership evidence if a failed teardown left a registry entry.
-            path = codex_native_process_registry_path()
-            try:
-                with _registry_lock(path):
-                    entries = _read_registry(path)
-                    if entries is not None and not any(
-                        entry.owner_lock_path == str(self.path) for entry in entries
-                    ):
-                        _unlink_windows_owner_evidence(self.path)
-            except _RegistryLockTimeout as error:
-                log_registry_lock_timeout("owner cleanup", error)
+        with contextlib.suppress(OSError):
+            self.path.unlink()
+        if not IS_WINDOWS:
+            return
+        if remove_owner_evidence:
+            _unlink_windows_owner_evidence(self.path)
+            return
+        if not check_registry:
+            return
+        # Keep ownership evidence if a failed teardown left a registry entry.
+        path = codex_native_process_registry_path()
+        try:
+            with _registry_lock(path):
+                entries = _read_registry(path)
+                if entries is not None and not any(
+                    entry.owner_lock_path == str(self.path) for entry in entries
+                ):
+                    _unlink_windows_owner_evidence(self.path)
+        except _RegistryLockTimeout as error:
+            log_registry_lock_timeout("owner cleanup", error)
 
 
 def codex_native_process_registry_path() -> Path:
@@ -279,6 +234,7 @@ def register_codex_native_process(
     tmux_session_name: str | None = None,
     registry_path: Path | None = None,
     lock_deadline: float | None = None,
+    raise_on_lock_timeout: bool | None = None,
 ) -> bool:
     """
     Add or replace one native Codex process registry entry.
@@ -290,6 +246,8 @@ def register_codex_native_process(
     :param tmux_session_name: Optional tmux session name owned by the child.
     :param registry_path: Test override for the registry file path.
     :param lock_deadline: Optional monotonic deadline for probe registration.
+    :param raise_on_lock_timeout: Propagate ``_RegistryLockTimeout`` instead of
+        logging and returning ``False``. Defaults to ``lock_deadline is not None``.
     :returns: Whether the entry was written.
     """
     if pid <= 0 or pgid <= 0 or not session_tag:
@@ -303,6 +261,9 @@ def register_codex_native_process(
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
     )
     path = registry_path or codex_native_process_registry_path()
+    strict_timeout = (
+        lock_deadline is not None if raise_on_lock_timeout is None else raise_on_lock_timeout
+    )
     try:
         with _registry_lock(path, deadline=lock_deadline):
             current = _read_registry(path)
@@ -314,7 +275,7 @@ def register_codex_native_process(
             entries.append(entry)
             return _write_registry(path, entries)
     except _RegistryLockTimeout as error:
-        if lock_deadline is not None:
+        if strict_timeout:
             raise
         log_registry_lock_timeout("registration", error)
         return False
@@ -323,6 +284,7 @@ def register_codex_native_process(
 def unregister_codex_native_process(
     session_tag: str,
     *,
+    owner_lock_path: Path | str | None = None,
     registry_path: Path | None = None,
     raise_on_lock_timeout: bool = False,
 ) -> None:
@@ -330,6 +292,8 @@ def unregister_codex_native_process(
     Remove one native Codex process registry entry.
 
     :param session_tag: Unique per-process registry tag.
+    :param owner_lock_path: Optional owner lock whose Windows ``.owner`` and
+        ``.tree.json`` evidence can be removed inside the same lock hold.
     :param registry_path: Test override for the registry file path.
     :param raise_on_lock_timeout: Whether to propagate registry lock timeouts.
     :returns: None.
@@ -343,7 +307,11 @@ def unregister_codex_native_process(
             if current is None:
                 return
             entries = [entry for entry in current if entry.session_tag != session_tag]
-            _write_registry(path, entries)
+            saved = _write_registry(path, entries)
+            if saved and IS_WINDOWS and owner_lock_path is not None:
+                owner_key = str(owner_lock_path)
+                if not any(entry.owner_lock_path == owner_key for entry in entries):
+                    _unlink_windows_owner_evidence(Path(owner_lock_path))
     except _RegistryLockTimeout as error:
         if raise_on_lock_timeout:
             raise
@@ -632,29 +600,19 @@ def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[No
     :returns: Context manager guarding the mutation.
     """
     lock_path = Path(str(path) + ".lock")
-    effective_deadline = (
-        time.monotonic() + _REGISTRY_LOCK_TIMEOUT_S if deadline is None else deadline
-    )
+    cap_deadline = time.monotonic() + _REGISTRY_LOCK_TIMEOUT_S
+    effective_deadline = cap_deadline if deadline is None else min(deadline, cap_deadline)
     if IS_WINDOWS:
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock = FileLock(str(lock_path))
         timeout = max(0.0, effective_deadline - time.monotonic())
         try:
-            acquired = lock.acquire(timeout=timeout, poll_interval=_REGISTRY_LOCK_POLL_S)
+            acquired = FileLock(str(lock_path)).acquire(
+                timeout=timeout, poll_interval=_REGISTRY_LOCK_POLL_S
+            )
         except TimeoutError as error:
-            raise _RegistryLockTimeout(
-                lock_path, _read_registry_lock_holder_pid(lock_path)
-            ) from error
+            raise _RegistryLockTimeout(lock_path) from error
         with acquired:
-            fd = getattr(getattr(lock, "_context", None), "lock_file_fd", None)
-            has_fd = isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0
-            if has_fd:
-                _write_registry_lock_holder_pid(fd)
-            try:
-                yield
-            finally:
-                if has_fd:
-                    _clear_registry_lock_holder_pid(fd)
+            yield
         return
     if fcntl is None:
         if deadline is not None:
@@ -674,11 +632,8 @@ def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[No
                     raise
                 remaining = effective_deadline - time.monotonic()
                 if remaining <= 0:
-                    raise _RegistryLockTimeout(
-                        lock_path, _read_registry_lock_holder_pid(lock_path)
-                    ) from error
+                    raise _RegistryLockTimeout(lock_path) from error
                 time.sleep(min(_REGISTRY_LOCK_POLL_S, remaining))
-        _write_registry_lock_holder_pid(fd)
     except _RegistryLockTimeout:
         if fd is not None:
             with contextlib.suppress(OSError):
@@ -697,7 +652,6 @@ def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[No
         yield
     finally:
         if fd is not None:
-            _clear_registry_lock_holder_pid(fd)
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):

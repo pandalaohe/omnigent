@@ -108,6 +108,7 @@ from omnigent.harnesses.codex_native.launch_args import (
 )
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
+    _RegistryLockTimeout,
     _tagged_process_group_members,
     acquire_codex_native_process_owner_lock,
     codex_model_probe_session_tag,
@@ -183,15 +184,6 @@ from omnigent.util.reasoning_effort import (
 )
 
 _logger = logging.getLogger(__name__)
-_DEFAULT_RECONCILE_PROCESS_REGISTRY = reconcile_codex_native_process_registry
-_DEFAULT_UNREGISTER_PROCESS = unregister_codex_native_process
-
-
-def _close_unregistered_owner_lock(owner_lock: CodexNativeProcessOwnerLock) -> None:
-    try:
-        owner_lock.close(check_registry=False)
-    except TypeError:
-        owner_lock.close()
 
 
 CodexMessage: TypeAlias = _JsonObject
@@ -3429,23 +3421,27 @@ class CodexNativeAppServer:
             self.process_exit_confirmed = False
         except BaseException:
             if self.process_owner_lock is not None:
-                _close_unregistered_owner_lock(self.process_owner_lock)
+                self.process_owner_lock.close(check_registry=False, remove_owner_evidence=True)
                 self.process_owner_lock = None
             raise
         self.process_group_id = _process_group_id(self.proc)
         if self.process_owner_lock is not None and not self._skip_launch_registry:
-            registered = register_codex_native_process(
-                pid=self.proc.pid,
-                pgid=self.process_group_id,
-                session_tag=self.process_registry_tag,
-                owner_lock_path=self.process_owner_lock.path,
-            )
-            if registered:
-                self._process_registered = True
-            else:
+            try:
+                registered = register_codex_native_process(
+                    pid=self.proc.pid,
+                    pgid=self.process_group_id,
+                    session_tag=self.process_registry_tag,
+                    owner_lock_path=self.process_owner_lock.path,
+                    raise_on_lock_timeout=True,
+                )
+            except _RegistryLockTimeout as error:
+                log_registry_lock_timeout("registration", error)
                 self._skip_launch_registry = True
-                _close_unregistered_owner_lock(self.process_owner_lock)
+                self.process_owner_lock.close(check_registry=False, remove_owner_evidence=True)
                 self.process_owner_lock = None
+            else:
+                if registered:
+                    self._process_registered = True
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
             self._stderr_loop(),
@@ -3648,14 +3644,11 @@ class CodexNativeAppServer:
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
         if self.reconcile_process_registry:
-            if reconcile_codex_native_process_registry is _DEFAULT_RECONCILE_PROCESS_REGISTRY:
-                try:
-                    reconcile_codex_native_process_registry(raise_on_lock_timeout=True)
-                except TimeoutError as error:
-                    log_registry_lock_timeout("launch", error)
-                    self._skip_launch_registry = True
-            else:
-                reconcile_codex_native_process_registry()
+            try:
+                reconcile_codex_native_process_registry(raise_on_lock_timeout=True)
+            except _RegistryLockTimeout as error:
+                log_registry_lock_timeout("launch", error)
+                self._skip_launch_registry = True
         # Off the loop: sqlite reads plus, only when a lease is found, one
         # machine-wide ps scan.
         await asyncio.to_thread(
@@ -4174,32 +4167,29 @@ class CodexNativeAppServer:
                 )
         finally:
             group_exit_confirmed = os.name == "posix" and group_empty
-            keep_owner_evidence = False
+            check_owner_registry = True
             if (
                 self._process_registered
                 and self.process_registry_tag is not None
                 and (group_exit_confirmed or windows_reaped)
             ):
-                if unregister_codex_native_process is _DEFAULT_UNREGISTER_PROCESS:
-                    try:
-                        unregister_codex_native_process(
-                            self.process_registry_tag, raise_on_lock_timeout=True
-                        )
-                    except TimeoutError as error:
-                        log_registry_lock_timeout("unregistration", error)
-                        keep_owner_evidence = True
-                else:
-                    unregister_codex_native_process(self.process_registry_tag)
+                owner_lock_path = (
+                    self.process_owner_lock.path if self.process_owner_lock is not None else None
+                )
+                try:
+                    unregister_codex_native_process(
+                        self.process_registry_tag,
+                        owner_lock_path=owner_lock_path,
+                        raise_on_lock_timeout=True,
+                    )
+                    if owner_lock_path is not None:
+                        check_owner_registry = False
+                except _RegistryLockTimeout as error:
+                    log_registry_lock_timeout("unregistration", error)
+                    self._skip_launch_registry = True
+                    check_owner_registry = False
             if self.process_owner_lock is not None:
-                if keep_owner_evidence:
-                    try:
-                        self.process_owner_lock.close(
-                            check_registry=False, keep_owner_evidence=True
-                        )
-                    except TypeError:
-                        self.process_owner_lock.close()
-                else:
-                    self.process_owner_lock.close()
+                self.process_owner_lock.close(check_registry=check_owner_registry)
             if self.auto_title_relay is not None:
                 self.auto_title_relay.close()
                 with contextlib.suppress(asyncio.TimeoutError):
