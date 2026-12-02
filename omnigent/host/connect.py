@@ -213,6 +213,7 @@ from omnigent.host.load_level import (
     FACTORY_CPU_LINES,
     FACTORY_LINES,
     HOST_LOAD_SCHEMA_VERSION,
+    MAX_READING_AGE_S,
     CpuLevelState,
     CpuLoadLines,
     LevelState,
@@ -1685,6 +1686,7 @@ class HostProcess:
         self._load_lines_revision = -1
         self._load_lines_synced_at: str | None = None
         self._load_report: LoadLevelReport | None = None
+        self._load_report_reading_at: float | None = None
         # Number of host-owned ``subprocess`` operations (e.g. the git worktree
         # commands in :mod:`omnigent.host.git_worktree`) currently in flight.
         # The orphan reaper skips its sweep while this is >0 so it never
@@ -7396,12 +7398,20 @@ class HostProcess:
                     raise
                 except Exception:
                     _logger.debug("nvidia-smi discovery failed", exc_info=True)
-                    binary = None
+                    self._gpu_consecutive_failures += 1
+                    delay = (
+                        _GPU_BACKOFF_INTERVAL_S
+                        if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                        else _GPU_POLL_INTERVAL_S
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 self._gpu_binary_checked = True
                 self._gpu_binary = binary
                 if binary is None:
                     self._gpu_disabled = True
                     return
+                self._gpu_consecutive_failures = 0
             binary = self._gpu_binary
             if binary is None:
                 self._gpu_disabled = True
@@ -7472,6 +7482,11 @@ class HostProcess:
                 use_cpu_basis=not IS_POSIX,
             )
             self._load_report = report
+            self._load_report_reading_at = (
+                self._cpu_load_state.reading_at
+                if report.basis == "cpu"
+                else self._load_state.reading_at
+            )
             reading_at = (
                 snap.reading_at
                 if snap.reading_at is not None
@@ -7641,8 +7656,35 @@ class HostProcess:
         )
         if not classify and not publish:
             # Publisher loop already classified from the shared telemetry reading
-            # and fed POSIX LevelState buckets; reuse that report verbatim.
-            frame.load_level = self._load_report
+            # and fed POSIX LevelState buckets; reuse that report unless its
+            # underlying reading has expired past MAX_READING_AGE_S.
+            report = self._load_report
+            if report is not None and report.level != "unknown":
+                now = time.time()
+                reading_at = getattr(self, "_load_report_reading_at", None)
+                if reading_at is None:
+                    if report.basis == "cpu":
+                        cpu_state = getattr(self, "_cpu_load_state", None)
+                        reading_at = cpu_state.reading_at if cpu_state is not None else None
+                    else:
+                        reading_at = self._load_state.reading_at
+                if reading_at is None or not 0.0 <= now - reading_at <= MAX_READING_AGE_S:
+                    report = LoadLevelReport(
+                        level="unknown",
+                        reason=None,
+                        since=utc_iso(now),
+                        heavy=report.heavy,
+                        new_session=report.new_session,
+                        lines_synced_at=report.lines_synced_at,
+                        decision_load_per_core=None,
+                        decision_mem_pct=None,
+                        basis=report.basis,
+                        cpu_heavy=report.cpu_heavy,
+                        cpu_new_session=report.cpu_new_session,
+                        decision_cpu_pct=None,
+                    )
+                    self._load_report = report
+            frame.load_level = report
         else:
             now = time.time()
             machine = frame.machine
@@ -7665,9 +7707,15 @@ class HostProcess:
                 use_cpu_basis=use_cpu_basis,
             )
             self._load_report = report
+            cpu_state = getattr(self, "_cpu_load_state", None)
+            if hasattr(self, "_load_report_reading_at"):
+                self._load_report_reading_at = (
+                    cpu_state.reading_at
+                    if report.basis == "cpu" and cpu_state is not None
+                    else self._load_state.reading_at
+                )
             frame.load_level = report
             if publish:
-                cpu_state = getattr(self, "_cpu_load_state", None)
                 reading_at = (
                     snap.reading_at
                     if snap is not None and snap.reading_at is not None

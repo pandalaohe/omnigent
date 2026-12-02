@@ -293,6 +293,9 @@ def test_atomic_write_json_does_not_retry_permission_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fix 8: shared atomic_write_json stays byte-identical (no PermissionError retry)."""
+    import sys
+    import time
+
     from omnigent.util import atomic_json
 
     calls = 0
@@ -302,6 +305,9 @@ def test_atomic_write_json_does_not_retry_permission_error(
         calls += 1
         raise PermissionError("locked by reader")
 
+    # Force win32 branch so POSIX runners also fail on the old 4-attempt retry (base=4, head=1).
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr(atomic_json.os, "replace", deny_replace)
     with pytest.raises(PermissionError):
         atomic_write_json(tmp_path / "lock.json", {"pid": 1})

@@ -15115,10 +15115,32 @@ async def test_load_lines_handler_updates_effective_lines() -> None:
         _cleanup_host(host)
 
 
+def _stub_host_for_run(host: HostProcess, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub non-telemetry loops so ``host.run()`` exercises telemetry cleanly."""
+    from omnigent.host import connect as connect_mod
+
+    async def _park(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_connect_and_serve", _park)
+    monkeypatch.setattr(host, "_server_status_monitor_loop", _park)
+    monkeypatch.setattr(host, "_orphan_reaper_loop", _park)
+    monkeypatch.setattr(host, "_start_workspace_socket", AsyncMock(return_value=None))
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: None)
+    monkeypatch.setattr(host, "_ensure_model_options_prewarm", lambda: None)
+    monkeypatch.setattr(connect_mod, "watch_for_resume", _park)
+    monkeypatch.setattr(
+        connect_mod.HostMaintenanceJanitor,
+        "for_host",
+        classmethod(lambda _cls, **_kw: SimpleNamespace(start=lambda: None, shutdown=AsyncMock())),
+    )
+
+
 async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fix 2: GPU discovery/polling runs off-loop in its own task with exception backoff."""
+    """Fix 2 & 3: host.run() polls GPU off-loop independently with exception backoff."""
     import threading
     from collections import namedtuple
 
@@ -15129,6 +15151,7 @@ async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff
     monkeypatch.setattr(connect_mod, "IS_POSIX", False)
     host = _make_host_process()
     host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
 
     loop_thread_id = threading.get_ident()
     which_threads: list[int] = []
@@ -15174,8 +15197,7 @@ async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff
     )
     monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
 
-    gpu_task = asyncio.create_task(host._gpu_poll_loop())
-    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    run_task = asyncio.create_task(host.run())
     try:
         # Wait until GPU probe is blocked inside worker thread, then prove publisher still writes.
         assert await asyncio.to_thread(probe_started.wait, 3.0)
@@ -15192,12 +15214,150 @@ async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff
         assert any(d >= 60.0 for d in sleep_delays)
     finally:
         release_probe.set()
-        await _cancel(gpu_task)
-        await _cancel(pub_task)
-        if host._resource_executor is not None:
-            host._resource_executor.shutdown(wait=True)
-        if host._gpu_executor is not None:
-            host._gpu_executor.shutdown(wait=True)
+        await _cancel(run_task)
+        _cleanup_host(host)
+
+
+async def test_gpu_discovery_transient_exception_retries_with_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 R2 Fix 2: transient shutil.which errors back off and retry instead of disabling GPU."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.host_telemetry import GpuSnapshot
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    which_calls = 0
+    sleep_delays: list[float] = []
+    sample_recorded = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def flaky_which(_name: str) -> str:
+        nonlocal which_calls
+        which_calls += 1
+        if which_calls <= 3:
+            raise OSError("temporary PATH failure")
+        return "/usr/bin/nvidia-smi"
+
+    def good_probe(_binary: str) -> tuple[GpuSnapshot, bool]:
+        loop.call_soon_threadsafe(sample_recorded.set)
+        return GpuSnapshot(util_pct=33.0, vram_used_mb=2048.0, vram_total_mb=16384.0), False
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        if sample_recorded.is_set():
+            await real_sleep(60.0)
+        await real_sleep(0)
+
+    monkeypatch.setattr(connect_mod.shutil, "which", flaky_which)
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", good_probe)
+    monkeypatch.setattr(connect_mod.asyncio, "sleep", fake_sleep)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    run_task = asyncio.create_task(host.run())
+    try:
+        await asyncio.wait_for(sample_recorded.wait(), timeout=3.0)
+        # Allow record_gpu_sample after probe returns on event loop.
+        await real_sleep(0.05)
+        assert which_calls == 4
+        assert not host._gpu_disabled
+        assert host._gpu_binary == "/usr/bin/nvidia-smi"
+        assert any(d >= 60.0 for d in sleep_delays)
+        snap = host._telemetry.snapshot(time.monotonic())
+        assert snap.gpu is not None
+        assert snap.gpu.util_pct == 33.0
+    finally:
+        await _cancel(run_task)
+        _cleanup_host(host)
+
+
+async def test_snapshot_emits_unknown_when_published_report_reading_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 R2 Fix 1: classify=False snapshot emits unknown when cached report reading > 180 s."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.load_level import MAX_READING_AGE_S
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+
+    now_wall = 1_796_210_000.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: now_wall)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (50.0, 50.0, 50.0), raising=False)
+    monkeypatch.setattr(connect_mod.psutil, "cpu_count", lambda logical=True: 10)
+    times_type = namedtuple("scputimes", "user system idle")
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    try:
+        # Drive 4 completed minutes of 5.0/core load through _publish_local_load to enter hold.
+        for minute in range(4):
+            now_wall = 1_796_210_000.0 + minute * 60.0
+            host._telemetry.tick_1hz(1000.0 + minute * 60.0, now_wall)
+            host._publish_local_load()
+        assert host._load_report is not None
+        assert host._load_report.level in ("heavy_hold", "new_session_hold")
+
+        add_calls = 0
+        orig_add = host._load_state.add_sample
+
+        def count_add(*args: Any, **kwargs: Any) -> None:
+            nonlocal add_calls
+            add_calls += 1
+            orig_add(*args, **kwargs)
+
+        monkeypatch.setattr(host._load_state, "add_sample", count_add)
+
+        # Fresh snapshot within MAX_READING_AGE_S reuses the published hold without re-sampling.
+        now_wall += 10.0
+        fresh_frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(fresh_frame, HostResourceSnapshotFrame)
+        assert fresh_frame.load_level is not None
+        assert fresh_frame.load_level.level in ("heavy_hold", "new_session_hold")
+        assert add_calls == 0
+
+        # Publisher stalls > MAX_READING_AGE_S: snapshot emits unknown, still no add_sample.
+        now_wall += MAX_READING_AGE_S + 5.0
+        stale_frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(stale_frame, HostResourceSnapshotFrame)
+        assert stale_frame.load_level is not None
+        assert stale_frame.load_level.level == "unknown"
+        assert stale_frame.load_level.reason is None
+        assert add_calls == 0
+    finally:
         _cleanup_host(host)
 
 
