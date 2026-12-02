@@ -29,6 +29,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import weakref
 from collections.abc import Iterator, Sequence
@@ -95,6 +96,16 @@ _owned_process_groups: weakref.WeakKeyDictionary[object, int] = weakref.WeakKeyD
 _owned_process_identities: weakref.WeakKeyDictionary[object, dict[int, float]] = (
     weakref.WeakKeyDictionary()
 )
+_WINDOWS_SYNCHRONIZE = 0x00100000
+_WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WINDOWS_WAIT_OBJECT_0 = 0x00000000
+_WINDOWS_WAIT_TIMEOUT = 0x00000102
+_WINDOWS_ERROR_ACCESS_DENIED = 5
+_WINDOWS_ERROR_INVALID_PARAMETER = 87
+_WINDOWS_STILL_ACTIVE = 259
+_WINDOWS_KERNEL32_LOCK = threading.Lock()
+_WINDOWS_KERNEL32_CACHE: Any | None = None
+_WINDOWS_KERNEL32_INIT_FAILED = False
 _CENSUS_MAX_ITERATIONS = 3
 _CENSUS_MAX_SECONDS = 0.05
 _RUN_ISOLATED_REAP_TIMEOUT_S = 2.0
@@ -814,6 +825,101 @@ def _wait_gone(pid: int, timeout: float) -> None:
         psutil.Process(pid).wait(timeout=timeout)
 
 
+def _windows_kernel32() -> Any | None:
+    """Return a lazily configured ``kernel32`` WinDLL with ``use_last_error=True``."""
+    global _WINDOWS_KERNEL32_CACHE, _WINDOWS_KERNEL32_INIT_FAILED
+    if _WINDOWS_KERNEL32_CACHE is not None:
+        return _WINDOWS_KERNEL32_CACHE
+    if _WINDOWS_KERNEL32_INIT_FAILED or IS_POSIX:
+        return None
+    with _WINDOWS_KERNEL32_LOCK:
+        if _WINDOWS_KERNEL32_CACHE is not None:
+            return _WINDOWS_KERNEL32_CACHE
+        if _WINDOWS_KERNEL32_INIT_FAILED:
+            return None
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if not callable(win_dll):
+            _WINDOWS_KERNEL32_INIT_FAILED = True
+            return None
+        try:
+            k32: Any = win_dll("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.WaitForSingleObject.restype = ctypes.c_uint32
+            k32.GetExitCodeProcess.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            _WINDOWS_KERNEL32_INIT_FAILED = True
+            return None
+        _WINDOWS_KERNEL32_CACHE = k32
+        return k32
+
+
+def _windows_get_last_error() -> int:
+    get_last_error = getattr(ctypes, "get_last_error", None)
+    if callable(get_last_error):
+        val = get_last_error()
+        if isinstance(val, int):
+            return val
+    return 0
+
+
+def _windows_process_alive(pid: int) -> bool | None:
+    """O(1) Windows liveness probe avoiding ``psutil.Process.status()`` table scans.
+
+    Returns ``None`` only when ``kernel32`` is unavailable or a query-only fallback
+    returns an ambiguous/failed status, so :func:`process_alive` falls back to
+    ``psutil``.
+    """
+    if pid > 0xFFFFFFFF:
+        return False
+    k32 = _windows_kernel32()
+    if k32 is None:
+        return None
+    handle = k32.OpenProcess(_WINDOWS_SYNCHRONIZE, False, pid)
+    if handle:
+        try:
+            wait_rc = int(k32.WaitForSingleObject(handle, 0))
+            if wait_rc == _WINDOWS_WAIT_TIMEOUT:
+                return True
+            if wait_rc == _WINDOWS_WAIT_OBJECT_0:
+                return False
+            return None
+        finally:
+            k32.CloseHandle(handle)
+    err = _windows_get_last_error()
+    if err == _WINDOWS_ERROR_INVALID_PARAMETER:
+        return False
+    if err != _WINDOWS_ERROR_ACCESS_DENIED:
+        return None
+    query_handle = k32.OpenProcess(_WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not query_handle:
+        query_err = _windows_get_last_error()
+        if query_err == _WINDOWS_ERROR_INVALID_PARAMETER:
+            return False
+        if query_err == _WINDOWS_ERROR_ACCESS_DENIED:
+            # Exists, protected/other user -> matches psutil.AccessDenied -> alive.
+            return True
+        return None
+    try:
+        exit_code = ctypes.c_uint32(0)
+        if not k32.GetExitCodeProcess(query_handle, ctypes.byref(exit_code)):
+            return None
+        if int(exit_code.value) != _WINDOWS_STILL_ACTIVE:
+            return False
+        # Exit code 259 (STILL_ACTIVE) is ambiguous without SYNCHRONIZE; let
+        # the psutil fallback settle whether the process is still running.
+        return None
+    finally:
+        k32.CloseHandle(query_handle)
+
+
 def process_alive(pid: int) -> bool:
     """
     Whether ``pid`` names a live, non-zombie process.
@@ -827,6 +933,10 @@ def process_alive(pid: int) -> bool:
     """
     if pid <= 0:
         return False
+    if not IS_POSIX:
+        win_result = _windows_process_alive(pid)
+        if win_result is not None:
+            return win_result
     try:
         return bool(psutil.Process(pid).status() != psutil.STATUS_ZOMBIE)
     except psutil.NoSuchProcess:
