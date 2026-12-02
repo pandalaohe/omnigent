@@ -68,6 +68,42 @@ def test_speed_migration_roundtrip(db_uri):
         migrated = sa.Table("usage_speed_points", sa.MetaData(), autoload_with=engine)
         with engine.connect() as connection:
             assert connection.execute(sa.select(migrated.c.producer)).scalar_one() == ""
+            payload = dict(connection.execute(sa.select(migrated)).mappings().one())
+
+        _alembic_command(db_uri, migration_engine, "downgrade", "a79c20261130")
+        restored = sa.Table("usage_speed_points", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            restored_payload = dict(connection.execute(sa.select(restored)).mappings().one())
+        assert restored_payload == {
+            key: value for key, value in payload.items() if key != "producer"
+        }
+        assert "producer" not in {
+            column["name"] for column in sa.inspect(engine).get_columns("usage_speed_points")
+        }
+        _alembic_command(db_uri, migration_engine, "upgrade", "a80c20261202")
+        migrated = sa.Table("usage_speed_points", sa.MetaData(), autoload_with=engine)
+
+        if engine.dialect.name == "cockroachdb":
+
+            def fail_rename(_connection, _cursor, statement, _parameters, _context, _executemany):
+                if "RENAME" in statement.upper():
+                    raise RuntimeError("forced rename failure")
+
+            sa.event.listen(engine, "before_cursor_execute", fail_rename)
+            try:
+                with pytest.raises(RuntimeError, match="forced rename failure"):
+                    _alembic_command(db_uri, migration_engine, "downgrade", "a79c20261130")
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", fail_rename)
+            with engine.connect() as connection:
+                assert connection.execute(sa.select(migrated)).mappings().all() == [payload]
+                assert (
+                    connection.execute(
+                        sa.text("SELECT version_num FROM alembic_version")
+                    ).scalar_one()
+                    == "a80c20261202"
+                )
+            assert "_usage_speed_points_new" not in sa.inspect(engine).get_table_names()
 
         with engine.begin() as connection:
             values = dict(connection.execute(sa.select(migrated)).mappings().one())

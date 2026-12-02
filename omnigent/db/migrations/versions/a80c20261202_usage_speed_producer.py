@@ -52,6 +52,43 @@ def _rebuild_key(new_pk: list[str], *, add_producer: bool) -> None:
         )
         return
 
+    if dialect == "cockroachdb":
+        temporary = f"_{_TABLE}_new"
+        columns = [
+            sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
+            sa.Column("owner_id", sa.String(128), nullable=False, server_default=""),
+            sa.Column("account_id", sa.String(64), nullable=False, server_default=""),
+            sa.Column("model", sa.String(128), nullable=False, server_default=""),
+        ]
+        if add_producer:
+            columns.append(
+                sa.Column("producer", sa.String(128), nullable=False, server_default="")
+            )
+        columns.extend(
+            [
+                sa.Column("metric", sa.String(16), nullable=False),
+                sa.Column("start_utc", sa.BigInteger(), nullable=False),
+                sa.Column("end_utc", sa.BigInteger(), nullable=False),
+                sa.Column("unit", sa.String(16), nullable=False),
+                sa.Column("bounds", sa.JSON()),
+                sa.Column("bucket_counts", sa.JSON()),
+                sa.Column("count", sa.BigInteger(), nullable=False),
+                sa.Column("coverage", sa.String(16)),
+                sa.Column("description", sa.String(256)),
+                sa.Column("updated_at", sa.BigInteger(), nullable=False),
+            ]
+        )
+        op.create_table(temporary, *columns, sa.PrimaryKeyConstraint(*new_pk))
+        names = [column.name for column in columns]
+        quoted = ", ".join(f'"{name}"' for name in names)
+        selected = ", ".join("''" if name == "producer" else f'"{name}"' for name in names)
+        op.execute(
+            sa.text(f'INSERT INTO "{temporary}" ({quoted}) SELECT {selected} FROM "{_TABLE}"')
+        )
+        op.drop_table(_TABLE)
+        op.rename_table(temporary, _TABLE)
+        return
+
     sqlite = dialect == "sqlite"
     old_pk_name = None if sqlite else sa.inspect(connection).get_pk_constraint(_TABLE).get("name")
     with warnings.catch_warnings():
