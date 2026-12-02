@@ -15046,26 +15046,33 @@ async def test_load_publisher_stall_causes_no_catchup_burst_and_wakes_on_hold(
 
     original_tick = host._tick_telemetry
 
-    def tick() -> None:
+    def tick() -> bool:
         tick_times.append(clock.value)
-        original_tick()
+        return original_tick()
 
-    original_sample = sampler.sample
+    original_publish = host._publish_local_load
 
-    def slow_first_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
-        snapshot_times.append(clock.value)
+    def slow_first_publish() -> bool:
+        result = original_publish()
         if not clock.stalled:
             clock.stalled = True
-            # Simulate a 5 s process-tree walk stall during the first snapshot.
+            # Simulate a 5 s stall on the telemetry worker during the first publish.
             clock.value += 5.0
             clock.busy += 46.0
             clock.idle += 4.0
+        return result
+
+    original_sample = sampler.sample
+
+    def record_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        snapshot_times.append(clock.value)
         if len(snapshot_times) >= 2:
             loop.call_soon_threadsafe(done.set)
         return original_sample(**kwargs)
 
     monkeypatch.setattr(host, "_tick_telemetry", tick)
-    monkeypatch.setattr(sampler, "sample", slow_first_sample)
+    monkeypatch.setattr(host, "_publish_local_load", slow_first_publish)
+    monkeypatch.setattr(sampler, "sample", record_sample)
     task = asyncio.create_task(host._resource_publisher_loop())
     try:
         await real_wait_for(done.wait(), timeout=5)
@@ -15394,8 +15401,15 @@ async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires
         "virtual_memory",
         lambda: SimpleNamespace(total=1000, available=500),
     )
+    display_calls = 0
+
+    def fake_display_probe() -> tuple[bool, bool]:
+        nonlocal display_calls
+        display_calls += 1
+        return False, False
+
     monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
-    monkeypatch.setattr(telemetry_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", fake_display_probe)
     # Slow down periodic publish so escalation MUST trigger an immediate write (< 2 s).
     monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
     monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
@@ -15437,6 +15451,7 @@ async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires
                 break
             await asyncio.sleep(0.05)
         assert escalated is not None, "presence escalation did not publish within 2 s"
+        assert display_calls >= 1
         assert escalated["presence"]["signals"]["live_play"] is True
         assert escalated["presence"]["signals"]["live_play_reason"] == "bench.exe"
     finally:
@@ -15461,6 +15476,100 @@ async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires
     assert stale_frame.presence.state == "unknown"
     assert stale_frame.presence.since is None
     _cleanup_host(host)
+
+
+async def test_presence_escalation_publishes_within_2s_while_snapshot_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3/L1: blocking process-tree walk never delays 1 Hz presence escalation > 2 s."""
+    import threading
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 55\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_h3_block", name="h3-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    sampler = _FakeResourceSampler()
+    orig_sample = sampler.sample
+    snapshot_entered = threading.Event()
+    release_snapshot = threading.Event()
+    sample_count = 0
+
+    def blocking_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        nonlocal sample_count
+        sample_count += 1
+        if sample_count == 1:
+            snapshot_entered.set()
+            release_snapshot.wait(timeout=5.0)
+        return orig_sample(**kwargs)
+
+    monkeypatch.setattr(sampler, "sample", blocking_sample)
+    host._resource_sampler = sampler
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        # Wait until process-tree snapshot is actively blocking its worker thread.
+        deadline = time.monotonic() + 3.0
+        while not snapshot_entered.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert snapshot_entered.is_set(), "blocking snapshot did not start"
+
+        # Drop live-play.json WHILE snapshot is still blocked; host-load.json must update <= 2 s.
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "blocked_snap.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated = None
+        while time.monotonic() - t_drop < 1.8:
+            if load_path.exists():
+                data = json.loads(load_path.read_text(encoding="utf-8"))
+                if data.get("presence", {}).get("state") == "live_play":
+                    escalated = data
+                    break
+            await asyncio.sleep(0.05)
+        assert escalated is not None, "blocked snapshot prevented <= 2 s presence escalation"
+        assert not release_snapshot.is_set()
+    finally:
+        release_snapshot.set()
+        await _cancel(run_task)
+        _cleanup_host(host)
 
 
 async def test_posix_publisher_feeds_level_state_only_from_5s_publish_not_snapshot(

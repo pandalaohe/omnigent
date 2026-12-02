@@ -484,7 +484,11 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
             else math.inf
         )
         file_fresh = 0 <= sampled_age <= MAX_READING_AGE_S
-        payload["presence"] = normalize_presence_dict(payload.get("presence"), now=now)
+        payload["presence"] = (
+            normalize_presence_dict(payload.get("presence"), now=now)
+            if file_fresh
+            else unknown_presence_dict()
+        )
         raw_share = payload.get("active_cpu_share")
         payload["active_cpu_share"] = (
             valid_active_cpu_share(raw_share) if file_fresh and raw_share is not None else None

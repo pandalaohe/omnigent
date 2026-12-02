@@ -26,6 +26,7 @@ MIN_STATE_DWELL_S = 60.0
 PRESENCE_MAX_AGE_S = MAX_READING_AGE_S
 LIVE_PLAY_MAX_TTL_S = 60.0
 DEFAULT_ACTIVE_CPU_SHARE = 50.0
+_CLOCK_SUSPEND_SKEW_S = 60.0
 
 _STATE_RANK: dict[PresenceMode, int] = {
     "away": 0,
@@ -103,13 +104,19 @@ def _normalize_signals_dict(raw: object) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     idle = raw.get("user_idle_s")
-    if idle is not None and (
-        isinstance(idle, bool)
-        or not isinstance(idle, (int, float))
-        or not math.isfinite(idle)
-        or float(idle) < 0.0
-    ):
+    idle_out: float | None
+    if idle is None:
+        idle_out = None
+    elif isinstance(idle, bool) or not isinstance(idle, (int, float)):
         return None
+    else:
+        try:
+            idle_f = float(idle)
+        except OverflowError:
+            return None
+        if not math.isfinite(idle_f) or idle_f < 0.0:
+            return None
+        idle_out = idle_f
     disp = raw.get("display_required")
     if disp is not None and not isinstance(disp, bool):
         return None
@@ -123,7 +130,7 @@ def _normalize_signals_dict(raw: object) -> dict[str, Any] | None:
     if reason is not None and not isinstance(reason, str):
         return None
     return {
-        "user_idle_s": float(idle) if idle is not None else None,
+        "user_idle_s": idle_out,
         "display_required": disp,
         "session_locked": locked,
         "live_play": live_play,
@@ -146,7 +153,8 @@ def normalize_presence_dict(raw: object, *, now: float) -> dict[str, Any]:
     if state == "unknown":
         since_out: str | None = None
     else:
-        if _parse_aware_iso(since_raw) is None:
+        since_ts = _parse_aware_iso(since_raw)
+        if since_ts is None or since_ts > reading_ts:
             return unknown_presence_dict()
         since_out = cast(str, since_raw)
     signals = _normalize_signals_dict(raw.get("signals"))
@@ -161,13 +169,18 @@ def normalize_presence_dict(raw: object, *, now: float) -> dict[str, Any]:
 
 
 def valid_active_cpu_share(value: object) -> float | None:
-    """Validate a configured active-state CPU ceiling in ``(0, 100]``."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Validate a configured active-state CPU ceiling in ``(0, 100]`` preserving precision."""
+    if isinstance(value, bool):
         return None
-    val = float(value)
-    if not math.isfinite(val) or not 0.0 < val <= 100.0:
-        return None
-    return round(val, 1)
+    if isinstance(value, int):
+        if not 0 < value <= 100:
+            return None
+        return float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not 0.0 < value <= 100.0:
+            return None
+        return value
+    return None
 
 
 class PresenceState:
@@ -177,8 +190,10 @@ class PresenceState:
         self.state: PresenceMode = "unknown"
         self.since: str | None = None
         self.reading_at: float | None = None
+        self._since_wall: float | None = None
         self._entered_mono: float | None = None
         self._prev_mono: float | None = None
+        self._prev_wall: float | None = None
         self._last_display_active_mono: float | None = None
         self._last_live_play_mono: float | None = None
         self._unknown_since_mono: float | None = None
@@ -186,10 +201,23 @@ class PresenceState:
     def _reset_timers(self) -> None:
         self.state = "unknown"
         self.since = None
+        self.reading_at = None
+        self._since_wall = None
         self._entered_mono = None
         self._last_display_active_mono = None
         self._last_live_play_mono = None
         self._unknown_since_mono = None
+
+    def _enter_state(self, new_state: PresenceMode, now_mono: float, now_wall: float) -> None:
+        self.state = new_state
+        if new_state == "unknown":
+            self.since = None
+            self._since_wall = None
+            self._entered_mono = None
+        else:
+            self.since = utc_iso(now_wall)
+            self._since_wall = now_wall
+            self._entered_mono = now_mono
 
     def step(
         self,
@@ -199,13 +227,32 @@ class PresenceState:
     ) -> tuple[PresenceSnapshot, bool]:
         """Advance presence state by one tick; returns ``(snapshot, state_changed)``."""
         prev_state = self.state
-        if self._prev_mono is not None and now_mono - self._prev_mono > PRESENCE_MAX_AGE_S:
-            # Long stall / suspend-resume gap: drop stale dwell and re-initialize cleanly.
-            self._reset_timers()
+        if self._prev_mono is not None and self._prev_wall is not None:
+            mono_dt = now_mono - self._prev_mono
+            wall_dt = now_wall - self._prev_wall
+            if (
+                mono_dt < 0.0
+                or mono_dt > PRESENCE_MAX_AGE_S
+                or wall_dt > PRESENCE_MAX_AGE_S
+                or (wall_dt - mono_dt) > _CLOCK_SUSPEND_SKEW_S
+                or wall_dt < -_CLOCK_SUSPEND_SKEW_S
+            ):
+                # Suspend/resume (incl. macOS sleep where monotonic pauses), long stall,
+                # or large backward clock jump: drop stale dwell and re-initialize cleanly.
+                self._reset_timers()
 
         self._prev_mono = now_mono
+        self._prev_wall = now_wall
         idle_val = signals.user_idle_s
-        idle_valid = idle_val is not None and math.isfinite(idle_val) and idle_val >= 0.0
+        idle_f: float | None = None
+        if idle_val is not None and not isinstance(idle_val, bool):
+            try:
+                cand = float(idle_val)
+            except (OverflowError, TypeError, ValueError):
+                cand = math.nan
+            if math.isfinite(cand) and cand >= 0.0:
+                idle_f = cand
+        idle_valid = idle_f is not None
         display_active = bool(signals.display_required) and not bool(signals.session_locked)
 
         raw: PresenceMode
@@ -217,13 +264,13 @@ class PresenceState:
         elif not idle_valid:
             raw = "unknown"
         else:
-            assert idle_val is not None
+            assert idle_f is not None
             if display_active:
                 self._last_display_active_mono = now_mono
             quiet_s = (
-                idle_val
+                idle_f
                 if self._last_display_active_mono is None
-                else min(idle_val, max(0.0, now_mono - self._last_display_active_mono))
+                else min(idle_f, max(0.0, now_mono - self._last_display_active_mono))
             )
             raw = "active" if (display_active or quiet_s < AWAY_IDLE_THRESHOLD_S) else "away"
 
@@ -240,9 +287,7 @@ class PresenceState:
                     else max(0.0, now_mono - self._last_live_play_mono)
                 )
                 if lp_quiet >= DEESCALATE_HOLD_S and dwell_s >= MIN_STATE_DWELL_S:
-                    self.state = "unknown"
-                    self.since = None
-                    self._entered_mono = None
+                    self._enter_state("unknown", now_mono, now_wall)
             elif self.state != "unknown":
                 if self._unknown_since_mono is None:
                     self._unknown_since_mono = now_mono
@@ -251,21 +296,15 @@ class PresenceState:
                     or self.reading_at is None
                     or not 0.0 <= now_wall - self.reading_at <= PRESENCE_MAX_AGE_S
                 ):
-                    self.state = "unknown"
-                    self.since = None
-                    self._entered_mono = None
+                    self._enter_state("unknown", now_mono, now_wall)
         else:
             self._unknown_since_mono = None
             self.reading_at = now_wall
             if self.state == "unknown":
-                self.state = raw
-                self.since = utc_iso(now_wall)
-                self._entered_mono = now_mono
+                self._enter_state(raw, now_mono, now_wall)
             elif _STATE_RANK[raw] > _STATE_RANK[self.state]:
                 # Escalate immediately, preempting dwell.
-                self.state = raw
-                self.since = utc_iso(now_wall)
-                self._entered_mono = now_mono
+                self._enter_state(raw, now_mono, now_wall)
             elif _STATE_RANK[raw] < _STATE_RANK[self.state]:
                 dwell_s = (
                     0.0 if self._entered_mono is None else max(0.0, now_mono - self._entered_mono)
@@ -277,13 +316,18 @@ class PresenceState:
                         else max(0.0, now_mono - self._last_live_play_mono)
                     )
                     if lp_quiet >= DEESCALATE_HOLD_S and dwell_s >= MIN_STATE_DWELL_S:
-                        self.state = raw
-                        self.since = utc_iso(now_wall)
-                        self._entered_mono = now_mono
+                        self._enter_state(raw, now_mono, now_wall)
                 elif self.state == "active" and raw == "away" and dwell_s >= MIN_STATE_DWELL_S:
-                    self.state = "away"
-                    self.since = utc_iso(now_wall)
-                    self._entered_mono = now_mono
+                    self._enter_state("away", now_mono, now_wall)
+
+        # Keep since <= reading_at even across small backward NTP wall-clock steps.
+        if (
+            self.state != "unknown"
+            and self.reading_at is not None
+            and (self._since_wall is None or self.reading_at < self._since_wall)
+        ):
+            self._since_wall = self.reading_at
+            self.since = utc_iso(self.reading_at)
 
         snapshot = PresenceSnapshot(
             state=self.state,

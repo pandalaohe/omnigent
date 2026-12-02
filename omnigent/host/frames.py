@@ -5509,19 +5509,24 @@ def _decode_resource_snapshot(msg: _JsonObject) -> HostResourceSnapshotFrame:
 
 
 def _decode_presence(msg: _JsonObject) -> HostPresenceReport | None:
+    """Decode optional additive ``presence``; degrade malformed payloads to ``None``."""
     raw = msg.get("presence")
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("presence must be an object or null")
-    state = _required_str(raw, "state")
-    if state not in PRESENCE_MODES:
-        raise ValueError(f"Unsupported presence state: {state}")
-    since = _optional_nullable_str(raw, "since")
-    reading_at = _optional_nullable_str(raw, "reading_at")
+        return None
+    state = raw.get("state")
+    if not isinstance(state, str) or state not in PRESENCE_MODES:
+        return None
+    since = raw.get("since")
+    if since is not None and not isinstance(since, str):
+        return None
+    reading_at = raw.get("reading_at")
+    if reading_at is not None and not isinstance(reading_at, str):
+        return None
     signals_raw = raw.get("signals")
     if signals_raw is not None and not isinstance(signals_raw, dict):
-        raise ValueError("presence.signals must be an object or null")
+        return None
     return HostPresenceReport(
         state=cast(PresenceMode, state),
         since=since if state != "unknown" else None,
@@ -5531,13 +5536,11 @@ def _decode_presence(msg: _JsonObject) -> HostPresenceReport | None:
 
 
 def _decode_active_cpu_share(msg: _JsonObject) -> float | None:
+    """Decode optional additive ``active_cpu_share``; degrade invalid values to ``None``."""
     raw = msg.get("active_cpu_share")
     if raw is None:
         return None
-    validated = valid_active_cpu_share(raw)
-    if validated is None:
-        raise ValueError(f"Invalid active_cpu_share: {raw!r}")
-    return validated
+    return valid_active_cpu_share(raw)
 
 
 def _decode_resource_gpu(raw: object) -> ResourceGpu | None:

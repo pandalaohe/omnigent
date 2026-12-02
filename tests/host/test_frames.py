@@ -4222,3 +4222,56 @@ def test_resource_snapshot_presence_round_trip_and_base_server_compat() -> None:
     assert isinstance(decoded, HostResourceSnapshotFrame)
     assert decoded.presence == frame.presence
     assert decoded.active_cpu_share == 65.0
+
+
+def test_resource_snapshot_degrades_malformed_optional_presence_and_share() -> None:
+    """M3: malformed optional presence or active_cpu_share degrades to None, never drops frame."""
+    from omnigent.host.frames import (
+        HostPresenceReport,
+        HostResourceSnapshotFrame,
+        LoadLevelReport,
+        ResourceMachine,
+    )
+
+    frame = HostResourceSnapshotFrame(
+        sampled_at="2026-12-02T15:50:00+00:00",
+        interval_s=60,
+        machine=ResourceMachine(
+            cpu_pct=30.0,
+            mem_used=1024,
+            mem_total=2048,
+            disk_used=100,
+            disk_total=200,
+            load1=None,
+        ),
+        processes=[],
+        runner_count=1,
+        sampler_cpu_ms=1.0,
+        monitor_rss_delta=0,
+        load_level=LoadLevelReport("spare", None, "2026-12-02T15:40:00+00:00", 4.0, 5.0, None),
+        presence=HostPresenceReport(
+            state="active",
+            since="2026-12-02T15:40:00+00:00",
+            reading_at="2026-12-02T15:50:00+00:00",
+            signals={"user_idle_s": 1.0, "live_play": False},
+        ),
+        active_cpu_share=60.0,
+    )
+    base_wire = json.loads(encode_host_frame(frame))
+
+    # Corrupt only presence -> frame survives with presence=None and active_cpu_share intact.
+    for bad_presence in ("not-a-dict", {"state": "bogus"}, {"state": "active", "signals": 123}):
+        corrupted = dict(base_wire, presence=bad_presence)
+        decoded = decode_host_frame(json.dumps(corrupted))
+        assert isinstance(decoded, HostResourceSnapshotFrame)
+        assert decoded.presence is None
+        assert decoded.active_cpu_share == 60.0
+        assert decoded.load_level is not None and decoded.load_level.level == "spare"
+
+    # Corrupt only active_cpu_share (incl. huge int) -> frame survives with share=None.
+    for bad_share in (0, -5, "bad", True, 10**400):
+        corrupted = dict(base_wire, active_cpu_share=bad_share)
+        decoded = decode_host_frame(json.dumps(corrupted))
+        assert isinstance(decoded, HostResourceSnapshotFrame)
+        assert decoded.active_cpu_share is None
+        assert decoded.presence is not None and decoded.presence.state == "active"

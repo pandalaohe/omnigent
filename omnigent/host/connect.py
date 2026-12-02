@@ -210,9 +210,9 @@ from omnigent.host.identity import (
     CONFIG_PATH,
     HostIdentity,
     host_config_path,
-    load_active_cpu_share,
     load_elevated_terminals_method,
     load_or_create_host_identity,
+    read_active_cpu_share_status,
 )
 from omnigent.host.load_level import (
     FACTORY_CPU_LINES,
@@ -1679,7 +1679,9 @@ class HostProcess:
         # current interval.
         self._resource_sampler: ResourceSampler | None = None
         self._resource_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._telemetry_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._gpu_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._state_lock = threading.Lock()
         self._gpu_binary: str | None = None
         self._gpu_binary_checked = False
         self._gpu_disabled = False
@@ -6436,6 +6438,9 @@ class HostProcess:
                     # the host must not block shutdown on a sample.
                     self._resource_executor.shutdown(wait=False)
                     self._resource_executor = None
+                if self._telemetry_executor is not None:
+                    self._telemetry_executor.shutdown(wait=False)
+                    self._telemetry_executor = None
                 if self._gpu_executor is not None:
                     self._gpu_executor.shutdown(wait=False)
                     self._gpu_executor = None
@@ -7309,90 +7314,154 @@ class HostProcess:
     async def _resource_publisher_loop(self) -> None:
         """Run 1 Hz telemetry, 5 s local load publish, and 10 s/60 s WS snapshots.
 
-        Deadlines always reschedule from the post-work monotonic clock (never
-        incremental ``+=``), so a slow process-tree walk cannot trigger a
-        catch-up burst of 1 Hz ticks or zero-interval CPU samples. GPU polling
-        runs independently in :meth:`_gpu_poll_loop`.
+        Telemetry ticks and local ``host-load.json`` writes run on a dedicated
+        single-worker ``_telemetry_executor`` (the sole file-write owner) while
+        the heavier process-tree snapshot runs concurrently on
+        ``_resource_executor``. A slow process-tree walk can never delay a 1 Hz
+        presence tick or ``<= 2 s`` local escalation write. Deadlines always
+        reschedule from the post-work monotonic clock so delayed ticks never
+        trigger catch-up bursts. GPU polling runs independently in
+        :meth:`_gpu_poll_loop`.
         """
         loop = asyncio.get_running_loop()
         next_tick = 0.0
         next_publish = 0.0
         next_snapshot = 0.0
         last_snapshot_at = float("-inf")
-        while True:
+        snapshot_task: asyncio.Task[None] | None = None
+        snapshot_urgent = False
+        snapshot_lease_woke = False
+
+        async def _run_one_snapshot(
+            runner_sessions: dict[int, str | None],
+            zygote_pid: int | None,
+            interval_s: int,
+        ) -> None:
+            nonlocal last_snapshot_at, next_snapshot, snapshot_task
+            nonlocal snapshot_urgent, snapshot_lease_woke
             try:
-                now_mono = time.monotonic()
-                if now_mono >= next_tick:
-                    presence_changed = await loop.run_in_executor(
-                        self._resource_executor_for(), self._tick_telemetry
-                    )
-                    now_mono = time.monotonic()
-                    next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
-                    if presence_changed:
-                        # Escalation/transition publishes host-load.json immediately (<= 2 s).
-                        next_publish = 0.0
-                        earliest_push = max(
-                            now_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
-                        )
-                        next_snapshot = min(next_snapshot, earliest_push)
-
-                if now_mono >= next_publish:
-                    level_changed = await loop.run_in_executor(
-                        self._resource_executor_for(), self._publish_local_load
-                    )
-                    now_mono = time.monotonic()
-                    next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
-                    if level_changed:
-                        earliest_push = max(
-                            now_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
-                        )
-                        next_snapshot = min(next_snapshot, earliest_push)
-
-                if now_mono >= next_snapshot:
-                    runner_sessions = {
-                        handle.proc.pid: handle.session_id for handle in self._runners.values()
-                    }
-                    zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
-                    interval = self._resource_interval()
-                    self._resource_latest = await loop.run_in_executor(
-                        self._resource_executor_for(),
-                        self._sample_resource_snapshot,
-                        runner_sessions,
-                        zygote_pid,
-                        int(interval),
-                        False,
-                        False,
-                    )
-                    self._resource_updated.set()
-                    now_mono = time.monotonic()
-                    last_snapshot_at = now_mono
-                    next_snapshot = now_mono + self._resource_interval()
+                latest = await loop.run_in_executor(
+                    self._resource_executor_for(),
+                    self._sample_resource_snapshot,
+                    runner_sessions,
+                    zygote_pid,
+                    interval_s,
+                    False,
+                    False,
+                )
+                self._resource_latest = latest
+                self._resource_updated.set()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _logger.debug("Host resource snapshot sampling failed", exc_info=True)
-                now_mono = time.monotonic()
-                if next_tick <= now_mono:
-                    next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
-                if next_publish <= now_mono:
-                    next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
-                if next_snapshot <= now_mono:
-                    next_snapshot = now_mono + self._resource_interval()
+            finally:
+                done_mono = time.monotonic()
+                last_snapshot_at = done_mono
+                if snapshot_lease_woke:
+                    next_snapshot = done_mono
+                    snapshot_lease_woke = False
+                    snapshot_urgent = False
+                elif snapshot_urgent:
+                    next_snapshot = max(
+                        done_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
+                    )
+                    snapshot_urgent = False
+                else:
+                    next_snapshot = done_mono + self._resource_interval()
+                snapshot_task = None
 
-            now_mono = time.monotonic()
-            next_due = min(next_tick, next_publish, next_snapshot)
-            wait_s = max(0.0, next_due - now_mono)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._resource_wake.wait(), timeout=wait_s)
-            if self._resource_wake.is_set():
-                self._resource_wake.clear()
-                # Fast-sampling lease woke the loop: schedule snapshot now.
-                next_snapshot = time.monotonic()
+        try:
+            while True:
+                try:
+                    now_mono = time.monotonic()
+                    if now_mono >= next_tick:
+                        presence_changed = await loop.run_in_executor(
+                            self._telemetry_executor_for(), self._tick_telemetry
+                        )
+                        now_mono = time.monotonic()
+                        next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
+                        if presence_changed:
+                            # Escalation/transition publishes host-load.json immediately (<= 2 s).
+                            next_publish = 0.0
+                            if snapshot_task is not None:
+                                snapshot_urgent = True
+                            else:
+                                earliest_push = max(
+                                    now_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
+                                )
+                                next_snapshot = min(next_snapshot, earliest_push)
+
+                    if now_mono >= next_publish:
+                        level_changed = await loop.run_in_executor(
+                            self._telemetry_executor_for(), self._publish_local_load
+                        )
+                        now_mono = time.monotonic()
+                        next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                        if level_changed:
+                            if snapshot_task is not None:
+                                snapshot_urgent = True
+                            else:
+                                earliest_push = max(
+                                    now_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
+                                )
+                                next_snapshot = min(next_snapshot, earliest_push)
+
+                    if snapshot_task is None and now_mono >= next_snapshot:
+                        runner_sessions = {
+                            handle.proc.pid: handle.session_id for handle in self._runners.values()
+                        }
+                        zygote_pid = (
+                            self._zygote.unreaped_pid if self._zygote is not None else None
+                        )
+                        interval = int(self._resource_interval())
+                        snapshot_task = asyncio.create_task(
+                            _run_one_snapshot(runner_sessions, zygote_pid, interval),
+                            name="host-resource-snapshot",
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.debug("Host telemetry publisher iteration failed", exc_info=True)
+                    now_mono = time.monotonic()
+                    if next_tick <= now_mono:
+                        next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
+                    if next_publish <= now_mono:
+                        next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                    if snapshot_task is None and next_snapshot <= now_mono:
+                        next_snapshot = now_mono + self._resource_interval()
+
+                now_mono = time.monotonic()
+                next_due = (
+                    min(next_tick, next_publish)
+                    if snapshot_task is not None
+                    else min(next_tick, next_publish, next_snapshot)
+                )
+                wait_s = max(0.0, next_due - now_mono)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._resource_wake.wait(), timeout=wait_s)
+                if self._resource_wake.is_set():
+                    self._resource_wake.clear()
+                    # Fast-sampling lease woke the loop: schedule snapshot immediately.
+                    if snapshot_task is not None:
+                        snapshot_lease_woke = True
+                    else:
+                        next_snapshot = time.monotonic()
+        finally:
+            if snapshot_task is not None and not snapshot_task.done():
+                snapshot_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await snapshot_task
+            if self._telemetry_executor is not None:
+                self._telemetry_executor.shutdown(wait=False)
+                self._telemetry_executor = None
 
     def _step_presence(self, now_mono: float, now_wall: float) -> bool:
         user_idle_s = self._telemetry.refresh_user_idle()
         display_required, session_locked = read_display_required_and_lock()
-        live_play, live_play_reason, _ = self._live_play_cache.read(data_dir(), now=now_wall)
+        live_play, live_play_reason, _ = self._live_play_cache.read(
+            data_dir(), now=now_wall, now_mono=now_mono
+        )
         snapshot, changed = self._presence_state.step(
             now_mono,
             now_wall,
@@ -7404,29 +7473,61 @@ class HostProcess:
                 live_play_reason=live_play_reason,
             ),
         )
-        self._presence_snapshot = snapshot
-        self._presence_reading_at = self._presence_state.reading_at
+        with self._state_lock:
+            self._presence_snapshot = snapshot
+            self._presence_reading_at = self._presence_state.reading_at
         return changed
 
     def _current_active_cpu_share(self) -> float:
         cfg_path = host_config_path(self._config_path)
+        lock = getattr(self, "_state_lock", None)
         try:
             st = cfg_path.stat()
             stat_key: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
         except OSError:
-            self._active_cpu_share_stat = None
-            self._active_cpu_share_value = DEFAULT_ACTIVE_CPU_SHARE
+            if lock is not None:
+                with lock:
+                    self._active_cpu_share_stat = None
+                    self._active_cpu_share_value = DEFAULT_ACTIVE_CPU_SHARE
+            else:
+                self._active_cpu_share_stat = None
+                self._active_cpu_share_value = DEFAULT_ACTIVE_CPU_SHARE
             return DEFAULT_ACTIVE_CPU_SHARE
-        if stat_key != getattr(self, "_active_cpu_share_stat", None):
-            self._active_cpu_share_value = load_active_cpu_share(cfg_path)
-            self._active_cpu_share_stat = stat_key
-        return getattr(self, "_active_cpu_share_value", DEFAULT_ACTIVE_CPU_SHARE)
+        if lock is not None:
+            with lock:
+                if stat_key == getattr(self, "_active_cpu_share_stat", None):
+                    return getattr(self, "_active_cpu_share_value", DEFAULT_ACTIVE_CPU_SHARE)
+        elif stat_key == getattr(self, "_active_cpu_share_stat", None):
+            return getattr(self, "_active_cpu_share_value", DEFAULT_ACTIVE_CPU_SHARE)
+        try:
+            share, cacheable = read_active_cpu_share_status(cfg_path)
+        except Exception:
+            _logger.warning(
+                "Unexpected error reading %s for host.active_cpu_share; using default",
+                cfg_path,
+                exc_info=True,
+            )
+            share, cacheable = DEFAULT_ACTIVE_CPU_SHARE, False
+        if lock is not None:
+            with lock:
+                self._active_cpu_share_value = share
+                self._active_cpu_share_stat = stat_key if cacheable else None
+        else:
+            self._active_cpu_share_value = share
+            self._active_cpu_share_stat = stat_key if cacheable else None
+        return share
 
     def _resolved_presence_report(self, now_wall: float) -> HostPresenceReport | None:
-        pres_snap = getattr(self, "_presence_snapshot", None)
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                pres_snap = getattr(self, "_presence_snapshot", None)
+                pres_read = getattr(self, "_presence_reading_at", None)
+        else:
+            pres_snap = getattr(self, "_presence_snapshot", None)
+            pres_read = getattr(self, "_presence_reading_at", None)
         if pres_snap is None:
             return None
-        pres_read = getattr(self, "_presence_reading_at", None)
         if pres_snap.state != "unknown" and (
             pres_read is None or not 0.0 <= now_wall - pres_read <= PRESENCE_MAX_AGE_S
         ):
@@ -7438,6 +7539,16 @@ class HostProcess:
             signals=pres_snap.signals.to_dict(),
         )
 
+    def _add_tick_cpu_ms(self, elapsed_ms: float) -> None:
+        if elapsed_ms <= 0.0:
+            return
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                self._tick_cpu_ms += elapsed_ms
+        elif hasattr(self, "_tick_cpu_ms"):
+            self._tick_cpu_ms += elapsed_ms
+
     def _tick_telemetry(self) -> bool:
         started = time.thread_time()
         try:
@@ -7446,7 +7557,7 @@ class HostProcess:
             self._telemetry.tick_1hz(now_mono, now_wall)
             return self._step_presence(now_mono, now_wall)
         finally:
-            self._tick_cpu_ms += max(0.0, (time.thread_time() - started) * 1000.0)
+            self._add_tick_cpu_ms((time.thread_time() - started) * 1000.0)
 
     def _gpu_executor_for(self) -> concurrent.futures.ThreadPoolExecutor:
         executor = self._gpu_executor
@@ -7577,12 +7688,14 @@ class HostProcess:
                 telemetry_reading_at=snap.reading_at,
                 use_cpu_basis=not IS_POSIX,
             )
-            self._load_report = report
-            self._load_report_reading_at = (
+            report_reading_at = (
                 self._cpu_load_state.reading_at
                 if report.basis == "cpu"
                 else self._load_state.reading_at
             )
+            with self._state_lock:
+                self._load_report = report
+                self._load_report_reading_at = report_reading_at
             reading_at = (
                 snap.reading_at
                 if snap.reading_at is not None
@@ -7612,7 +7725,7 @@ class HostProcess:
                 return report.level != "unknown"
             return (previous.level, previous.reason) != (report.level, report.reason)
         finally:
-            self._tick_cpu_ms += max(0.0, (time.thread_time() - started) * 1000.0)
+            self._add_tick_cpu_ms((time.thread_time() - started) * 1000.0)
 
     def _build_load_report(
         self,
@@ -7766,10 +7879,16 @@ class HostProcess:
             # Publisher loop already classified from the shared telemetry reading
             # and fed POSIX LevelState buckets; reuse that report unless its
             # underlying reading has expired past MAX_READING_AGE_S.
-            report = self._load_report
+            lock = getattr(self, "_state_lock", None)
+            if lock is not None:
+                with lock:
+                    report = self._load_report
+                    reading_at = getattr(self, "_load_report_reading_at", None)
+            else:
+                report = self._load_report
+                reading_at = getattr(self, "_load_report_reading_at", None)
             if report is not None and report.level != "unknown":
                 now = time.time()
-                reading_at = getattr(self, "_load_report_reading_at", None)
                 if reading_at is None:
                     if report.basis == "cpu":
                         cpu_state = getattr(self, "_cpu_load_state", None)
@@ -7791,7 +7910,6 @@ class HostProcess:
                         cpu_new_session=report.cpu_new_session,
                         decision_cpu_pct=None,
                     )
-                    self._load_report = report
             frame.load_level = report
             now_p = time.time()
             frame.presence = HostProcess._resolved_presence_report(self, now_p)
@@ -7874,11 +7992,29 @@ class HostProcess:
                     active_cpu_share=active_cpu_share,
                 )
         text = encode_host_frame(frame)
-        accumulated = getattr(self, "_tick_cpu_ms", 0.0)
-        if hasattr(self, "_tick_cpu_ms"):
-            self._tick_cpu_ms = 0.0
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                accumulated = getattr(self, "_tick_cpu_ms", 0.0)
+                if hasattr(self, "_tick_cpu_ms"):
+                    self._tick_cpu_ms = 0.0
+        else:
+            accumulated = getattr(self, "_tick_cpu_ms", 0.0)
+            if hasattr(self, "_tick_cpu_ms"):
+                self._tick_cpu_ms = 0.0
         sampler.last_cpu_ms = accumulated + max(0.0, (time.thread_time() - started) * 1000.0)
         return text
+
+    def _telemetry_executor_for(self) -> concurrent.futures.ThreadPoolExecutor:
+        """Return the single-worker executor for 1 Hz telemetry and local publishing."""
+        executor = self._telemetry_executor
+        if executor is None:
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="host-telemetry-publisher",
+            )
+            self._telemetry_executor = executor
+        return executor
 
     def _resource_executor_for(self) -> concurrent.futures.ThreadPoolExecutor:
         """Return the single-worker executor that owns the sampler thread."""

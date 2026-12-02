@@ -357,3 +357,60 @@ def test_host_load_json_and_text_include_presence_and_active_cpu_share(
     res_stale = runner.invoke(cli, ["host", "load", "--json"])
     assert res_stale.exit_code == 0
     assert json.loads(res_stale.output)["presence"]["state"] == "unknown"
+
+
+def test_host_load_cli_gates_presence_on_file_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: expired file (stale sampled_at) degrades nested presence even if reading_at is fresh."""
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    now = time.time()
+    load_path = tmp_path / "run" / "host-load.json"
+    load_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_iso = datetime.fromtimestamp(now - 300, UTC).isoformat()
+    fresh_iso = datetime.fromtimestamp(now - 1, UTC).isoformat()
+    payload = {
+        "schema_version": 2,
+        "schema": 2,
+        "host_id": "11111111111111111111111111111111",
+        "sampled_at": stale_iso,
+        "reading_at": stale_iso,
+        "cpu_count": 16,
+        "cpu_pct": {"10s": 10.0, "60s": 10.0},
+        "load1": None,
+        "load_equiv": None,
+        "estimate": False,
+        "load_per_core": None,
+        "mem_pct": 40.0,
+        "level_basis": "cpu",
+        "level": "spare",
+        "reason": None,
+        "since": stale_iso,
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+        "lines_synced_at": None,
+        "gpu": None,
+        "user_idle_s": 1.0,
+        "active_cpu_share": 60.0,
+        "presence": {
+            "state": "active",
+            "since": fresh_iso,
+            "reading_at": fresh_iso,
+            "signals": {
+                "user_idle_s": 1.0,
+                "display_required": False,
+                "session_locked": False,
+                "live_play": False,
+                "live_play_reason": None,
+            },
+        },
+        "path": str(load_path),
+    }
+    load_path.write_text(json.dumps(payload), encoding="utf-8")
+    res = CliRunner().invoke(cli, ["host", "load", "--json"])
+    assert res.exit_code == 3
+    parsed = json.loads(res.output)
+    assert parsed["presence"]["state"] == "unknown"
+    assert parsed["active_cpu_share"] is None

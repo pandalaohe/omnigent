@@ -107,35 +107,50 @@ def load_elevated_terminals_method(path: Path) -> Literal["sudo", "windows_ssh"]
     return method if elevated_method_supported(method) else None
 
 
+def read_active_cpu_share_status(path: Path | None = None) -> tuple[float, bool]:
+    """Read ``host.active_cpu_share`` returning ``(share, cacheable)``.
+
+    Transient ``OSError`` failures return ``cacheable=False`` so callers retry
+    on the next tick; decode/YAML/value errors fall back to
+    :data:`DEFAULT_ACTIVE_CPU_SHARE` with ``cacheable=True`` so telemetry keeps
+    publishing without repeating warnings until the file changes.
+    """
+    resolved = host_config_path(path)
+    if not resolved.exists():
+        return DEFAULT_ACTIVE_CPU_SHARE, False
+    try:
+        with resolved.open(encoding="utf-8") as stream:
+            config = yaml.safe_load(stream) or {}
+    except OSError:
+        _logger.warning("Could not read %s for host.active_cpu_share; using default", resolved)
+        return DEFAULT_ACTIVE_CPU_SHARE, False
+    except (UnicodeError, yaml.YAMLError, ValueError, OverflowError):
+        _logger.warning("Could not parse %s for host.active_cpu_share; using default", resolved)
+        return DEFAULT_ACTIVE_CPU_SHARE, True
+    host = config.get("host") if isinstance(config, dict) else None
+    raw = host.get("active_cpu_share") if isinstance(host, dict) else None
+    if raw is None:
+        return DEFAULT_ACTIVE_CPU_SHARE, True
+    validated = valid_active_cpu_share(raw)
+    if validated is None:
+        _logger.warning(
+            "Invalid host.active_cpu_share %.64r in %s; falling back to %.1f%%",
+            raw,
+            resolved,
+            DEFAULT_ACTIVE_CPU_SHARE,
+        )
+        return DEFAULT_ACTIVE_CPU_SHARE, True
+    return validated, True
+
+
 def load_active_cpu_share(path: Path | None = None) -> float:
     """Read the configured fixed active-state CPU ceiling (default 50.0 %).
 
     Reads ``host.active_cpu_share`` from ``config.yaml``; missing, unreadable,
     or invalid values fall back to :data:`DEFAULT_ACTIVE_CPU_SHARE`.
     """
-    resolved = host_config_path(path)
-    if not resolved.exists():
-        return DEFAULT_ACTIVE_CPU_SHARE
-    try:
-        with resolved.open(encoding="utf-8") as stream:
-            config = yaml.safe_load(stream) or {}
-    except (OSError, yaml.YAMLError):
-        _logger.warning("Could not parse %s for host.active_cpu_share; using default", resolved)
-        return DEFAULT_ACTIVE_CPU_SHARE
-    host = config.get("host") if isinstance(config, dict) else None
-    raw = host.get("active_cpu_share") if isinstance(host, dict) else None
-    if raw is None:
-        return DEFAULT_ACTIVE_CPU_SHARE
-    validated = valid_active_cpu_share(raw)
-    if validated is None:
-        _logger.warning(
-            "Invalid host.active_cpu_share %r in %s; falling back to %.1f%%",
-            raw,
-            resolved,
-            DEFAULT_ACTIVE_CPU_SHARE,
-        )
-        return DEFAULT_ACTIVE_CPU_SHARE
-    return validated
+    share, _ = read_active_cpu_share_status(path)
+    return share
 
 
 def _validated_host_id(host_id: str, *, source: str, remedy: str) -> str:

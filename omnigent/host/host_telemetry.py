@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -119,6 +120,7 @@ class HostTelemetrySampler:
     """1 Hz whole-machine CPU/memory ring plus bounded GPU and user-idle state."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._prev_cpu: tuple[float, float] | None = None
         self._last_cpu_mono: float | None = None
         # Each item is ``(end_mono, cpu_pct, dt_s)``; weighted by interval overlap.
@@ -141,53 +143,64 @@ class HostTelemetrySampler:
         gaps longer than :data:`MAX_READING_AGE_S` or inconsistent counter
         deltas rebaseline cleanly instead of fabricating clamped readings.
         """
-        if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
-            return
+        with self._lock:
+            if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
+                return
+        cpu_reading: tuple[float, float] | None = None
         try:
-            busy, total = cpu_busy_total(psutil.cpu_times())
+            cpu_reading = cpu_busy_total(psutil.cpu_times())
         except Exception:
             _logger.debug("host telemetry could not read machine CPU", exc_info=True)
-        else:
-            prev_cpu = self._prev_cpu
-            prev_mono = self._last_cpu_mono
-            self._prev_cpu = (busy, total)
-            self._last_cpu_mono = now_mono
-            if prev_cpu is not None and prev_mono is not None:
-                dt = now_mono - prev_mono
-                if dt > MAX_READING_AGE_S:
-                    # Suspend/resume or long stall past staleness: clear stale
-                    # history and rebaseline rather than filling 60 s from one delta.
-                    self._cpu_samples.clear()
-                else:
-                    busy_delta = busy - prev_cpu[0]
-                    total_delta = total - prev_cpu[1]
-                    if (
-                        dt > 0.0
-                        and total_delta > 0.0
-                        and -1e-6 <= busy_delta <= total_delta + 1e-6
-                    ):
-                        pct = max(0.0, min(100.0, busy_delta / total_delta * 100.0))
-                        self._cpu_samples.append((now_mono, pct, dt))
-                        self._reading_at = now_wall
-        self._prune_cpu(now_mono)
-        self._mem_sampled = True
+        mem_used = 0
+        mem_total = 0
+        mem_pct: float | None = None
         try:
             memory = psutil.virtual_memory()
             mem_total = int(memory.total)
             if mem_total <= 0:
-                self._mem_used = 0
-                self._mem_total = 0
-                self._mem_pct = None
+                mem_used = 0
+                mem_total = 0
+                mem_pct = None
             else:
                 mem_used = max(0, mem_total - int(memory.available))
-                self._mem_used = mem_used
-                self._mem_total = mem_total
-                self._mem_pct = round(mem_used / mem_total * 100.0, 2)
+                mem_pct = round(mem_used / mem_total * 100.0, 2)
         except Exception:
             _logger.debug("host telemetry could not read memory", exc_info=True)
-            self._mem_used = 0
-            self._mem_total = 0
-            self._mem_pct = None
+            mem_used = 0
+            mem_total = 0
+            mem_pct = None
+
+        with self._lock:
+            if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
+                return
+            if cpu_reading is not None:
+                busy, total = cpu_reading
+                prev_cpu = self._prev_cpu
+                prev_mono = self._last_cpu_mono
+                self._prev_cpu = (busy, total)
+                self._last_cpu_mono = now_mono
+                if prev_cpu is not None and prev_mono is not None:
+                    dt = now_mono - prev_mono
+                    if dt > MAX_READING_AGE_S:
+                        # Suspend/resume or long stall past staleness: clear stale
+                        # history and rebaseline rather than filling 60 s from one delta.
+                        self._cpu_samples.clear()
+                    else:
+                        busy_delta = busy - prev_cpu[0]
+                        total_delta = total - prev_cpu[1]
+                        if (
+                            dt > 0.0
+                            and total_delta > 0.0
+                            and -1e-6 <= busy_delta <= total_delta + 1e-6
+                        ):
+                            pct = max(0.0, min(100.0, busy_delta / total_delta * 100.0))
+                            self._cpu_samples.append((now_mono, pct, dt))
+                            self._reading_at = now_wall
+            self._prune_cpu(now_mono)
+            self._mem_sampled = True
+            self._mem_used = mem_used
+            self._mem_total = mem_total
+            self._mem_pct = mem_pct
 
     def record_gpu_sample(self, now_mono: float, sample: GpuSnapshot | None) -> None:
         """Append one GPU reading (or prune stale readings when *sample* is ``None``)."""
@@ -200,27 +213,37 @@ class HostTelemetrySampler:
 
     def refresh_user_idle(self) -> float | None:
         """Refresh and return seconds since last user keyboard/mouse input."""
-        self._user_idle_s = read_user_idle_seconds()
-        return self._user_idle_s
+        idle = read_user_idle_seconds()
+        with self._lock:
+            self._user_idle_s = idle
+        return idle
 
     def snapshot(self, now_mono: float) -> TelemetrySnapshot:
         """Compute current rolling CPU means, memory, fresh GPU summary, and idle."""
-        self._prune_cpu(now_mono)
-        cpu_10s, _ = self._window_mean(now_mono, _CPU_WINDOW_SHORT_S)
-        cpu_60s, covered_60s = self._window_mean(now_mono, _CPU_WINDOW_LONG_S)
+        with self._lock:
+            self._prune_cpu(now_mono)
+            cpu_10s, _ = self._window_mean(now_mono, _CPU_WINDOW_SHORT_S)
+            cpu_60s, covered_60s = self._window_mean(now_mono, _CPU_WINDOW_LONG_S)
+            sample_count = len(self._cpu_samples)
+            mem_used = self._mem_used
+            mem_total = self._mem_total
+            mem_pct = self._mem_pct
+            reading_at = self._reading_at
+            user_idle_s = self._user_idle_s
+            mem_sampled = self._mem_sampled
         gpu = self._gpu_summary(now_mono)
         return TelemetrySnapshot(
             cpu_pct_10s=cpu_10s,
             cpu_pct_60s=cpu_60s,
-            cpu_sample_count=len(self._cpu_samples),
+            cpu_sample_count=sample_count,
             cpu_covered_s=covered_60s,
-            mem_used=self._mem_used,
-            mem_total=self._mem_total,
-            mem_pct=self._mem_pct,
-            reading_at=self._reading_at,
+            mem_used=mem_used,
+            mem_total=mem_total,
+            mem_pct=mem_pct,
+            reading_at=reading_at,
             gpu=gpu,
-            user_idle_s=self._user_idle_s,
-            mem_sampled=self._mem_sampled,
+            user_idle_s=user_idle_s,
+            mem_sampled=mem_sampled,
         )
 
     def _prune_cpu(self, now_mono: float) -> None:
@@ -792,16 +815,27 @@ class LivePlayHookCache:
     """Stat-cached reader for the optional ``run/host-status.d/live-play.json`` hook.
 
     Never creates or cleans ``run/host-status.d/``. Reuses the hardened lstat /
-    opened-fd fstat reader and re-evaluates ``expires_at`` against ``now`` on
-    every 1 Hz call even on a stat cache hit.
+    opened-fd fstat reader, retries transient I/O errors on the next tick,
+    caches parse/schema misses per stat key, and anchors each accepted hook
+    version to a monotonic expiry deadline so backward wall-clock steps cannot
+    revive expired entries.
     """
 
     def __init__(self) -> None:
         self._stat_key: tuple[str, int, int, int, int] | None = None
-        self._cached: tuple[float, str | None, str | None] | None = None
+        # ``(deadline_mono, expires_ts, reason, since)`` for an accepted version;
+        # ``None`` when cached as invalid or latched expired.
+        self._cached: tuple[float, float, str | None, str | None] | None = None
 
-    def read(self, data_dir: Path, *, now: float) -> tuple[bool, str | None, str | None]:
+    def read(
+        self,
+        data_dir: Path,
+        *,
+        now: float,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str | None, str | None]:
         """Return ``(active, reason, since)`` for a fresh ``live-play.json`` hook."""
+        mono = time.monotonic() if now_mono is None else now_mono
         hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
         hook_path = hook_dir / _LIVE_PLAY_HOOK_FILE
         try:
@@ -834,21 +868,32 @@ class LivePlayHookCache:
         if key == self._stat_key:
             if self._cached is None:
                 return False, None, None
-            expires_ts, reason, since = self._cached
-            if 0.0 < expires_ts - now <= LIVE_PLAY_MAX_TTL_S:
+            deadline_mono, expires_ts, reason, since = self._cached
+            if mono < deadline_mono and now < expires_ts:
                 return True, reason, since
+            # Latch expired for this stat key so a backward wall-clock jump cannot revive it.
+            self._cached = None
             return False, None, None
 
         try:
             raw_bytes = _read_bounded_regular_file(hook_path, max_bytes=STATUS_HOOK_MAX_BYTES)
-            if raw_bytes is None:
-                self._stat_key = None
-                self._cached = None
-                return False, None, None
+        except Exception:
+            _logger.debug("transient error reading live-play status hook", exc_info=True)
+            # Never cache a transient I/O error as a permanent miss for this stat key.
+            self._stat_key = None
+            self._cached = None
+            return False, None, None
+
+        if raw_bytes is None:
+            self._stat_key = None
+            self._cached = None
+            return False, None, None
+
+        try:
             payload = json.loads(raw_bytes.decode("utf-8"))
             validated = validate_status_hook_dict("live-play", payload, now=now)
         except Exception:
-            _logger.debug("ignoring unreadable live-play status hook", exc_info=True)
+            _logger.debug("ignoring malformed live-play status hook", exc_info=True)
             self._stat_key = key
             self._cached = None
             return False, None, None
@@ -863,14 +908,15 @@ class LivePlayHookCache:
             self._stat_key = key
             self._cached = None
             return False, None, None
-        if not 0.0 < expires_ts - now <= LIVE_PLAY_MAX_TTL_S:
+        ttl_s = expires_ts - now
+        if not 0.0 < ttl_s <= LIVE_PLAY_MAX_TTL_S:
             _logger.debug(
                 "ignoring live-play status hook with out-of-range TTL (%.1f s)",
-                expires_ts - now,
+                ttl_s,
             )
             self._stat_key = key
             self._cached = None
             return False, None, None
         self._stat_key = key
-        self._cached = (expires_ts, validated.reason, validated.since)
+        self._cached = (mono + ttl_s, expires_ts, validated.reason, validated.since)
         return True, validated.reason, validated.since

@@ -550,3 +550,308 @@ def test_normalize_presence_dict_degrades_stale_or_invalid_to_unknown() -> None:
 
     assert normalize_presence_dict(None, now=now)["state"] == "unknown"
     assert normalize_presence_dict({"state": "bogus"}, now=now)["state"] == "unknown"
+
+
+def test_active_cpu_share_preserves_small_positive_precision_end_to_end(
+    tmp_path: Path,
+) -> None:
+    """H1: small positive share (0.04) keeps precision through config, file, CLI, and wire."""
+    from omnigent.host.frames import (
+        HostResourceSnapshotFrame,
+        ResourceMachine,
+        decode_host_frame,
+        encode_host_frame,
+    )
+    from omnigent.host.load_level import read_local_load
+    from omnigent.host.presence import valid_active_cpu_share
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 0.04\n", encoding="utf-8")
+    share = load_active_cpu_share(cfg)
+    assert share == pytest.approx(0.04)
+    assert valid_active_cpu_share(share) == pytest.approx(0.04)
+
+    frame = HostResourceSnapshotFrame(
+        sampled_at="2026-12-02T15:50:00+00:00",
+        interval_s=60,
+        machine=ResourceMachine(
+            cpu_pct=10.0,
+            mem_used=512,
+            mem_total=1024,
+            disk_used=10,
+            disk_total=20,
+            load1=None,
+        ),
+        processes=[],
+        runner_count=0,
+        sampler_cpu_ms=0.5,
+        monitor_rss_delta=0,
+        active_cpu_share=share,
+    )
+    decoded = decode_host_frame(encode_host_frame(frame))
+    assert isinstance(decoded, HostResourceSnapshotFrame)
+    assert decoded.active_cpu_share == pytest.approx(0.04)
+
+    now = 1_800_000_000.0
+    load_path = tmp_path / "run" / "host-load.json"
+    load_path.parent.mkdir(parents=True, exist_ok=True)
+    load_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "schema": 2,
+                "host_id": "11111111111111111111111111111111",
+                "sampled_at": _utc_iso(now),
+                "reading_at": _utc_iso(now),
+                "cpu_count": 8,
+                "cpu_pct": {"10s": 10.0, "60s": 10.0},
+                "load1": None,
+                "load_equiv": None,
+                "estimate": False,
+                "load_per_core": None,
+                "mem_pct": 50.0,
+                "level_basis": "cpu",
+                "level": "spare",
+                "reason": None,
+                "since": _utc_iso(now - 30),
+                "lines": {"heavy": 4.0, "new_session": 5.0},
+                "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+                "lines_synced_at": None,
+                "gpu": None,
+                "user_idle_s": 0.0,
+                "active_cpu_share": share,
+                "presence": {
+                    "state": "active",
+                    "since": _utc_iso(now - 30),
+                    "reading_at": _utc_iso(now),
+                    "signals": None,
+                },
+                "path": str(load_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload, fresh = read_local_load(load_path, now=now)
+    assert fresh is True
+    assert payload["active_cpu_share"] == pytest.approx(0.04)
+
+
+def test_invalid_config_utf8_and_huge_int_fallback_without_breaking_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H2: invalid UTF-8 and huge YAML int fall back to 50.0 without aborting telemetry."""
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+
+    # Invalid UTF-8 bytes.
+    cfg.write_bytes(b"\xff\xfe\x80\x81host:\n  active_cpu_share: 60\n")
+    assert load_active_cpu_share(cfg) == DEFAULT_ACTIVE_CPU_SHARE
+
+    # Huge YAML integer that would raise OverflowError on float().
+    cfg.write_text(f"host:\n  active_cpu_share: {'9' * 400}\n", encoding="utf-8")
+    assert load_active_cpu_share(cfg) == DEFAULT_ACTIVE_CPU_SHARE
+
+    # Start host with valid config, then corrupt config.yaml mid-run (bad UTF-8 and huge int).
+    cfg.write_text("host:\n  active_cpu_share: 60\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_h2_test", name="h2-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    cfg.write_bytes(b"\xff\xfeinvalid-utf8")
+    host._publish_local_load()
+    load_path = tmp_path / "run" / "host-load.json"
+    assert load_path.exists()
+    published = json.loads(load_path.read_text(encoding="utf-8"))
+    assert published["active_cpu_share"] == DEFAULT_ACTIVE_CPU_SHARE
+
+    # Huge YAML integer mid-run also falls back to 50.0 without aborting publish or snapshot.
+    from omnigent.host.frames import HostResourceSnapshotFrame, decode_host_frame
+
+    cfg.write_text(f"host:\n  active_cpu_share: {'9' * 400}\n", encoding="utf-8")
+    host._publish_local_load()
+    published_huge = json.loads(load_path.read_text(encoding="utf-8"))
+    assert published_huge["active_cpu_share"] == DEFAULT_ACTIVE_CPU_SHARE
+    snap_frame = decode_host_frame(
+        host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+    )
+    assert isinstance(snap_frame, HostResourceSnapshotFrame)
+    assert snap_frame.active_cpu_share == DEFAULT_ACTIVE_CPU_SHARE
+
+
+def test_presence_resets_on_mac_sleep_and_backward_wall_clock_step() -> None:
+    """M1: paused monotonic across sleep resets live_play; backward wall keeps since<=reading."""
+    state = PresenceState()
+    t_mono, t_wall = 1000.0, 1_800_000_000.0
+
+    # Enter live_play before sleep.
+    snap, _ = state.step(
+        t_mono,
+        t_wall,
+        PresenceSignals(
+            user_idle_s=0.0,
+            display_required=True,
+            session_locked=False,
+            live_play=True,
+            live_play_reason="demo.exe",
+        ),
+    )
+    assert snap.state == "live_play"
+
+    # Simulate macOS sleep: monotonic advances only +1 s while wall clock advances +600 s.
+    snap, _ = state.step(
+        t_mono + 1.0,
+        t_wall + 600.0,
+        PresenceSignals(
+            user_idle_s=600.0,
+            display_required=False,
+            session_locked=False,
+            live_play=False,
+        ),
+    )
+    assert snap.state == "away"
+
+    # Backward wall-clock step: since must never be later than reading_at.
+    state2 = PresenceState()
+    snap_a, _ = state2.step(
+        2000.0,
+        1_800_000_500.0,
+        PresenceSignals(
+            user_idle_s=0.0, display_required=False, session_locked=False, live_play=False
+        ),
+    )
+    assert snap_a.state == "active"
+    snap_b, _ = state2.step(
+        2001.0,
+        1_800_000_380.0,
+        PresenceSignals(
+            user_idle_s=1.0, display_required=False, session_locked=False, live_play=False
+        ),
+    )
+    assert snap_b.state == "active"
+    assert snap_b.since is not None and snap_b.reading_at is not None
+    assert datetime.fromisoformat(snap_b.since) <= datetime.fromisoformat(snap_b.reading_at)
+
+    # normalize_presence_dict must reject inconsistent since > reading_at.
+    bad_order = {
+        "state": "active",
+        "since": _utc_iso(1_800_000_500.0),
+        "reading_at": _utc_iso(1_800_000_400.0),
+        "signals": None,
+    }
+    assert normalize_presence_dict(bad_order, now=1_800_000_405.0)["state"] == "unknown"
+
+
+def test_live_play_hook_monotonic_deadline_prevents_clock_rollback_revival(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1: backward wall-clock step cannot revive an expired live-play hook."""
+    import time as time_mod
+
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    t0 = 1_800_000_000.0
+    (hook_dir / "live-play.json").write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": "game.exe",
+                "since": _utc_iso(t0 - 2),
+                "expires_at": _utc_iso(t0 + 30),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mono_now = [500.0]
+    monkeypatch.setattr(time_mod, "monotonic", lambda: mono_now[0])
+
+    cache = host_telemetry.LivePlayHookCache()
+    assert cache.read(tmp_path, now=t0)[0] is True
+
+    # Advance past expiry (+35 s).
+    mono_now[0] = 535.0
+    assert cache.read(tmp_path, now=t0 + 35.0) == (False, None, None)
+
+    # Wall clock steps backward to t0 + 10 s: expired hook version MUST NOT revive.
+    mono_now[0] = 536.0
+    assert cache.read(tmp_path, now=t0 + 10.0) == (False, None, None)
+
+
+def test_live_play_hook_retries_transient_io_error_but_caches_parse_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: transient OSError on read retries next tick; parse failure caches per stat key."""
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    hook = hook_dir / "live-play.json"
+    now = 1_800_000_000.0
+    hook.write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": "retry.exe",
+                "since": _utc_iso(now - 2),
+                "expires_at": _utc_iso(now + 30),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_read = host_telemetry._read_bounded_regular_file
+    calls = 0
+
+    def flaky_read(path: Path, *, max_bytes: int) -> bytes | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise PermissionError("transient sharing violation")
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(host_telemetry, "_read_bounded_regular_file", flaky_read)
+    cache = host_telemetry.LivePlayHookCache()
+    assert cache.read(tmp_path, now=now) == (False, None, None)
+    # Same unchanged file (identical stat key) must retry and succeed on next tick.
+    active, reason, _ = cache.read(tmp_path, now=now + 1.0)
+    assert active is True
+    assert reason == "retry.exe"
+    assert calls == 2
+
+    # Corrupt file: read succeeds, JSON parse fails -> cached miss without re-reading.
+    hook.write_text("{corrupt-json", encoding="utf-8")
+    parse_calls = 0
+
+    def counting_read(path: Path, *, max_bytes: int) -> bytes | None:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(host_telemetry, "_read_bounded_regular_file", counting_read)
+    assert cache.read(tmp_path, now=now + 2.0) == (False, None, None)
+    assert cache.read(tmp_path, now=now + 3.0) == (False, None, None)
+    assert parse_calls == 1
+
+
+def test_normalize_presence_dict_contains_signal_numeric_overflow() -> None:
+    """M3: oversized integer in signals.user_idle_s fails open without OverflowError."""
+    now = 1_800_000_000.0
+    huge_payload = {
+        "state": "active",
+        "since": _utc_iso(now - 10),
+        "reading_at": _utc_iso(now - 1),
+        "signals": {
+            "user_idle_s": 10**400,
+            "display_required": False,
+            "session_locked": False,
+            "live_play": False,
+            "live_play_reason": None,
+        },
+    }
+    assert normalize_presence_dict(huge_payload, now=now)["state"] == "unknown"
