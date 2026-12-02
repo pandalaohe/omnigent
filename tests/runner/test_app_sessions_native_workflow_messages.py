@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -2587,6 +2588,36 @@ async def test_compaction_item_in_history_expands_and_discards_prior() -> None:
         "_convert_raw_items_to_input didn't discard items before the compaction boundary."
     )
     assert "old reply" not in all_texts, "Pre-compaction assistant message leaked through."
+
+
+def test_resource_events_are_skipped_without_unknown_type_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Expected resource bookkeeping stays out of replay without an unknown-type WARN."""
+    from omnigent.runner.session_history import build_session_history
+
+    history = build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id={},
+        _persist_cancellation_items=AsyncMock(),
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    items = [
+        {"id": "resource_1", "type": "resource_event", "data": {}},
+        {"id": "future_1", "type": "future_unknown", "data": {}},
+        {"id": "message_1", "type": "message", "role": "user", "content": []},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
+        converted = history.convert_raw_items_to_input(items)
+
+    assert [item["id"] for item in converted] == ["message_1"]
+    warnings = [record for record in caplog.records if "skipped" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "future_unknown" in warnings[0].getMessage()
+    assert "resource_event" not in warnings[0].getMessage()
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -51,7 +52,10 @@ from omnigent.server.auth import (
 )
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.oidc import mint_session_token
-from omnigent.server.routes.terminal_attach import create_terminal_attach_router
+from omnigent.server.routes.terminal_attach import (
+    _shuttle_ws_frames,
+    create_terminal_attach_router,
+)
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
@@ -455,6 +459,38 @@ class _FakeRunnerWSFactory:
                 return None
 
         return _CM(self._conn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "close_error",
+    [
+        WebSocketDisconnect(),
+        RuntimeError("Unexpected ASGI message 'websocket.send' after websocket.close"),
+    ],
+    ids=["disconnect", "asgi-send-after-close"],
+)
+async def test_shuttle_ws_frames_browser_close_is_not_a_task_crash(
+    caplog: pytest.LogCaptureFixture, close_error: Exception
+) -> None:
+    """Runner output racing a closed browser is ordinary teardown, not a proxy crash."""
+
+    class _Browser:
+        async def receive(self) -> dict[str, object]:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def send_text(self, _message: str) -> None:
+            raise close_error
+
+    class _Runner:
+        async def recv(self) -> str:
+            return "terminal output"
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.terminal_attach"):
+        await _shuttle_ws_frames(_Browser(), _Runner())  # type: ignore[arg-type]
+
+    assert "terminal-attach proxy: task crashed" not in caplog.text
 
 
 async def test_attach_terminal_rejects_unauthorized_user_before_runner_proxy() -> None:

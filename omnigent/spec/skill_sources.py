@@ -43,6 +43,8 @@ from omnigent.spec.types import AgentSpec, SkillSpec
 
 _log = logging.getLogger(__name__)
 
+_PLUGIN_NOT_DIRECTORY_WARNED_PATHS: set[str] = set()
+
 _SKILL_FAMILIES = frozenset({"claude", "codex", "cursor", "pi", "antigravity", "devin"})
 
 # The bare ``antigravity`` harness is the in-process Gemini SDK executor, NOT the
@@ -725,9 +727,14 @@ def _plugin_install_paths(
                 )
                 continue
             if not is_dir:
-                _log.warning(
-                    "Skipping entry for plugin %r: installPath %r is not a directory", key, path
-                )
+                path_key = str(resolved)
+                if path_key not in _PLUGIN_NOT_DIRECTORY_WARNED_PATHS:
+                    _PLUGIN_NOT_DIRECTORY_WARNED_PATHS.add(path_key)
+                    _log.warning(
+                        "Skipping entry for plugin %r: installPath %r is not a directory",
+                        key,
+                        path,
+                    )
                 continue
             out[key] = resolved
             break

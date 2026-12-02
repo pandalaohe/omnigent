@@ -1285,6 +1285,7 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
 
+    caplog.set_level(logging.INFO)
     sessions_module._runner_relay_tasks.clear()
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)
@@ -1326,6 +1327,8 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
         assert record.attributes["intentional_stop"] is True
         assert record.attributes["cached_session_status"] is None
         assert record.attributes["decision"] == "intentional_stop"
+        assert record.levelno == logging.INFO
+        assert record.exc_info is None
 
         # No durable runner_disconnected label persists, so snapshots and
         # child summaries stay clean.
@@ -2458,6 +2461,7 @@ async def test_relay_stays_quiet_when_runner_leaves_an_idle_session(
         "omnigent.server.routes._sessions.orchestration.RUNNER_DISCONNECT_GRACE_S",
         0.0,
     )
+    caplog.set_level(logging.INFO)
     sessions_module._runner_relay_tasks.clear()
     gate = asyncio.Event()
     frames = [
@@ -2509,6 +2513,8 @@ async def test_relay_stays_quiet_when_runner_leaves_an_idle_session(
         assert record.attributes["intentional_stop"] is False
         assert record.attributes["cached_session_status"] == "idle"
         assert record.attributes["decision"] == "idle_no_failure"
+        assert record.levelno == logging.INFO
+        assert record.exc_info is None
     finally:
         gate.set()
         if collector is not None:

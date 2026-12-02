@@ -630,6 +630,40 @@ def test_claude_provider_tolerates_missing_files(
     assert out == []  # no plugins, empty host walk → no crash
 
 
+def test_claude_provider_warns_once_per_missing_plugin_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stale installPath is diagnosed once per process, not on every scan."""
+    from omnigent.spec import skill_sources
+
+    monkeypatch.setattr(skill_sources, "_PLUGIN_NOT_DIRECTORY_WARNED_PATHS", set(), raising=False)
+    home = tmp_path / "home"
+    plugins = home / ".claude" / "plugins"
+    plugins.mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"stale@mkt": True}})
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    caplog.set_level(logging.WARNING, logger="omnigent.spec.skill_sources")
+
+    def use_missing_version(version: str) -> None:
+        missing = plugins / "cache" / "mkt" / "stale" / version
+        (plugins / "installed_plugins.json").write_text(
+            json.dumps({"version": 2, "plugins": {"stale@mkt": [{"installPath": str(missing)}]}})
+        )
+
+    use_missing_version("1.0.0")
+    assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+    assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+    warnings = [record for record in caplog.records if "is not a directory" in record.getMessage()]
+    assert len(warnings) == 1
+
+    use_missing_version("1.0.1")
+    assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native") == []
+    warnings = [record for record in caplog.records if "is not a directory" in record.getMessage()]
+    assert len(warnings) == 2
+
+
 def test_claude_provider_tolerates_malformed_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

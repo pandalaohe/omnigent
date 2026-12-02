@@ -990,7 +990,7 @@ async def test_second_archive_cannot_replace_unresolved_fence_for_another_root(
 
 @pytest.mark.parametrize("uncertain", [False, True])
 async def test_safe_cleanup_fence_distinguishes_host_refusal_from_uncertain_result(
-    db_uri: str, uncertain: bool
+    db_uri: str, uncertain: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     HostStore(db_uri).upsert_on_connect(_HOST_ID, "lease-test", RESERVED_USER_LOCAL)
     store = SqlAlchemyConversationStore(db_uri)
@@ -1035,6 +1035,14 @@ async def test_safe_cleanup_fence_distinguishes_host_refusal_from_uncertain_resu
     if uncertain:
         with pytest.raises(OmnigentError, match="Worktree removal is unresolved"):
             await store.delete_conversation(archived.id)
+    else:
+        warnings = [
+            record
+            for record in caplog.records
+            if "Best-effort worktree removal" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is None
 
 
 async def test_old_host_archive_refusal_leaves_no_fence_or_remove_rpc(

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -14264,11 +14265,13 @@ async def _relay_runner_stream(
                 decision = "idle_no_failure"
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
-            _logger.warning(
+            expected_disconnect = decision in {"intentional_stop", "idle_no_failure"}
+            _logger.log(
+                logging.INFO if expected_disconnect else logging.WARNING,
                 "Relay: runner transport lost for session=%s (%s)",
                 session_id,
                 decision,
-                exc_info=True,
+                exc_info=None if expected_disconnect else True,
                 extra=debug_event(
                     "runner_stream_disconnected",
                     session_id=session_id,

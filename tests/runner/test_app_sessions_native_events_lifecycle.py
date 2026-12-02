@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
@@ -1646,6 +1647,45 @@ async def test_codex_native_model_options_returns_503_until_bridge_state_exists(
         "error": "codex_native_model_options_failed",
         "detail": "Codex-native model options are not ready yet.",
     }
+
+
+@pytest.mark.asyncio
+async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry() -> None:
+    """A warming Pi runtime yields an empty catalog for the server's bounded retry."""
+    rows = [{"id": "model-a", "displayName": "Model A"}]
+    calls: list[str] = []
+
+    async def runtime_options(session_id: str) -> list[dict[str, object]]:
+        calls.append(session_id)
+        if len(calls) == 1:
+            raise RuntimeError("runtime is warming")
+        return rows
+
+    app = FastAPI()
+    model_option_routes.register_model_option_routes(
+        app,
+        _claude_model_options_rows={},
+        _codex_native_model_options=AsyncMock(),
+        _opencode_native_model_options=AsyncMock(),
+        _resolve_session_agent_spec=AsyncMock(return_value=None),
+        _resolve_session_claude_launch_config=AsyncMock(return_value=None),
+        _resolve_session_skills=AsyncMock(return_value=[]),
+        _session_cursor_model_names={},
+        _session_harness_name=lambda _session_id: "pi",
+        _session_spec_cache={},
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        _runtime_model_options=runtime_options,
+    )
+
+    async with _runner_client(app) as client:
+        pending = await client.get("/v1/sessions/conv_pi_warming/model-options")
+        ready = await client.get("/v1/sessions/conv_pi_warming/model-options")
+
+    assert pending.status_code == 200, pending.text
+    assert pending.json() == {"models": []}
+    assert ready.status_code == 200, ready.text
+    assert calls == ["conv_pi_warming", "conv_pi_warming"]
+    assert ready.json() == {"models": rows}
 
 
 @pytest.mark.asyncio

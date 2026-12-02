@@ -402,7 +402,9 @@ def register_model_option_routes(
             try:
                 return JSONResponse(content={"models": await _runtime_model_options(session_id)})
             except (httpx.HTTPError, RuntimeError):
-                return JSONResponse(status_code=503, content={"models": []})
+                # The server treats an empty catalog as not-ready and retries
+                # with bounded backoff; a 503 here also reaches direct callers.
+                return JSONResponse(content={"models": []})
         if harness == "claude-native":
             return await get_session_claude_model_options(session_id)
         if harness in ("codex-native", "opencode-native"):
