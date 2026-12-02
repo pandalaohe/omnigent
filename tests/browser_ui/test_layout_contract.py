@@ -27,30 +27,34 @@ _SETTINGS = {
     "account": ("Account", "Sign out"),
     "admin": ("Admin settings", "Nested agent destinations"),
     "agents": ("Agents", "No custom agents yet."),
+    "alerts": ("Alerts & approvals", "Approvals & Questions"),
     "api-keys": ("API keys", "No API keys yet."),
     "appearance": ("Appearance", "Interface typography"),
     "archived": ("Archived sessions", "No archived sessions match."),
     "browser": ("Browser", "Your recently visited pages will appear here."),
     "cli": ("Local CLI", "CLI status is unavailable."),
-    "general": ("General", "Approvals & Questions"),
+    "general": ("General", "Composer"),
     "git": ("Git", "Worktrees"),
     "import": ("Import sessions", "Import from a machine"),
     "instructions": ("Startup prompts", "Route total"),
     "integrations": ("Sandbox Integrations", "Connect GitHub"),
     "mcp": ("MCP", "No managed services are available for your account."),
     "members": ("Members", "No members yet."),
+    "mobile-controls": ("Mobile controls", "Show key bar on this page"),
     "model-providers": (
         "Model providers",
         "No model providers yet. Add a provider to get started.",
     ),
+    "multi-session": ("Multi-session", "Save session choice"),
     "policies": (
         "Global Policies",
         "No global policies configured. Add one to apply it to all sessions.",
     ),
     "sharing": ("Session sharing", "Sharing mode"),
-    "shortcuts": ("Keyboard shortcuts", "Show key bar on this page"),
+    "shortcuts": ("Keyboard shortcuts", "Click a shortcut to record."),
     "system": ("System", "Usage telemetry"),
     "updates": ("Updates", "Update settings are unavailable."),
+    "usage": ("Usage & boards", "Compact progress"),
 }
 
 
@@ -179,8 +183,10 @@ def test_settings_layout(
             "enabled_connections": ["mcp", "github"],
             "api_keys_available": True,
             "sibling_sessions": True,
+            "usage_board_enabled": section == "usage",
+            "task_board_enabled": section == "usage",
             "telemetry": {"enabled": False, "locked": False, "source": "default"},
-            "features": {},
+            "features": {"session_peer_messaging": section == "multi-session"},
         },
     )
     browser_contract.json(
@@ -302,6 +308,50 @@ def test_settings_layout(
               entries: {"agent-sdk": {label: "XS", borderColor: "#ca8a04", textColor: "theme"}},
             }));
         """)
+    if section == "multi-session":
+        browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
+        browser_contract.json(
+            "/v1/me/preferences/keep_warm/convert",
+            {
+                "layers": {
+                    "corner": {},
+                    "hosts": {"": {}},
+                    "agents": {},
+                    "cells": {},
+                    "hostWins": {},
+                },
+                "already": True,
+            },
+            method="POST",
+        )
+    if section == "usage":
+        browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
+        browser_contract.json("/v1/me/usage", {"generated_at": 1_780_000_000, "accounts": []})
+        browser_contract.json(
+            "/v1/me/usage/pricing-baseline",
+            {
+                "revision": 1,
+                "defaults": {
+                    "schema_version": 1,
+                    "default_discount": "1",
+                    "display_currency": "USD",
+                    "fx_to_display": {"USD": "1"},
+                },
+                "cards": [],
+                "price_overrides": [],
+                "current_prices": {},
+            },
+        )
+        browser_contract.json(
+            "/v1/me/usage/analysis",
+            {"generated_at": 1_780_000_000, "pool_catalog": [], "pools": [], "rows": []},
+        )
+        browser_contract.json(
+            "/v1/me/usage/price-source",
+            {"source": "builtin", "can_edit": False, "model_count": 0, "fetched_at": None},
+        )
+        browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+        browser_contract.json("/v1/me/tasks", {"entries": []})
     if section in {"browser", "cli", "updates"}:
         page.add_init_script(
             "window.omnigentDesktop = {kind: 'electron', browserOpenOrNavigate() {}}"
@@ -340,7 +390,45 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "usage":
+        expect(main.get_by_role("table", name="Context limits", exact=True)).to_be_visible(
+            timeout=5_000
+        )
+        expect(
+            main.get_by_test_id("settings-group-usage-settings").get_by_role(
+                "switch", name="Usage board", exact=True
+            )
+        ).to_be_visible(timeout=5_000)
+        expect(
+            main.get_by_test_id("settings-group-task-board").get_by_role(
+                "switch", name="Show Task board", exact=True
+            )
+        ).to_be_visible(timeout=5_000)
+    if section == "multi-session" and width == 390:
+        tablist = main.get_by_role("tablist", name="Multi-session view")
+        expect(tablist).to_be_visible(timeout=5_000)
+        assert tablist.evaluate("el => el.scrollWidth > el.clientWidth")
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert_layout(main, f"settings-{section}", Path(output_path))
+    if section == "multi-session":
+        for tab_id, group_testid in (
+            ("session-collab", "settings-group-session-collab"),
+            ("parent-sessions", "settings-group-parent-sessions"),
+            ("child-sessions", "settings-group-child-sessions"),
+            ("keep-warm", "settings-group-keep-warm"),
+        ):
+            tab = main.get_by_test_id(f"multi-session-tab-{tab_id}")
+            tab.scroll_into_view_if_needed()
+            tab.click()
+            expect(tab).to_have_attribute("aria-selected", "true")
+            expect(main.get_by_test_id(group_testid)).to_be_visible(timeout=5_000)
+            if tab_id == "keep-warm":
+                expect(
+                    main.get_by_role("table", name="Keep-warm by agent and host")
+                ).to_be_visible(timeout=5_000)
+            if width == 390:
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            assert_layout(main, f"settings-multi-session-{tab_id}", Path(output_path))
     if section == "agents":
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")

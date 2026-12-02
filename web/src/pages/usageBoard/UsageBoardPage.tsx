@@ -49,7 +49,7 @@ export function UsageBoardPage() {
   const account = accounts.find((item) => item.id === selected);
   const settings = account
     ? boardPath(usageAccountSubpagePath(account.id, "settings"))
-    : "/settings/general#usage-settings";
+    : "/settings/usage#usage-settings";
   const reads = useOverviewCostReads(account?.id, accounts.length > 0);
   const shown = account ? [account] : accounts;
   const selectedRange = overviewRange(search.get("range"));

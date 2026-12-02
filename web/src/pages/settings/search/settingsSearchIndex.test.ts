@@ -65,6 +65,9 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  sessionCollab: true,
+  usageBoard: true,
+  taskBoard: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -82,6 +85,9 @@ const HIDDEN: SettingsAvailability = {
   sessionTitleInstructions: false,
   floatingPanes: false,
   proactiveAgent: false,
+  sessionCollab: false,
+  usageBoard: false,
+  taskBoard: false,
 };
 
 const targets = settingsSearchTargets(

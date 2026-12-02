@@ -231,64 +231,43 @@ export const GLOBAL_SHORTCUT_ENTRIES = settingsEntryFamily({
     shortcut === "show" ? GLOBAL_SHORTCUT_ENTRY : FLOATING_COMPOSER_SHORTCUT_ENTRY,
 });
 
-export const LINK_PERMISSION_CHOICES = [
-  { value: "", label: "Host default" },
-  { value: "ask", label: "Ask" },
-  { value: "plan", label: "Plan" },
-  { value: "accept-edits", label: "Accept edits" },
-  { value: "auto", label: "Auto" },
-] as const;
-
-const EDITING_LIMIT_SCOPE = { states: ["editing a limit scope"] } as const;
-
-export const SESSION_CHOICE_ENTRY = settingsEntry({
-  id: "session-choice",
+export const VOICE_INPUT_ENTRY = settingsEntry({
+  id: "voice-input",
   section: "general",
-  label: "Session choice",
-  description: "Choose agents, permission tiers and running limits for new sessions.",
+  label: "Voice input",
+  description: "Speech-to-text provider, word list and cleanup instructions for voice dictation.",
+  keywords: ["voice", "speech", "dictation", "microphone", "transcription", "cleanup"],
+  focus: "speechSource",
   parts: {
-    linkPermission: "Link permission tier",
-    addGroup: "Add group cap",
-    addMember: "+ Add member",
-    removeMember: "Remove member",
-    clearReserve: "Clear reserve fields",
-    groupMaximum: "Group max running",
-    scopeAgent: "Limit scope agent",
-    scopeHost: "Limit scope host",
-    scopeModel: "Limit scope model",
+    speechSource: "Speech source",
   },
-  partChoices: { linkPermission: LINK_PERMISSION_CHOICES.map((choice) => choice.label) },
-  nameTemplates: {
-    removeMember: { before: "Remove member " },
-    scopeAgent: { before: "", after: " agent" },
-    scopeHost: { before: "", after: " host" },
-    scopeModel: { before: "", after: " model" },
+  partChoices: {
+    speechSource: ["Built-in · server first", "Built-in · browser first", "Third-party provider"],
   },
-  overlays: {
-    scopeAgent: { runtimeChoices: {} },
-    scopeHost: { runtimeChoices: {} },
-    scopeModel: { runtimeChoices: {} },
-  },
-  presence: {
-    linkPermission: { states: ["editing a link"] },
-    addGroup: { states: ["session choice open"] },
-    addMember: { states: ["editing a group"] },
-    removeMember: { states: ["group has several members"] },
-    clearReserve: { states: ["group has reserve fields"] },
-    groupMaximum: { states: ["editing a group"] },
-    scopeAgent: EDITING_LIMIT_SCOPE,
-    scopeHost: EDITING_LIMIT_SCOPE,
-    scopeModel: EDITING_LIMIT_SCOPE,
+});
+
+export const SESSION_POLLING_ENTRY = settingsEntry({
+  id: "session-polling",
+  section: "general",
+  label: "Polling window",
+  description:
+    "Limits polling by recent session activity and controls background and Goal session ordering.",
+  keywords: ["poll", "polling", "window", "background", "goal", "sessions", "navigation"],
+  focus: "window",
+  parts: {
+    window: "Polling window",
+    background: "Deprioritize background and Goal sessions while polling",
   },
 });
 
 export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
+  VOICE_INPUT_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
-  SESSION_CHOICE_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  SESSION_POLLING_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   ADMIN_VIEW_ENTRY,

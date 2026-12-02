@@ -223,4 +223,33 @@ describe("SoundAlertSettings", () => {
     expect(stored()?.levels.done.sound).toBe("pop");
     expect(deviceStored()?.systemSounds?.done).toBeUndefined();
   });
+
+  it("keeps the Quiet hours switch beside its label and places time inputs on their own labelled row", () => {
+    render(<SoundAlertSettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Quiet hours" });
+    const start = screen.getByLabelText("Quiet hours start");
+    const end = screen.getByLabelText("Quiet hours end");
+
+    const toggleRow = toggle.closest('[data-slot="setting-row"]');
+    const windowRow = start.closest('[data-slot="setting-row"]');
+    expect(toggleRow).not.toBeNull();
+    expect(windowRow).not.toBeNull();
+    expect(toggleRow).not.toBe(windowRow);
+    expect(within(toggleRow as HTMLElement).getByText("Quiet hours")).toBeInTheDocument();
+    expect(within(toggleRow as HTMLElement).queryByLabelText("Quiet hours start")).toBeNull();
+    expect(within(windowRow as HTMLElement).getByText("Quiet hours window")).toBeInTheDocument();
+    expect(within(windowRow as HTMLElement).getByLabelText("Quiet hours end")).toBe(end);
+
+    const beforeEnabled = toggle.getAttribute("aria-checked") === "true";
+    fireEvent.click(toggle);
+    fireEvent.change(start, { target: { value: "23:00" } });
+    fireEvent.change(end, { target: { value: "07:30" } });
+    const saved = JSON.parse(localStorage.getItem(SOUND_ALERTS_STORAGE_KEY) ?? "{}");
+    expect(saved.quietHours).toEqual({
+      enabled: !beforeEnabled,
+      start: "23:00",
+      end: "07:30",
+    });
+  });
 });

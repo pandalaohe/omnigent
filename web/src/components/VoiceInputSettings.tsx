@@ -24,6 +24,12 @@ import {
   saveVoiceInputSettings,
   testVoiceModel,
 } from "@/lib/voiceInputApi";
+import { VOICE_INPUT_ENTRY } from "@/pages/settings/search/catalog/general";
+import {
+  settingsControlProps,
+  type SettingsControlProps,
+} from "@/pages/settings/search/settingsControl";
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 
 const rowClass = "grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-ui";
 const controlClass = "w-full min-w-0 max-w-64";
@@ -35,6 +41,8 @@ function SettingsSelect({
   onChange,
   options,
   disabled = false,
+  controlProps,
+  overlayProps,
 }: {
   label: string;
   name?: string;
@@ -42,6 +50,8 @@ function SettingsSelect({
   onChange: (value: string) => void;
   options: { value: string; label: string; disabled?: boolean }[];
   disabled?: boolean;
+  controlProps?: SettingsControlProps;
+  overlayProps?: ReturnType<typeof settingsOverlayProps>;
 }) {
   const id = useId();
   return (
@@ -70,10 +80,10 @@ function SettingsSelect({
           }
           disabled={disabled}
         >
-          <SelectTrigger id={id} aria-label={name} className={controlClass}>
+          <SelectTrigger id={id} aria-label={name} {...controlProps} className={controlClass}>
             <SelectValue />
           </SelectTrigger>
-          <SelectContent position="popper" align="start">
+          <SelectContent position="popper" align="start" {...overlayProps}>
             {options.map((option) => (
               <SelectItem
                 key={option.value || "__empty"}
@@ -259,6 +269,8 @@ export function VoiceInputSettings() {
         <SettingsSelect
           label="Speech to text"
           name="Speech source"
+          controlProps={settingsControlProps(VOICE_INPUT_ENTRY, "speechSource")}
+          overlayProps={settingsOverlayProps(VOICE_INPUT_ENTRY, "speechSource")}
           value={draft.speech_source}
           disabled={disabled}
           options={[

@@ -2547,7 +2547,7 @@ export function TaskBoardRoutes({
             ) : (
               <>
                 <h2>{t("board.empty")}</h2>
-                <Link {...boardExitProps()} to="/settings/general#task-board-settings">
+                <Link {...boardExitProps()} to="/settings/usage#task-board-settings">
                   {t("sources.openSettings")}
                 </Link>
               </>

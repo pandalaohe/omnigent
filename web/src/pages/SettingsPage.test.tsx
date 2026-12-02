@@ -22,6 +22,7 @@ import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCorne
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import type * as UseCommentsModule from "@/hooks/useComments";
@@ -43,6 +44,7 @@ import * as host from "@/lib/host";
 import * as adminView from "@/lib/adminView";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { UPDATE_MODE_ENTRY } from "@/pages/settings/search/catalog/updates";
+import { EMPTY_CHOICE } from "@/pages/settings/sessionChoice/sessionChoiceData";
 import { settingsDescriptionId } from "@/pages/settings/search/settingsControl";
 import { useSettingsAvailability } from "@/pages/settings/search/useSettingsAvailability";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
@@ -62,6 +64,7 @@ import { expectSettingsPages } from "@/test/settingsPaging";
 import {
   DEFAULT_USAGE_CONTEXT_PREFERENCES,
   usageContextLevelKey,
+  usageContextSourceKey,
   writeUsageContextPreferences,
 } from "@/lib/usageContextPreferences";
 
@@ -196,6 +199,7 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
 vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof UseConversationsModule>();
   return {
+    ...actual,
     PROJECT_LABEL_KEY: "omni_project",
     ARCHIVE_LOCK_LABEL_KEY: "omnigent.archive_locked",
     // The Archived view drives the visible list from this hook; filter on the
@@ -351,9 +355,9 @@ vi.mock("@/components/ui/select", async () => {
 vi.mock("@/components/ContextUsageSettings", async (importOriginal) => {
   const actual = await importOriginal<typeof ContextUsageModule>();
   return {
-    ContextUsageSettings: () =>
+    ContextUsageSettings: (props: Parameters<typeof actual.ContextUsageSettings>[0]) =>
       mocks.realContextUsage ? (
-        <actual.ContextUsageSettings />
+        <actual.ContextUsageSettings {...props} />
       ) : (
         <div data-testid="context-usage-settings">
           Context source and overrides
@@ -438,14 +442,16 @@ function renderPage(path = "/settings", navigation?: ReactNode) {
   const view = render(
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <Embed>
-          <MemoryRouter initialEntries={[path]}>
-            <SettingsPage />
-            <LocationProbe />
-            {navigation}
-            <AdminViewSearchProbe />
-          </MemoryRouter>
-        </Embed>
+        <SidebarDataProvider identityReady={false}>
+          <Embed>
+            <MemoryRouter initialEntries={[path]}>
+              <SettingsPage />
+              <LocationProbe />
+              {navigation}
+              <AdminViewSearchProbe />
+            </MemoryRouter>
+          </Embed>
+        </SidebarDataProvider>
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -528,10 +534,13 @@ beforeEach(() => {
   mocks.hosts = [];
   mocks.archivedFilters = undefined;
   mocks.authenticatedFetch.mockReset();
-  // Default: `/v1/me` reports no worktree location preference, so sections
-  // that don't opt into a fixture still mount the control in its ready state.
-  mocks.authenticatedFetch.mockResolvedValue(
-    new Response(JSON.stringify({ preferences: { settings: {} } }), { status: 200 }),
+  // Default: `/v1/me` reports no worktree location preference and `/v1/model-connections`
+  // returns an empty list, so sections that don't opt into a fixture mount cleanly.
+  mocks.authenticatedFetch.mockImplementation(
+    async () =>
+      new Response(JSON.stringify({ connections: [], preferences: { settings: {} } }), {
+        status: 200,
+      }),
   );
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
 });
@@ -583,18 +592,27 @@ describe("Import sessions", () => {
 });
 
 it.each(["#child-sessions", "#child-idle"])(
-  "opens the child settings fold from %s",
+  "opens the child sessions tab from %s and redirects from General",
   async (hash) => {
     mocks.sessionCollabEnabled = true;
-    renderPage(`/settings/general${hash}`);
-    const group = screen.getByTestId("settings-group-sessions");
-    expect(
-      within(group)
-        .getAllByText(/^(Session choice|Session collaboration|Child sessions|Keep-warm)$/, {
-          selector: "summary",
-        })
-        .map((node) => node.textContent),
-    ).toEqual(["Session choice", "Session collaboration", "Child sessions", "Keep-warm"]);
+    renderPage(`/settings/general${hash}`, <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        `/settings/multi-session${hash}`,
+      ),
+    );
+    expect(screen.getAllByRole("tab").map((node) => node.textContent)).toEqual([
+      "Session choice",
+      "Session collaboration",
+      "Parent sessions",
+      "Child sessions",
+      "Keep-warm",
+    ]);
+    expect(screen.getByRole("tab", { name: "Child sessions" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const group = screen.getByTestId("settings-group-child-sessions");
     const opening = within(group).getByRole("region", { name: "Opening" });
     const checkins = within(group).getByRole("region", { name: "Check-ins" });
     const offline = within(group).getByRole("region", { name: "Offline hosts" });
@@ -604,10 +622,11 @@ it.each(["#child-sessions", "#child-idle"])(
     expect(within(checkins).getByTestId("child-idle-settings")).toBeVisible();
     expect(within(offline).getByRole("spinbutton", { name: /Archive children/ })).toHaveValue(0);
     expect(screen.getAllByRole("spinbutton", { name: /Archive children/ })).toHaveLength(1);
+    expect(within(group).queryByTestId("open-subagents-in-panel-toggle")).toBeNull();
   },
 );
 
-it("scrolls to legacy child check-ins after mounting the target during same-page navigation and history", async () => {
+it("scrolls to legacy child check-ins after redirecting during same-page navigation and history", async () => {
   const scrolled: Element[] = [];
   vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
     scrolled.push(this);
@@ -618,7 +637,6 @@ it("scrolls to legacy child check-ins after mounting the target during same-page
   const checkins = await screen.findByRole("region", { name: "Check-ins" });
   await waitFor(() => expect(scrolled).toContain(checkins));
   fireEvent.click(screen.getByRole("button", { name: "Clear hash" }));
-  fireEvent.click(screen.getByText("Child sessions", { selector: "summary" }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Check-ins" })).toBeNull());
   scrolled.length = 0;
   fireEvent.click(screen.getByRole("button", { name: "History back" }));
@@ -964,7 +982,7 @@ describe("SettingsPage", () => {
     expect(await screen.findByTestId("background-session-titles-toggle")).toBeChecked();
   });
 
-  it("keeps the real Sessions host matrix outside the ordinary group width cap", async () => {
+  it("keeps the real Keep-warm host matrix outside the ordinary group width cap", async () => {
     mocks.hosts = [
       { host_id: "h1", name: "Hawk" },
       { host_id: "h2", name: "Owl" },
@@ -1001,8 +1019,7 @@ describe("SettingsPage", () => {
       expect(
         within(table).getByRole("columnheader", { name: new RegExp(hostLabel) }),
       ).toBeInTheDocument();
-    expect(table.closest('[data-testid="settings-group-sessions"]')).toHaveClass("max-w-none");
-    expect(screen.getByTestId("settings-group-composer")).toHaveClass("max-w-2xl");
+    expect(table.closest('[data-testid="settings-group-keep-warm"]')).toHaveClass("max-w-none");
   });
 
   it("keeps the nested saved-context matrix outside the ordinary group width cap", async () => {
@@ -1033,7 +1050,7 @@ describe("SettingsPage", () => {
             name: new RegExp(`^Edit ${agentName}, all computers:`),
           }),
         ).toBeInTheDocument();
-      expect(table.closest('[data-testid="settings-group-display-usage"]')).toHaveClass(
+      expect(table.closest('[data-testid="settings-group-context-usage"]')).toHaveClass(
         "max-w-none",
       );
     } finally {
@@ -1068,8 +1085,8 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY)).toBe("off");
   });
 
-  it("opens sub-agents full screen by default and persists the panel setting", async () => {
-    renderPage("/settings/general#child-sessions");
+  it("opens sub-agents full screen by default in General Sessions and persists the panel setting", async () => {
+    renderPage("/settings/general");
     const toggle = await screen.findByTestId("open-subagents-in-panel-toggle");
     expect(screen.getByTestId("settings-group-sessions")).toContainElement(toggle);
     expect(toggle).toHaveAccessibleName("Open sub-agents in the Workspace panel");
@@ -1253,8 +1270,9 @@ describe("SettingsPage", () => {
     renderPage("/settings/context-usage");
     const toggle = await screen.findByTestId("compact-progress-indicator-toggle");
 
-    expect(screen.getByRole("heading", { name: "Display & usage" })).toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveTextContent("/settings/general");
+    expect(screen.getByRole("heading", { name: "Usage & boards" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Context limits" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("/settings/usage");
     expect(screen.getByTestId("context-usage-settings")).toHaveTextContent(
       "Context source and overrides",
     );
@@ -1279,20 +1297,25 @@ describe("SettingsPage", () => {
     expect(screen.queryByTestId("cli-retention-settings")).toBeNull();
   });
 
-  it("keeps polling and mobile controls together under shortcuts", () => {
+  it("places polling in General Sessions and Mobile controls in its own section", async () => {
     const shortcuts = renderPage("/settings/shortcuts");
     expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
-    expect(screen.getByTestId("session-navigation-settings")).toBeInTheDocument();
-    expect(screen.getByLabelText("Show key bar on this page")).toBeInTheDocument();
+    expect(screen.queryByTestId("session-navigation-settings")).toBeNull();
+    expect(screen.queryByLabelText("Show key bar on this page")).toBeNull();
     shortcuts.unmount();
 
-    const navigation = renderPage("/settings/navigation");
-    expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+    const navigation = renderPage("/settings/navigation", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/general#session-polling",
+      ),
+    );
+    expect(screen.getByRole("heading", { name: "General" })).toBeInTheDocument();
     expect(screen.getByTestId("session-navigation-settings")).toBeInTheDocument();
     navigation.unmount();
 
     renderPage("/settings/mobile-controls");
-    expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Mobile controls" })).toBeInTheDocument();
     expect(screen.getByLabelText("Show key bar on this page")).toBeInTheDocument();
   });
 
@@ -2545,24 +2568,32 @@ describe("SettingsPage", () => {
     );
   });
 
-  it("keeps Open at latest in General Sessions and polling options beneath their shortcut", () => {
+  it("places Open at latest and the full polling block in General Sessions, outside Shortcuts", () => {
     const general = renderPage("/settings/general");
+    const sessions = screen.getByTestId("settings-group-sessions");
     expect(
-      within(screen.getByTestId("settings-group-sessions")).getByRole("switch", {
+      within(sessions).getByRole("switch", {
         name: "Scroll to the bottom when opening a session",
       }),
     ).toBeVisible();
-    expect(screen.queryByLabelText("Polling window")).toBeNull();
+    expect(within(sessions).getByLabelText("Polling window")).toBeVisible();
+    expect(
+      within(sessions).getByRole("switch", {
+        name: "Deprioritize background and Goal sessions while polling",
+      }),
+    ).toBeVisible();
     general.unmount();
+
     renderPage("/settings/shortcuts");
     fireEvent.change(screen.getByRole("searchbox", { name: "Search shortcuts" }), {
       target: { value: "Poll sessions" },
     });
+    expect(screen.queryByLabelText("Polling window")).toBeNull();
     expect(
-      within(screen.getByTestId("shortcut-editor-row-pollSessions")).getByLabelText(
-        "Polling window",
-      ),
-    ).toBeVisible();
+      screen.queryByRole("switch", {
+        name: "Deprioritize background and Goal sessions while polling",
+      }),
+    ).toBeNull();
     expect(
       screen.queryByRole("switch", { name: "Scroll to the bottom when opening a session" }),
     ).toBeNull();
@@ -3667,13 +3698,13 @@ describe("SettingsPage", () => {
 describe("Usage board group", () => {
   it("is absent when the deployment turns the module off", () => {
     mocks.usageBoardEnabled = false;
-    renderPage("/settings/general");
+    renderPage("/settings/usage");
     expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
   });
 
   it("is present, with its switch, when the deployment allows it", () => {
     mocks.usageBoardEnabled = true;
-    renderPage("/settings/general");
+    renderPage("/settings/usage");
     const group = screen.getByTestId("settings-group-usage-settings");
     expect(within(group).getByRole("heading", { name: "Usage board" })).toBeTruthy();
   });
@@ -3685,15 +3716,469 @@ describe("Task board group", () => {
   });
 
   it("is absent with the deployment off", () => {
-    renderPage("/settings/general");
+    renderPage("/settings/usage");
     expect(screen.queryByTestId("settings-group-task-board")).toBeNull();
   });
 
-  it("opens the display switch through its settings link", async () => {
+  it("opens the display switch through its legacy settings link", async () => {
     mocks.taskBoardEnabled = true;
-    renderPage("/settings/general#task-board-settings");
+    renderPage("/settings/general#task-board-settings", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/usage#task-board-settings",
+      ),
+    );
     const group = screen.getByTestId("settings-group-task-board");
     expect(within(group).getByRole("heading", { name: "Task board" })).toBeTruthy();
     expect(await within(group).findByRole("switch", { name: "Show Task board" })).toBeTruthy();
+  });
+});
+
+describe("Settings S3 placement moves", () => {
+  afterEach(() => {
+    mocks.projectKanban = false;
+    mocks.sessionCollabEnabled = false;
+    mocks.usageBoardEnabled = true;
+    mocks.taskBoardEnabled = false;
+  });
+
+  it("orders General with Voice input after Composer and flagged Projects while preserving remaining group order", () => {
+    renderPage("/settings/general");
+    expect(screen.queryByRole("navigation", { name: "General settings sections" })).toBeNull();
+    expect(screen.queryByTestId("settings-group-approvals")).toBeNull();
+    expect(screen.queryByTestId("settings-group-sound-alerts")).toBeNull();
+    expect(screen.queryByTestId("settings-group-context-usage")).toBeNull();
+    expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
+    expect(screen.queryByTestId("settings-group-task-board")).toBeNull();
+    const voiceWrapper = screen
+      .getByTestId("settings-group-voice-input")
+      .closest('[data-settings-item="voice-input"]');
+    expect(voiceWrapper).not.toBeNull();
+    expect(screen.getByTestId("settings-group-composer").nextElementSibling).toBe(voiceWrapper);
+    const terminal = screen.getByTestId("settings-group-terminal");
+    const links = screen.getByTestId("settings-group-links");
+    const sessions = screen.getByTestId("settings-group-sessions");
+    expect(voiceWrapper?.nextElementSibling).toBe(terminal);
+    expect(terminal.nextElementSibling).toBe(links);
+    expect(links.nextElementSibling).toBe(sessions);
+    cleanup();
+
+    mocks.projectKanban = true;
+    mocks.advisorAvailable = true;
+    renderPage("/settings/general");
+    const composer = screen.getByTestId("settings-group-composer");
+    const projects = screen.getByTestId("settings-group-projects");
+    const voiceItem = screen
+      .getByTestId("settings-group-voice-input")
+      .closest('[data-settings-item="voice-input"]');
+    expect(composer.nextElementSibling).toBe(projects);
+    expect(projects.nextElementSibling).toBe(voiceItem);
+    const orderedTestIds = [
+      "settings-group-composer",
+      "settings-group-projects",
+      "settings-group-voice-input",
+      "settings-group-terminal",
+      "settings-group-links",
+      "settings-group-sessions",
+      "settings-group-conversation-links",
+      "settings-group-proactive-agent",
+    ].filter((id) => screen.queryByTestId(id) !== null);
+    for (let i = 0; i < orderedTestIds.length - 1; i++) {
+      const earlier = screen.getByTestId(orderedTestIds[i]);
+      const later = screen.getByTestId(orderedTestIds[i + 1]);
+      expect(
+        Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+    }
+  });
+
+  it("renders Multi-session tabs without folds, gates Session collaboration, and switches tabs on later hash navigation", async () => {
+    function TabNavigator() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate("/settings/multi-session#parent-sessions")}>
+            Jump parent
+          </button>
+          <button type="button" onClick={() => navigate("/settings/multi-session#child-idle")}>
+            Jump check-ins
+          </button>
+          <button type="button" onClick={() => navigate("/settings/multi-session#keep-warm")}>
+            Jump keep-warm
+          </button>
+        </>
+      );
+    }
+
+    mocks.sessionCollabEnabled = false;
+    renderPage("/settings/multi-session", <TabNavigator />);
+    expect(screen.getAllByRole("tab").map((node) => node.textContent)).toEqual([
+      "Session choice",
+      "Parent sessions",
+      "Child sessions",
+      "Keep-warm",
+    ]);
+    expect(screen.getByRole("tab", { name: "Session choice" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("settings-group-session-choice")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Jump parent" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Parent sessions" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByTestId("settings-group-parent-sessions")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Jump check-ins" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Child sessions" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByRole("region", { name: "Check-ins" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Jump keep-warm" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Keep-warm" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByTestId("settings-group-keep-warm")).toBeVisible();
+  });
+
+  it("renders Alerts & approvals and writes to the same approval and sound storage keys", () => {
+    renderPage("/settings/alerts");
+    expect(screen.getByRole("heading", { name: "Alerts & approvals" })).toBeInTheDocument();
+    expect(screen.getByTestId("settings-group-approvals")).toBeVisible();
+    expect(screen.getByTestId("settings-group-sound-alerts")).toBeVisible();
+
+    const stopTurn = screen.getByRole("switch", {
+      name: "Stop the turn when the timeout expires",
+    });
+    const beforeStop = stopTurn.getAttribute("aria-checked");
+    fireEvent.click(stopTurn);
+    expect(stopTurn.getAttribute("aria-checked")).not.toBe(beforeStop);
+    expect(localStorage.getItem("omnigent:approval-timeout")).not.toBeNull();
+  });
+
+  it.each([
+    [
+      "/settings/general#session-choice",
+      "/settings/multi-session#session-choice",
+      "settings-group-session-choice",
+    ],
+    [
+      "/settings/general#session-collab",
+      "/settings/multi-session#session-collab",
+      "settings-group-session-collab",
+    ],
+    [
+      "/settings/session-collab",
+      "/settings/multi-session#session-collab",
+      "settings-group-session-collab",
+    ],
+    [
+      "/settings/general#parent-sessions",
+      "/settings/multi-session#parent-sessions",
+      "settings-group-parent-sessions",
+    ],
+    [
+      "/settings/general#child-sessions",
+      "/settings/multi-session#child-sessions",
+      "settings-group-child-sessions",
+    ],
+    [
+      "/settings/general#child-idle",
+      "/settings/multi-session#child-idle",
+      "settings-group-child-sessions",
+    ],
+    [
+      "/settings/general#keep-warm",
+      "/settings/multi-session#keep-warm",
+      "settings-group-keep-warm",
+    ],
+    ["/settings/keep-warm", "/settings/multi-session#keep-warm", "settings-group-keep-warm"],
+    [
+      `/settings/general?ctx=${encodeURIComponent('["h1","claude","claude-native","m1"]')}#context-usage`,
+      `/settings/usage?ctx=${encodeURIComponent('["h1","claude","claude-native","m1"]')}#context-usage`,
+      "settings-group-context-usage",
+    ],
+    [
+      `/settings/context-usage?ctx=${encodeURIComponent('["h1","claude","claude-native","m1"]')}`,
+      `/settings/usage?ctx=${encodeURIComponent('["h1","claude","claude-native","m1"]')}#context-usage`,
+      "settings-group-context-usage",
+    ],
+    [
+      "/settings/general#usage-settings",
+      "/settings/usage#usage-settings",
+      "settings-group-usage-settings",
+    ],
+    [
+      "/settings/general#task-board-settings",
+      "/settings/usage#task-board-settings",
+      "settings-group-task-board",
+    ],
+    ["/settings/navigation", "/settings/general#session-polling", "session-navigation-settings"],
+  ] as const)(
+    "redirects %s to %s and renders %s",
+    async (from, expectedLocation, expectedTestId) => {
+      mocks.sessionCollabEnabled = true;
+      mocks.usageBoardEnabled = true;
+      mocks.taskBoardEnabled = true;
+      renderPage(from, <FullLocationProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId("full-location").textContent).toBe(expectedLocation),
+      );
+      expect(await screen.findByTestId(expectedTestId)).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    "/settings/general#session-collab",
+    "/settings/general#usage-settings",
+    "/settings/general#task-board-settings",
+  ])("keeps %s redirect gated when its feature flag is off", async (path) => {
+    mocks.sessionCollabEnabled = false;
+    mocks.usageBoardEnabled = false;
+    mocks.taskBoardEnabled = false;
+
+    renderPage(path, <FullLocationProbe />);
+    await act(async () => {});
+    expect(screen.getByTestId("full-location").textContent).toBe(path);
+    expect(screen.queryByTestId("settings-group-session-collab")).toBeNull();
+    expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
+    expect(screen.queryByTestId("settings-group-task-board")).toBeNull();
+  });
+
+  it("canonicalizes /settings/context-usage?ctx=... before mounting so ctx clears and stays cleared on reload", async () => {
+    mocks.realContextUsage = true;
+    writeUsageContextPreferences({
+      ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
+      contextList: {
+        entries: [{ agentName: "claude", harness: "claude-native", model: "" }],
+        severalOpen: false,
+      },
+    });
+    const ctx = usageContextSourceKey({
+      hostId: "",
+      agentName: "claude",
+      harness: "claude-native",
+      model: "claude-opus-5-5",
+    });
+    const first = renderPage(
+      `/settings/context-usage?ctx=${encodeURIComponent(ctx)}&keep=1`,
+      <FullLocationProbe />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/usage?keep=1#context-usage",
+      ),
+    );
+    expect(await screen.findByRole("spinbutton", { name: /Context total/i })).toBeVisible();
+    const landedUrl = screen.getByTestId("full-location").textContent ?? "";
+    first.unmount();
+
+    // Reloading at the canonical URL does not reopen the model editor.
+    renderPage(landedUrl, <FullLocationProbe />);
+    await act(async () => {});
+    expect(screen.getByTestId("full-location").textContent).toBe(
+      "/settings/usage?keep=1#context-usage",
+    );
+    expect(screen.queryByRole("spinbutton", { name: /Context total/i })).toBeNull();
+  });
+
+  it("redirects /settings/general#session-choice-limits and reveals Limits after the document loads", async () => {
+    let resolveChoice!: (response: Response) => void;
+    const choicePromise = new Promise<Response>((resolve) => {
+      resolveChoice = resolve;
+    });
+    mocks.authenticatedFetch.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/me/session-choice") && !url.includes("/meters")) {
+        return choicePromise;
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            connections: [],
+            preferences: { settings: {} },
+            meters: [],
+            running: {},
+            floors: {},
+            tiles: {},
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    const scrollIntoView = vi.fn();
+    const originalScroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      renderPage("/settings/general#session-choice-limits", <FullLocationProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId("full-location").textContent).toBe(
+          "/settings/multi-session#session-choice-limits",
+        ),
+      );
+      expect(screen.getByRole("tab", { name: "Session choice" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(document.getElementById("session-choice-limits")).toBeNull();
+
+      await act(async () => {
+        resolveChoice(
+          new Response(
+            JSON.stringify({
+              revision: "rev-1",
+              capabilities: { documentVersions: [1, 2], limitRules: true, effectiveLimits: true },
+              settings: { ...EMPTY_CHOICE, schemaVersion: 2 },
+            }),
+            { status: 200 },
+          ),
+        );
+      });
+      await waitFor(() => expect(document.getElementById("session-choice-limits")).not.toBeNull());
+      const limitsDetails = document.getElementById("session-choice-limits") as HTMLDetailsElement;
+      expect(limitsDetails.open).toBe(true);
+      expect(scrollIntoView).toHaveBeenCalled();
+
+      // Collapsing Limits and editing another draft field must not reopen or scroll back.
+      limitsDetails.open = false;
+      scrollIntoView.mockClear();
+      const spending = screen.getByLabelText("Spending") as HTMLSelectElement;
+      const nextSpending = spending.value === "drain" ? "balance" : "drain";
+      fireEvent.change(spending, { target: { value: nextSpending } });
+      expect(spending.value).toBe(nextSpending);
+      expect(limitsDetails.open).toBe(false);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it("keeps visited Multi-session tabs mounted so switching tabs preserves an unsaved Session choice draft", async () => {
+    function SwitchToParentAndBack() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate("/settings/multi-session#parent-sessions")}>
+            Go parent
+          </button>
+          <button type="button" onClick={() => navigate("/settings/multi-session#session-choice")}>
+            Go choice
+          </button>
+        </>
+      );
+    }
+
+    mocks.authenticatedFetch.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/me/session-choice") && !url.includes("/meters")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              revision: "rev-1",
+              capabilities: { documentVersions: [1, 2], limitRules: true, effectiveLimits: true },
+              settings: { ...EMPTY_CHOICE, schemaVersion: 2 },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            connections: [],
+            preferences: { settings: {} },
+            meters: [],
+            running: {},
+            floors: {},
+            tiles: {},
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    renderPage("/settings/multi-session#session-choice", <SwitchToParentAndBack />);
+    const spending = (await screen.findByLabelText("Spending")) as HTMLSelectElement;
+    const editedValue = spending.value === "drain" ? "balance" : "drain";
+    fireEvent.change(spending, { target: { value: editedValue } });
+    expect(spending.value).toBe(editedValue);
+
+    fireEvent.click(screen.getByRole("button", { name: "Go parent" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Parent sessions" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByTestId("settings-group-parent-sessions")).toBeVisible();
+    expect(
+      screen.getByTestId("settings-group-session-choice").closest('[data-slot="tabs-content"]'),
+    ).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByRole("button", { name: "Go choice" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Session choice" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect((screen.getByLabelText("Spending") as HTMLSelectElement).value).toBe(editedValue);
+  });
+
+  it("reveals and focuses Voice input, Polling fields and Compact progress directly via hash", async () => {
+    renderPage("/settings/general#voice-input");
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Speech source" })).toHaveFocus(),
+    );
+    cleanup();
+
+    renderPage("/settings/general#session-polling:window");
+    await waitFor(() => expect(screen.getByLabelText("Polling window")).toHaveFocus());
+    cleanup();
+
+    renderPage("/settings/general#session-polling:background");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", {
+          name: "Deprioritize background and Goal sessions while polling",
+        }),
+      ).toHaveFocus(),
+    );
+    cleanup();
+
+    renderPage("/settings/usage#compact-progress");
+    await waitFor(() =>
+      expect(screen.getByTestId("compact-progress-indicator-toggle")).toHaveFocus(),
+    );
+  });
+
+  it("persists moved polling and mobile-controls settings to their existing keys", () => {
+    const general = renderPage("/settings/general");
+    fireEvent.change(screen.getByLabelText("Polling window"), { target: { value: "12" } });
+    fireEvent.click(
+      screen.getByRole("switch", {
+        name: "Deprioritize background and Goal sessions while polling",
+      }),
+    );
+    const navPrefs = JSON.parse(localStorage.getItem("omnigent:session-navigation") ?? "{}");
+    expect(navPrefs.pollingActiveWindowHours).toBe(12);
+    expect(navPrefs.deprioritizeBackgroundSessions).toBe(false);
+    general.unmount();
+
+    renderPage("/settings/mobile-controls");
+    const preview = screen.getByLabelText("Show key bar on this page");
+    expect(preview).toBeInTheDocument();
+    expect(document.querySelector('[data-settings-item="mobile-controls"]')).not.toBeNull();
   });
 });

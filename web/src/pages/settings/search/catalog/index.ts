@@ -5,6 +5,7 @@ import type { SettingsSectionId } from "@/shell/settingsNav";
 
 import { ACCOUNT_SETTINGS } from "./account";
 import { ADMIN_SETTINGS } from "./admin";
+import { ALERTS_SETTINGS } from "./alerts";
 import { APPEARANCE_SETTINGS, HIDE_UNCONFIGURED_HARNESSES_ENTRY } from "./appearance";
 import { ARCHIVED_SETTINGS } from "./archived";
 import { OPEN_LINKS_IN_APP_ENTRY } from "./browser";
@@ -17,16 +18,23 @@ import { IMPORT_SETTINGS } from "./import";
 import { INTEGRATION_SETTINGS } from "./integrations";
 import { MCP_SETTINGS } from "./mcp";
 import { MEMBERS_SETTINGS } from "./members";
+import { MOBILE_CONTROLS_SETTINGS } from "./mobileControls";
+import { MULTI_SESSION_SETTINGS } from "./multiSession";
 import { POLICIES_SETTINGS } from "./policies";
 import { SHARING_SETTINGS } from "./sharing";
 import { SHORTCUTS_SETTINGS } from "./shortcuts";
 import type { SettingsEntry } from "./types";
 import { UPDATES_SETTINGS } from "./updates";
+import { USAGE_SETTINGS } from "./usage";
 
 export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly SettingsEntry[]>> = {
   appearance: APPEARANCE_SETTINGS,
   agents: [...HARNESS_SETTINGS, ...CUSTOM_AGENTS_SETTINGS, HIDE_UNCONFIGURED_HARNESSES_ENTRY],
   general: GENERAL_SETTINGS,
+  "multi-session": MULTI_SESSION_SETTINGS,
+  alerts: ALERTS_SETTINGS,
+  usage: USAGE_SETTINGS,
+  "mobile-controls": MOBILE_CONTROLS_SETTINGS,
   system: [],
   git: GIT_SETTINGS,
   integrations: INTEGRATION_SETTINGS,

@@ -145,6 +145,9 @@ import {
   settingsOverlayProps,
   settingsRowOverlayProps,
 } from "@/pages/settings/search/settingsOwnership";
+import { settingsEntryById } from "@/pages/settings/search/catalog";
+import { settingsRevealer } from "@/pages/settings/search/catalog/types";
+import { APPROVAL_TIMEOUT_ENTRY, SOUND_ALERTS_ENTRY } from "@/pages/settings/search/catalog/alerts";
 import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
@@ -153,10 +156,28 @@ import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
-  SESSION_CHOICE_ENTRY,
+  SESSION_POLLING_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
+  VOICE_INPUT_ENTRY,
 } from "@/pages/settings/search/catalog/general";
+import { MOBILE_CONTROLS_ENTRY } from "@/pages/settings/search/catalog/mobileControls";
+import {
+  CHILD_SESSIONS_ENTRY,
+  KEEP_WARM_ENTRY,
+  MULTI_SESSION_TABS,
+  MULTI_SESSION_TABS_ENTRY,
+  type MultiSessionTabId,
+  PARENT_SESSIONS_ENTRY,
+  SESSION_CHOICE_ENTRY,
+  SESSION_COLLAB_ENTRY,
+} from "@/pages/settings/search/catalog/multiSession";
+import {
+  COMPACT_PROGRESS_ENTRY,
+  CONTEXT_USAGE_ENTRY,
+  TASK_BOARD_ENTRY,
+  USAGE_BOARD_ENTRY,
+} from "@/pages/settings/search/catalog/usage";
 import {
   APPEARANCE_DATA_ENTRY,
   CODE_FONT_FAMILY_ENTRY,
@@ -206,6 +227,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
 import { Segmented } from "@/components/ui/segmented";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import {
@@ -241,6 +263,7 @@ import {
   MobileSessionTitleSetting,
   GoalMarkersSetting,
   OpenAtLatestSetting,
+  SessionNavigationSettings,
 } from "@/components/SessionNavigationSettings";
 import { useContextIndicatorMode } from "@/hooks/useContextIndicatorMode";
 import {
@@ -554,13 +577,18 @@ export function SettingsPage() {
   // login_url; gates the Account section so SSO users get it too.
   const hasAuthSession = info !== "loading" && info.login_url !== null;
   const { section } = useSettingsRoute();
+  const legacyDestination = settingsLegacyDestination(
+    location.pathname,
+    {
+      sessionCollab: isFeatureEnabled(info, "session_peer_messaging"),
+      usageBoard: usageBoardAvailable(info),
+      taskBoard: taskBoardAvailable(info),
+    },
+    location.hash,
+  );
   useEffect(() => {
-    const destination = settingsLegacyDestination(
-      location.pathname,
-      isFeatureEnabled(info, "session_peer_messaging"),
-    );
-    if (destination) {
-      const [path, anchor] = destination.split("#");
+    if (legacyDestination) {
+      const [path, anchor] = legacyDestination.split("#");
       const [pathname, destinationSearch] = path.split("?");
       const search = new URLSearchParams(location.search);
       for (const [key, value] of new URLSearchParams(destinationSearch)) search.set(key, value);
@@ -571,18 +599,21 @@ export function SettingsPage() {
         },
       );
     }
-  }, [info, location.pathname, location.search, location.hash, navigate]);
+  }, [legacyDestination, location.search, location.hash, navigate]);
   useEffect(() => {
+    if (legacyDestination) return;
     const id = location.hash.slice(1);
     if (!id) return;
     const target = document.getElementById(id);
     if (target instanceof HTMLDetailsElement) target.open = true;
     target?.scrollIntoView?.();
-  }, [location.hash, section]);
+  }, [legacyDestination, location.hash, section]);
   // Per-section page view: `settings.appearance`, `settings.account`, etc. The
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+
+  if (legacyDestination) return null;
 
   // Members / Policies / Global instructions / Sharing are admin-only
   // management surfaces that own their full layout (their own PageScroll +
@@ -629,6 +660,10 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "multi-session" && <MultiSessionSection />}
+      {section === "alerts" && <AlertsSection />}
+      {section === "usage" && <UsageSection />}
+      {section === "mobile-controls" && <MobileControlsSection />}
       {section === "system" && (
         <Section title={interfaceText("settingsSystem")}>
           <UsageTelemetrySetting />
@@ -684,43 +719,6 @@ function Section({
       )}
       <div className="mt-6">{children}</div>
     </section>
-  );
-}
-
-function ExpandableSettings({
-  id,
-  title,
-  children,
-  className,
-  aliases,
-}: {
-  id: string;
-  title: string;
-  children: ReactNode;
-  className?: string;
-  aliases?: readonly string[];
-}) {
-  const { hash } = useLocation();
-  const matchesHash = hash === `#${id}` || aliases?.includes(hash) === true;
-  const [open, setOpen] = useState(matchesHash);
-  useEffect(() => {
-    if (matchesHash) setOpen(true);
-  }, [hash, matchesHash]);
-  useEffect(() => {
-    if (open && matchesHash && hash !== `#${id}`) {
-      document.getElementById(hash.slice(1))?.scrollIntoView?.();
-    }
-  }, [hash, id, matchesHash, open]);
-  return (
-    <details
-      id={id}
-      open={open}
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-      className={className}
-    >
-      <summary className="cursor-pointer font-medium">{title}</summary>
-      {open && <div className="mt-4">{children}</div>}
-    </details>
   );
 }
 
@@ -1357,17 +1355,21 @@ function ColorThemeControl() {
 
 function CompactProgressIndicatorControl() {
   const enabled = useContextIndicatorMode() === "compact";
-  const labelId = useId();
   const toggle = useCallback((next: boolean) => {
     writeContextIndicatorMode(next ? "compact" : CONTEXT_INDICATOR_DEFAULT);
   }, []);
   return (
-    <div className="flex items-start justify-between gap-6">
+    <SettingsItem
+      entry={COMPACT_PROGRESS_ENTRY}
+      id={COMPACT_PROGRESS_ENTRY.id}
+      className="flex items-start justify-between gap-6"
+    >
       <div className="flex flex-col">
-        <span id={labelId} className="text-ui font-medium">
+        <span id={settingsLabelId(COMPACT_PROGRESS_ENTRY)} className="text-ui font-medium">
           Compact progress
         </span>
         <span
+          id={settingsDescriptionId(COMPACT_PROGRESS_ENTRY)}
           className="text-sm text-muted-foreground"
           title="Make the context ring reach 100% at the automatic Compact point instead of the full context total."
         >
@@ -1375,14 +1377,14 @@ function CompactProgressIndicatorControl() {
         </span>
       </div>
       <Switch
-        aria-labelledby={labelId}
+        {...settingsControlProps(COMPACT_PROGRESS_ENTRY)}
         checked={enabled}
         onCheckedChange={toggle}
         data-testid="compact-progress-indicator-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.context_usage.compact_progress_indicator"
       />
-    </div>
+    </SettingsItem>
   );
 }
 
@@ -2637,38 +2639,12 @@ function ProactiveAgentGroup() {
 
 function GeneralSection() {
   const info = useServerInfo();
-  const sessionCollabEnabled = isFeatureEnabled(info, "session_peer_messaging");
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   return (
     <Section title="General">
       <div className="flex flex-col gap-6">
-        <nav
-          aria-label="General settings sections"
-          className="flex flex-wrap gap-x-4 gap-y-2 text-sm"
-        >
-          <Link to="#session-choice" className="text-primary underline underline-offset-2">
-            Session choice
-          </Link>
-          {sessionCollabEnabled && (
-            <Link to="#session-collab" className="text-primary underline underline-offset-2">
-              Session collaboration
-            </Link>
-          )}
-          <Link to="#parent-sessions" className="text-primary underline underline-offset-2">
-            {autoRotationText("parentSessionsTitle")}
-          </Link>
-          <Link to="#child-sessions" className="text-primary underline underline-offset-2">
-            Child sessions
-          </Link>
-          <Link to="#keep-warm" className="text-primary underline underline-offset-2">
-            Keep-warm
-          </Link>
-          <Link to="#context-usage" className="text-primary underline underline-offset-2">
-            Context limits
-          </Link>
-        </nav>
         <SettingsGroup title="Composer" testId="settings-group-composer">
           <ComposerSendShortcutControl />
           <div className="mt-4 border-t border-border pt-4">
@@ -2680,22 +2656,18 @@ function GeneralSection() {
             <ProjectKanbanBoardControl />
           </SettingsGroup>
         )}
-        <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
-          <ApprovalTimeoutSettings />
-        </SettingsGroup>
-        <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
-          <SoundAlertSettings />
-        </SettingsGroup>
+        <SettingsItem entry={VOICE_INPUT_ENTRY} id={VOICE_INPUT_ENTRY.id}>
+          <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
+            <VoiceInputSettings />
+          </SettingsGroup>
+        </SettingsItem>
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
         <SettingsGroup title="Links" testId="settings-group-links">
           <ArtifactSharingSettings />
         </SettingsGroup>
-        <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
-          <VoiceInputSettings />
-        </SettingsGroup>
-        <SettingsGroup title="Sessions" testId="settings-group-sessions" className="max-w-none">
+        <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
@@ -2703,90 +2675,20 @@ function GeneralSection() {
             </div>
           )}
           <div className="mt-4 border-t border-border pt-4">
+            <OpenSubagentsInPanelControl />
+          </div>
+          <div className="mt-4 border-t border-border pt-4">
             <OpenAtLatestSetting />
           </div>
-          <SettingsItem entry={SESSION_CHOICE_ENTRY} className="mt-4 border-t border-border pt-4">
-            <ExpandableSettings
-              id={SESSION_CHOICE_ENTRY.id}
-              title={SESSION_CHOICE_ENTRY.label}
-              aliases={Object.keys(SESSION_CHOICE_ENTRY.parts).map(
-                (part) => `#${SESSION_CHOICE_ENTRY.id}:${part}`,
-              )}
-            >
-              <SessionChoiceSettings />
-            </ExpandableSettings>
-          </SettingsItem>
-          {sessionCollabEnabled && (
-            <ExpandableSettings
-              id="session-collab"
-              title="Session collaboration"
-              className="mt-4 border-t border-border pt-4"
-            >
-              <SessionCollabSettings />
-            </ExpandableSettings>
-          )}
-          <ExpandableSettings
-            id="parent-sessions"
-            title={autoRotationText("parentSessionsTitle")}
-            className="mt-4 border-t border-border pt-4"
-          >
-            <ParentSessionsSettings />
-          </ExpandableSettings>
-          <ExpandableSettings
-            id="child-sessions"
-            aliases={[
-              "#child-idle",
-              `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}`,
-              `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}:`,
-            ]}
-            title="Child sessions"
-            className="mt-4 border-t border-border pt-4"
-          >
-            <ChildSessionsPanel openingControls={<OpenSubagentsInPanelControl />} />
-          </ExpandableSettings>
-          <ExpandableSettings
-            id="keep-warm"
-            title="Keep-warm"
-            className="mt-4 border-t border-border pt-4"
-          >
-            <KeepWarmSettings />
-          </ExpandableSettings>
+          <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem entry={SESSION_POLLING_ENTRY} id={SESSION_POLLING_ENTRY.id}>
+              <SessionNavigationSettings />
+            </SettingsItem>
+          </div>
         </SettingsGroup>
-        <SettingsGroup
-          title="Display & usage"
-          testId="settings-group-display-usage"
-          className="max-w-none"
-        >
-          <ExpandableSettings id="context-usage" title="Context limits">
-            <div className="flex flex-col gap-6">
-              <CompactProgressIndicatorControl />
-              <ContextUsageSettings />
-            </div>
-          </ExpandableSettings>
-        </SettingsGroup>
-        {/* The Usage board module's whole settings surface, present only where
-            the deployment allows the module. Its user switch lives inside, so
-            turning it off here is how a visitor comes back. */}
-        {taskBoardAvailable(info) && (
-          <SettingsGroup title={taskBoardText("board.title")} testId="settings-group-task-board">
-            <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
-              <TaskBoardSettings />
-              <TaskBoardSourceSettings />
-            </ExpandableSettings>
-          </SettingsGroup>
-        )}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
-          </SettingsGroup>
-        )}
-        {usageBoardAvailable(info) && (
-          <SettingsGroup title="Usage board" testId="settings-group-usage-settings">
-            <ExpandableSettings id="usage-settings" title="Usage board">
-              <Suspense fallback={<div className="h-10" />}>
-                <UsageBoardSettingsLazy />
-              </Suspense>
-            </ExpandableSettings>
           </SettingsGroup>
         )}
         <ProactiveAgentGroup />
@@ -2810,6 +2712,264 @@ function GeneralSection() {
         )}
         <AdminViewControl />
       </div>
+    </Section>
+  );
+}
+
+function multiSessionTabForHash(
+  hash: string,
+  sessionCollabEnabled: boolean,
+): MultiSessionTabId | undefined {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (!raw) return undefined;
+  if (raw === "session-choice-limits") return "session-choice";
+  if (raw === "child-idle") return "child-sessions";
+  const target = parseSettingsHash(hash);
+  const id = target?.id ?? raw;
+  if (id === "session-collab") return sessionCollabEnabled ? "session-collab" : undefined;
+  if (MULTI_SESSION_TABS.some((tab) => tab.id === id)) {
+    return id as MultiSessionTabId;
+  }
+  const entry = target === null ? undefined : settingsEntryById(target.id);
+  const revealer = entry === undefined ? undefined : settingsRevealer(entry);
+  if (revealer?.id !== MULTI_SESSION_TABS_ENTRY.id || revealer.part !== "tab") {
+    return undefined;
+  }
+  const matched = MULTI_SESSION_TABS.find((tab) => tab.label === revealer.choice)?.id;
+  if (matched === "session-collab" && !sessionCollabEnabled) return undefined;
+  return matched;
+}
+
+function MultiSessionSection() {
+  const info = useServerInfo();
+  const location = useLocation();
+  const sessionCollabEnabled = isFeatureEnabled(info, "session_peer_messaging");
+  const visibleTabs = MULTI_SESSION_TABS.filter(
+    (item) => item.id !== "session-collab" || sessionCollabEnabled,
+  );
+  const [tab, setTab] = useState<MultiSessionTabId>(
+    () => multiSessionTabForHash(location.hash, sessionCollabEnabled) ?? "session-choice",
+  );
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<MultiSessionTabId>>(
+    () => new Set([tab]),
+  );
+  const handledNavigation = useRef(location.key);
+  const prevCollab = useRef(sessionCollabEnabled);
+  useEffect(() => {
+    const navChanged = location.key !== handledNavigation.current;
+    const collabTurnedOn = !prevCollab.current && sessionCollabEnabled;
+    handledNavigation.current = location.key;
+    prevCollab.current = sessionCollabEnabled;
+    if (!navChanged && !collabTurnedOn) return;
+    const requested = multiSessionTabForHash(location.hash, sessionCollabEnabled);
+    if (requested) setTab(requested);
+  }, [location.key, location.hash, sessionCollabEnabled]);
+
+  const activeTab: MultiSessionTabId =
+    !sessionCollabEnabled && tab === "session-collab" ? "session-choice" : tab;
+
+  useEffect(() => {
+    setVisitedTabs((prev) => (prev.has(activeTab) ? prev : new Set([...prev, activeTab])));
+  }, [activeTab]);
+
+  const tabMounted = (id: MultiSessionTabId) => id === activeTab || visitedTabs.has(id);
+
+  useEffect(() => {
+    const id = location.hash.slice(1);
+    if (!id) return;
+    document.getElementById(id)?.scrollIntoView?.();
+  }, [location.key, location.hash, activeTab]);
+
+  return (
+    <Section title="Multi-session">
+      <SettingsItem entry={MULTI_SESSION_TABS_ENTRY} className="min-w-0">
+        <Tabs
+          value={activeTab}
+          onValueChange={(next) => {
+            const nextTab = next as MultiSessionTabId;
+            setTab(nextTab);
+            setVisitedTabs((prev) => (prev.has(nextTab) ? prev : new Set([...prev, nextTab])));
+          }}
+          componentId="settings.multi_session.tab"
+          className="gap-4"
+        >
+          <TabsList
+            variant="line"
+            className="w-full max-w-full justify-start overflow-x-auto border-b border-border px-0"
+            {...settingsControlProps(MULTI_SESSION_TABS_ENTRY, "tab")}
+          >
+            {visibleTabs.map((item) => (
+              <TabsTrigger
+                key={item.id}
+                value={item.id}
+                className="flex-none shrink-0"
+                data-testid={`multi-session-tab-${item.id}`}
+              >
+                {item.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+          {tabMounted("session-choice") && (
+            <TabsContent
+              value="session-choice"
+              forceMount
+              hidden={activeTab !== "session-choice"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={SESSION_CHOICE_ENTRY} id={SESSION_CHOICE_ENTRY.id}>
+                <SettingsGroup
+                  title={SESSION_CHOICE_ENTRY.label}
+                  testId="settings-group-session-choice"
+                  className="max-w-none"
+                >
+                  <SessionChoiceSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {sessionCollabEnabled && tabMounted("session-collab") && (
+            <TabsContent
+              value="session-collab"
+              forceMount
+              hidden={activeTab !== "session-collab"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={SESSION_COLLAB_ENTRY} id={SESSION_COLLAB_ENTRY.id}>
+                <SettingsGroup title="Session collaboration" testId="settings-group-session-collab">
+                  <SessionCollabSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {tabMounted("parent-sessions") && (
+            <TabsContent
+              value="parent-sessions"
+              forceMount
+              hidden={activeTab !== "parent-sessions"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={PARENT_SESSIONS_ENTRY} id={PARENT_SESSIONS_ENTRY.id}>
+                <SettingsGroup
+                  title={autoRotationText("parentSessionsTitle")}
+                  testId="settings-group-parent-sessions"
+                >
+                  <ParentSessionsSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {tabMounted("child-sessions") && (
+            <TabsContent
+              value="child-sessions"
+              forceMount
+              hidden={activeTab !== "child-sessions"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={CHILD_SESSIONS_ENTRY} id={CHILD_SESSIONS_ENTRY.id}>
+                <SettingsGroup
+                  title="Child sessions"
+                  testId="settings-group-child-sessions"
+                  className="max-w-none"
+                >
+                  <ChildSessionsPanel />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {tabMounted("keep-warm") && (
+            <TabsContent
+              value="keep-warm"
+              forceMount
+              hidden={activeTab !== "keep-warm"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={KEEP_WARM_ENTRY} id={KEEP_WARM_ENTRY.id}>
+                <SettingsGroup
+                  title="Keep-warm"
+                  testId="settings-group-keep-warm"
+                  className="max-w-none"
+                >
+                  <KeepWarmSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+        </Tabs>
+      </SettingsItem>
+    </Section>
+  );
+}
+
+function AlertsSection() {
+  return (
+    <Section title="Alerts & approvals">
+      <div className="flex flex-col gap-6">
+        <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY} id={APPROVAL_TIMEOUT_ENTRY.id}>
+          <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
+            <ApprovalTimeoutSettings />
+          </SettingsGroup>
+        </SettingsItem>
+        <SettingsItem entry={SOUND_ALERTS_ENTRY} id={SOUND_ALERTS_ENTRY.id}>
+          <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
+            <SoundAlertSettings />
+          </SettingsGroup>
+        </SettingsItem>
+      </div>
+    </Section>
+  );
+}
+
+function UsageSection() {
+  const info = useServerInfo();
+  return (
+    <Section title="Usage & boards">
+      <div className="flex flex-col gap-6">
+        <SettingsItem entry={CONTEXT_USAGE_ENTRY} id={CONTEXT_USAGE_ENTRY.id}>
+          <SettingsGroup
+            title="Context limits"
+            testId="settings-group-context-usage"
+            className="max-w-none"
+          >
+            <div className="flex flex-col gap-6">
+              <CompactProgressIndicatorControl />
+              <ContextUsageSettings deferPersistence />
+            </div>
+          </SettingsGroup>
+        </SettingsItem>
+        {/* The Usage board module's whole settings surface, present only where
+            the deployment allows the module. Its user switch lives inside, so
+            turning it off here is how a visitor comes back. */}
+        {usageBoardAvailable(info) && (
+          <SettingsItem entry={USAGE_BOARD_ENTRY} id={USAGE_BOARD_ENTRY.id}>
+            <SettingsGroup title="Usage board" testId="settings-group-usage-settings">
+              <Suspense fallback={<div className="h-10" />}>
+                <UsageBoardSettingsLazy />
+              </Suspense>
+            </SettingsGroup>
+          </SettingsItem>
+        )}
+        {taskBoardAvailable(info) && (
+          <SettingsItem entry={TASK_BOARD_ENTRY} id={TASK_BOARD_ENTRY.id}>
+            <SettingsGroup title={taskBoardText("board.title")} testId="settings-group-task-board">
+              <TaskBoardSettings />
+              <TaskBoardSourceSettings />
+            </SettingsGroup>
+          </SettingsItem>
+        )}
+      </div>
+    </Section>
+  );
+}
+
+function MobileControlsSection() {
+  return (
+    <Section
+      title="Mobile controls"
+      description="Customize the terminal key bar in the phone layout."
+    >
+      <SettingsItem entry={MOBILE_CONTROLS_ENTRY} id={MOBILE_CONTROLS_ENTRY.id}>
+        <MobileAssistantSettings />
+      </SettingsItem>
     </Section>
   );
 }
@@ -3482,18 +3642,7 @@ function StepperButton({
 function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts">
-      <div className="flex flex-col gap-8">
-        <KeyboardShortcutEditor />
-        <div className="border-t border-border pt-6">
-          <h2 className="text-ui font-medium">Mobile controls</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Customize the terminal key bar in the phone layout.
-          </p>
-          <div className="mt-5">
-            <MobileAssistantSettings />
-          </div>
-        </div>
-      </div>
+      <KeyboardShortcutEditor />
     </Section>
   );
 }
