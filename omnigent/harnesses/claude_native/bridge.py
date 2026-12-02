@@ -120,6 +120,15 @@ from omnigent.permission_tiers.pi_private import pi_bridge_failure, redact_pi_au
 from omnigent.pi_timeouts import BOOTSTRAP_CONTROL_TIMEOUT_S, CONTROL_TIMEOUT_S
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.shell_timeouts import shell_dispatch_timeout
+from omnigent.tools.exposure import (
+    CALL_TOOL,
+    CORE_TOOLS,
+    SEARCH_TOOL,
+    meta_tool_schemas,
+    search_catalog,
+    split_catalog,
+    unwrap_meta_call,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -1830,7 +1839,7 @@ class ClaudeNativeToolRelay:
         # Held in memory, not re-read from tool_relay.json: the bridge dir is
         # writable by the session user, so editing the file must not widen
         # what the relay runs.
-        self._advertised_tool_names = _relay_info_tool_names(relay_info)
+        self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
         self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
         self._policy_stop = policy_stop
@@ -1847,21 +1856,28 @@ class ClaudeNativeToolRelay:
         tool_executor: ToolExecutor,
         *,
         scoped_only_tool_names: frozenset[str] = frozenset(),
+        meta_exposure: bool = False,
     ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
         :param tool_executor: Callback dispatching against the updated spec.
         :param scoped_only_tool_names: Additional names callable only by scoped Pi RPC.
+        :param meta_exposure: Advertise core + meta while allowing the full catalog.
         """
+        advertised, allowed = _relay_catalogs(tools, meta_exposure=meta_exposure)
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
+            "tools": advertised,
             "updated_at": time.time(),
         }
+        if allowed is None:
+            relay_info.pop("allowed_tools", None)
+        else:
+            relay_info["allowed_tools"] = allowed
         _publish_tool_relay(self._bridge_dir, relay_info)
         self._relay_info = relay_info
-        self._advertised_tool_names = _relay_info_tool_names(relay_info)
+        self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
         self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
 
@@ -1919,6 +1935,25 @@ def _relay_info_tool_names(relay_info: _JsonObject) -> frozenset[str]:
     if "sys_standing_approval" in names:
         names.add("sys_standing_pass")
     return frozenset(names)
+
+
+def _relay_allowed_tool_names(relay_info: _JsonObject) -> frozenset[str]:
+    """Return the live dispatch allowlist, falling back to the advertised catalog."""
+    allowed = relay_info.get("allowed_tools")
+    if isinstance(allowed, list):
+        return _relay_info_tool_names({"tools": allowed})
+    return _relay_info_tool_names(relay_info)
+
+
+def _relay_catalogs(
+    tools: list[_JsonObject], *, meta_exposure: bool
+) -> tuple[list[_JsonObject], list[_JsonObject] | None]:
+    """Build advertised and allowed catalogs; ``None`` keeps the legacy single catalog."""
+    normalized = _normalize_relay_tool_specs(tools)
+    if not meta_exposure:
+        return normalized, None
+    core, deferred = split_catalog(normalized, CORE_TOOLS)
+    return [*core, *meta_tool_schemas(deferred)], normalized
 
 
 def _ensure_secure_dir(target: Path) -> None:
@@ -10877,6 +10912,7 @@ def start_tool_relay(
     permission_tier_control: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None,
     pi_scope_relay: PiScopeRelay | None = None,
     scoped_only_tool_names: frozenset[str] = frozenset(),
+    meta_exposure: bool = False,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -10904,6 +10940,7 @@ def start_tool_relay(
         record native file-mutating tool calls in the session's filesystem
         registry.
     :param scoped_only_tool_names: Additional names callable only by scoped Pi RPC.
+    :param meta_exposure: Advertise core + meta while allowing the full catalog.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -10914,7 +10951,7 @@ def start_tool_relay(
         # which any command the agent runs does. The MCP bridge forwards only
         # advertised names, so refuse the rest. Check and pick the executor in
         # one loop step: update_tools swaps both on this loop.
-        if name not in relay._advertised_tool_names:
+        if name not in relay._allowed_tool_names:
             _logger.warning(
                 "tool relay refused unadvertised tool %r for session=%s",
                 name,
@@ -10929,7 +10966,7 @@ def start_tool_relay(
     async def _execute_scoped_rpc(authorization: str | None, payload: object) -> _JsonObject:
         assert pi_scope_relay is not None
         tool_names = set(relay.scoped_only_tool_names)
-        raw = relay._relay_info.get("tools")
+        raw = relay._relay_info.get("allowed_tools", relay._relay_info.get("tools"))
         if isinstance(raw, list):
             tool_names.update(
                 name
@@ -10961,13 +10998,16 @@ def start_tool_relay(
         # Existing wildcard/LAN relays retain their legacy surface only.
         with contextlib.suppress(ValueError):
             pi_scope_relay.bootstrap.attach_listener(httpd, advertised_url)
+    advertised, allowed = _relay_catalogs(tools, meta_exposure=meta_exposure)
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": advertised,
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
+    if allowed is not None:
+        relay_info["allowed_tools"] = allowed
     if session_id is not None:
         relay_info["session_id"] = session_id
         if policy_client is not None:
@@ -11676,6 +11716,9 @@ def _tool_relay_handler_factory(
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
+            if name == CALL_TOOL:
+                self._send_json(_mcp_error("raw call_tool is not accepted by the tool relay"))
+                return
             request_id = payload.get("request_id")
 
             def register(future: Future[object]) -> None:
@@ -12748,11 +12791,50 @@ def _call_mcp_tool(
     if not isinstance(params, dict):
         return _mcp_error("tool call params must be an object")
     name = params.get("name")
-    arguments = params.get("arguments")
-    if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
+    if not isinstance(name, str):
         return _mcp_error(f"unknown tool: {name!r}")
-    if not isinstance(arguments, dict):
+    arguments = params.get("arguments")
+    advertised_names = {
+        tool_name
+        for spec in _read_relay_tool_specs(bridge_dir)
+        if isinstance((tool_name := spec.get("name")), str)
+    }
+
+    if name == SEARCH_TOOL:
+        if name not in advertised_names:
+            return _mcp_error(f"unknown tool: {name!r}")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        query = arguments.get("query")
+        limit = arguments.get("limit", 8)
+        if not isinstance(query, str):
+            return _mcp_error("search_tools requires a string query")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return _mcp_error("search_tools limit must be an integer")
+        try:
+            _, deferred = split_catalog(_read_relay_allowed_tool_specs(bridge_dir), CORE_TOOLS)
+            matches = search_catalog(deferred, query, limit)
+        except ValueError as exc:
+            return _mcp_error(str(exc))
+        return _mcp_response_from_tool_result(
+            {"tools": [_mcp_tool_schema_from_spec(match) for match in matches]}
+        )
+
+    if name == CALL_TOOL:
+        if name not in advertised_names:
+            return _mcp_error(f"unknown tool: {name!r}")
+        if not isinstance(arguments, dict):
+            return _mcp_error("call_tool arguments must be an object")
+        try:
+            name, unwrapped_arguments = unwrap_meta_call(name, arguments)
+        except ValueError as exc:
+            return _mcp_error(str(exc))
+        arguments = dict(unwrapped_arguments)
+    elif not isinstance(arguments, dict):
         arguments = {}
+
+    if name not in _read_relay_tool_names(bridge_dir):
+        return _mcp_error(f"unknown tool: {name!r}")
     return _call_relay_tool(bridge_dir, name, arguments)
 
 
@@ -12765,26 +12847,43 @@ def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
     :returns: Set of callable names for the per-turn relay,
         e.g. ``{"sys_terminal_launch"}``.
     """
-    return set(_relay_info_tool_names({"tools": _read_relay_tool_specs(bridge_dir)}))
+    relay_info = _read_relay_info(bridge_dir)
+    names = set(_relay_allowed_tool_names(relay_info))
+    names.update(_relay_info_tool_names(relay_info))
+    return names
 
 
-def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
-    """
-    Return active relay tool schemas.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :returns: Normalized tool schema dicts. Missing or malformed
-        relay files return an empty list.
-    """
+def _read_relay_info(bridge_dir: Path) -> _JsonObject:
+    """Read the active relay advertisement, including its optional allowed catalog."""
     relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
     active = read_active_session_id(bridge_dir)
     candidate = _session_tool_relay_file(bridge_dir, active)
     if candidate is not None and (current := _read_json_file(candidate)):
         relay = current
     if active and relay.get("session_id") not in (None, active):
+        return {}
+    return relay
+
+
+def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
+    """
+    Return active advertised relay tool schemas.
+
+    :param bridge_dir: Bridge directory path used to read
+        ``tool_relay.json``.
+    :returns: Normalized tool schema dicts. Missing or malformed
+        relay files return an empty list.
+    """
+    raw_tools = _read_relay_info(bridge_dir).get("tools")
+    if not isinstance(raw_tools, list):
         return []
-    raw_tools = relay.get("tools") if isinstance(relay, dict) else None
+    return [tool for tool in raw_tools if isinstance(tool, dict)]
+
+
+def _read_relay_allowed_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
+    """Return the full live dispatch catalog, falling back to advertised tools."""
+    relay = _read_relay_info(bridge_dir)
+    raw_tools = relay.get("allowed_tools", relay.get("tools"))
     if not isinstance(raw_tools, list):
         return []
     return [tool for tool in raw_tools if isinstance(tool, dict)]
