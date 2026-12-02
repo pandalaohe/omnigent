@@ -1690,6 +1690,60 @@ async def test_withdraw_helper_noop_while_still_waiting() -> None:
     assert captured == []
 
 
+@pytest.mark.asyncio
+async def test_failed_step_does_not_withdraw_later_waiting_interaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed earlier tool step leaves a later surfaced waiting interaction intact."""
+    failed = _load("run_command_done")
+    failed["status"] = "CORTEX_STEP_STATUS_ERROR"
+    waiting = copy.deepcopy(_load("run_command_waiting"))
+    waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 8
+    waiting["metadata"]["toolCall"]["id"] = "call_wait_8"
+    pending_calls: list[tuple[str, int, PendingInteraction]] = []
+
+    async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
+        pending_calls.append((cascade_id, port, pending))
+        await asyncio.Event().wait()
+
+    state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT)
+    sink = _PostSink()
+    client, captured = _capturing_client()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    try:
+        async with client:
+            await reader._process_committed_step(
+                waiting,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=_on_pending,
+            )
+            await asyncio.sleep(0)
+            waiting_key = reader._step_key(waiting)
+            assert waiting_key in state.surfaced_elicitations
+            assert len(pending_calls) == 1
+
+            await reader._process_committed_step(
+                failed,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=_on_pending,
+            )
+    finally:
+        if state.interaction_task is not None and not state.interaction_task.done():
+            state.interaction_task.cancel()
+            await asyncio.gather(state.interaction_task, return_exceptions=True)
+
+    withdraws = [b for b in captured if b.get("type") == "external_elicitation_resolved"]
+    assert withdraws == []
+    assert waiting_key in state.surfaced_elicitations
+    assert len(pending_calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # Status edges: RUNNING on user turn, IDLE on assistant-text close
 # ---------------------------------------------------------------------------

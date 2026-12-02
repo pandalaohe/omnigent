@@ -11,6 +11,7 @@ soft-interrupt fall-through contract, and the 503 mapping.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import shutil
@@ -223,6 +224,69 @@ async def test_agy_interrupt_requires_native_stop_confirmation(tmp_path, monkeyp
         runner, captured = _make_runner(server_client=client)
         response = await runner.interrupt("antigravity-native", "conv_w4")
         assert response is not None and response.status_code == (204 if confirmed else 503)
+        runner.clear_pending_interrupt("conv_w4")
+    assert captured["wakes"] == []
+
+
+@pytest.mark.parametrize(
+    "receipt_payload",
+    [
+        json.dumps(
+            {
+                "name": "run_command",
+                "step": 1,
+                "call_id": "agy-hook:1",
+                "revision": 3,
+                "finished": False,
+            }
+        )
+        + "\n",
+        '[{"name": "run_command", "finished": false}]\n',
+        "{malformed json\n",
+    ],
+    ids=["unfinished_receipt", "json_list", "malformed_json"],
+)
+async def test_agy_interrupt_confirmed_stop_ignores_leftover_hook_seen_receipts(
+    monkeypatch, receipt_payload: str
+) -> None:
+    """Confirmed stop returns 204 without reading leftover or malformed hook-seen files."""
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.harnesses.antigravity_native import rpc
+
+    directory = agy_bridge.bridge_dir_for_bridge_id("w4-stale-hook-seen")
+    directory.mkdir(parents=True, exist_ok=True)
+    agy_bridge.write_bridge_state(
+        directory, agy_bridge.AntigravityNativeBridgeState("conv_w4", "native-parent")
+    )
+    hook_seen_dir = directory / "hook-seen"
+    hook_seen_dir.mkdir(parents=True, exist_ok=True)
+    receipt_file = hook_seen_dir / hashlib.sha256(b"native-parent").hexdigest()
+    receipt_file.write_text(receipt_payload, encoding="utf-8")
+    monkeypatch.setattr(rpc, "resolve_language_server_port", lambda _: 4242)
+    monkeypatch.setattr(
+        rpc,
+        "force_stop_cascade_tree",
+        lambda *_: frozenset({"native-parent", "native-child"}),
+    )
+
+    def handler(request):
+        if request.url.path.endswith("/labels"):
+            return httpx.Response(
+                200,
+                json={
+                    "labels": {
+                        agy_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "w4-stale-hook-seen"
+                    }
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://server.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        runner, captured = _make_runner(server_client=client)
+        response = await runner.interrupt("antigravity-native", "conv_w4")
+        assert response is not None and response.status_code == 204
         runner.clear_pending_interrupt("conv_w4")
     assert captured["wakes"] == []
 
