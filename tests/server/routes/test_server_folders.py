@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from pathlib import Path
 from typing import Any
@@ -746,12 +747,29 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
         assert esc.status_code == 400
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep"
 
+    from omnigent.server.routes import server_folders as server_folders_mod
+    from omnigent.server.routes.sessions import routes_resources
+
+    drain_entered = asyncio.Event()
     write_entered = threading.Event()
     release_write = threading.Event()
     events: list[str] = []
     write_errors: list[BaseException] = []
     orig_write_chunk = StagedUpload.write_chunk
     orig_abort = SharedFoldersService.abort_upload
+
+    async def _tracked_drain(task: asyncio.Task[Any]) -> Any:
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            drain_entered.set()
+            while not task.done():
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(task)
+            if not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+            raise
 
     def _blocking_write(self: StagedUpload, data: bytes) -> None:
         write_entered.set()
@@ -767,6 +785,8 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
         events.append("abort")
         orig_abort(self, staged)
 
+    monkeypatch.setattr(routes_resources, "drain_shielded_task", _tracked_drain)
+    monkeypatch.setattr(server_folders_mod, "drain_shielded_task", _tracked_drain)
     monkeypatch.setattr(StagedUpload, "write_chunk", _blocking_write)
     monkeypatch.setattr(SharedFoldersService, "abort_upload", _recorded_abort)
 
@@ -779,7 +799,7 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
         )
         await poll_until_async(write_entered.is_set, timeout_s=5.0, interval_s=0.01)
         upload_task.cancel()
-        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- wait for drain
+        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
         # Worker is drained before abort closes temp_fd, so releasing it never hits EBADF.
         assert events == []
         release_write.set()
@@ -789,6 +809,82 @@ async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
     assert events == ["write_done", "abort"]
     assert write_errors == []
     assert not (share_dir / "cancelled.bin").exists()
+    assert list((share_dir / ".omnigent-tmp-staging").iterdir()) == []
+
+    # Cancel during prepare_upload_target: handle returned by worker thread is aborted cleanly.
+    monkeypatch.setattr(StagedUpload, "write_chunk", orig_write_chunk)
+    drain_entered = asyncio.Event()
+    prep_entered = threading.Event()
+    release_prep = threading.Event()
+    events.clear()
+    orig_prepare = SharedFoldersService.prepare_upload_target
+
+    def _blocking_prepare(
+        self: SharedFoldersService,
+        folder_id: str,
+        dir_rel_path: str,
+        filename: str | None,
+        *,
+        overwrite: bool = True,
+    ) -> StagedUpload:
+        prep_entered.set()
+        assert release_prep.wait(timeout=5.0)
+        events.append("prep_done")
+        return orig_prepare(self, folder_id, dir_rel_path, filename, overwrite=overwrite)
+
+    monkeypatch.setattr(SharedFoldersService, "prepare_upload_target", _blocking_prepare)
+    async with _client(app, _ADMIN) as admin:
+        prep_task = asyncio.create_task(
+            admin.post(
+                f"/v1/server-folders/{fid}/upload",
+                files={"file": ("prep-cancel.bin", b"payload", "application/octet-stream")},
+            )
+        )
+        await poll_until_async(prep_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        prep_task.cancel()
+        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        assert events == []
+        release_prep.set()
+        prep_out = await asyncio.gather(prep_task, return_exceptions=True)
+        assert isinstance(prep_out[0], asyncio.CancelledError)
+
+    assert events == ["prep_done", "abort"]
+    assert not (share_dir / "prep-cancel.bin").exists()
+    assert list((share_dir / ".omnigent-tmp-staging").iterdir()) == []
+
+    # Cancel during finalize_upload: finalize completes under shield cleanly.
+    monkeypatch.setattr(SharedFoldersService, "prepare_upload_target", orig_prepare)
+    drain_entered = asyncio.Event()
+    fin_entered = threading.Event()
+    release_fin = threading.Event()
+    events.clear()
+    orig_finalize = SharedFoldersService.finalize_upload
+
+    def _blocking_finalize(self: SharedFoldersService, staged: StagedUpload) -> Any:
+        fin_entered.set()
+        assert release_fin.wait(timeout=5.0)
+        res = orig_finalize(self, staged)
+        events.append("fin_done")
+        return res
+
+    monkeypatch.setattr(SharedFoldersService, "finalize_upload", _blocking_finalize)
+    async with _client(app, _ADMIN) as admin:
+        fin_task = asyncio.create_task(
+            admin.post(
+                f"/v1/server-folders/{fid}/upload",
+                files={"file": ("fin-cancel.bin", b"payload", "application/octet-stream")},
+            )
+        )
+        await poll_until_async(fin_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        fin_task.cancel()
+        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        assert events == []
+        release_fin.set()
+        fin_out = await asyncio.gather(fin_task, return_exceptions=True)
+        assert isinstance(fin_out[0], asyncio.CancelledError)
+
+    assert events == ["fin_done", "abort"]
+    assert (share_dir / "fin-cancel.bin").read_bytes() == b"payload"
     assert list((share_dir / ".omnigent-tmp-staging").iterdir()) == []
 
 
@@ -801,6 +897,7 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
     share_dir = tmp_path / "shared"
     share_dir.mkdir()
     (share_dir / "big.bin").write_bytes(b"X" * 2048)
+    (share_dir / "inline.txt").write_text("inline-body", encoding="utf-8")
 
     app, conversation_store, file_store, artifact_store, _ = _build_test_app(
         db_uri, tmp_path, shared_folders=[str(share_dir)]
@@ -818,12 +915,26 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
 
     from omnigent.server.routes.sessions import routes_resources
 
+    drain_entered = asyncio.Event()
     entered_create = threading.Event()
     release_create = threading.Event()
     events: list[str] = []
     created_ids: list[str] = []
     orig_create = SqlAlchemyFileStore.create
     orig_delete_failed = routes_resources._delete_failed_upload
+
+    async def _tracked_drain(task: asyncio.Task[Any]) -> Any:
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            drain_entered.set()
+            while not task.done():
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(task)
+            if not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+            raise
 
     def _blocking_create(
         self: SqlAlchemyFileStore,
@@ -854,6 +965,7 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
         events.append("rollback")
         orig_delete_failed(*args, **kwargs)
 
+    monkeypatch.setattr(routes_resources, "drain_shielded_task", _tracked_drain)
     monkeypatch.setattr(SqlAlchemyFileStore, "create", _blocking_create)
     monkeypatch.setattr(routes_resources, "_delete_failed_upload", _recorded_delete_failed)
 
@@ -874,7 +986,7 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
         )
         await poll_until_async(entered_create.is_set, timeout_s=5.0, interval_s=0.01)
         import_task.cancel()
-        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- wait for drain
+        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
         assert events == []
         release_create.set()
         outcome = await asyncio.gather(import_task, return_exceptions=True)
@@ -884,4 +996,42 @@ async def test_import_attachment_cancellation_during_file_create_rolls_back(
     assert len(created_ids) == 1
     assert file_store.list(conv.id).data == []
     assert artifact_store.local_path(created_ids[0]) is None
+    assert conversation_store.list_items(conv.id).data == []
+
+    # Inline branch: cancel during artifact_store.put drains put and deletes DB row + blob.
+    monkeypatch.setattr(SqlAlchemyFileStore, "create", orig_create)
+    drain_entered = asyncio.Event()
+    entered_put = threading.Event()
+    release_put = threading.Event()
+    events.clear()
+    put_keys: list[str] = []
+    orig_put = LocalArtifactStore.put
+
+    def _blocking_put(self: LocalArtifactStore, key: str, data: bytes) -> None:
+        entered_put.set()
+        assert release_put.wait(timeout=5.0)
+        put_keys.append(key)
+        orig_put(self, key, data)
+        events.append("put_done")
+
+    monkeypatch.setattr(LocalArtifactStore, "put", _blocking_put)
+    async with _client(app, _ADMIN) as admin:
+        inline_task = asyncio.create_task(
+            admin.post(
+                f"/v1/server-folders/{fid}/import-attachment",
+                json={"path": "inline.txt", "session_id": conv.id},
+            )
+        )
+        await poll_until_async(entered_put.is_set, timeout_s=5.0, interval_s=0.01)
+        inline_task.cancel()
+        await poll_until_async(drain_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        assert events == []
+        release_put.set()
+        inline_out = await asyncio.gather(inline_task, return_exceptions=True)
+        assert isinstance(inline_out[0], asyncio.CancelledError)
+
+    assert events == ["put_done", "rollback"]
+    assert len(put_keys) == 1
+    assert file_store.list(conv.id).data == []
+    assert artifact_store.local_path(put_keys[0]) is None
     assert conversation_store.list_items(conv.id).data == []
