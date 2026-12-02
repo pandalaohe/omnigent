@@ -8896,6 +8896,173 @@ async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_she
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["ask", "accept-edits", "auto"])
+async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
+    tier: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ag-acp tiered decisions match pi across ask, accept-edits, and auto."""
+    from omnigent.permission_tiers import Verdict
+    from omnigent.permission_tiers.host import HostPermissionState, evaluate_host_tool
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    docs_dir = fake_home / "Documents"
+    docs_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+
+    workspace = tmp_path / "workspace"
+    src_dir = workspace / "src"
+    src_dir.mkdir(parents=True)
+    target_file = workspace / "a.txt"
+    target_file.write_text("ok", encoding="utf-8")
+    cred_file = fake_home / ".ssh" / "id_canary"
+
+    matrix: list[
+        tuple[
+            str,
+            tuple[str, dict[str, object]],
+            dict[str, object],
+            dict[str, Verdict],
+        ]
+    ] = [
+        (
+            "read",
+            ("read", {"path": str(target_file)}),
+            _acp_perm_params(name="read_file", kind="read", raw_input={"Path": str(target_file)}),
+            {"ask": Verdict.ALLOW, "accept-edits": Verdict.ALLOW, "auto": Verdict.ALLOW},
+        ),
+        (
+            "normal_edit",
+            ("write", {"path": str(target_file), "content": "ok"}),
+            _acp_perm_params(
+                name="write_file",
+                kind="edit",
+                raw_input={"Path": str(target_file), "Content": "ok"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ALLOW, "auto": Verdict.ALLOW},
+        ),
+        (
+            "git_push_force",
+            ("bash", {"command": "git push --force origin main"}),
+            _acp_perm_params(
+                name="run_command",
+                kind="execute",
+                raw_input={"CommandLine": "git push --force origin main"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+        ),
+        (
+            "remove_item_recurse_workspace",
+            ("bash", {"command": f"Remove-Item -Recurse {src_dir}"}),
+            _acp_perm_params(
+                name="run_command",
+                kind="execute",
+                raw_input={"CommandLine": f"Remove-Item -Recurse {src_dir}"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ALLOW},
+        ),
+        (
+            "remove_item_recurse_home_dir",
+            ("bash", {"command": f"Remove-Item -Recurse {docs_dir}"}),
+            _acp_perm_params(
+                name="run_command",
+                kind="execute",
+                raw_input={"CommandLine": f"Remove-Item -Recurse {docs_dir}"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+        ),
+        (
+            "credentials_file_write",
+            ("write", {"path": str(cred_file), "content": "probe"}),
+            _acp_perm_params(
+                name="write_file",
+                kind="edit",
+                raw_input={"Path": str(cred_file), "Content": "probe"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+        ),
+        (
+            "credentials_shell_append",
+            ("bash", {"command": "echo k >> ~/.ssh/authorized_keys"}),
+            _acp_perm_params(
+                name="bash",
+                kind="execute",
+                raw_input={"command": "echo k >> ~/.ssh/authorized_keys"},
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+        ),
+        (
+            "plain_shell",
+            ("bash", {"command": "echo hi"}),
+            _acp_perm_params(
+                name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}
+            ),
+            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ALLOW},
+        ),
+    ]
+
+    state = HostPermissionState(
+        session_id="sess-1",
+        host_id="local",
+        workspace=str(workspace),
+        tier=tier,  # type: ignore[arg-type]
+        revision=1,
+        status="ready",
+    )
+    mismatches: list[str] = []
+    for label, (pi_tool, pi_args), acp_params, expected_by_tier in matrix:
+        pi_decision = evaluate_host_tool(
+            state,
+            pi_tool,
+            pi_args,
+            control_paths=(),
+            local_execution=True,
+            auto_approval_floor="narrow",
+        )
+        ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(workspace))
+        ex._turn_permission_tier = tier
+        ex._elicitation_handler = AsyncMock(return_value=False)
+        allow, option_id, reason = await ex._decide_permission_detail(acp_params)
+        if ex._elicitation_handler.await_count == 1:
+            acp_verdict = Verdict.ASK
+        elif (allow, option_id, reason) == (True, "opt-once", None):
+            acp_verdict = Verdict.ALLOW
+        else:
+            acp_verdict = Verdict.DENY
+
+        expected = expected_by_tier[tier]
+        assert pi_decision.action == expected, (
+            f"pi mismatch for tier={tier} case={label}: got {pi_decision}"
+        )
+        # Under ask, ag-acp keeps its stricter base prompt for reads rather than
+        # trusting agy-supplied read metadata without tool-identity verification.
+        expected_acp = Verdict.ASK if (tier == "ask" and label == "read") else pi_decision.action
+        if acp_verdict != expected_acp:
+            mismatches.append(f"{label}: acp={acp_verdict.value} vs expected={expected_acp.value}")
+    assert not mismatches, f"ag-acp mismatch under tier={tier}: {mismatches}"
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_ask_does_not_allow_write_with_read_kind(
+    tmp_path: Path,
+) -> None:
+    """Conflicting write args + kind=read must still prompt (never ALLOW) under ask."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "ask"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    conflicting = _acp_perm_params(
+        name="read_file",
+        kind="read",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "overwrite"},
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(conflicting)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close_supported", [True, False])
 async def test_acp_clear_session_rotates_session_and_resets_prompt_state(
     close_supported: bool,

@@ -3517,6 +3517,7 @@ class CodexNativeAppServer:
                 server_overrides=self.config_overrides,
                 private_config=private_config,
                 codex_version=codex_version,
+                windows_sdk=os.name == "nt",
             )
 
         self.workspace_profile = await asyncio.to_thread(build_workspace_profile)

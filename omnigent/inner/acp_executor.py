@@ -5012,7 +5012,13 @@ class AcpExecutor(Executor):
                 revision=1,
                 status="ready",
             )
-            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            decision = evaluate_host_tool(
+                state,
+                cls_name,
+                cls_args,
+                control_paths=(),
+                auto_approval_floor="narrow",
+            )
             if decision.action == Verdict.ASK:
                 if not can_ask:
                     logger.warning(

@@ -357,3 +357,78 @@ def test_remote_codex_rejects_unmaterialized_provider_config() -> None:
             remote_url="ws://127.0.0.1:9876",
             config_overrides=(provider_override,),
         )
+
+
+async def test_native_codex_workspace_profile_matches_sdk_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codex-native builds the same Windows workspace .git profile as codex-sdk."""
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.harnesses.codex_native import launch_args as codex_launch_args
+    from omnigent.inner import codex_executor as codex_executor_module
+    from omnigent.inner.codex_executor import _CodexAppServerSession
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
+    (workspace / ".git" / "hooks").mkdir(exist_ok=True)
+    (workspace / ".git" / "config.worktree").touch()
+
+    real_codex_home = tmp_path / "real-codex-home"
+    real_codex_home.mkdir()
+    (real_codex_home / "config.toml").write_text('model = "gpt-5.5"\n', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+
+    fake_nt_os = SimpleNamespace(**{**vars(os), "name": "nt"})
+    monkeypatch.setattr(codex_native_app_server, "os", fake_nt_os)
+    monkeypatch.setattr(codex_launch_args, "os", fake_nt_os)
+    monkeypatch.setattr(codex_executor_module, "os", fake_nt_os)
+
+    _disable_codex_startup_rpc(monkeypatch)
+    _set_codex_version(monkeypatch, (0, 163, 0))
+    monkeypatch.setattr(
+        codex_executor_module, "_codex_cli_version", AsyncMock(return_value=(0, 163, 0))
+    )
+    monkeypatch.setattr(
+        codex_executor_module,
+        "_create_subprocess_exec",
+        AsyncMock(side_effect=RuntimeError("stop before worker spawn")),
+    )
+
+    server = _test_app_server(
+        tmp_path, tmp_path / "native-codex-home", tmp_path / "bridge", workspace, env={}
+    )
+    await server.start()
+    try:
+        native_profile = server.workspace_profile
+    finally:
+        await server.close()
+
+    sdk_session = _CodexAppServerSession(
+        codex_path="/fixture/codex",
+        cwd=str(workspace),
+        env={},
+        tool_executor=None,
+        codex_config_overrides=[],
+    )
+    with pytest.raises(RuntimeError, match="stop before worker spawn"):
+        await sdk_session.start()
+
+    assert sdk_session._workspace_profile is not None
+    assert native_profile is not None
+    assert native_profile.profile_id == "omnigent-workspace"
+    assert native_profile == sdk_session._workspace_profile
+
+    _set_codex_version(monkeypatch, (0, 162, 9))
+    old_server = _test_app_server(
+        tmp_path, tmp_path / "native-codex-home-old", tmp_path / "bridge-old", workspace, env={}
+    )
+    await old_server.start()
+    try:
+        assert old_server.workspace_profile is None
+    finally:
+        await old_server.close()
