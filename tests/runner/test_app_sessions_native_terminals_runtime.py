@@ -3951,51 +3951,9 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
         )
         await asyncio.wait_for(wired.wait(), timeout=5.0)
 
-        from omnigent.permission_tiers.host import (
-            HOST_PERMISSION_STATE_FILE,
-            HostPermissionState,
-            write_host_permission_state,
-        )
-
-        # Direct auto-create skips the runner's post-install confirmation.
-        write_host_permission_state(
-            bridge_mod.bridge_dir_for_bridge_id(session_id) / HOST_PERMISSION_STATE_FILE,
-            HostPermissionState(
-                session_id, "test-host", str(tmp_path / "workspace"), "ask", 1, "ready"
-            ),
-        )
-
         # The single-instance task slot holds the reader task, named for the reader.
         task = runner_app_mod._AUTO_FORWARDER_TASKS[session_id]
         assert task.get_name() == f"antigravity-reader-{session_id}"
-
-        from omnigent.harnesses.antigravity_native import guard
-
-        bdir = bridge_mod.bridge_dir_for_bridge_id(session_id)
-        (bdir / "tool_relay.json").write_text(
-            json.dumps(
-                {
-                    "url": "http://relay.test",
-                    "token": "test-token",
-                    "session_id": session_id,
-                    "permission_tiers_v1": True,
-                }
-            )
-        )
-        relay_checks = []
-
-        def relay_post(relay, path, payload, *, timeout_s):
-            assert timeout_s > 0
-            assert path == "/permission-tiers/state"
-            relay_checks.append(path)
-            return {
-                "permission_tiers_capability": True,
-                "permission_tier": "ask",
-                "permission_tier_revision": 1,
-                "permission_tier_state": "ready",
-            }
-
-        monkeypatch.setattr(guard, "_relay_post", relay_post)
 
         # Drive the captured wiring with a WAITING (permission) interaction, as the
         # reader would when it observes one. Use the SAME cascade id + port the
@@ -4012,7 +3970,6 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
         assert body["elicitation_id"] == agy_elicitation_id(
             resume_id, pending["trajectory_id"], pending["step_index"]
         )
-        assert relay_checks == []
 
         # 2) On the ACCEPT verdict it delivered the answer to agy via the bridge.
         assert len(delivered) == 1

@@ -125,7 +125,6 @@ class TrustedHostContext:
     native_binding: NativeCallBinding | None = None
     native_support: NativeSupport | None = None
     local_execution: bool = True
-    agy_delegation_status: Literal["proven", "missing", "failed"] = "missing"
     registry_tool_name: str | None = None
     acp_bridge_tool_name: str | None = None
     readable_control_file: tuple[str, str] | None = None  # (owning control, resolved file)
@@ -419,15 +418,6 @@ _CONTROL_TOOLS = frozenset(
         "wait",
         "wait_5_seconds",
         "report_browser_outcome",
-    )
-)
-_NATIVE_GRANT_TOOLS = frozenset(("ask_permission", "ask_custom_permission"))
-_NATIVE_SUBAGENT_TOOLS = frozenset(("subagent", "invoke_subagent"))
-_NATIVE_BOOTSTRAP_ERRORS = frozenset(
-    (
-        "Native bootstrap support is missing, malformed or stale",
-        "Native launch inputs or bootstrap changed; re-prove the call",
-        "Native call has no acknowledged attestation",
     )
 )
 _POWERSHELL_PROVIDER_PREFIX = re.compile(
@@ -963,29 +953,6 @@ def _bind_file_target(
         return ResolvedPath(path, "unknown"), path, None
 
 
-def _checked_agy_delegation(arguments: Mapping[str, object], context: TrustedHostContext) -> bool:
-    """Only the tested native self-agent schema may reuse delegation evidence."""
-    if set(arguments) - {"TypeName", "Prompt", "Role", "Model", "Workspace"}:
-        return False
-    if (
-        arguments.get("TypeName") != "self"
-        or not isinstance(arguments.get("Prompt"), str)
-        or not arguments["Prompt"]
-    ):
-        return False
-    if any(
-        key in arguments and not isinstance(arguments[key], str)
-        for key in ("Role", "Model", "Workspace")
-    ):
-        return False
-    workspace = arguments.get("Workspace")
-    if workspace is None or workspace == "inherit":
-        return True
-    return isinstance(workspace, str) and _resolve(workspace, context) == _resolve(
-        context.workspace, context
-    )
-
-
 def _adapt_unbound_call(
     name: str, arguments: Mapping[str, object], context: TrustedHostContext
 ) -> ToolIntent:
@@ -1258,20 +1225,6 @@ def _adapt_unbound_call(
                 command_opaque=command_opaque,
                 detail=opaque_detail,
             )
-        if name == "invoke_subagent":
-            if context.agy_delegation_status == "failed":
-                return ToolIntent(
-                    ToolKind.UNKNOWN,
-                    name,
-                    digest,
-                    context,
-                    detail="Antigravity child permission coverage failed; verify again",
-                    native_status=NativeSupportStatus.FAILED,
-                )
-            if context.agy_delegation_status == "proven" and _checked_agy_delegation(
-                arguments, context
-            ):
-                return ToolIntent(ToolKind.DELEGATE, name, digest, context)
         reason = _AGY_UNCHECKABLE.get(name)
         if name == "manage_task" and arguments.get("Action") == "send_input":
             reason = "Interactive terminal input cannot be checked"

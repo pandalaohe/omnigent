@@ -64,7 +64,6 @@ from omnigent.harnesses.antigravity_native.rpc import (
     handle_user_interaction,
 )
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
-from omnigent.permission_tiers.host import HostPermissionState
 from omnigent.server.routes._antigravity_elicitation import (
     to_elicitation_params,
     to_interaction_payload,
@@ -352,7 +351,6 @@ async def bridge_interaction(
     port: int,
     get_steps: GetSteps,
     request_elicitation: RequestElicitation,
-    get_permission_state: Callable[[], Awaitable[HostPermissionState]] | None = None,
     deliver: Deliver = _deliver_via_rpc,
     inject_tui: InjectTui = _inject_via_tui,
     max_retries: int = _DEFAULT_MAX_RETRIES,
@@ -399,7 +397,6 @@ async def bridge_interaction(
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
-    del get_permission_state
     current: PendingInteraction = pending
     for attempt in range(max_retries):
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])

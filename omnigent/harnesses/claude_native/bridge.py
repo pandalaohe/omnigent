@@ -11233,16 +11233,6 @@ def _tool_relay_handler_factory(
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
-    from omnigent.harnesses.antigravity_native.bridge import bridge_root as antigravity_bridge_root
-
-    permission_state_timeout_s = 5.0
-    if bridge_dir is not None and _absolute_syntactic_path(bridge_dir).is_relative_to(
-        _absolute_syntactic_path(antigravity_bridge_root())
-    ):
-        from omnigent.harnesses.antigravity_native.guard import PERMISSION_STATE_RELAY_TIMEOUT_S
-
-        permission_state_timeout_s = PERMISSION_STATE_RELAY_TIMEOUT_S
-
     pending: dict[str, Future[object]] = {}
     pending_lock = threading.Lock()
     # Remember a cancellation that races ahead of its /tool request.
@@ -11276,7 +11266,6 @@ def _tool_relay_handler_factory(
                 "/hook/claude/evaluate-policy",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
-                "/permission-tiers/state",
                 "/permission-tiers/control",
                 "/hook/claude/event",
             ):
@@ -11344,9 +11333,6 @@ def _tool_relay_handler_factory(
                 return
             if self.path == "/policies/evaluate":
                 self._handle_policy_evaluate(payload)
-                return
-            if self.path == "/permission-tiers/state":
-                self._handle_permission_state()
                 return
             if self.path == "/permission-tiers/control":
                 self._handle_permission_control(payload)
@@ -11732,49 +11718,6 @@ def _tool_relay_handler_factory(
                 {"pi_cache_warming_allowed": result["pi_cache_warming_allowed"]}
                 if "pi_cache_warming_probe" in payload
                 else {}
-            )
-
-        def _handle_permission_state(self) -> None:
-            if policy_client is None or session_id is None:
-                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
-                return
-            from urllib.parse import quote
-
-            future = asyncio.run_coroutine_threadsafe(
-                policy_client.get(
-                    f"/v1/sessions/{quote(session_id, safe='')}",
-                    # Permission state comes from the stored session. The live-status
-                    # probe can call back into the runner waiting for this response.
-                    params={
-                        "include_items": "false",
-                        "include_liveness": "false",
-                        "include_live_status": "false",
-                        "include_usage": "false",
-                    },
-                    headers={"X-Omnigent-Permission-Tiers": "1"},
-                ),
-                loop,
-            )
-            try:
-                response = future.result(timeout=permission_state_timeout_s)
-                response.raise_for_status()
-                state = response.json()
-                if not isinstance(state, dict):
-                    raise ValueError("Invalid permission state")
-            except Exception:  # noqa: BLE001 - an unavailable confirmation cannot unlock tools
-                future.cancel()
-                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
-                return
-            self._send_json(
-                {
-                    key: state.get(key)
-                    for key in (
-                        "permission_tier",
-                        "permission_tier_revision",
-                        "permission_tier_state",
-                        "permission_tiers_capability",
-                    )
-                }
             )
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:

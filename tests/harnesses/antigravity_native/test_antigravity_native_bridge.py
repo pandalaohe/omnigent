@@ -4642,11 +4642,6 @@ def test_apply_tier_refuses_symlink_destination(
     )
 
 
-def test_tier_reassert_is_noop(bridge_dir: Path) -> None:
-    _mod.reassert_agy_permission_tier(bridge_dir, "auto")
-    assert not (bridge_dir / "permission_tier").exists()
-
-
 def test_apply_does_not_create_guard_hooks(bridge_dir: Path) -> None:
     _mod.apply_agy_permission_tier(bridge_dir, "ask")
     hooks = agy_gemini_dir(bridge_dir) / "config" / "hooks.json"

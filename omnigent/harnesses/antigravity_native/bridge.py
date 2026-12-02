@@ -625,11 +625,6 @@ def _write_agy_permission_file(path: Path, content: str) -> None:
     _write_agy_permission_bytes(path, content.encode("utf-8"))
 
 
-def reassert_agy_permission_tier(bridge_dir: Path, tier: str) -> None:
-    """No-op: Antigravity uses its own settings without an Omnigent guard file."""
-    del bridge_dir, tier
-
-
 def apply_agy_permission_tier(
     bridge_dir: Path, tier: str, *, supports_auto: bool | None = None
 ) -> None:
@@ -696,33 +691,6 @@ def apply_agy_permission_tier(
     if "omnigent-guard" in hooks:
         hooks.pop("omnigent-guard", None)
         _write_agy_permission_file(hooks_path, json.dumps(hooks, indent=2, sort_keys=True) + "\n")
-
-
-def _agy_guard_hook(bridge_dir: Path) -> dict[str, object]:
-    command = shlex.join(
-        [
-            sys.executable,
-            "-I",
-            str(Path(__file__).with_name("guard.py").resolve()),
-            "--tier-file",
-            str((bridge_dir / "permission_tier").absolute()),
-        ]
-    )
-    return {
-        "enabled": True,
-        "PreToolUse": [
-            {
-                "matcher": ".*",
-                "hooks": [{"type": "command", "command": command, "timeout": 86400}],
-            }
-        ],
-        "PostToolUse": [
-            {
-                "matcher": ".*",
-                "hooks": [{"type": "command", "command": command + " --finish", "timeout": 10}],
-            }
-        ],
-    }
 
 
 def agy_conversation_db(bridge_dir: Path, cascade_id: str) -> Path:

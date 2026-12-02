@@ -7279,30 +7279,23 @@ async def test_antigravity_legacy_tier_event_requires_transaction_protocol(
 
 
 @pytest.mark.parametrize(
-    "labels,record",
+    "labels",
     [
-        ({"omnigent.antigravity_native.permission_tier": "auto-relaxed"}, "ask"),
-        ({}, "auto"),
-        ({}, None),
+        {"omnigent.antigravity_native.permission_tier": "auto-relaxed"},
+        {},
     ],
 )
 async def test_antigravity_turn_reasserts_known_tier(
-    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels, record
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, labels
 ):
     """AG no longer maintains a guard permission_tier file; turns do not overwrite it."""
     from omnigent.harnesses.antigravity_native import bridge as agy
     from omnigent.runner import app as runner_app
-    from omnigent.runner.native import orchestration
 
     monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
     bdir = agy.bridge_dir_for_bridge_id("conv_agy_turn")
     bdir.mkdir(parents=True)
     (bdir / "permission_tier").write_text("drifted\n")
-    monkeypatch.setattr(
-        orchestration,
-        "_AGY_CONFIRMED_PERMISSION_TIERS",
-        {bdir.resolve(): record} if record else {},
-    )
 
     async def get_labels(**kwargs):
         return labels

@@ -18,8 +18,6 @@ app; component checks use their own isolated test environment.
   bounded retries and failed-install recovery.
 - [Terminal key bars](features/terminal-key-bars.md): phone layout editing,
   independent row paging, sticky modifiers and terminal input.
-- [Antigravity delegation](features/antigravity-delegation.md): host proof, child
-  permission checks, native tree stops and approval withdrawal.
 - [Browser shared page](features/browser-shared-page.md): per-tab activity,
   Stop through chat interrupt, and window-owned action claims.
 

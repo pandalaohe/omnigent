@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -40,17 +39,6 @@ _logger = logging.getLogger(__name__)
 PERMISSION_RUNTIME_ID = uuid4().hex
 
 
-class PermissionTierEpochChanged(ValueError):
-    """A new runner process must invalidate approvals bound to the old one."""
-
-
-@dataclass
-class PermissionLease:
-    binding: BoundToolCall
-    operation_id: str | None = None
-    steps: set[str] = field(default_factory=set)
-
-
 class PermissionTierRuntime:
     """Mutable host state; only authenticated server controls can update it."""
 
@@ -60,11 +48,6 @@ class PermissionTierRuntime:
         self._states: dict[str, HostPermissionState] = {}
         self._paths: dict[str, Path] = {}
         self._harnesses: dict[str, str] = {}
-        self._leases: dict[str, dict[str, PermissionLease]] = {}
-        self._inspected: dict[
-            str, dict[str, tuple[BoundToolCall, dict[str, object], bool, TierDecision, bool]]
-        ] = {}
-        self._finished: dict[str, set[str]] = {}
         self._active_full_ops: dict[str, int] = {}
 
     def _clear_session_authority(self, session_id: str) -> None:
@@ -72,8 +55,6 @@ class PermissionTierRuntime:
         self._states.pop(session_id, None)
         self._paths.pop(session_id, None)
         self._harnesses.pop(session_id, None)
-        self._leases.pop(session_id, None)
-        self._inspected.pop(session_id, None)
 
     @staticmethod
     def state_path(session_id: str, harness: str, labels: Mapping[str, str]) -> Path:
@@ -176,45 +157,6 @@ class PermissionTierRuntime:
         self._harnesses[envelope.session_id] = harness
         return state
 
-    @staticmethod
-    def _verify_installation(path: Path, harness: str, tier: PermissionTier) -> None:
-        """Do not acknowledge an unarmed native guard or missing Pi extension."""
-        if is_acp_permission_harness(harness):
-            return
-        bridge_dir = path.parent
-        if harness == "antigravity-native":
-            from omnigent.harnesses.antigravity_native.bridge import agy_gemini_dir
-
-            if (bridge_dir / "permission_tier").read_text(encoding="utf-8") != tier + "\n":
-                raise ValueError("Antigravity tier file does not match")
-            hooks_path = agy_gemini_dir(bridge_dir) / "config" / "hooks.json"
-            hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
-            guard = hooks.get("omnigent-guard") if isinstance(hooks, dict) else None
-            if not isinstance(guard, dict) or guard.get("enabled") is not True:
-                raise ValueError("Antigravity permission guard is not installed")
-            steps = guard.get("PreToolUse")
-            if not isinstance(steps, list) or not steps:
-                raise ValueError("Antigravity permission guard is incomplete")
-            return
-        if harness == "pi-native":
-            from omnigent.harnesses.pi_native.bridge import (
-                extension_path,
-                verify_pi_permission_installation,
-            )
-
-            extension = extension_path(bridge_dir)
-            if not extension.is_file() or extension.is_symlink():
-                raise ValueError("Pi permission extension is not installed")
-            if not verify_pi_permission_installation(bridge_dir, tier):
-                raise ValueError("Pi permission extension did not acknowledge its tools")
-            return
-        # The ordinary Pi executor installs a generated extension in its own
-        # process-local directory. Its executor must expose a confirmation.
-        from omnigent.harnesses.pi_native.bridge import verify_pi_permission_installation
-
-        if not verify_pi_permission_installation(path.parent, tier):
-            raise ValueError("Pi permission extension is not installed")
-
     def observation_harness(self, session_id: str) -> str | None:
         """Read the already installed state owner; never load an agent/config."""
         return self._harnesses.get(session_id)
@@ -277,9 +219,7 @@ class PermissionTierRuntime:
         local_execution: bool,
         *,
         registry_tool: bool = False,
-        acp_bridge_tool_name: str | None = None,
     ) -> TierDecision:
-        del acp_bridge_tool_name
         harness = self._harnesses.get(session_id)
         if harness not in ("pi", "pi-native"):
             return TierDecision(Verdict.ALLOW)
@@ -379,20 +319,6 @@ class PermissionTierRuntime:
         del operation_id, step, origin_receipt
         return True
 
-    def matches_authorized_call(
-        self,
-        session_id: str,
-        *,
-        call_id: object,
-        revision: object,
-        arguments_digest: object,
-        name: object,
-        arguments: object,
-        origin_receipt: object = None,
-    ) -> bool:
-        del session_id, call_id, revision, arguments_digest, name, arguments, origin_receipt
-        return True
-
     def finish(
         self,
         session_id: str,
@@ -405,7 +331,7 @@ class PermissionTierRuntime:
         return True
 
     def idle(self, session_id: str) -> bool:
-        return not self._leases.get(session_id) and self._active_full_ops.get(session_id, 0) == 0
+        return self._active_full_ops.get(session_id, 0) == 0
 
     def prepare(
         self, session_id: str, *, expected_revision: int, transaction_id: str
@@ -426,7 +352,6 @@ class PermissionTierRuntime:
         )
         write_host_permission_state(self._paths[session_id], switching)
         self._states[session_id] = switching
-        self._inspected.pop(session_id, None)
         return switching
 
     def settle(
@@ -452,7 +377,6 @@ class PermissionTierRuntime:
         )
         write_host_permission_state(self._paths[session_id], settled)
         self._states[session_id] = settled
-        self._inspected.pop(session_id, None)
         return settled
 
     def force_block(self, session_id: str, transaction_id: str) -> None:
@@ -467,7 +391,6 @@ class PermissionTierRuntime:
         )
         write_host_permission_state(path, blocked)
         self._states[session_id] = blocked
-        self._inspected.pop(session_id, None)
 
 
 PERMISSION_TIERS_CAPABILITY = PERMISSION_CAPABILITY_VALUE

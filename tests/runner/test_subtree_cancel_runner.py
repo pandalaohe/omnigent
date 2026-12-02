@@ -808,10 +808,6 @@ async def test_f9_antigravity_placeholder_returns_409_then_200(
         "omnigent.harnesses.antigravity_native.rpc.force_stop_cascade_tree",
         lambda *_a, **_kw: True,
     )
-    monkeypatch.setattr(
-        "omnigent.harnesses.antigravity_native.reader.withdraw_guard_approvals",
-        AsyncMock(return_value=None),
-    )
 
     async with _runner_client(app) as client:
         await client.post("/v1/sessions", json=_init_body("s-ag", cancel_generation=0))
