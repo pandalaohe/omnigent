@@ -822,8 +822,13 @@ export function ChoicePolicyEditor({
           )}
         </div>
         <details className="border-t border-border pt-3">
-          <summary className="flex cursor-pointer items-center gap-2 text-sm font-medium">
-            <span>Ability order · Delegation ceiling</span>
+          <summary className="cursor-pointer text-sm font-medium">
+            Ability order · Delegation ceiling
+          </summary>
+          <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+            {document.abilityOrder.some((level) => level.length)
+              ? "Higher ability has a lower level number"
+              : "No delegation ceiling configured"}
             <HelpTip label="About Ability order">
               <p>
                 Lower numbers mean higher ability. A caller can delegate to the same or a lower
@@ -841,11 +846,6 @@ export function ChoicePolicyEditor({
                 level. Entries in one level have equal ability; their order is not a preference.
               </p>
             </HelpTip>
-          </summary>
-          <div className="mt-1 text-xs text-muted-foreground">
-            {document.abilityOrder.some((level) => level.length)
-              ? "Higher ability has a lower level number"
-              : "No delegation ceiling configured"}
           </div>
           <div className="mt-2 flex flex-wrap items-start gap-2">
             {[...document.abilityOrder, addAbilityLevel].map((level, index) => (

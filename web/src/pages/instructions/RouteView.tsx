@@ -71,16 +71,15 @@ export function RouteView({
             return next;
           });
         }}
-        className={`group border-l-2 pl-5 ${part.sent ? "border-border" : "border-dashed opacity-60"}`}
+        className={`border-l-2 pl-5 ${part.sent ? "border-border" : "border-dashed opacity-60"}`}
       >
-        <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm outline-offset-4 focus-visible:outline-2">
+        <summary className="cursor-pointer py-2 text-sm outline-offset-4 focus-visible:outline-2">
           <span className="font-medium">{label}</span>
-          <span className="text-xs text-muted-foreground">
+          <span className="ml-3 inline-block text-xs text-muted-foreground">
             {part.text === null ? "Set at launch" : `${part.chars.toLocaleString()} chars`}
             {part.readonly ? " · Read-only" : ""}
             {!part.sent ? " · Not sent on this route" : ""}
           </span>
-          <span className="ml-auto text-xs text-muted-foreground group-open:hidden">Expand</span>
         </summary>
         <div className="max-w-prose break-words pb-5 text-sm leading-7">
           {part.text === null ? (

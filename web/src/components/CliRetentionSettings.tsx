@@ -351,10 +351,13 @@ export function CliRetentionFold({ host }: { host: Host }) {
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary className="flex cursor-pointer items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+      <summary className="cursor-pointer text-sm text-muted-foreground hover:text-foreground">
         Idle CLIs
         {statusText !== null && (
-          <span className="ml-1 text-xs" data-testid={`cli-retention-status-${host.host_id}`}>
+          <span
+            className="ml-3 inline-block text-xs"
+            data-testid={`cli-retention-status-${host.host_id}`}
+          >
             {statusText}
           </span>
         )}
