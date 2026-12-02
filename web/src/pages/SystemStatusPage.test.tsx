@@ -679,12 +679,20 @@ type LoadFields = Partial<
     | "load_equiv"
     | "estimate"
     | "cpu_count"
+    | "cpu_pct"
+    | "level_basis"
     | "level"
     | "reason"
+    | "level_since"
     | "lines"
     | "lines_source"
+    | "cpu_lines"
+    | "cpu_lines_source"
     | "queued_children"
     | "mem_pct"
+    | "gpu"
+    | "user_idle_s"
+    | "status_entries"
   >
 >;
 
@@ -1203,5 +1211,188 @@ describe("SystemStatusPage chart and panel entry", () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByRole("dialog", { name: "Monitor settings" })).toBeInTheDocument();
+  });
+});
+
+describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
+  it("renders CPU 10s/60s, memory percent with bytes detail, GPU, user idle, and mode reason+since", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const view = viewWithLoad({
+      level_basis: "cpu",
+      level: "heavy_hold",
+      reason: "cpu",
+      level_since: "2026-12-02T14:17:00+00:00",
+      load_per_core: null,
+      load_equiv: null,
+      estimate: false,
+      cpu_count: 24,
+      cpu_pct: { "10s": 94.2, "60s": 88.5 },
+      mem_pct: 65.6,
+      cpu_lines: { heavy: 85, new_session: 95 },
+      cpu_lines_source: "default",
+      gpu: { util_pct: 22, vram_used_mb: 4608, vram_total_mb: 24576 },
+      user_idle_s: 185,
+      status_entries: [
+        {
+          writer: "scheduler",
+          label: "Queue mode",
+          value: "away (2/4)",
+          reason: "idle >= 5m",
+          since: "2026-12-02T14:15:00+00:00",
+          expires_at: "2026-12-02T14:30:00+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const card = screen.getByTestId("host-card-host_1");
+    expect(within(card).getByText("94.2%")).toBeInTheDocument();
+    expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
+    expect(within(card).getByText("65.6%")).toBeInTheDocument();
+    expect(within(card).getByText("21 MB / 32 MB")).toBeInTheDocument();
+    expect(within(card).getByText("GPU")).toBeInTheDocument();
+    expect(within(card).getByText("22%")).toBeInTheDocument();
+    expect(within(card).getByText("VRAM 4.5 / 24.0 GB")).toBeInTheDocument();
+    expect(within(card).getByText("User idle")).toBeInTheDocument();
+    expect(within(card).getByText("3 min")).toBeInTheDocument();
+
+    const loadRow = within(card).getByTestId("host-load-host_1");
+    expect(loadRow).toHaveTextContent("CPU 60s 88.5%");
+    expect(loadRow).toHaveTextContent("(24 cores)");
+    expect(within(loadRow).queryByTestId("host-load-equiv")).toBeNull();
+    expect(within(loadRow).getByTestId("host-load-level")).toHaveTextContent(
+      "Above heavy-work line (CPU)",
+    );
+    expect(within(loadRow).getByTestId("host-load-since")).toHaveTextContent("for 3 min");
+    expect(within(loadRow).getByTestId("host-load-tick-heavy")).toHaveTextContent("85%");
+    expect(within(loadRow).getByTestId("host-load-tick-new_session")).toHaveTextContent("95%");
+    expect(within(loadRow).getByTestId("host-load-heavy-mark").style.left).toBe("85%");
+    expect(within(loadRow).getByTestId("host-load-new-session-mark").style.left).toBe("95%");
+    expect(within(loadRow).getByTestId("host-load-marker").style.left).toBe("88.5%");
+
+    const hooks = within(card).getByTestId("host-status-entries");
+    const entry = within(hooks).getByTestId("host-status-entry-scheduler");
+    expect(entry).toHaveTextContent("Queue mode");
+    expect(entry).toHaveTextContent("away (2/4)");
+    expect(entry).toHaveTextContent("idle >= 5m");
+    expect(entry).toHaveTextContent("for 5 min");
+  });
+
+  it("omits GPU, User idle, and status hook section when absent, empty, or cleared as stale", () => {
+    const view = viewWithLoad({
+      level_basis: "load",
+      gpu: null,
+      user_idle_s: null,
+      status_entries: [],
+    });
+    // Even if the older snapshot still holds GPU / idle, explicit null from
+    // host_load() (stale snapshot) must suppress both tiles.
+    Object.assign(view.hosts[0].last_snapshot!.machine, {
+      gpu: { util_pct: 80, vram_used_mb: 8192, vram_total_mb: 24576 },
+      user_idle_s: 90,
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const card = screen.getByTestId("host-card-host_1");
+    expect(within(card).queryByText("GPU")).toBeNull();
+    expect(within(card).queryByText("User idle")).toBeNull();
+    expect(within(card).queryByTestId("host-status-entries")).toBeNull();
+  });
+
+  it("edits and resets per-host CPU lines via cpu_load_lines on CPU-basis hosts", () => {
+    mocks.update.mutate = vi.fn((_patch: unknown, options?: { onSuccess?: () => void }) =>
+      options?.onSuccess?.(),
+    );
+    const row = renderLoad({
+      level_basis: "cpu",
+      level: "normal",
+      load_per_core: null,
+      load_equiv: null,
+      cpu_pct: { "10s": 70, "60s": 68 },
+      cpu_lines: { heavy: 80, new_session: 92 },
+      cpu_lines_source: "host",
+    });
+
+    expect(within(row).getByTestId("host-load-own-lines")).toHaveTextContent("Own lines");
+    fireEvent.click(within(row).getByTestId("host-load-tick-heavy"));
+    const input = screen.getByLabelText("Heavy work (% CPU)");
+    expect(input).toHaveValue(80);
+    fireEvent.change(input, { target: { value: "96" } });
+    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The heavy-work line must be below the new-session line.",
+    );
+    expect(mocks.update.mutate).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "82" } });
+    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    expect(mocks.update.mutate).toHaveBeenCalledWith(
+      { cpu_load_lines: { hosts: { host_1: { heavy: 82, new_session: 92 } } } },
+      expect.anything(),
+    );
+
+    fireEvent.click(within(row).getByTestId("host-load-tick-heavy"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+    expect(mocks.update.mutate).toHaveBeenCalledWith(
+      { cpu_load_lines: { hosts: { host_1: null } } },
+      expect.anything(),
+    );
+  });
+
+  it("renders status hook text literally without HTML interpretation", () => {
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "custom",
+          label: "<b>Raw</b>",
+          value: "<script>alert(1)</script>",
+          reason: "<img>",
+          since: null,
+          expires_at: "2026-12-02T14:30:00+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const hooks = screen.getByTestId("host-status-entries");
+    expect(hooks).toHaveTextContent("<b>Raw</b>");
+    expect(hooks).toHaveTextContent("<script>alert(1)</script>");
+    expect(hooks.querySelector("script")).toBeNull();
+    expect(hooks.querySelector("b")).toBeNull();
+    expect(hooks.querySelector("img")).toBeNull();
+  });
+
+  it("shows POSIX load reason with since-time and handles missing 60s CPU reading cleanly", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const posixRow = renderLoad({
+      level_basis: "load",
+      level: "heavy_hold",
+      reason: "load",
+      level_since: "2026-12-02T14:16:00+00:00",
+      load_per_core: 4.4,
+    });
+    expect(within(posixRow).getByTestId("host-load-level")).toHaveTextContent(
+      "Above heavy-work line (load)",
+    );
+    expect(within(posixRow).getByTestId("host-load-since")).toHaveTextContent("for 4 min");
+    cleanup();
+
+    const cpuWarmupRow = renderLoad({
+      level_basis: "cpu",
+      level: "unknown",
+      reason: null,
+      level_since: null,
+      load_per_core: null,
+      load_equiv: null,
+      cpu_pct: { "10s": null, "60s": null },
+      cpu_lines: { heavy: 85, new_session: 95 },
+      cpu_lines_source: "factory",
+    });
+    expect(cpuWarmupRow).toHaveTextContent("No CPU reading");
+    expect(within(cpuWarmupRow).queryByTestId("host-load-marker")).toBeNull();
+    expect(within(cpuWarmupRow).queryByTestId("host-load-since")).toBeNull();
   });
 });

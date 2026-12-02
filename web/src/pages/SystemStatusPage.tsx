@@ -31,15 +31,19 @@ import { useHosts, type Host } from "@/hooks/useHosts";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { type HealthCheckNotice, useStartHealthCheck } from "@/hooks/useStartHealthCheck";
 import {
+  cpuLoadLinePairError,
   loadLinePairError,
+  MAX_CPU_LOAD_LINE,
   MAX_LOAD_LINE,
   parseLoadLine,
   useSystemHistory,
   useSystemStatus,
   useSystemStatusSettings,
   useUpdateSystemStatusSettings,
+  type SystemHostLoadBasis,
   type SystemHostLoadLevel,
   type SystemHostState,
+  type SystemHostStatusEntry,
   type SystemLoadLinePair,
   type SystemProcessRow,
   type SystemServerStatus,
@@ -59,6 +63,14 @@ function formatPct(value: number, digits = 1): string {
 
 function formatLoad(load1: number | null): string {
   return load1 === null ? "No reading" : load1.toFixed(1);
+}
+
+/** Format GPU VRAM in GB when >= 1 GiB total, else MB. */
+function formatVram(usedMb: number, totalMb: number): string {
+  if (totalMb >= 1024) {
+    return `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB`;
+  }
+  return `${Math.round(usedMb)} / ${Math.round(totalMb)} MB`;
 }
 
 function formatUptime(startedAt: number | null | undefined, nowS: number): string {
@@ -130,10 +142,12 @@ function Metric({
   alert?: ReactNode;
 }) {
   return (
-    <div>
+    <div className="min-w-0">
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="text-ui font-semibold tabular-nums">{value}</dd>
-      {detail !== undefined && <dd className="text-xs text-muted-foreground">{detail}</dd>}
+      {detail !== undefined && (
+        <dd className="text-xs break-words text-muted-foreground">{detail}</dd>
+      )}
       {alert}
     </div>
   );
@@ -800,20 +814,33 @@ const LOAD_SCALE_HEADROOM = 1.5;
 function hostLoadLevelLabel(host: SystemStatusHost, level: SystemHostLoadLevel): string {
   if (host.state === "needs_update") return "Host update needed";
   const label = LOAD_LEVEL_LABELS[level];
-  if (level !== "heavy_hold" || host.reason !== "memory") return label;
-  const memPct = host.mem_pct ?? null;
-  return `${label} (memory${memPct === null ? "" : ` ${formatPct(memPct, 0)}`})`;
+  if (level !== "heavy_hold" && level !== "new_session_hold") return label;
+  if (host.reason === "memory") {
+    const memPct = host.mem_pct ?? null;
+    return `${label} (memory${memPct === null ? "" : ` ${formatPct(memPct, 0)}`})`;
+  }
+  if (host.reason === "cpu") return `${label} (CPU)`;
+  if (host.reason === "load") return `${label} (load)`;
+  return label;
 }
 
-/** Where a load value sits on the ruler, in percent of its width. */
-function scalePosition(point: number, lines: SystemLoadLinePair): number {
-  const max = lines.new_session * LOAD_SCALE_HEADROOM;
+/** Where a value sits on the ruler, in percent of its width. */
+function scalePosition(
+  point: number,
+  lines: SystemLoadLinePair,
+  basis: SystemHostLoadBasis,
+): number {
+  const max = basis === "cpu" ? MAX_CPU_LOAD_LINE : lines.new_session * LOAD_SCALE_HEADROOM;
   return Math.min(100, Math.max(0, (point / max) * 100));
 }
 
 /** A tick label stays inside the ruler even when its line is at an edge. */
-function tickPosition(point: number, lines: SystemLoadLinePair): number {
-  return Math.min(96, Math.max(4, scalePosition(point, lines)));
+function tickPosition(
+  point: number,
+  lines: SystemLoadLinePair,
+  basis: SystemHostLoadBasis,
+): number {
+  return Math.min(96, Math.max(4, scalePosition(point, lines, basis)));
 }
 
 /** Room between two tick labels when their lines sit close together, in px. */
@@ -887,18 +914,23 @@ function HostLineEditor({
   host,
   line,
   lines,
+  basis,
   hasOwnLines,
   onClose,
 }: {
   host: SystemStatusHost;
   line: LineName;
   lines: SystemLoadLinePair;
+  basis: SystemHostLoadBasis;
   hasOwnLines: boolean;
   onClose: () => void;
 }) {
   const update = useUpdateSystemStatusSettings();
   const [text, setText] = useState(String(lines[line]));
   const [error, setError] = useState<string | null>(null);
+  const isCpu = basis === "cpu";
+  const maxLine = isCpu ? MAX_CPU_LOAD_LINE : MAX_LOAD_LINE;
+  const unitLabel = isCpu ? "% CPU" : "per core";
 
   const save = () => {
     const typed = parseLoadLine(text);
@@ -906,24 +938,32 @@ function HostLineEditor({
       line === "heavy"
         ? { heavy: typed, new_session: lines.new_session }
         : { heavy: lines.heavy, new_session: typed };
-    const invalid = loadLinePairError(pair.heavy, pair.new_session);
+    const invalid = isCpu
+      ? cpuLoadLinePairError(pair.heavy, pair.new_session)
+      : loadLinePairError(pair.heavy, pair.new_session);
     if (invalid !== null) {
       setError(invalid);
       return;
     }
     setError(null);
-    update.mutate(
-      { load_lines: { hosts: { [host.host_id]: pair } } },
-      { onSuccess: onClose, onError: (failure) => setError(failure.message) },
-    );
+    const patch: SystemStatusSettingsUpdate = isCpu
+      ? { cpu_load_lines: { hosts: { [host.host_id]: pair } } }
+      : { load_lines: { hosts: { [host.host_id]: pair } } };
+    update.mutate(patch, {
+      onSuccess: onClose,
+      onError: (failure) => setError(failure.message),
+    });
   };
 
   const resetToDefault = () => {
     setError(null);
-    update.mutate(
-      { load_lines: { hosts: { [host.host_id]: null } } },
-      { onSuccess: onClose, onError: (failure) => setError(failure.message) },
-    );
+    const patch: SystemStatusSettingsUpdate = isCpu
+      ? { cpu_load_lines: { hosts: { [host.host_id]: null } } }
+      : { load_lines: { hosts: { [host.host_id]: null } } };
+    update.mutate(patch, {
+      onSuccess: onClose,
+      onError: (failure) => setError(failure.message),
+    });
   };
 
   return (
@@ -948,14 +988,16 @@ function HostLineEditor({
         }
       }}
     >
-      <p className="text-sm font-medium">{LINE_TITLES[line]} (per core)</p>
+      <p className="text-sm font-medium">
+        {LINE_TITLES[line]} ({unitLabel})
+      </p>
       <Input
         autoFocus
         type="number"
         min={0}
-        max={MAX_LOAD_LINE}
+        max={maxLine}
         step="any"
-        aria-label={`${LINE_TITLES[line]} (per core)`}
+        aria-label={`${LINE_TITLES[line]} (${unitLabel})`}
         className="h-9 w-24 text-right tabular-nums"
         value={text}
         onChange={(event) => {
@@ -966,7 +1008,7 @@ function HostLineEditor({
       <p className="text-xs text-muted-foreground">
         {line === "heavy"
           ? "At or above it, new heavy work waits on this host."
-          : `Must be above Heavy work, at most ${String(MAX_LOAD_LINE)}. New child sessions wait here.`}
+          : `Must be above Heavy work, at most ${String(maxLine)}. New child sessions wait here.`}
       </p>
       {error !== null && (
         <p role="alert" className="text-xs text-destructive">
@@ -990,26 +1032,41 @@ function HostLineEditor({
 /**
  * The load ruler: the two lines as numbered ticks on a scale, each a button an
  * admin opens to change this host's value, the bands below them, and the
- * current load as a dot. A member sees the same numbers, unclickable.
+ * current load/CPU as a dot. A member sees the same numbers, unclickable.
  */
 function LoadRuler({
   host,
   lines,
+  basis,
+  hasOwnLines,
   value,
   isAdmin,
 }: {
   host: SystemStatusHost;
   lines: SystemLoadLinePair;
+  basis: SystemHostLoadBasis;
+  hasOwnLines: boolean;
   value: number | null;
   isAdmin: boolean;
 }) {
   const [editing, setEditing] = useState<LineName | null>(null);
   const ticksRef = useRef<HTMLDivElement | null>(null);
   const width = useRulerWidth(ticksRef);
-  const hasOwnLines = host.lines_source === "host";
+  const isCpu = basis === "cpu";
   const lineNames = Object.keys(LINE_TITLES) as LineName[];
-  const natural = lineNames.map((line) => (tickPosition(lines[line], lines) / 100) * width);
+  const natural = lineNames.map((line) => (tickPosition(lines[line], lines, basis) / 100) * width);
   const placed = width > 0 ? fanOutLabels(natural, TICK_LABEL_GAP_PX, width) : null;
+  const spareCeiling = isCpu
+    ? Math.min(60, Math.max(5, lines.heavy - 10))
+    : Math.min(1, lines.heavy);
+  const valueAria = isCpu
+    ? value === null
+      ? "No current CPU reading"
+      : `${value.toFixed(1)}% CPU`
+    : value === null
+      ? "No current load"
+      : `${value.toFixed(2)} per core`;
+  const tickSuffix = isCpu ? "%" : "";
   return (
     <div className="mt-2" data-testid="host-load-ruler">
       <div className="relative h-6" ref={ticksRef}>
@@ -1030,14 +1087,16 @@ function LoadRuler({
             line === "heavy"
               ? "text-amber-700 dark:text-amber-400"
               : "text-red-700 dark:text-red-400";
-          const label = String(lines[line]);
+          const label = `${String(lines[line])}${tickSuffix}`;
           return (
             <div
               key={line}
               className="absolute top-0 -translate-x-1/2"
               style={{
                 left:
-                  placed === null ? `${tickPosition(lines[line], lines)}%` : `${placed[index]}px`,
+                  placed === null
+                    ? `${tickPosition(lines[line], lines, basis)}%`
+                    : `${placed[index]}px`,
               }}
             >
               {isAdmin ? (
@@ -1049,7 +1108,7 @@ function LoadRuler({
                     <button
                       type="button"
                       data-testid={`host-load-tick-${line}`}
-                      aria-label={`${LINE_TITLES[line]} line, currently ${label} per core. Click to change it for this host.`}
+                      aria-label={`${LINE_TITLES[line]} line, currently ${String(lines[line])} ${isCpu ? "percent CPU" : "per core"}. Click to change it for this host.`}
                       className={cn(
                         "min-h-6 min-w-6 rounded-sm px-1 text-xs font-semibold tabular-nums outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring",
                         tone,
@@ -1063,6 +1122,7 @@ function LoadRuler({
                       host={host}
                       line={line}
                       lines={lines}
+                      basis={basis}
                       hasOwnLines={hasOwnLines}
                       onClose={() => setEditing(null)}
                     />
@@ -1082,39 +1142,39 @@ function LoadRuler({
       </div>
       <div
         role="img"
-        aria-label={`${value === null ? "No current load" : `${value.toFixed(2)} per core`}; heavy work ${String(lines.heavy)}, no new session ${String(lines.new_session)}`}
+        aria-label={`${valueAria}; heavy work ${String(lines.heavy)}${tickSuffix}, no new session ${String(lines.new_session)}${tickSuffix}`}
         className="relative mt-1 h-2 rounded-full bg-muted"
         data-testid="host-load-scale"
       >
         <span
           className="absolute inset-y-0 left-0 rounded-l-full bg-emerald-500/25"
-          style={{ width: `${scalePosition(Math.min(1, lines.heavy), lines)}%` }}
+          style={{ width: `${scalePosition(spareCeiling, lines, basis)}%` }}
         />
         <span
           className="absolute inset-y-0 bg-amber-500/30"
           style={{
-            left: `${scalePosition(lines.heavy, lines)}%`,
-            width: `calc(${scalePosition(lines.new_session, lines)}% - ${scalePosition(lines.heavy, lines)}%)`,
+            left: `${scalePosition(lines.heavy, lines, basis)}%`,
+            width: `calc(${scalePosition(lines.new_session, lines, basis)}% - ${scalePosition(lines.heavy, lines, basis)}%)`,
           }}
         />
         <span
           className="absolute inset-y-0 right-0 rounded-r-full bg-red-500/30"
-          style={{ left: `${scalePosition(lines.new_session, lines)}%` }}
+          style={{ left: `${scalePosition(lines.new_session, lines, basis)}%` }}
         />
         <span
           className="absolute -top-1 h-4 w-0.5 -translate-x-1/2 bg-amber-600 dark:bg-amber-400"
-          style={{ left: `${scalePosition(lines.heavy, lines)}%` }}
+          style={{ left: `${scalePosition(lines.heavy, lines, basis)}%` }}
           data-testid="host-load-heavy-mark"
         />
         <span
           className="absolute -top-1 h-4 w-0.5 -translate-x-1/2 bg-red-600 dark:bg-red-400"
-          style={{ left: `${scalePosition(lines.new_session, lines)}%` }}
+          style={{ left: `${scalePosition(lines.new_session, lines, basis)}%` }}
           data-testid="host-load-new-session-mark"
         />
         {value !== null && (
           <span
             className="absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-card bg-foreground"
-            style={{ left: `${scalePosition(value, lines)}%` }}
+            style={{ left: `${scalePosition(value, lines, basis)}%` }}
             data-testid="host-load-marker"
           />
         )}
@@ -1143,36 +1203,71 @@ function LoadRuler({
 }
 
 /**
- * The Load row: load per core and what it divides, the host's level against its
- * two lines, the ruler, and queued child sessions.
+ * The Load / Mode row: load per core (POSIX) or 60 s CPU % (Windows), the
+ * host's level with reason and elapsed since-time, the ruler, and queued child
+ * sessions.
  */
-function HostLoad({ host, isAdmin }: { host: SystemStatusHost; isAdmin: boolean }) {
+function HostLoad({
+  host,
+  isAdmin,
+  nowMs,
+}: {
+  host: SystemStatusHost;
+  isAdmin: boolean;
+  nowMs: number;
+}) {
   const level = host.level ?? "unknown";
+  const basis: SystemHostLoadBasis = host.level_basis === "cpu" ? "cpu" : "load";
+  const isCpu = basis === "cpu";
   const style = LOAD_LEVEL_STYLES[host.state === "needs_update" ? "unknown" : level];
   const perCore = host.load_per_core ?? null;
   const loadEquiv = host.load_equiv ?? null;
+  const cpu60s = host.cpu_pct?.["60s"] ?? host.last_snapshot?.machine.cpu_pct_60s ?? null;
   const cores = host.cpu_count ?? null;
-  const lines = host.lines;
+  const lines = isCpu ? host.cpu_lines : host.lines;
+  const hasOwnLines = isCpu ? host.cpu_lines_source === "host" : host.lines_source === "host";
+  const rulerValue = isCpu ? cpu60s : perCore;
   const queued = host.queued_children ?? 0;
+  const levelSinceMs =
+    host.level_since !== null && host.level_since !== undefined
+      ? Date.parse(host.level_since)
+      : Number.NaN;
+  const showSince =
+    Number.isFinite(levelSinceMs) && host.state !== "needs_update" && level !== "unknown";
   return (
     <div className="mt-3" data-testid={`host-load-${host.host_id}`}>
       <div className="text-xs text-muted-foreground">Load</div>
-      <div className="text-ui">
-        {perCore === null ? (
-          <span className="text-muted-foreground">No reading per core</span>
-        ) : (
-          <span className="font-semibold tabular-nums">{perCore.toFixed(2)} per core</span>
-        )}{" "}
-        {loadEquiv !== null && cores !== null && (
+      <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-ui">
+        {isCpu ? (
           <>
-            <span
-              className="text-muted-foreground tabular-nums"
-              title={host.estimate ? ESTIMATE_TITLE : undefined}
-              data-testid="host-load-equiv"
-            >
-              ({host.estimate ? "est. " : ""}
-              {loadEquiv.toFixed(1)} / {cores} cores)
-            </span>{" "}
+            {cpu60s === null ? (
+              <span className="text-muted-foreground">No CPU reading</span>
+            ) : (
+              <span className="font-semibold tabular-nums">CPU 60s {formatPct(cpu60s)}</span>
+            )}
+            {cores !== null && (
+              <span className="text-muted-foreground tabular-nums" data-testid="host-load-cores">
+                ({cores} {cores === 1 ? "core" : "cores"})
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            {perCore === null ? (
+              <span className="text-muted-foreground">No reading per core</span>
+            ) : (
+              <span className="font-semibold tabular-nums">{perCore.toFixed(2)} per core</span>
+            )}
+            {loadEquiv !== null && cores !== null && (
+              <span
+                className="text-muted-foreground tabular-nums"
+                title={host.estimate ? ESTIMATE_TITLE : undefined}
+                data-testid="host-load-equiv"
+              >
+                ({host.estimate ? "est. " : ""}
+                {loadEquiv.toFixed(1)} / {cores} cores)
+              </span>
+            )}
           </>
         )}
         <span
@@ -1183,10 +1278,26 @@ function HostLoad({ host, isAdmin }: { host: SystemStatusHost; isAdmin: boolean 
           <span className={cn("size-2 shrink-0 rounded-full", style.dot)} aria-hidden="true" />
           {hostLoadLevelLabel(host, level)}
         </span>
+        {showSince && (
+          <span
+            className="text-xs text-muted-foreground tabular-nums"
+            data-testid="host-load-since"
+            title={new Date(levelSinceMs).toLocaleString()}
+          >
+            · for {formatAge((nowMs - levelSinceMs) / 1000)}
+          </span>
+        )}
       </div>
       {lines !== undefined && (
         <>
-          <LoadRuler host={host} lines={lines} value={perCore} isAdmin={isAdmin} />
+          <LoadRuler
+            host={host}
+            lines={lines}
+            basis={basis}
+            hasOwnLines={hasOwnLines}
+            value={rulerValue}
+            isAdmin={isAdmin}
+          />
           {queued > 0 && (
             <p
               className="mt-1 text-xs text-amber-700 dark:text-amber-400"
@@ -1198,6 +1309,45 @@ function HostLoad({ host, isAdmin }: { host: SystemStatusHost; isAdmin: boolean 
           )}
         </>
       )}
+    </div>
+  );
+}
+
+/** Generic host-status hook rows relayed verbatim as plain text. */
+function HostStatusEntries({
+  entries,
+  nowMs,
+}: {
+  entries: SystemHostStatusEntry[];
+  nowMs: number;
+}) {
+  return (
+    <div className="mt-3 flex flex-col gap-1.5 border-t pt-2" data-testid="host-status-entries">
+      {entries.map((entry) => {
+        const sinceMs = entry.since !== null ? Date.parse(entry.since) : Number.NaN;
+        const showSince = Number.isFinite(sinceMs);
+        return (
+          <div
+            key={entry.writer}
+            data-testid={`host-status-entry-${entry.writer}`}
+            className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs"
+          >
+            <span className="font-medium text-muted-foreground">{entry.label}</span>
+            <span className="min-w-0 font-semibold break-words text-foreground">{entry.value}</span>
+            {entry.reason !== null && entry.reason !== "" && (
+              <span className="min-w-0 break-words text-muted-foreground">{entry.reason}</span>
+            )}
+            {showSince && (
+              <span
+                className="text-muted-foreground tabular-nums"
+                title={new Date(sinceMs).toLocaleString()}
+              >
+                for {formatAge((nowMs - sinceMs) / 1000)}
+              </span>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1242,6 +1392,19 @@ export function HostCard({
   const uptimeNowS = Math.floor(nowMs / 60_000) * 60;
   // Offline hosts say "Last seen …", so they carry no freshness label.
   const showFreshness = hasSample && host.state === "online";
+  const cpu10s =
+    machine === null ? 0 : (host.cpu_pct?.["10s"] ?? machine.cpu_pct_10s ?? machine.cpu_pct);
+  const cpu60s = machine === null ? null : (host.cpu_pct?.["60s"] ?? machine.cpu_pct_60s ?? null);
+  const memPct =
+    machine === null
+      ? null
+      : (host.mem_pct ??
+        (machine.mem_total > 0 ? (machine.mem_used / machine.mem_total) * 100 : null));
+  // Explicit null from host_load() clears stale GPU / idle readings even while
+  // last_snapshot still holds the older machine payload.
+  const gpu = host.gpu !== undefined ? host.gpu : (machine?.gpu ?? null);
+  const userIdleS =
+    host.user_idle_s !== undefined ? host.user_idle_s : (machine?.user_idle_s ?? null);
   return (
     <section className="rounded-lg border bg-card p-4" data-testid={`host-card-${host.host_id}`}>
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -1274,10 +1437,19 @@ export function HostCard({
       )}
       {machine !== null && (
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          <Metric label="CPU" value={formatPct(machine.cpu_pct)} />
+          <Metric
+            label="CPU"
+            value={formatPct(cpu10s)}
+            detail={cpu60s !== null ? `60s avg ${formatPct(cpu60s)}` : undefined}
+          />
           <Metric
             label="Memory"
-            value={`${formatBytes(machine.mem_used)} / ${formatBytes(machine.mem_total)}`}
+            value={memPct !== null ? formatPct(memPct) : "—"}
+            detail={
+              machine.mem_total > 0
+                ? `${formatBytes(machine.mem_used)} / ${formatBytes(machine.mem_total)}`
+                : undefined
+            }
           />
           <Metric
             label="Disk"
@@ -1287,10 +1459,23 @@ export function HostCard({
                 : "—"
             }
           />
+          {gpu !== null && (
+            <Metric
+              label="GPU"
+              value={formatPct(gpu.util_pct, 0)}
+              detail={`VRAM ${formatVram(gpu.vram_used_mb, gpu.vram_total_mb)}`}
+            />
+          )}
+          {userIdleS !== null && <Metric label="User idle" value={formatAge(userIdleS)} />}
         </dl>
       )}
       {/* Lines stay editable while a host is offline or has not sent resources yet. */}
-      {(machine !== null || host.lines !== undefined) && <HostLoad host={host} isAdmin={isAdmin} />}
+      {(machine !== null || host.lines !== undefined || host.cpu_lines !== undefined) && (
+        <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} />
+      )}
+      {host.status_entries !== undefined && host.status_entries.length > 0 && (
+        <HostStatusEntries entries={host.status_entries} nowMs={nowMs} />
+      )}
       {machine !== null && points.length > 0 && firstEntry !== undefined && (
         <>
           <Sparkline
