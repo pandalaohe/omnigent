@@ -18,6 +18,7 @@ import tomlkit
 import tomlkit.exceptions
 import yaml
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.config import load_global_config
 from omnigent.harnesses.codex_native.launch_args import absolute_codex_path
 from omnigent.util.codex_home_lock import ConfigChanged, config_writer, replace_config
@@ -91,8 +92,10 @@ def normalize_codex_catalog_paths(document: MutableMapping, source_home: Path) -
     return changed
 
 
-def _revision(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _revision(info: os.stat_result, *, path_to_handle: bool = False) -> tuple[int, ...]:
+    identity = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+    # Windows path and handle stats can report different ctimes for the same file.
+    return identity if IS_WINDOWS and path_to_handle else (*identity, info.st_ctime_ns)
 
 
 def _snapshot(path: Path) -> tuple[tuple[int, ...], bytes]:
@@ -100,7 +103,7 @@ def _snapshot(path: Path) -> tuple[tuple[int, ...], bytes]:
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("UNSAFE_FILE")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         handle = os.fdopen(fd, "rb")
     except OSError:
@@ -108,11 +111,16 @@ def _snapshot(path: Path) -> tuple[tuple[int, ...], bytes]:
         raise
     with handle:
         opened = os.fstat(handle.fileno())
-        if _revision(before) != _revision(opened):
+        if _revision(before, path_to_handle=True) != _revision(opened, path_to_handle=True):
             raise ValueError("CONCURRENT_CHANGE")
         content = handle.read()
         after = os.fstat(handle.fileno())
-    if _revision(opened) != _revision(after) or _revision(after) != _revision(path.lstat()):
+    after_path = path.lstat()
+    if (
+        _revision(opened) != _revision(after)
+        or _revision(before) != _revision(after_path)
+        or _revision(after, path_to_handle=True) != _revision(after_path, path_to_handle=True)
+    ):
         raise ValueError("CONCURRENT_CHANGE")
     return _revision(after), content
 

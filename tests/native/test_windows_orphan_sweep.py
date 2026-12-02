@@ -259,17 +259,56 @@ def test_windows_reap_retries_recorded_child_after_root_exits(
     assert root.terminate.call_count == 1
 
 
-def test_windows_codex_scan_reaps_known_survivor_despite_protected_process(
-    windows_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("has_survivor", [True, False])
+def test_windows_codex_scan_completes_despite_protected_process(
+    windows_identity: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    has_survivor: bool,
 ) -> None:
+    """Protected/system processes raising AccessDenied on username() must not block reaping."""
     from omnigent.native import windows_processes
 
     monkeypatch.setattr(registry, "IS_WINDOWS", True)
     monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
     owner_claim.write_owner_claim(tmp_path, filename="owner.lock.owner")
-    current, protected, survivor = Mock(), Mock(), Mock(pid=6001)
+    current, protected = Mock(), Mock(pid=4)
     current.username.return_value = "user-a"
     protected.username.side_effect = windows_processes.psutil.AccessDenied(4)
+    procs = [protected]
+    if has_survivor:
+        survivor = Mock(pid=6001)
+        survivor.username.return_value = "user-a"
+        survivor.cmdline.return_value = [
+            "codex.exe",
+            registry.codex_native_session_tag_cmdline_arg("tag-a"),
+        ]
+        survivor.create_time.return_value = 123.6
+        procs.append(survivor)
+    monkeypatch.setattr(windows_processes.psutil, "Process", lambda: current)
+    monkeypatch.setattr(windows_processes.psutil, "process_iter", lambda: iter(procs))
+    reap = Mock(return_value=True)
+    monkeypatch.setattr(windows_processes, "reap_tree", reap)
+    entry = registry.CodexNativeProcessEntry(
+        6000, 6000, None, "tag-a", "windows:123.5", str(tmp_path / "owner.lock")
+    )
+    assert registry._reap_windows_entry(entry) is has_survivor
+    assert reap.call_count == (1 if has_survivor else 0)
+
+
+def test_windows_codex_scan_retains_entry_when_same_user_cmdline_denied(
+    windows_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unreadable same-user process still reaps known survivors and retains the entry."""
+    from omnigent.native import windows_processes
+
+    monkeypatch.setattr(registry, "IS_WINDOWS", True)
+    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
+    owner_claim.write_owner_claim(tmp_path, filename="owner.lock.owner")
+    current, unreadable, survivor = Mock(), Mock(pid=6002), Mock(pid=6001)
+    current.username.return_value = "user-a"
+    unreadable.username.return_value = "user-a"
+    unreadable.cmdline.side_effect = windows_processes.psutil.AccessDenied(6002)
     survivor.username.return_value = "user-a"
     survivor.cmdline.return_value = [
         "codex.exe",
@@ -278,7 +317,7 @@ def test_windows_codex_scan_reaps_known_survivor_despite_protected_process(
     survivor.create_time.return_value = 123.6
     monkeypatch.setattr(windows_processes.psutil, "Process", lambda: current)
     monkeypatch.setattr(
-        windows_processes.psutil, "process_iter", lambda: iter([protected, survivor])
+        windows_processes.psutil, "process_iter", lambda: iter([unreadable, survivor])
     )
     reap = Mock(return_value=True)
     monkeypatch.setattr(windows_processes, "reap_tree", reap)
@@ -287,6 +326,160 @@ def test_windows_codex_scan_reaps_known_survivor_despite_protected_process(
     )
     assert registry._reap_windows_entry(entry) is None
     reap.assert_called_once()
+
+
+def test_windows_reconcile_scans_once_and_drops_dead_and_reused_pid_entries(
+    windows_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Multiple dead-owner Windows entries share one process_iter scan and drop reused PIDs."""
+    from omnigent.native import windows_processes
+
+    monkeypatch.setattr(registry, "IS_WINDOWS", True)
+    # Entry 1 has a dead PID; entry 2 has a reused PID (different birth time).
+    monkeypatch.setattr(registry, "_pid_alive", lambda pid: pid == 7002)
+    monkeypatch.setattr(
+        registry,
+        "_process_start_identity",
+        lambda pid: "windows:999.0" if pid == 7002 else "windows:123.5",
+    )
+    path = tmp_path / "registry.json"
+    entries = []
+    for idx, pid in enumerate((7001, 7002, 7003), start=1):
+        lock = tmp_path / f"owner-{idx}.lock"
+        lock.write_text("", encoding="utf-8")
+        owner_file = f"owner-{idx}.lock.owner"
+        owner_claim.write_owner_claim(tmp_path, filename=owner_file)
+        marker = tmp_path / owner_file
+        marker.write_text(
+            marker.read_text(encoding="utf-8").replace(str(owner_claim.os.getpid()), "4242", 1),
+            encoding="utf-8",
+        )
+        entries.append(
+            {
+                "pid": pid,
+                "pgid": pid,
+                "tmux_session_name": None,
+                "session_tag": f"tag-{idx}",
+                "process_start_identity": "windows:123.5",
+                "owner_lock_path": str(lock),
+            }
+        )
+    path.write_text(json.dumps(entries), encoding="utf-8")
+
+    current, protected = Mock(), Mock(pid=4)
+    current.username.return_value = "user-a"
+    protected.username.side_effect = windows_processes.psutil.AccessDenied(4)
+    scan_calls = 0
+
+    def _process_iter():
+        nonlocal scan_calls
+        scan_calls += 1
+        return iter([protected])
+
+    monkeypatch.setattr(windows_processes.psutil, "Process", lambda: current)
+    monkeypatch.setattr(windows_processes.psutil, "process_iter", _process_iter)
+    reap = Mock(side_effect=AssertionError("dead or reused PID must not be signaled"))
+    monkeypatch.setattr(windows_processes, "reap_tree", reap)
+
+    assert registry.reconcile_codex_native_process_registry(registry_path=path) == 0
+    assert scan_calls == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == []
+    assert not list(tmp_path.glob("owner-*.lock*"))
+
+
+def test_windows_reap_tagged_matches_skips_descendant_reaped_with_parent(
+    windows_identity: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reaping a tagged wrapper that records and kills its tagged child completes cleanly."""
+    from omnigent.native import windows_processes
+
+    monkeypatch.setattr(registry, "IS_WINDOWS", True)
+    lock_path = tmp_path / "owner.lock"
+
+    def _reap_tree(pid: int, create_time: float, *, record_path: Path | None = None) -> bool:
+        assert pid == 6001
+        if record_path is not None:
+            record_path.write_text(
+                json.dumps(
+                    {
+                        "pid": 6001,
+                        "create_time": create_time,
+                        "members": [
+                            {"pid": 6001, "create_time": 123.6},
+                            {"pid": 6002, "create_time": 123.7},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return True
+
+    reap = Mock(side_effect=_reap_tree)
+    monkeypatch.setattr(windows_processes, "reap_tree", reap)
+    assert registry._reap_windows_tagged_matches(
+        [(6001, 123.6), (6002, 123.7)], lock_path=lock_path
+    )
+    reap.assert_called_once()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_windows_model_discovery_stop_unregisters_only_when_confirmed(
+    windows_identity: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    confirmed: bool,
+) -> None:
+    """Windows probe teardown unregisters and removes its owner claim only when confirmed."""
+    import asyncio
+
+    from omnigent.harnesses.codex_native import app_server
+
+    monkeypatch.setattr(registry, "IS_WINDOWS", True)
+    monkeypatch.setattr(registry, "fcntl", None)
+    monkeypatch.setattr(app_server, "IS_WINDOWS", True)
+    monkeypatch.setattr(app_server, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(registry, "_codex_native_state_root", lambda: tmp_path)
+    monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: "windows:123.5")
+    lock = registry.acquire_codex_native_process_owner_lock()
+    assert lock is not None
+    reg_path = registry.codex_native_process_registry_path()
+    registry.register_codex_native_process(
+        pid=6000,
+        pgid=6000,
+        session_tag="codex-model-probe-win-stop",
+        owner_lock_path=lock.path,
+        registry_path=reg_path,
+    )
+
+    class _FakeProcess:
+        pid = 6000
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def _empty_stderr() -> str:
+        return ""
+
+    monkeypatch.setattr(app_server._proc, "terminate_tree", lambda _proc: None)
+    monkeypatch.setattr(app_server, "reap_windows_tagged_processes", lambda *_a, **_kw: confirmed)
+    discovery = app_server._CodexModelDiscoveryProcess(
+        process=_FakeProcess(),  # type: ignore[arg-type]
+        stderr_tail=asyncio.create_task(_empty_stderr()),
+        session_tag="codex-model-probe-win-stop",
+        owner_lock=lock,
+        process_group_id=6000,
+    )
+    await app_server._stop_codex_model_discovery_process(discovery)
+    remaining = json.loads(reg_path.read_text(encoding="utf-8"))
+    owner_file = lock.path.with_name(lock.path.name + ".owner")
+    if confirmed:
+        assert remaining == []
+        assert not owner_file.exists()
+    else:
+        assert len(remaining) == 1
+        assert owner_file.exists()
 
 
 @pytest.mark.parametrize(
