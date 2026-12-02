@@ -7,9 +7,11 @@ destination to a local recorder backed by the existing mock model server.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -178,11 +180,13 @@ def test_gateway_headers_reach_real_cli_requests(
         codex_home = Path(env["CODEX_HOME"])
         command: tuple[str, ...] = ()
         policy_path = tmp_path / "provider-policy.toml"
+        wrapper_arg = tmp_path / "wrapper-argument.txt"
         if config_source == "codex-inherited":
             # Allow a cold CLI launch in this wire test. Production bounds optional attribution.
             monkeypatch.setattr(
-                "omnigent.harnesses.codex_native.app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS",
+                "omnigent.harnesses.codex_native.app_server._PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS",
                 10.0,
+                raising=False,
             )
             policy = tomlkit.inline_table()
             policy.update(
@@ -200,29 +204,60 @@ def test_gateway_headers_reach_real_cli_requests(
                 f"#!{sys.executable}\n"
                 "import os, sys\n"
                 "from pathlib import Path\n"
-                f"policy = Path({str(policy_path)!r}).read_text()\n"
+                f"Path({str(wrapper_arg)!r}).write_text(sys.argv[1])\n"
+                "policy = Path(sys.argv[1]).read_text()\n"
                 f"os.execv({executable!r}, [{executable!r}, '-c', 'model_provider=\"Inherited\"', "
-                "'-c', 'model_providers.Inherited=' + policy, *sys.argv[1:]])\n"
+                "'-c', 'model_providers.Inherited=' + policy, *sys.argv[2:]])\n"
             )
             wrapper.chmod(0o700)
-            command = (str(wrapper),)
+            command = (str(wrapper), str(policy_path))
             generated_overrides = [f"model={json.dumps(_MODEL)}"]
         else:
             generated_overrides = _databricks_codex_config_overrides(
                 model=_MODEL, base_url=_ORIGIN + "/v1", auth_command="printf synthetic-key"
             )
-        overrides = asyncio.run(
-            prepare_codex_provider_config(
-                codex_home,
-                generated_overrides,
-                codex_path=executable,
-                cwd=tmp_path,
-                env=env,
-                client_surface=client_surface,
-                app_server_command=command,
-            )
-        )
+
+        async def prepare_provider() -> list[str]:
+            spawn = asyncio.create_subprocess_exec
+            probe: asyncio.subprocess.Process | None = None
+
+            async def spawn_wire_probe(*argv: str, **kwargs) -> asyncio.subprocess.Process:
+                nonlocal probe
+                if os.name == "posix":
+                    # Use the real wrapper and RPC without the liveness worker's
+                    # process-table scan. Its teardown is tested separately.
+                    assert argv[2] == "--liveness-fd"
+                    argv = argv[4:]
+                    kwargs["pass_fds"] = ()
+                probe = await spawn(*argv, **kwargs)
+                return probe
+
+            with monkeypatch.context() as scoped:
+                if command:
+                    scoped.setattr(asyncio, "create_subprocess_exec", spawn_wire_probe)
+                try:
+                    return await prepare_codex_provider_config(
+                        codex_home,
+                        generated_overrides,
+                        codex_path=executable,
+                        cwd=tmp_path,
+                        env=env,
+                        client_surface=client_surface,
+                        app_server_command=command,
+                    )
+                finally:
+                    if probe is not None and probe.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            if os.name == "posix" and os.getpgid(probe.pid) == probe.pid:
+                                os.killpg(probe.pid, signal.SIGKILL)
+                            else:
+                                probe.kill()
+                        await asyncio.wait_for(probe.wait(), timeout=2.0)
+
+        overrides = asyncio.run(prepare_provider())
         path = codex_home / "config.toml"
+        if config_source == "codex-inherited":
+            assert wrapper_arg.read_text() == str(policy_path)
         config = tomlkit.parse(path.read_text())
         if config_source == "codex-inherited":
             inherited = config["model_providers"]["Inherited"]
@@ -235,7 +270,7 @@ def test_gateway_headers_reach_real_cli_requests(
         else:
             config["model_providers"]["omnigent_databricks"]["base_url"] = destination
             path.write_text(tomlkit.dumps(config))
-        args = []
+        args = list(command[1:])
         for override in overrides:
             args.extend(("-c", override))
         args.extend(("exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"))

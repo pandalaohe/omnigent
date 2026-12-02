@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -190,7 +191,8 @@ def register_codex_native_process(
     owner_lock_path: Path | str | None,
     tmux_session_name: str | None = None,
     registry_path: Path | None = None,
-) -> None:
+    lock_deadline: float | None = None,
+) -> bool:
     """
     Add or replace one native Codex process registry entry.
 
@@ -200,10 +202,11 @@ def register_codex_native_process(
     :param owner_lock_path: Lock file held by the launcher process.
     :param tmux_session_name: Optional tmux session name owned by the child.
     :param registry_path: Test override for the registry file path.
-    :returns: None.
+    :param lock_deadline: Optional monotonic deadline for probe registration.
+    :returns: Whether the entry was written.
     """
     if pid <= 0 or pgid <= 0 or not session_tag:
-        return
+        return False
     entry = CodexNativeProcessEntry(
         pid=pid,
         pgid=pgid,
@@ -213,13 +216,13 @@ def register_codex_native_process(
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
     )
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
+    with _registry_lock(path, deadline=lock_deadline):
         current = _read_registry(path)
-        if current is None:
-            return
+        if current is None or (lock_deadline is not None and time.monotonic() >= lock_deadline):
+            return False
         entries = [existing for existing in current if existing.session_tag != session_tag]
         entries.append(entry)
-        _write_registry(path, entries)
+        return _write_registry(path, entries)
 
 
 def unregister_codex_native_process(
@@ -503,7 +506,7 @@ def _reap_windows_entry(
 
 
 @contextlib.contextmanager
-def _registry_lock(path: Path) -> Generator[None, None, None]:
+def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[None, None, None]:
     """
     Serialize the read-modify-write on the shared registry file.
 
@@ -515,27 +518,47 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
     when locking is unavailable (Windows, or a lock-file failure).
 
     :param path: Registry file path being mutated.
+    :param deadline: Monotonic deadline for a probe. Other callers use their existing lock mode.
     :returns: Context manager guarding the mutation.
     """
     if IS_WINDOWS:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with FileLock(str(path) + ".lock", timeout=10):
+        timeout = 10 if deadline is None else max(0.0, deadline - time.monotonic())
+        with FileLock(str(path) + ".lock").acquire(
+            timeout=timeout, poll_interval=0.05 if deadline is None else 0.01
+        ):
             yield
         return
     if fcntl is None:
+        if deadline is not None:
+            raise OSError("Codex probe registry lock is unavailable")
         yield
         return
     fd = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    time.sleep(min(0.01, remaining))
+            else:
+                raise TimeoutError("Codex probe registry lock timed out")
     except OSError:
-        _logger.warning("codex-native process registry lock failed", exc_info=True)
         if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
             fd = None
+        if deadline is not None:
+            raise
+        _logger.warning("codex-native process registry lock failed", exc_info=True)
     try:
         yield
     finally:
