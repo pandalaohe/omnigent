@@ -17,7 +17,7 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, TypeVar, cast
 
 import httpx
 from fastapi import (
@@ -327,6 +327,34 @@ def _stream_local_file_content(
         media_type=media_type,
         headers={**headers, "Content-Length": str(size)},
     )
+
+
+_ThreadT = TypeVar("_ThreadT")
+
+
+async def drain_shielded_task(task: asyncio.Task[_ThreadT]) -> _ThreadT:
+    """Await *task* under ``asyncio.shield`` and drain it to completion on cancellation."""
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        while not task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+        if not task.cancelled():
+            with contextlib.suppress(BaseException):
+                task.exception()
+        raise
+
+
+async def await_thread_shielded(
+    fn: Callable[..., _ThreadT],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> _ThreadT:
+    """Run blocking *fn* in a worker thread, draining on cancellation before returning."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    return await drain_shielded_task(task)
 
 
 def _delete_failed_upload(
@@ -756,21 +784,14 @@ async def store_session_attachment(
                 )
             )
             try:
-                written_bytes = await asyncio.shield(put_task)
+                written_bytes = await drain_shielded_task(put_task)
             except asyncio.CancelledError:
-                while not put_task.done():
-                    try:
-                        await asyncio.shield(put_task)
-                    except asyncio.CancelledError:
-                        continue
-                    except Exception:
-                        break
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(artifact_store.delete, file_id)
+                    await await_thread_shielded(artifact_store.delete, file_id)
                 raise
             except ValueError as exc:
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(artifact_store.delete, file_id)
+                    await await_thread_shielded(artifact_store.delete, file_id)
                 per_file = filesystem_attachment_upload_limit()
                 raise HTTPException(
                     status_code=413,
@@ -788,14 +809,14 @@ async def store_session_attachment(
                 ) from exc
             except Exception as exc:
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(artifact_store.delete, file_id)
+                    await await_thread_shielded(artifact_store.delete, file_id)
                 raise OmnigentError(
                     "Failed to upload file. Please try again.",
                     code=ErrorCode.INTERNAL_ERROR,
                 ) from exc
 
-            try:
-                stored = await asyncio.to_thread(
+            create_task = asyncio.create_task(
+                asyncio.to_thread(
                     file_store.create,
                     session_id=session_id,
                     filename=final_filename,
@@ -804,9 +825,26 @@ async def store_session_attachment(
                     file_id=file_id,
                     source_metadata={"delivery": "filesystem"},
                 )
+            )
+            try:
+                stored = await drain_shielded_task(create_task)
+            except asyncio.CancelledError:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=file_id,
+                )
+                raise
             except Exception as exc:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(artifact_store.delete, file_id)
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=file_id,
+                )
                 raise OmnigentError(
                     "Failed to upload file. Please try again.",
                     code=ErrorCode.INTERNAL_ERROR,
@@ -842,18 +880,42 @@ async def store_session_attachment(
                 if source_dims is not None
                 else None
             )
-            stored = await asyncio.to_thread(
-                file_store.create,
-                session_id=session_id,
-                filename=final_filename,
-                bytes=len(content),
-                content_type=content_type,
-                source_metadata=source_metadata,
+            create_task = asyncio.create_task(
+                asyncio.to_thread(
+                    file_store.create,
+                    session_id=session_id,
+                    filename=final_filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
             )
             try:
-                await asyncio.to_thread(artifact_store.put, stored.id, content)
+                stored = await drain_shielded_task(create_task)
+            except asyncio.CancelledError:
+                if create_task.done() and not create_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        created = create_task.result()
+                        with contextlib.suppress(Exception):
+                            await await_thread_shielded(
+                                file_store.delete,
+                                created.id,
+                                session_id=session_id,
+                            )
+                raise
+            try:
+                await await_thread_shielded(artifact_store.put, stored.id, content)
+            except asyncio.CancelledError:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=stored.id,
+                )
+                raise
             except Exception as exc:
-                await asyncio.to_thread(
+                await await_thread_shielded(
                     _delete_failed_upload,
                     file_store,
                     artifact_store,
@@ -865,16 +927,16 @@ async def store_session_attachment(
                     code=ErrorCode.INTERNAL_ERROR,
                 ) from exc
 
-    resource = _stored_file_to_resource(session_id, stored)
-    _publish_and_persist_resource_event(
-        session_id,
-        "session.resource.created",
-        resource_id=stored.id,
-        resource_type="file",
-        conversation_store=conversation_store,
-        resource=resource,
-    )
-    return resource
+        resource = _stored_file_to_resource(session_id, stored)
+        _publish_and_persist_resource_event(
+            session_id,
+            "session.resource.created",
+            resource_id=stored.id,
+            resource_type="file",
+            conversation_store=conversation_store,
+            resource=resource,
+        )
+        return resource
 
 
 def register_resources_routes(

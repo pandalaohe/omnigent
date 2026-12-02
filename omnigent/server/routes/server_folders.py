@@ -33,6 +33,8 @@ from omnigent.server.routes._sessions.helpers import _attachment_disposition
 from omnigent.server.routes.sessions.routes_resources import (
     _FILE_STREAM_CHUNK_BYTES,
     _UploadBodyLimitRoute,
+    await_thread_shielded,
+    drain_shielded_task,
     store_session_attachment,
 )
 from omnigent.server.server_config import filesystem_attachment_upload_limit
@@ -96,29 +98,23 @@ def _download_etag(fobj: BinaryIO) -> str | None:
 async def _stream_upload_to_staged(
     file: UploadFile,
     staged: StagedUpload,
-    shared_folders: SharedFoldersService,
     per_file_limit: int | None,
 ) -> int:
     """Stream an uploaded multipart file into *staged*'s open descriptor."""
     bytes_written = 0
-    try:
-        while True:
-            chunk = await file.read(_FILE_STREAM_CHUNK_BYTES)
-            if not chunk:
-                break
-            bytes_written += len(chunk)
-            if per_file_limit is not None and bytes_written > per_file_limit:
-                raise HTTPException(
-                    status_code=413,
-                    detail=(
-                        f"File exceeds the maximum upload size of "
-                        f"{_format_byte_limit(per_file_limit)}"
-                    ),
-                )
-            await asyncio.to_thread(staged.write_chunk, chunk)
-    except BaseException:
-        await asyncio.to_thread(shared_folders.abort_upload, staged)
-        raise
+    while True:
+        chunk = await file.read(_FILE_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        bytes_written += len(chunk)
+        if per_file_limit is not None and bytes_written > per_file_limit:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"File exceeds the maximum upload size of {_format_byte_limit(per_file_limit)}"
+                ),
+            )
+        await await_thread_shielded(staged.write_chunk, chunk)
     return bytes_written
 
 
@@ -395,19 +391,30 @@ def create_server_folders_router(
         relative_path: str = "",
         overwrite: Annotated[bool, Query()] = True,
     ) -> JSONResponse:
-        try:
-            staged = await asyncio.to_thread(
+        staged: StagedUpload | None = None
+        prep_task = asyncio.create_task(
+            asyncio.to_thread(
                 shared_folders.prepare_upload_target,
                 folder_id,
                 relative_path,
                 file.filename,
                 overwrite=overwrite,
             )
+        )
+        try:
+            try:
+                staged = await drain_shielded_task(prep_task)
+            except BaseException:
+                if prep_task.done() and not prep_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        staged = prep_task.result()
+                raise
             per_file_limit = filesystem_attachment_upload_limit()
-            bytes_written = await _stream_upload_to_staged(
-                file, staged, shared_folders, per_file_limit
+            bytes_written = await _stream_upload_to_staged(file, staged, per_file_limit)
+            fin_task = asyncio.create_task(
+                asyncio.to_thread(shared_folders.finalize_upload, staged)
             )
-            entry, created = await asyncio.to_thread(shared_folders.finalize_upload, staged)
+            entry, created = await drain_shielded_task(fin_task)
             return JSONResponse(
                 status_code=201,
                 content={
@@ -419,6 +426,10 @@ def create_server_folders_router(
                     "entry": entry.to_dict(),
                 },
             )
+        except BaseException:
+            if staged is not None:
+                await await_thread_shielded(shared_folders.abort_upload, staged)
+            raise
         finally:
             await file.close()
 

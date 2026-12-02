@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -12,12 +15,18 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.server_config import SHARED_FOLDERS_ENV, parse_filesystem_attachment_policy
-from omnigent.server.shared_folders import FOLDER_SETTINGS_FILENAME, folder_id_for_root
+from omnigent.server.shared_folders import (
+    FOLDER_SETTINGS_FILENAME,
+    SharedFoldersService,
+    StagedUpload,
+    folder_id_for_root,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.polling import poll_until_async
 
 _ADMIN = "admin@example.test"
 _USER = "member@example.test"
@@ -330,7 +339,10 @@ async def test_upload_over_limit_returns_413_and_leaves_no_partial_file(
         )
         assert resp_file.status_code == 413
 
-    assert list(share_dir.iterdir()) == []
+    assert [p.name for p in share_dir.iterdir() if p.name != ".omnigent-tmp-staging"] == []
+    staging_dir = share_dir / ".omnigent-tmp-staging"
+    if staging_dir.exists():
+        assert list(staging_dir.iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -708,3 +720,168 @@ async def test_import_attachment_unifies_animated_gif_file_cap_and_growing_quota
         )
         assert too_big.status_code == 413
         assert len(file_store.list(conv.id).data) == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_cancellation_drains_worker_and_rejects_escaping_symlink(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("keep", encoding="utf-8")
+    (share_dir / "escape.txt").symlink_to(outside / "secret.txt")
+
+    app, _, _, _, _ = _build_test_app(db_uri, tmp_path, shared_folders=[str(share_dir)])
+    fid = folder_id_for_root(share_dir.resolve())
+
+    async with _client(app, _ADMIN) as admin:
+        esc = await admin.post(
+            f"/v1/server-folders/{fid}/upload?overwrite=true",
+            files={"file": ("escape.txt", b"overwrite", "text/plain")},
+        )
+        assert esc.status_code == 400
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "keep"
+
+    write_entered = threading.Event()
+    release_write = threading.Event()
+    events: list[str] = []
+    write_errors: list[BaseException] = []
+    orig_write_chunk = StagedUpload.write_chunk
+    orig_abort = SharedFoldersService.abort_upload
+
+    def _blocking_write(self: StagedUpload, data: bytes) -> None:
+        write_entered.set()
+        assert release_write.wait(timeout=5.0)
+        try:
+            orig_write_chunk(self, data)
+            events.append("write_done")
+        except BaseException as exc:  # pragma: no cover
+            write_errors.append(exc)
+            raise
+
+    def _recorded_abort(self: SharedFoldersService, staged: StagedUpload) -> None:
+        events.append("abort")
+        orig_abort(self, staged)
+
+    monkeypatch.setattr(StagedUpload, "write_chunk", _blocking_write)
+    monkeypatch.setattr(SharedFoldersService, "abort_upload", _recorded_abort)
+
+    async with _client(app, _ADMIN) as admin:
+        upload_task = asyncio.create_task(
+            admin.post(
+                f"/v1/server-folders/{fid}/upload",
+                files={"file": ("cancelled.bin", b"payload", "application/octet-stream")},
+            )
+        )
+        await poll_until_async(write_entered.is_set, timeout_s=5.0, interval_s=0.01)
+        upload_task.cancel()
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- wait for drain
+        # Worker is drained before abort closes temp_fd, so releasing it never hits EBADF.
+        assert events == []
+        release_write.set()
+        results = await asyncio.gather(upload_task, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+
+    assert events == ["write_done", "abort"]
+    assert write_errors == []
+    assert not (share_dir / "cancelled.bin").exists()
+    assert list((share_dir / ".omnigent-tmp-staging").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_import_attachment_cancellation_during_file_create_rolls_back(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    (share_dir / "big.bin").write_bytes(b"X" * 2048)
+
+    app, conversation_store, file_store, artifact_store, _ = _build_test_app(
+        db_uri, tmp_path, shared_folders=[str(share_dir)]
+    )
+    conv = conversation_store.create_conversation(title="cancel-import")
+    fid = folder_id_for_root(share_dir.resolve())
+
+    async def _allow_fs(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources.require_filesystem_attachment_support",
+        _allow_fs,
+    )
+
+    from omnigent.server.routes.sessions import routes_resources
+
+    entered_create = threading.Event()
+    release_create = threading.Event()
+    events: list[str] = []
+    created_ids: list[str] = []
+    orig_create = SqlAlchemyFileStore.create
+    orig_delete_failed = routes_resources._delete_failed_upload
+
+    def _blocking_create(
+        self: SqlAlchemyFileStore,
+        *,
+        session_id: str,
+        filename: str,
+        bytes: int,
+        content_type: str | None = None,
+        file_id: str | None = None,
+        source_metadata: dict[str, Any] | None = None,
+    ) -> Any:
+        entered_create.set()
+        assert release_create.wait(timeout=5.0)
+        stored = orig_create(
+            self,
+            session_id=session_id,
+            filename=filename,
+            bytes=bytes,
+            content_type=content_type,
+            file_id=file_id,
+            source_metadata=source_metadata,
+        )
+        created_ids.append(stored.id)
+        events.append("create_done")
+        return stored
+
+    def _recorded_delete_failed(*args: Any, **kwargs: Any) -> None:
+        events.append("rollback")
+        orig_delete_failed(*args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyFileStore, "create", _blocking_create)
+    monkeypatch.setattr(routes_resources, "_delete_failed_upload", _recorded_delete_failed)
+
+    async with _client(app, _ADMIN) as admin:
+        # Force filesystem delivery via small inline cap and pause inside file_store.create.
+        monkeypatch.setattr(
+            "omnigent.server.server_config.load_server_config",
+            lambda: {
+                "attachment_max_inline_bytes": 100,
+                "filesystem_attachment_max_bytes": 4096,
+            },
+        )
+        import_task = asyncio.create_task(
+            admin.post(
+                f"/v1/server-folders/{fid}/import-attachment",
+                json={"path": "big.bin", "session_id": conv.id},
+            )
+        )
+        await poll_until_async(entered_create.is_set, timeout_s=5.0, interval_s=0.01)
+        import_task.cancel()
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- wait for drain
+        assert events == []
+        release_create.set()
+        outcome = await asyncio.gather(import_task, return_exceptions=True)
+        assert isinstance(outcome[0], asyncio.CancelledError)
+
+    assert events == ["create_done", "rollback"]
+    assert len(created_ids) == 1
+    assert file_store.list(conv.id).data == []
+    assert artifact_store.local_path(created_ids[0]) is None
+    assert conversation_store.list_items(conv.id).data == []

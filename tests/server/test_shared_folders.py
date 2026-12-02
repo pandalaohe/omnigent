@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.shared_folders import SharedFoldersService, folder_id_for_root
+from omnigent.server.shared_folders import (
+    SharedFoldersService,
+    _verify_dir_beneath_root,
+    folder_id_for_root,
+)
 
 
 def _service_with_root(
@@ -168,7 +175,10 @@ def test_paused_atomic_overwrite_and_no_clobber_fail_mode(tmp_path: Path) -> Non
     assert created is False
     assert entry.bytes == len(new_payload)
     assert (root / "shared.bin").read_bytes() == new_payload
-    assert [p.name for p in root.iterdir()] == ["shared.bin"]
+    assert sorted(p.name for p in root.iterdir()) == [".omnigent-tmp-staging", "shared.bin"]
+    assert stat.S_IMODE((root / ".omnigent-tmp-staging").stat().st_mode) == 0o700
+    assert list((root / ".omnigent-tmp-staging").iterdir()) == []
+    assert [e.name for e in service.list_entries(fid).data] == ["shared.bin"]
 
     # Concurrent no-clobber race (`overwrite=False`): second request arriving at commit fails 409
     # without clobbering the winning file.
@@ -182,7 +192,12 @@ def test_paused_atomic_overwrite_and_no_clobber_fail_mode(tmp_path: Path) -> Non
         service.finalize_upload(second)
     assert exc_info.value.code == ErrorCode.CONFLICT
     assert (root / "race.txt").read_bytes() == b"winner"
-    assert sorted(p.name for p in root.iterdir()) == ["race.txt", "shared.bin"]
+    assert sorted(p.name for p in root.iterdir()) == [
+        ".omnigent-tmp-staging",
+        "race.txt",
+        "shared.bin",
+    ]
+    assert list((root / ".omnigent-tmp-staging").iterdir()) == []
 
 
 def test_root_ownership_seam_copies_root_uid_gid_without_changing_mode_bits(
@@ -202,6 +217,8 @@ def test_root_ownership_seam_copies_root_uid_gid_without_changing_mode_bits(
         (root_dir.resolve() / "nested", expected_stat.st_uid, expected_stat.st_gid),
         (root_dir.resolve() / "nested" / "child", expected_stat.st_uid, expected_stat.st_gid),
     ]
+    expected_dir_mode = stat.S_IMODE(os.lstat(root_dir / "nested").st_mode)
+    assert stat.S_IMODE(os.lstat(root_dir / "nested" / "child").st_mode) == expected_dir_mode
 
     # Upload applies ownership to the staged temp file before atomic replace and keeps mode bits.
     chown_calls_root.clear()
@@ -215,8 +232,11 @@ def test_root_ownership_seam_copies_root_uid_gid_without_changing_mode_bits(
     staged_deep = service_root.prepare_upload_target(fid_root, "nested/child", "deep.txt")
     staged_deep.write_chunk(b"deep-payload")
     service_root.finalize_upload(staged_deep)
+    expected_child_file_mode = stat.S_IMODE(
+        os.lstat(root_dir / "nested" / "child" / "deep.txt").st_mode
+    )
 
-    # Copy applies root uid:gid to EVERY new dir and EVERY staged file before publishing tree.
+    # Copy applies root uid:gid to EVERY created dir and file in the published tree cleanly.
     chown_calls_root.clear()
     service_root.copy(fid_root, "nested", "nested-copy")
     assert len(chown_calls_root) == 4
@@ -224,24 +244,23 @@ def test_root_ownership_seam_copies_root_uid_gid_without_changing_mode_bits(
         uid == expected_stat.st_uid and gid == expected_stat.st_gid
         for _, uid, gid in chown_calls_root
     )
-    # 2 dirs (`staging_root` and `staging_root/child`) + 2 staged temp files inside those dirs.
-    dir_chowns = [
-        path
+    assert {
+        path.name
         for path, _, _ in chown_calls_root
-        if path.name.startswith(".omnigent-tmp-dir-") or path.name == "child"
-    ]
-    file_chowns = [
-        path
-        for path, _, _ in chown_calls_root
-        if path.name.startswith(".omnigent-tmp-")
-        and not path.name.startswith(".omnigent-tmp-dir-")
-    ]
-    assert len(dir_chowns) == 2
-    staging_roots = [path for path in dir_chowns if path.name.startswith(".omnigent-tmp-dir-")]
-    assert len(staging_roots) == 1
-    assert any(path.name == "child" and path.parent == staging_roots[0] for path in dir_chowns)
-    assert len(file_chowns) == 2
-    assert {path.parent.name for path in file_chowns} == {staging_roots[0].name, "child"}
+        if path.name in {"child", "data.txt", "deep.txt"}
+    } == {
+        "child",
+        "data.txt",
+        "deep.txt",
+    }
+    copied_root = root_dir / "nested-copy"
+    assert stat.S_IMODE(os.lstat(copied_root).st_mode) == expected_dir_mode
+    assert stat.S_IMODE(os.lstat(copied_root / "child").st_mode) == expected_dir_mode
+    assert stat.S_IMODE(os.lstat(copied_root / "data.txt").st_mode) == mode_before
+    assert (
+        stat.S_IMODE(os.lstat(copied_root / "child" / "deep.txt").st_mode)
+        == expected_child_file_mode
+    )
 
     # Non-root never calls chown.
     chown_calls_user: list[tuple[Path, int, int]] = []
@@ -358,7 +377,11 @@ def test_copy_directory_replace_empty_incompatible_and_partial_cleanup(tmp_path:
     with pytest.raises(OSError, match="simulated ownership failure"):
         service.copy(fid, "src", "aborted_dst")
     assert not (root_dir / "aborted_dst").exists()
-    assert not any(p.name.startswith(".omnigent-tmp-") for p in root_dir.iterdir())
+    assert not any(
+        p.name.startswith(".omnigent-tmp-") and p.name != ".omnigent-tmp-staging"
+        for p in root_dir.iterdir()
+    )
+    assert list((root_dir / ".omnigent-tmp-staging").iterdir()) == []
 
 
 def test_fifo_nonblocking_rejected_and_recursive_delete_confined(tmp_path: Path) -> None:
@@ -371,12 +394,25 @@ def test_fifo_nonblocking_rejected_and_recursive_delete_confined(tmp_path: Path)
     folder_to_del = root / "victim"
     (folder_to_del / "nested").mkdir(parents=True)
     (folder_to_del / "nested" / "payload.bin").write_bytes(b"abcde")
-    (folder_to_del / "good-link").symlink_to("../outside-placeholder")
+    (folder_to_del / "escape-dir-link").symlink_to(outside)
+    (folder_to_del / "escape-file-link").symlink_to(outside / "secret.txt")
     result = service.delete_entry(fid, "victim", recursive=True)
     assert result.bytes_deleted == 5
-    assert result.entries_deleted == 4
+    assert result.entries_deleted == 5
     assert not folder_to_del.exists()
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "top-secret"
+
+    # Moved directory outside root fails upward ancestry check rather than mutating outside root.
+    root_st = os.stat(root)
+    outside_sub = outside / "escaped_subdir"
+    outside_sub.mkdir()
+    outside_fd = os.open(outside_sub, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OmnigentError) as esc_exc:
+            _verify_dir_beneath_root(outside_fd, (root_st.st_dev, root_st.st_ino))
+        assert esc_exc.value.code == ErrorCode.INVALID_INPUT
+    finally:
+        os.close(outside_fd)
 
 
 def test_search_excludes_git_base_symlink_and_dedups_real_dir(tmp_path: Path) -> None:
@@ -385,21 +421,72 @@ def test_search_excludes_git_base_symlink_and_dedups_real_dir(tmp_path: Path) ->
     git_dir.mkdir(parents=True)
     (git_dir / "config").write_text("core", encoding="utf-8")
     (root / "git_alias").symlink_to("repo/.git")
+    (root / "git_file_alias").symlink_to("repo/.git/config")
+    worktree_dir = root / "worktree"
+    worktree_dir.mkdir()
+    (worktree_dir / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n", encoding="utf-8")
 
     z_dir = root / "z_real"
     z_dir.mkdir()
     (z_dir / "needle.txt").write_text("ok", encoding="utf-8")
     (root / "a_link").symlink_to("z_real")
+    (root / "shared_target.txt").write_text("shared", encoding="utf-8")
+    (root / "b_file_link.txt").symlink_to("shared_target.txt")
+    (root / "c_file_link.txt").symlink_to("shared_target.txt")
 
     assert service.search_entries(fid, "repo/.git", query="config").data == ()
     assert service.search_entries(fid, "git_alias", query="config").data == ()
     assert service.search_entries(fid, query="config").data == ()
+    assert service.search_entries(fid, query=".git").data == ()
 
     hits = service.search_entries(fid, query="needle.txt")
     assert [item.path for item in hits.data] == ["a_link/needle.txt"]
+    dedup_file_hits = service.search_entries(fid, query=".txt")
+    assert [item.path for item in dedup_file_hits.data] == [
+        "a_link/needle.txt",
+        "b_file_link.txt",
+    ]
 
 
-def test_cross_instance_settings_cas_uses_shared_lock(tmp_path: Path) -> None:
+def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
+    tmp_path: Path,
+) -> None:
+    service, fid, root, outside = _service_with_root(tmp_path)
+    (root / "bad-link.txt").symlink_to(outside / "secret.txt")
+
+    with pytest.raises(OmnigentError) as exc_info:
+        service.prepare_upload_target(fid, "", "bad-link.txt", overwrite=True)
+    assert exc_info.value.code == ErrorCode.INVALID_INPUT
+
+    # Even if an escaping symlink appears between prepare and finalize, publish refuses it.
+    staged = service.prepare_upload_target(fid, "", "swapped.txt", overwrite=True)
+    staged.write_chunk(b"fresh")
+    (root / "swapped.txt").symlink_to(outside / "secret.txt")
+    with pytest.raises(OmnigentError) as fin_exc:
+        service.finalize_upload(staged)
+    assert fin_exc.value.code == ErrorCode.INVALID_INPUT
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "top-secret"
+
+    # Destination present during prepare but deleted before finalize retries link -> created=True.
+    vanish_target = root / "vanish.txt"
+    vanish_target.write_text("old", encoding="utf-8")
+    staged_vanish = service.prepare_upload_target(fid, "", "vanish.txt", overwrite=True)
+    staged_vanish.write_chunk(b"replacement")
+    vanish_target.unlink()
+    entry, created = service.finalize_upload(staged_vanish)
+    assert created is True
+    assert entry.bytes == len(b"replacement")
+    assert vanish_target.read_bytes() == b"replacement"
+
+    # Reserved internal staging directory cannot be accessed directly.
+    with pytest.raises(OmnigentError) as stg_exc:
+        service.list_entries(fid, ".omnigent-tmp-staging")
+    assert stg_exc.value.code == ErrorCode.INVALID_INPUT
+
+
+def test_cross_instance_settings_cas_uses_shared_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "share"
     root.mkdir()
     data_dir = tmp_path / "data"
@@ -407,22 +494,74 @@ def test_cross_instance_settings_cas_uses_shared_lock(tmp_path: Path) -> None:
     svc2 = SharedFoldersService([root], data_dir=data_dir)
     fid = folder_id_for_root(root.resolve())
 
-    svc1.update_settings(
-        fid,
-        alias="First",
-        hosts={},
-        other_hosts="read",
-        expected_revision=1,
-        updated_by="admin@example.test",
-    )
-    with pytest.raises(OmnigentError) as exc_info:
-        svc2.update_settings(
-            fid,
-            alias="Stale",
-            hosts={},
-            other_hosts="none",
-            expected_revision=1,
-            updated_by="admin@example.test",
-        )
-    assert exc_info.value.code == ErrorCode.CONFLICT
+    svc1_inside_lock = threading.Event()
+    release_svc1 = threading.Event()
+    svc2_read_started = threading.Event()
+
+    orig_read_1 = svc1._read_storage_unlocked
+    orig_read_2 = svc2._read_storage_unlocked
+
+    def _paused_read_1() -> tuple[dict[str, Any], bool]:
+        result = orig_read_1()
+        svc1_inside_lock.set()
+        assert release_svc1.wait(timeout=5.0)
+        return result
+
+    def _tracked_read_2() -> tuple[dict[str, object], bool]:
+        svc2_read_started.set()
+        return orig_read_2()
+
+    monkeypatch.setattr(svc1, "_read_storage_unlocked", _paused_read_1)
+    monkeypatch.setattr(svc2, "_read_storage_unlocked", _tracked_read_2)
+
+    errors: list[BaseException] = []
+    results: list[int] = []
+
+    def _run_1() -> None:
+        try:
+            updated = svc1.update_settings(
+                fid,
+                alias="First",
+                hosts={},
+                other_hosts="read",
+                expected_revision=1,
+                updated_by="admin@example.test",
+            )
+            results.append(updated.revision)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _run_2() -> None:
+        try:
+            svc2.update_settings(
+                fid,
+                alias="Stale",
+                hosts={},
+                other_hosts="none",
+                expected_revision=1,
+                updated_by="admin@example.test",
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_1)
+    t1.start()
+    assert svc1_inside_lock.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=_run_2)
+    t2.start()
+    # svc2 must stay blocked at fcntl.flock before reading storage until svc1 commits.
+    time.sleep(0.05)
+    assert not svc2_read_started.is_set()
+
+    release_svc1.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert results == [2]
+    assert svc2_read_started.is_set()
+    assert len(errors) == 1
+    assert isinstance(errors[0], OmnigentError)
+    assert errors[0].code == ErrorCode.CONFLICT
+    assert svc2.get_settings(fid).alias == "First"
     assert svc2.get_settings(fid).revision == 2
