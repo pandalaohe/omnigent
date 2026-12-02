@@ -506,7 +506,11 @@ async def _resolve_scoped_host(
     if target_host is not None:
         if host_store is None:
             raise HTTPException(404, "Host not found")
-        row = await asyncio.to_thread(host_store.get_host, target_host)
+        row = (
+            await asyncio.to_thread(host_store.get_host, target_host)
+            if _is_store_id(target_host)
+            else None
+        )
         if row is not None:
             if enforce_host_owner and getattr(row, "user_id", None) != owner:
                 raise HTTPException(404, "Host not found")
@@ -538,14 +542,22 @@ async def _resolve_scoped_host(
             inferred = owned_rows[0].host_id
         elif len(settings.hosts) == 1:
             candidate = next(iter(settings.hosts))
-            row = await asyncio.to_thread(host_store.get_host, candidate)
+            row = (
+                await asyncio.to_thread(host_store.get_host, candidate)
+                if _is_store_id(candidate)
+                else None
+            )
             if row is not None and (
                 not enforce_host_owner or getattr(row, "user_id", None) == owner
             ):
                 return row.host_id, row
     if inferred is None:
         return None, None
-    host_row = await asyncio.to_thread(host_store.get_host, inferred) if host_store else None
+    host_row = (
+        await asyncio.to_thread(host_store.get_host, inferred)
+        if host_store is not None and _is_store_id(inferred)
+        else None
+    )
     if host_row is not None and enforce_host_owner and getattr(host_row, "user_id", None) != owner:
         raise HTTPException(404, "Host not found")
     return inferred, host_row
@@ -576,7 +588,7 @@ async def scoped_choice_diagnostics(
 
     caller = None
     if caller_id is not None:
-        if conv_store is None:
+        if conv_store is None or not _is_store_id(caller_id):
             raise HTTPException(404, "Session not found")
         caller = await asyncio.to_thread(conv_store.get_conversation, caller_id)
         if caller is None or (
