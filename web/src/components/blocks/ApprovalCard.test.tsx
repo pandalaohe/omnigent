@@ -707,6 +707,11 @@ describe("ApprovalCard — async card", () => {
     render(<ApprovalCard {...props} asyncKind="approval" approvalRef="a123456" />);
 
     expect(screen.getByTestId("approval-card-async-pill").textContent).toBe("Async · #a123456");
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveClass("bg-card");
+    expect(card).toHaveAttribute("data-slot", "alert");
+    expect(card).toHaveAttribute("data-state", "pending");
+    expect(card).toHaveAttribute("data-async-kind", "approval");
   });
 
   it("hides the interrupt control on an async card but keeps Reject", () => {
@@ -741,8 +746,11 @@ describe("ApprovalCard — async card", () => {
 
     expect(screen.getByTestId("ask-user-question-form")).toBeDefined();
     expect(screen.queryByTestId("ask-user-question-abort")).toBeNull();
-    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "pending");
-    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-async-kind", "question");
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveClass("bg-card");
+    expect(card).toHaveAttribute("data-slot", "alert");
+    expect(card).toHaveAttribute("data-state", "pending");
+    expect(card).toHaveAttribute("data-async-kind", "question");
 
     rerender(
       <ApprovalCard
@@ -1349,6 +1357,11 @@ describe("ApprovalCard — multi-choice options", () => {
 
     const container = screen.getByTestId("approval-card-options");
     expect(container).toBeDefined();
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveClass("bg-card");
+    expect(card).toHaveAttribute("data-slot", "alert");
+    expect(card).toHaveAttribute("data-state", "pending");
+    expect(card).not.toHaveAttribute("data-async-kind");
     expect(screen.getByRole("button", { name: "React" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Vue" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Svelte" })).toBeDefined();
@@ -3505,6 +3518,10 @@ describe("Kiro approval delivery", () => {
       </MemoryRouter>,
     );
     expect(screen.getByText("Waiting for Kiro to confirm")).toBeInTheDocument();
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveClass("bg-card");
+    expect(card).toHaveAttribute("data-slot", "alert");
+    expect(card).toHaveAttribute("data-state", "sending");
     expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
     rerender(
       <MemoryRouter>
@@ -3518,6 +3535,7 @@ describe("Kiro approval delivery", () => {
       </MemoryRouter>,
     );
     expect(screen.getByText(/previous attempt may still be pending/)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "unconfirmed");
     fireEvent.click(screen.getByRole("button", { name: "Retry sending approval" }));
     expect(submit).toHaveBeenCalledExactlyOnceWith("kiro-request", "accept", undefined, {
       native_delivery_attempt: "second",
@@ -3535,6 +3553,7 @@ describe("Kiro approval delivery", () => {
       </MemoryRouter>,
     );
     expect(screen.getByText("Resolved in Kiro")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "responded");
     expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
   });
 

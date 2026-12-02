@@ -178,7 +178,7 @@ describe("index.css backdrop-filter glass rules", () => {
     expect(rules.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("skips backdrop filtering only for pending async question cards in dark transcripts", () => {
+  describe("dark transcript card backdrop filtering", () => {
     const minified = transform({
       filename: "index.css",
       code: new TextEncoder().encode(rules.filter((rule) => rule.includes(".bg-card")).join("\n")),
@@ -186,34 +186,64 @@ describe("index.css backdrop-filter glass rules", () => {
       targets: TARGETS,
     }).code;
     const css = new TextDecoder().decode(minified);
-    expect(css).toMatch(/[;{]backdrop-filter:var\(--menu-surface-backdrop-filter\)!important/);
-    expect(css).toMatch(/[;{]backdrop-filter:none!important/);
-    // jsdom ignores specificity between important rules. Both declarations
-    // have equal priority, so strip the flags to exercise their specificity.
-    const surface = document.createElement("div");
-    surface.className = "dark";
-    surface.innerHTML = `<style>${css.replaceAll("!important", "")}</style>
-      <div class="session-chat-transcript">
-        <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="question"></div>
-        <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="approval"></div>
-        <div class="bg-card" data-slot="alert" data-state="pending"></div>
-        <div class="bg-card" data-slot="alert" data-state="responded" data-async-kind="question"></div>
-      </div>
-      <div class="bg-card" data-slot="alert" data-state="pending" data-async-kind="question"></div>`;
-    document.body.append(surface);
-    try {
-      const cards = Array.from(surface.querySelectorAll(".bg-card"));
-      const filters = () =>
-        cards.map((card) => getComputedStyle(card).getPropertyValue("backdrop-filter"));
-      expect(filters()).toEqual([
+    const glass = "var(--menu-surface-backdrop-filter)";
+
+    it("keeps both filter declarations important after minification", () => {
+      expect(css).toMatch(/[;{]backdrop-filter:var\(--menu-surface-backdrop-filter\)!important/);
+      expect(css).toMatch(/[;{]backdrop-filter:none!important/);
+    });
+
+    it.each([
+      [
+        "async question",
+        'data-slot="alert" data-state="pending" data-async-kind="question"',
+        true,
         "none",
-        ...Array<string>(4).fill("var(--menu-surface-backdrop-filter)"),
-      ]);
-      surface.classList.remove("dark");
-      expect(filters()).toEqual(Array<string>(5).fill("none"));
-    } finally {
-      surface.remove();
-    }
+      ],
+      [
+        "tool approval",
+        'data-slot="alert" data-state="pending" data-async-kind="approval"',
+        true,
+        "none",
+      ],
+      ["other pending form", 'data-slot="alert" data-state="pending"', true, "none"],
+      ["approval sending", 'data-slot="alert" data-state="sending"', true, "none"],
+      ["unconfirmed approval", 'data-slot="alert" data-state="unconfirmed"', true, "none"],
+      ["policy notice", 'data-slot="alert" data-policy-notice="denied"', true, "none"],
+      ["answered card", 'data-slot="alert" data-state="responded"', true, glass],
+      ["unrelated alert", 'data-slot="alert"', true, glass],
+      ["pending non-alert", 'data-state="pending"', true, glass],
+      ["approval outside the transcript", 'data-slot="alert" data-state="pending"', false, glass],
+      [
+        "policy notice outside the transcript",
+        'data-slot="alert" data-policy-notice="denied"',
+        false,
+        glass,
+      ],
+    ] as const)(
+      "%s uses the expected filter in both themes",
+      (_name, attrs, inTranscript, expected) => {
+        // jsdom ignores specificity between important rules. Both declarations
+        // have equal priority, so strip the flags to exercise their specificity.
+        const surface = document.createElement("div");
+        surface.className = "dark";
+        const card = `<div class="bg-card" ${attrs}></div>`;
+        const content = inTranscript ? `<div class="session-chat-transcript">${card}</div>` : card;
+        surface.innerHTML = `<style>${css.replaceAll("!important", "")}</style>${content}`;
+        document.body.append(surface);
+        try {
+          const getFilter = () =>
+            getComputedStyle(surface.querySelector(".bg-card")!).getPropertyValue(
+              "backdrop-filter",
+            );
+          expect(getFilter()).toBe(expected);
+          surface.classList.remove("dark");
+          expect(getFilter()).toBe("none");
+        } finally {
+          surface.remove();
+        }
+      },
+    );
   });
 
   it.each(rules.map((rule) => [rule.trim().slice(0, 60), rule] as const))(

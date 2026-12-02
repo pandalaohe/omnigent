@@ -1440,11 +1440,16 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   border: 1px solid var(--menu-surface-border);
 }
 
-/* Async questions can sit under the working animation in the masked transcript.
- * Keep the card tint and border without resampling its backdrop during repaints. */
+/* Open cards and policy notices can share the masked transcript with the working animation.
+ * Keep their tint and border without resampling the backdrop during repaints. */
 .dark
   .session-chat-transcript
-  .bg-card[data-slot="alert"][data-state="pending"][data-async-kind="question"] {
+  .bg-card[data-slot="alert"]:is(
+    [data-state="pending"],
+    [data-state="sending"],
+    [data-state="unconfirmed"],
+    [data-policy-notice="denied"]
+  ) {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
