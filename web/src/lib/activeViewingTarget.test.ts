@@ -2,21 +2,22 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
+  claimViewingDismissal,
   clearClassicViewingTarget,
-  clearViewingTargetDismissalIfMatching,
+  clearViewingTargetDismissal,
   dismissViewingTargetForMessage,
-  dismissViewingTargetKeyIfCurrent,
   formatViewingMarker,
   formatViewingTargetPath,
+  isViewingTargetDismissed,
   lookupSentViewingSource,
   normalizeViewingTarget,
   publishActiveViewingTarget,
   publishClassicViewingTarget,
   readEffectiveViewingTarget,
   readPublishedViewingTarget,
-  readViewingDismissalRecord,
   recordSentViewingSource,
   resetActiveViewingTargetsForTests,
+  setViewingSourceMode,
   usePublishedViewingTarget,
   viewingTargetFromWorkspacePlace,
 } from "./activeViewingTarget";
@@ -76,7 +77,7 @@ describe("activeViewingTarget", () => {
     expect(result.current).toBeNull();
   });
 
-  it("treats classic viewer null as authoritative over stale tabs state", () => {
+  it("treats classic viewer null and unregistered classic state as authoritative over stale tabs state", () => {
     const source = Symbol("classic");
     publishActiveViewingTarget("conv_1", { kind: "workspace", path: "src/stale.ts" });
     publishClassicViewingTarget(source, "conv_1", null);
@@ -85,35 +86,46 @@ describe("activeViewingTarget", () => {
     publishClassicViewingTarget(source, "conv_1", "README.md");
     expect(readEffectiveViewingTarget("conv_1")).toEqual({ kind: "workspace", path: "README.md" });
 
+    // Navigating away in classic mode unregisters the session target without
+    // falling back to a stale cached tabs file.
     clearClassicViewingTarget(source);
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+
+    // Switching explicitly back to tabs mode restores tabs resolution.
+    setViewingSourceMode(source, "tabs");
     expect(readEffectiveViewingTarget("conv_1")).toEqual({
       kind: "workspace",
       path: "src/stale.ts",
     });
   });
 
-  it("scopes dismissal by session+file+nonce and stores sent viewing sources by alias ids", () => {
-    const target = { kind: "workspace", path: "src/a.ts" } as const;
-    publishActiveViewingTarget("conv_1", target);
-    const dismissal = dismissViewingTargetForMessage("conv_1", target);
-    expect(readViewingDismissalRecord("conv_1")).toEqual(dismissal);
+  it("reserves one-shot composer dismissal per claimed draft even across file switches", () => {
+    const fileA = { kind: "workspace", path: "src/a.ts" } as const;
+    const fileB = { kind: "workspace", path: "src/b.ts" } as const;
+    publishActiveViewingTarget("conv_1", fileA);
+    dismissViewingTargetForMessage("conv_1");
+    expect(isViewingTargetDismissed("conv_1")).toBe(true);
     expect(readEffectiveViewingTarget("conv_1")).toBeNull();
-    expect(readEffectiveViewingTarget("conv_1", { ignoreComposerDismissal: true })).toEqual(target);
+    expect(readEffectiveViewingTarget("conv_1", { ignoreComposerDismissal: true })).toEqual(fileA);
+
+    // Switching files while composing preserves the ✕ dismissal.
+    publishActiveViewingTarget("conv_1", fileB);
+    expect(isViewingTargetDismissed("conv_1")).toBe(true);
+    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+
+    // Submit 1 claims the dismissal cleanly; immediately re-arms for submit 2.
+    expect(claimViewingDismissal("conv_1")).toBe(true);
+    expect(claimViewingDismissal("conv_1")).toBe(false);
+    expect(isViewingTargetDismissed("conv_1")).toBe(false);
+    expect(readEffectiveViewingTarget("conv_1")).toEqual(fileB);
     expect(
-      readEffectiveViewingTarget("conv_1", {
-        ignoreComposerDismissal: true,
-        suppressedKey: "src/a.ts",
-      }),
+      readEffectiveViewingTarget("conv_1", { suppressed: true, ignoreComposerDismissal: true }),
     ).toBeNull();
 
-    clearViewingTargetDismissalIfMatching("conv_1", "src/a.ts", dismissal.nonce + 99);
+    dismissViewingTargetForMessage("conv_1");
     expect(readEffectiveViewingTarget("conv_1")).toBeNull();
-
-    clearViewingTargetDismissalIfMatching("conv_1", "src/a.ts", dismissal.nonce);
-    expect(readEffectiveViewingTarget("conv_1")).toEqual(target);
-
-    dismissViewingTargetKeyIfCurrent("conv_1", "src/a.ts");
-    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+    clearViewingTargetDismissal("conv_1");
+    expect(readEffectiveViewingTarget("conv_1")).toEqual(fileB);
 
     recordSentViewingSource("conv_1", ["stable-1", "item-1"], {
       text: "explain [Viewing: example.md]",

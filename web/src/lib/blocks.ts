@@ -519,15 +519,12 @@ export interface ErrorBlock {
     agentId?: string;
     text: string;
     parts: ComposerDraftPart[];
+    /** Authored ordered parts when the initial send supplied them explicitly. */
+    composerParts?: ComposerDraftPart[];
     replyDraft?: StoredReplyDraft;
-    viewingBaseDraft?: {
-      text: string;
-      replyDraft?: StoredReplyDraft;
-      composerParts?: ComposerDraftPart[];
-      generatedMarker: string;
-    };
-    viewingDismissedKey?: string;
-    viewingDismissalNonce?: number;
+    viewingEligible?: boolean;
+    viewingTagsSessions?: boolean;
+    viewingDismissed?: boolean;
     /** The server rejected the input itself, so let the user edit it before retrying. */
     restoreToComposer?: true;
   };

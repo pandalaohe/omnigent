@@ -1,8 +1,11 @@
+import {
+  hasNativeShellPrefix,
+  splitKnownSlashCommand,
+} from "@/components/composer/composerHighlight";
 import type { Comment } from "@/hooks/useComments";
 import {
   formatViewingMarker,
   readEffectiveViewingTarget,
-  type ViewingDismissal,
   type ViewingTarget,
 } from "@/lib/activeViewingTarget";
 import { composerPartsToText, type ComposerDraftPart } from "@/lib/composerContent";
@@ -18,6 +21,7 @@ import {
   type TaggedMentions,
 } from "@/lib/composerMentions";
 import { planComposerSend, restoreRecordDraft } from "@/lib/composerTokens";
+import { isCodexHarness } from "@/lib/harnessSetup";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import {
   appendReplyDraft,
@@ -27,6 +31,7 @@ import {
   type ReplyDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
+import { isSideChatCommand, usesNativeSideChatFork } from "@/lib/sideChat";
 
 /** What a composer send carries besides its text. */
 export interface ComposerSendContext {
@@ -70,7 +75,7 @@ export interface PendingViewingSubmission {
   base: OutgoingMessagePayload;
   tagsSessions: boolean;
   viewingEligible: boolean;
-  dismissal: ViewingDismissal | null;
+  viewingDismissed: boolean;
   claimed: boolean;
 }
 
@@ -116,20 +121,123 @@ function spliceViewingMarkerBeforeHintInParts(
   viewingMarker: string,
   expectedText: string,
 ): ComposerDraftPart[] {
-  const lastIndex = parts.length - 1;
-  const last = parts[lastIndex];
-  if (last?.type === "text" && last.text.endsWith(SESSION_MENTION_HINT)) {
-    const insertAt = last.text.length - SESSION_MENTION_HINT.length;
-    const inserted = `${last.text.slice(0, insertAt)}${viewingMarker}\n\n${SESSION_MENTION_HINT}`;
-    const candidate = [...parts.slice(0, lastIndex), { type: "text" as const, text: inserted }];
-    if (composerPartsToText(candidate) === expectedText) {
-      return candidate;
+  const oldText = composerPartsToText(parts);
+  const stripped = stripTrailingSessionMentionHint(oldText);
+  const hintPos = oldText.lastIndexOf(SESSION_MENTION_HINT);
+  if (stripped !== null && hintPos >= 0 && expectedText.startsWith(stripped)) {
+    const replaceAt = stripped.length;
+    const replacement = expectedText.slice(replaceAt);
+    let offset = 0;
+    let spliced = false;
+    const next: ComposerDraftPart[] = [];
+    for (const part of parts) {
+      if (part.type === "attachment") {
+        next.push(part);
+        continue;
+      }
+      const start = offset;
+      const end = start + part.text.length;
+      offset = end;
+      if (end <= replaceAt) {
+        if (part.text) next.push(part);
+        continue;
+      }
+      const prefix = start < replaceAt ? part.text.slice(0, replaceAt - start) : "";
+      if (!spliced && end > hintPos) {
+        const text = `${prefix}${replacement}`;
+        if (text) next.push({ type: "text", text });
+        spliced = true;
+      } else if (prefix) {
+        next.push({ type: "text", text: prefix });
+      }
+    }
+    if (!spliced && replacement) {
+      next.push({ type: "text", text: replacement });
+    }
+    if (composerPartsToText(next) === expectedText) {
+      return next;
     }
   }
   const suffixStart = expectedText.indexOf(viewingMarker);
   return suffixStart >= 0
     ? [...parts, { type: "text", text: expectedText.slice(suffixStart) }]
     : [...parts];
+}
+
+const NATIVE_SESSION_CONTROL_COMMANDS = ["/clear", "/new", "/login", "/logout", "/status"] as const;
+
+export interface ViewingEligibilityContext {
+  harness: string | null | undefined;
+  /** Whether quotes, attachments, `@` mentions, or review comments are present. */
+  hasContext: boolean;
+  /** Whether the built base payload matches the local `/compact` control rule. */
+  isCompact: boolean;
+  /** Known slash command names (exact case). */
+  knownCommands: Iterable<string>;
+  /** Case-insensitive built-in command names allowed when `!hasContext`. */
+  anyCaseCommands?: readonly string[];
+  /** True when explicit `/goal ...` routing matched this submission. */
+  goalMatched?: boolean;
+  /** True when an explicit catalog skill matched this submission. */
+  skillMatched?: boolean;
+}
+
+/**
+ * Evaluate viewing-marker eligibility on the built `base` payload so decorating never
+ * flips harness routing (e.g. turning bare `!` into shell `! [Viewing: ...]`) or
+ * injects `[Viewing: ...]` into native `/side`, `/goal`, `/btw`, or slash commands
+ * carrying inline `@file` / `@session` context.
+ */
+export function isViewingMarkerEligiblePayload(
+  base: OutgoingMessagePayload,
+  context: ViewingEligibilityContext,
+): boolean {
+  const baseHasAttachments = (base.sendFiles?.length ?? 0) > 0;
+  // Built `base.text` prefixes quotes with `"> "`, so quoted `!` or `/side` stay eligible.
+  if (!baseHasAttachments && hasNativeShellPrefix(base.text, context.harness)) {
+    return false;
+  }
+  if (context.isCompact) {
+    return false;
+  }
+  if (
+    usesNativeSideChatFork(context.harness) &&
+    !baseHasAttachments &&
+    (isSideChatCommand(base.text, false) || /^\s*\/side(?:\s|$)/.test(base.text))
+  ) {
+    return false;
+  }
+  if (
+    typeof context.harness === "string" &&
+    isCodexHarness(context.harness) &&
+    !baseHasAttachments &&
+    (context.goalMatched || /^\s*\/goal(?:\s|$)/.test(base.text))
+  ) {
+    return false;
+  }
+  if (
+    context.harness === "claude-native" &&
+    !baseHasAttachments &&
+    (splitKnownSlashCommand(base.text, context.knownCommands) !== null ||
+      splitKnownSlashCommand(base.text, ["/btw"]) !== null)
+  ) {
+    return false;
+  }
+  if (
+    !baseHasAttachments &&
+    splitKnownSlashCommand(base.text, NATIVE_SESSION_CONTROL_COMMANDS) !== null
+  ) {
+    return false;
+  }
+  if (
+    !context.hasContext &&
+    (context.goalMatched ||
+      context.skillMatched ||
+      splitKnownSlashCommand(base.text, context.knownCommands, context.anyCaseCommands) !== null)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -203,7 +311,7 @@ export function prepareViewingDelivery(
   options: {
     viewingEligible?: boolean;
     viewingTagsSessions?: boolean;
-    suppressedKey?: string | null;
+    suppressed?: boolean;
     ignoreComposerDismissal?: boolean;
   } = {},
 ): {
@@ -220,7 +328,7 @@ export function prepareViewingDelivery(
     };
   }
   const target = readEffectiveViewingTarget(conversationId, {
-    suppressedKey: options.suppressedKey,
+    suppressed: options.suppressed,
     ignoreComposerDismissal: options.ignoreComposerDismissal,
   });
   const { outgoing, viewingBaseDraft } = applyViewingMarkerToOutgoing(

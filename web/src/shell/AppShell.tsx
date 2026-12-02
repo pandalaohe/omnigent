@@ -83,7 +83,12 @@ import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarVi
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { clearClassicViewingTarget, publishClassicViewingTarget } from "@/lib/activeViewingTarget";
+import {
+  clearClassicViewingTarget,
+  clearViewingSourceMode,
+  publishClassicViewingTarget,
+  setViewingSourceMode,
+} from "@/lib/activeViewingTarget";
 import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
@@ -3393,6 +3398,11 @@ function AppShellImpl() {
     [canShare, shareableFilePath],
   );
   const classicViewingSourceRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    const source = (classicViewingSourceRef.current ??= Symbol("AppShellClassicViewing"));
+    setViewingSourceMode(source, tabsSidebar ? "tabs" : "classic");
+    return () => clearViewingSourceMode(source);
+  }, [tabsSidebar]);
   useLayoutEffect(() => {
     const source = (classicViewingSourceRef.current ??= Symbol("AppShellClassicViewing"));
     if (tabsSidebar || canvasMode || !conversationId) {

@@ -9,10 +9,10 @@ import { useCallback, useContext, useEffect } from "react";
 import {
   clearViewingTargetDismissal,
   dismissViewingTargetForMessage,
-  formatViewingTargetPath,
   hasPublishedViewingTarget,
   normalizeViewingTarget,
-  useDismissedViewingTargetKey,
+  useIsClassicViewingActive,
+  useIsViewingTargetDismissed,
   usePublishedViewingTarget,
   type ViewingTarget,
 } from "@/lib/activeViewingTarget";
@@ -22,11 +22,11 @@ import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { ensureWorkspaceViewingSync } from "@/shell/workspaceTabsRouting";
 
 export interface SessionViewingState {
-  /** Active target when preference is enabled and not dismissed for this message. */
+  /** Active target when preference is enabled and not dismissed for this draft. */
   activeTarget: ViewingTarget | null;
-  /** Dismiss the chip and marker for the next outgoing message only. */
+  /** Dismiss the chip and marker for the current unsent draft (`✕` on chip). */
   dismissForNextMessage: () => void;
-  /** Reset any one-message dismissal once an outgoing message is submitted. */
+  /** Reset any remaining composer dismissal once an outgoing message is submitted. */
   consumeAfterSend: () => void;
 }
 
@@ -36,7 +36,8 @@ export function useSessionViewingTarget(conversationId: string | undefined): Ses
   const tabsSidebar = useTabsSidebar();
   const fileViewer = useContext(FileViewerContext);
   const publishedTarget = usePublishedViewingTarget(conversationId);
-  const dismissedKey = useDismissedViewingTargetKey(conversationId);
+  const isClassicActive = useIsClassicViewingActive();
+  const dismissed = useIsViewingTargetDismissed(conversationId);
 
   useEffect(() => {
     if (!enabled || !tabsSidebar || !conversationId) return;
@@ -52,27 +53,23 @@ export function useSessionViewingTarget(conversationId: string | undefined): Ses
     ? normalizeViewingTarget(fileViewer.viewingFilePath)
     : null;
 
-  // Prefer the tabs place when tabsSidebar is on; when the classic viewer is
-  // mounted for this session its state (even `null`) is authoritative, while
-  // isolated component tests without FileViewerContext fall back to tabs.
+  // Prefer the tabs place when tabsSidebar is on; when classic mode is active
+  // (mounted FileViewerContext or registered classic source), never fall back to
+  // stale cached tabs targets. Isolated tabs-mode tests without FileViewerContext
+  // read `publishedTarget`.
   const rawTarget = tabsSidebar
     ? publishedTarget
     : hasClassicContext
       ? classicTarget
-      : publishedTarget;
-  const rawKey = rawTarget ? formatViewingTargetPath(rawTarget) : null;
+      : fileViewer !== null || isClassicActive
+        ? null
+        : publishedTarget;
 
-  // Clear one-shot dismissal if the file closed or switched to another file.
-  useEffect(() => {
-    if (!conversationId || dismissedKey === null) return;
-    if (dismissedKey !== rawKey) clearViewingTargetDismissal(conversationId);
-  }, [conversationId, dismissedKey, rawKey]);
-
-  const activeTarget = enabled && rawTarget !== null && dismissedKey !== rawKey ? rawTarget : null;
+  const activeTarget = enabled && rawTarget !== null && !dismissed ? rawTarget : null;
 
   const dismissForNextMessage = useCallback(() => {
     if (!conversationId || !rawTarget) return;
-    dismissViewingTargetForMessage(conversationId, rawTarget);
+    dismissViewingTargetForMessage(conversationId);
   }, [conversationId, rawTarget]);
 
   const consumeAfterSend = useCallback(() => {

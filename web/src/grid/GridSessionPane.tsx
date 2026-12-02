@@ -10,7 +10,12 @@ import {
   type ComponentProps,
   Suspense,
 } from "react";
-import { clearClassicViewingTarget, publishClassicViewingTarget } from "@/lib/activeViewingTarget";
+import {
+  clearClassicViewingTarget,
+  clearViewingSourceMode,
+  publishClassicViewingTarget,
+  setViewingSourceMode,
+} from "@/lib/activeViewingTarget";
 import { createPortal } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
@@ -393,6 +398,11 @@ export function GridSessionPane({
     [tabsSidebar, sessionId, navigateWorkspace, updateWorkspace, onOpenWorkspace],
   );
   const classicViewingSourceRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    const source = (classicViewingSourceRef.current ??= Symbol("GridSessionPaneClassicViewing"));
+    setViewingSourceMode(source, tabsSidebar ? "tabs" : "classic");
+    return () => clearViewingSourceMode(source);
+  }, [tabsSidebar]);
   useLayoutEffect(() => {
     const source = (classicViewingSourceRef.current ??= Symbol("GridSessionPaneClassicViewing"));
     if (tabsSidebar) {

@@ -275,11 +275,7 @@ import {
   type ReplyQuote,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
-import {
-  clearViewingTargetDismissalIfMatching,
-  recordSentViewingSource,
-  type SentViewingSource,
-} from "@/lib/activeViewingTarget";
+import { recordSentViewingSource, type SentViewingSource } from "@/lib/activeViewingTarget";
 import { prepareViewingDelivery, type ViewingBaseDraft } from "@/lib/outgoingComposerMessage";
 import { toast } from "sonner";
 
@@ -342,9 +338,8 @@ export interface SendOptions {
   /** Whether a queued or deferred copy may resolve `[Viewing: ...]` at delivery time. */
   viewingEligible?: boolean;
   viewingTagsSessions?: boolean;
-  /** One-shot viewing dismissal carried with this send and cleared only on acceptance. */
-  viewingDismissedKey?: string;
-  viewingDismissalNonce?: number;
+  /** True when the draft's one-shot composer `✕` dismissal was claimed for this send. */
+  viewingDismissed?: boolean;
 }
 
 // Who hears of each send the runner takes, by its committed item's id and by the pending
@@ -871,8 +866,8 @@ export interface QueuedMessage {
   viewingEligible?: boolean;
   /** True when queued text carries a trailing `SESSION_MENTION_HINT`. */
   viewingTagsSessions?: boolean;
-  /** Normalized file key whose composer `✕` dismissal was claimed by this queued row. */
-  viewingDismissedKey?: string;
+  /** True when this queued row claimed the composer's one-shot `✕` dismissal. */
+  viewingDismissed?: boolean;
 }
 
 /**
@@ -1136,8 +1131,7 @@ export interface ConversationState {
     replyDraft?: StoredReplyDraft;
     sentText?: string;
     sentReplyDraft?: StoredReplyDraft;
-    viewingDismissedKey?: string;
-    viewingDismissalNonce?: number;
+    viewingDismissed?: boolean;
     /**
      * The send is known refused (an error answer to the POST, a snapshot
      * rejection naming its item, or an unanswered untouched retry of such a
@@ -1180,8 +1174,7 @@ export interface ConversationState {
     replyDraft?: StoredReplyDraft;
     sentText?: string;
     sentReplyDraft?: StoredReplyDraft;
-    viewingDismissedKey?: string;
-    viewingDismissalNonce?: number;
+    viewingDismissed?: boolean;
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     delivered: boolean;
@@ -1551,13 +1544,13 @@ export interface ChatActions {
           waitingForHost?: boolean;
           viewingEligible?: boolean;
           viewingTagsSessions?: boolean;
-          viewingDismissedKey?: string;
+          viewingDismissed?: boolean;
         },
     opts?: {
       waitingForHost?: boolean;
       viewingEligible?: boolean;
       viewingTagsSessions?: boolean;
-      viewingDismissedKey?: string;
+      viewingDismissed?: boolean;
     },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
@@ -2276,26 +2269,24 @@ export async function retryFailedAttachmentSend(
     agentId,
     text,
     parts,
+    composerParts,
     replyDraft,
-    viewingBaseDraft,
-    viewingDismissedKey,
-    viewingDismissalNonce,
+    viewingEligible,
+    viewingTagsSessions,
+    viewingDismissed,
     restoreToComposer,
   } = card.failedAttachmentSend;
   const files = composerAttachments(parts);
   if (restoreToComposer) {
     if (state.failedSendDraft) throw new Error("Wait for the previous draft to be restored");
-    const base = viewingBaseDraft;
     setterFor(conversationId)({
       failedSendDraft: {
         conversationId,
-        text: base ? base.text : text,
+        text,
         files,
-        composerParts: base ? base.composerParts : parts,
-        replyDraft: base ? base.replyDraft : replyDraft,
-        ...(base ? { sentText: text, ...(replyDraft ? { sentReplyDraft: replyDraft } : {}) } : {}),
-        ...(viewingDismissedKey !== undefined ? { viewingDismissedKey } : {}),
-        ...(viewingDismissalNonce !== undefined ? { viewingDismissalNonce } : {}),
+        composerParts: composerParts ?? parts,
+        replyDraft,
+        ...(viewingDismissed ? { viewingDismissed: true } : {}),
         replaceComposer: true,
         attachmentRetryCardId: stableId,
         onRestored: () => clearFailedAttachmentSend(conversationId, stableId),
@@ -2306,15 +2297,26 @@ export async function retryFailedAttachmentSend(
   const retryAgent = state.boundAgentId ?? agentId;
   if (!retryAgent) throw new Error("Wait for the session to load before retrying");
   clearFailedAttachmentSend(conversationId, stableId);
-  await useChatStore.getState().send(text, retryAgent, files, {
+  const delivery = prepareViewingDelivery(
+    { text, files, composerParts, replyDraft },
+    conversationId,
+    {
+      viewingEligible,
+      viewingTagsSessions,
+      suppressed: viewingDismissed,
+      ignoreComposerDismissal: true,
+    },
+  );
+  await useChatStore.getState().send(delivery.text, retryAgent, files, {
     pinnedConversationId: conversationId,
     retryingUpload: true,
     stableId,
-    composerParts: parts,
-    replyDraft,
-    ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
-    ...(viewingDismissedKey !== undefined ? { viewingDismissedKey } : {}),
-    ...(viewingDismissalNonce !== undefined ? { viewingDismissalNonce } : {}),
+    ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
+    replyDraft: delivery.replyDraft,
+    ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
+    ...(viewingEligible !== undefined ? { viewingEligible } : {}),
+    ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+    ...(viewingDismissed ? { viewingDismissed: true } : {}),
   });
 }
 
@@ -2861,17 +2863,21 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   enqueueMessage: (text, files, partsOrDraft, draftOrTarget, targetOrOptions, explicitOptions) => {
     const composerParts = Array.isArray(partsOrDraft) ? partsOrDraft : undefined;
     const replyDraft = Array.isArray(partsOrDraft)
-      ? typeof draftOrTarget === "object"
+      ? typeof draftOrTarget === "object" && draftOrTarget !== null
         ? draftOrTarget
         : undefined
-      : (partsOrDraft ?? (typeof draftOrTarget === "object" ? draftOrTarget : undefined));
+      : (partsOrDraft ??
+        (typeof draftOrTarget === "object" && draftOrTarget !== null ? draftOrTarget : undefined));
     const targetId =
       typeof draftOrTarget === "string"
         ? draftOrTarget
         : typeof targetOrOptions === "string"
           ? targetOrOptions
           : undefined;
-    const opts = typeof targetOrOptions === "object" ? targetOrOptions : explicitOptions;
+    const opts =
+      typeof targetOrOptions === "object" && targetOrOptions !== null
+        ? targetOrOptions
+        : explicitOptions;
     const target = queueTarget(get, targetId);
     if (target === null) return;
     const { conversationId, boundAgentId, sessionHarness, startupPending } = target.state;
@@ -2880,9 +2886,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const viewingMeta = {
       ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
       ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
-      ...(opts?.viewingDismissedKey !== undefined
-        ? { viewingDismissedKey: opts.viewingDismissedKey }
-        : {}),
+      ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
     };
     if (
       !waitingForHost &&
@@ -2896,7 +2900,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         {
           viewingEligible: opts?.viewingEligible,
           viewingTagsSessions: opts?.viewingTagsSessions,
-          suppressedKey: opts?.viewingDismissedKey,
+          suppressed: opts?.viewingDismissed,
           ignoreComposerDismissal: true,
         },
       );
@@ -3264,9 +3268,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { viewingEligible: head.viewingEligible }
               : {}),
             ...(head.viewingTagsSessions ? { viewingTagsSessions: head.viewingTagsSessions } : {}),
-            ...(head.viewingDismissedKey !== undefined
-              ? { viewingDismissedKey: head.viewingDismissedKey }
-              : {}),
+            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
             pinnedConversationId: conversationId,
             backgroundQueue: true,
             onError: requeue,
@@ -3292,14 +3294,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           content = await uploadComposerParts(conversationId, deliveryParts);
         } catch (error) {
           conversationRegistry.acquire(conversationId);
+          const baseParts = head.composerParts ?? legacyComposerParts(head.text, head.files ?? []);
           const card = failedAttachmentCard(error, stableId, {
-            text: delivery.text,
-            parts: deliveryParts,
-            replyDraft: delivery.replyDraft,
-            ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
-            ...(head.viewingDismissedKey !== undefined
-              ? { viewingDismissedKey: head.viewingDismissedKey }
+            text: head.text,
+            parts: baseParts,
+            ...(head.composerParts ? { composerParts: head.composerParts } : {}),
+            replyDraft: head.replyDraft,
+            ...(head.viewingEligible !== undefined
+              ? { viewingEligible: head.viewingEligible }
               : {}),
+            ...(head.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
           });
           setterFor(conversationId)((state) => ({ blocks: [...state.blocks, card] }));
           return;
@@ -3494,19 +3499,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ...(opts?.viewingTagsSessions
                 ? { viewingTagsSessions: opts.viewingTagsSessions }
                 : {}),
-              ...(opts?.viewingDismissedKey !== undefined
-                ? { viewingDismissedKey: opts.viewingDismissedKey }
-                : {}),
+              ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
             },
           ],
         }));
-        if (opts?.viewingDismissalNonce !== undefined) {
-          clearViewingTargetDismissalIfMatching(
-            target,
-            opts.viewingDismissedKey,
-            opts.viewingDismissalNonce,
-          );
-        }
       }
       return false;
     }
@@ -3658,9 +3654,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
               }
             : {}),
-          ...(opts?.viewingDismissedKey !== undefined
-            ? { viewingDismissedKey: opts.viewingDismissedKey }
-            : {}),
+          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
         });
       }
       if (initialDraft && !(await waitForInitialDispatch(sessionId, tempId))) return false;
@@ -3712,12 +3706,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                       ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
                     }
                   : {}),
-                ...(opts?.viewingDismissedKey !== undefined
-                  ? { viewingDismissedKey: opts.viewingDismissedKey }
-                  : {}),
-                ...(opts?.viewingDismissalNonce !== undefined
-                  ? { viewingDismissalNonce: opts.viewingDismissalNonce }
-                  : {}),
+                ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
                 replaceComposer: true,
               },
             }));
@@ -3776,18 +3765,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // messages behind it until the user retries.
           if (initialDraft) throw error;
           opts?.onUploadNotPosted?.();
+          const baseParts =
+            restoreDraft.composerParts ?? legacyComposerParts(restoreDraft.text, files ?? []);
           const card = failedAttachmentCard(error, stableId, {
             agentId,
-            text,
-            parts: orderedParts,
-            replyDraft: opts?.replyDraft,
-            ...(baseDraft ? { viewingBaseDraft: baseDraft } : {}),
-            ...(opts?.viewingDismissedKey !== undefined
-              ? { viewingDismissedKey: opts.viewingDismissedKey }
+            text: restoreDraft.text,
+            parts: baseParts,
+            ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
+            replyDraft: restoreDraft.replyDraft,
+            ...(opts?.viewingEligible !== undefined
+              ? { viewingEligible: opts.viewingEligible }
               : {}),
-            ...(opts?.viewingDismissalNonce !== undefined
-              ? { viewingDismissalNonce: opts.viewingDismissalNonce }
-              : {}),
+            ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
           });
           write((state) => ({
             pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -3933,13 +3923,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // no runner attached ({queued: true, forwarded: false}), means the
       // agent never read it.
       const accepted = postDeliveredInput(postResult);
-      if (accepted && opts?.viewingDismissalNonce !== undefined) {
-        clearViewingTargetDismissalIfMatching(
-          sessionId,
-          opts.viewingDismissedKey,
-          opts.viewingDismissalNonce,
-        );
-      }
       if (opts?.external && !accepted && !postResult.denied) {
         opts.onError?.("The session's runner didn't receive the message.", true);
       }
@@ -3995,17 +3978,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
           ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
           ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
-          ...(opts?.viewingDismissedKey !== undefined
-            ? { viewingDismissedKey: opts.viewingDismissedKey }
-            : {}),
+          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
         });
-        if (opts?.viewingDismissalNonce !== undefined) {
-          clearViewingTargetDismissalIfMatching(
-            holdTarget,
-            opts.viewingDismissedKey,
-            opts.viewingDismissalNonce,
-          );
-        }
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
@@ -4105,12 +4079,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                   ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
                 }
               : {}),
-            ...(opts?.viewingDismissedKey !== undefined
-              ? { viewingDismissedKey: opts.viewingDismissedKey }
-              : {}),
-            ...(opts?.viewingDismissalNonce !== undefined
-              ? { viewingDismissalNonce: opts.viewingDismissalNonce }
-              : {}),
+            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
           },
         });
       }
@@ -4130,13 +4099,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
       const native = failGet().isNativeTerminalSession;
-      if (deliveredDespiteFailure && opts?.viewingDismissalNonce !== undefined) {
-        clearViewingTargetDismissalIfMatching(
-          failTarget ?? postedSessionId,
-          opts.viewingDismissedKey,
-          opts.viewingDismissalNonce,
-        );
-      }
       if (native && deliveredDespiteFailure) return true;
       // A delivered send needs no card. One the server never answered may still
       // arrive, so its card names the send for the commit that retracts it.
@@ -5355,7 +5317,7 @@ function prepareViewingDeliveryForQueued(message: QueuedMessage) {
   return prepareViewingDelivery(message, message.conversationId, {
     viewingEligible: message.viewingEligible,
     viewingTagsSessions: message.viewingTagsSessions,
-    suppressedKey: message.viewingDismissedKey,
+    suppressed: message.viewingDismissed,
     ignoreComposerDismissal: true,
   });
 }
@@ -5375,9 +5337,7 @@ function queuedSendOptions(
     ...(delivery?.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
     ...(message.viewingEligible !== undefined ? { viewingEligible: message.viewingEligible } : {}),
     ...(message.viewingTagsSessions ? { viewingTagsSessions: message.viewingTagsSessions } : {}),
-    ...(message.viewingDismissedKey !== undefined
-      ? { viewingDismissedKey: message.viewingDismissedKey }
-      : {}),
+    ...(message.viewingDismissed ? { viewingDismissed: true } : {}),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
@@ -5967,9 +5927,7 @@ useChatStore.subscribe((state, previous) => {
               text: m.text,
               authorId,
               replyDraft: m.replyDraft,
-              ...(m.viewingDismissedKey !== undefined
-                ? { viewingDismissedKey: m.viewingDismissedKey }
-                : {}),
+              ...(m.viewingDismissed ? { viewingDismissed: true } : {}),
             },
           ],
     );
@@ -9971,13 +9929,6 @@ export function takeFailedSendDraft(
   const tracked = restore && !appended;
   const patch: Partial<ConversationState> = { failedSendDraft: null };
   if (!delivered) patch.pendingRetryStableId = tracked ? (failed.stableId ?? null) : null;
-  if (delivered && failed.viewingDismissalNonce !== undefined) {
-    clearViewingTargetDismissalIfMatching(
-      conversationId,
-      failed.viewingDismissedKey,
-      failed.viewingDismissalNonce,
-    );
-  }
   // A discarded failure must not untrack an earlier draft still in the composer.
   if (tracked && failed.stableId) {
     patch.restoredSendDraft = {
@@ -9989,12 +9940,7 @@ export function takeFailedSendDraft(
       replyDraft: failed.replyDraft,
       ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
       ...(failed.sentReplyDraft !== undefined ? { sentReplyDraft: failed.sentReplyDraft } : {}),
-      ...(failed.viewingDismissedKey !== undefined
-        ? { viewingDismissedKey: failed.viewingDismissedKey }
-        : {}),
-      ...(failed.viewingDismissalNonce !== undefined
-        ? { viewingDismissalNonce: failed.viewingDismissalNonce }
-        : {}),
+      ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
       serverRefused: failed.serverRefused,
       delivered: false,
     };
@@ -10011,9 +9957,7 @@ export function takeFailedSendDraft(
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
         ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
         ...(failed.sentReplyDraft ? { sentReplyDraft: failed.sentReplyDraft } : {}),
-        ...(failed.viewingDismissedKey !== undefined
-          ? { viewingDismissedKey: failed.viewingDismissedKey }
-          : {}),
+        ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
       });
     } else {
       forgetRestoredSend(conversationId);
@@ -10058,13 +10002,6 @@ function retractDeliveredSendDraft(
     return proof === "consumed" || draft?.serverRefused !== true;
   };
   if (delivered(s.failedSendDraft)) {
-    if (s.failedSendDraft?.viewingDismissalNonce !== undefined) {
-      clearViewingTargetDismissalIfMatching(
-        s.failedSendDraft.conversationId,
-        s.failedSendDraft.viewingDismissedKey,
-        s.failedSendDraft.viewingDismissalNonce,
-      );
-    }
     patch.failedSendDraft = null;
   }
   if (
@@ -10072,13 +10009,6 @@ function retractDeliveredSendDraft(
     !s.restoredSendDraft.delivered &&
     delivered(s.restoredSendDraft)
   ) {
-    if (s.restoredSendDraft.viewingDismissalNonce !== undefined) {
-      clearViewingTargetDismissalIfMatching(
-        s.restoredSendDraft.conversationId,
-        s.restoredSendDraft.viewingDismissedKey,
-        s.restoredSendDraft.viewingDismissalNonce,
-      );
-    }
     patch.restoredSendDraft = { ...s.restoredSendDraft, delivered: true };
   }
   // The retry id belongs to the restored draft it came from, so a refused
@@ -10175,9 +10105,7 @@ function unsentSendToRestore(
           stableId: first.stableId,
           ...(first.sentText !== undefined ? { sentText: first.sentText } : {}),
           ...(first.sentReplyDraft ? { sentReplyDraft: first.sentReplyDraft } : {}),
-          ...(first.viewingDismissedKey !== undefined
-            ? { viewingDismissedKey: first.viewingDismissedKey }
-            : {}),
+          ...(first.viewingDismissed ? { viewingDismissed: true } : {}),
         }
       : {}),
     ...(replyDraft ? { replyDraft } : {}),
@@ -10219,9 +10147,7 @@ function restoredSendAfterReload(
     ...(send.replyDraft ? { replyDraft: send.replyDraft } : {}),
     ...(send.sentText !== undefined ? { sentText: send.sentText } : {}),
     ...(send.sentReplyDraft ? { sentReplyDraft: send.sentReplyDraft } : {}),
-    ...(send.viewingDismissedKey !== undefined
-      ? { viewingDismissedKey: send.viewingDismissedKey }
-      : {}),
+    ...(send.viewingDismissed ? { viewingDismissed: true } : {}),
     serverRefused: true,
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),

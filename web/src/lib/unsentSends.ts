@@ -10,8 +10,8 @@ export interface UnsentSend {
   /** Wire-sent payload when a `[Viewing: ...]` suffix was appended at send time. */
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
-  /** One-shot viewing dismissal carried with the pending send across failures/reloads. */
-  viewingDismissedKey?: string;
+  /** True when the draft's one-shot composer `✕` dismissal was active at send time. */
+  viewingDismissed?: boolean;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
 }
@@ -23,7 +23,7 @@ export interface RestoredSend {
   replyDraft?: StoredReplyDraft;
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
-  viewingDismissedKey?: string;
+  viewingDismissed?: boolean;
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -46,11 +46,11 @@ if (typeof window !== "undefined") {
 
 function parseViewingFields(
   entry: object,
-): Pick<UnsentSend, "sentText" | "sentReplyDraft" | "viewingDismissedKey"> {
-  const { sentText, sentReplyDraft, viewingDismissedKey } = entry as {
+): Pick<UnsentSend, "sentText" | "sentReplyDraft" | "viewingDismissed"> {
+  const { sentText, sentReplyDraft, viewingDismissed } = entry as {
     sentText?: unknown;
     sentReplyDraft?: unknown;
-    viewingDismissedKey?: unknown;
+    viewingDismissed?: unknown;
   };
   const parsedSent =
     typeof sentText === "string"
@@ -59,7 +59,7 @@ function parseViewingFields(
   return {
     ...(parsedSent ? { sentText: parsedSent.text } : {}),
     ...(parsedSent?.replyDraft ? { sentReplyDraft: parsedSent.replyDraft } : {}),
-    ...(typeof viewingDismissedKey === "string" ? { viewingDismissedKey } : {}),
+    ...(viewingDismissed === true ? { viewingDismissed: true } : {}),
   };
 }
 

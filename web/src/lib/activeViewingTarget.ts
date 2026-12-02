@@ -15,12 +15,6 @@ export type ViewingTarget =
   // Server shared-folder form (`shared:<folder id>/<path>`) waits for shared-folder UI/server support.
   | { kind: "shared"; folderId: string; path: string };
 
-/** Recorded one-shot chip dismissal scoped to a single session + normalized file key. */
-export interface ViewingDismissal {
-  key: string;
-  nonce: number;
-}
-
 /** Pre-marker authored payload recorded for `Edit and resend` of a sent bubble. */
 export interface SentViewingSource {
   text: string;
@@ -33,10 +27,11 @@ const MAX_SENT_VIEWING_PER_SESSION = 100;
 
 const publishedTargets = new Map<string, ViewingTarget | null>();
 const classicTargets = new Map<symbol, { conversationId: string; target: ViewingTarget | null }>();
-const dismissedTargets = new Map<string, ViewingDismissal>();
+const viewingSourceModes = new Map<symbol, "tabs" | "classic">();
+const dismissedComposers = new Set<string>();
 const listenersBySession = new Map<string, Set<() => void>>();
+const modeListeners = new Set<() => void>();
 const sentViewingBySession = new Map<string, Map<string, SentViewingSource>>();
-let dismissNonceSeq = 0;
 
 function notifySessionListeners(conversationId: string): void {
   const listeners = listenersBySession.get(conversationId);
@@ -44,14 +39,8 @@ function notifySessionListeners(conversationId: string): void {
   for (const listener of [...listeners]) listener();
 }
 
-function expireDismissalIfTargetChanged(conversationId: string): boolean {
-  const current = dismissedTargets.get(conversationId);
-  if (!current) return false;
-  const raw = readLiveRawViewingTarget(conversationId);
-  const rawKey = raw ? formatViewingTargetPath(raw) : null;
-  if (current.key === rawKey) return false;
-  dismissedTargets.delete(conversationId);
-  return true;
+function notifyModeListeners(): void {
+  for (const listener of [...modeListeners]) listener();
 }
 
 /** Normalize a string path or structured target, returning null when blank. */
@@ -124,9 +113,49 @@ export function publishActiveViewingTarget(
   const previous = publishedTargets.get(conversationId) ?? null;
   const hadEntry = publishedTargets.has(conversationId);
   publishedTargets.set(conversationId, normalized);
-  const clearedDismissal = expireDismissalIfTargetChanged(conversationId);
-  if (hadEntry && sameViewingTarget(previous, normalized) && !clearedDismissal) return;
+  if (hadEntry && sameViewingTarget(previous, normalized)) return;
   notifySessionListeners(conversationId);
+}
+
+/** True while any mounted shell/pane is running the classic single-file viewer mode. */
+export function hasActiveClassicViewingSource(): boolean {
+  for (const mode of viewingSourceModes.values()) {
+    if (mode === "classic") return true;
+  }
+  return false;
+}
+
+/** Subscribe reactively to whether any classic viewer source is currently active. */
+export function useIsClassicViewingActive(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      modeListeners.add(listener);
+      return () => {
+        modeListeners.delete(listener);
+      };
+    },
+    () => hasActiveClassicViewingSource(),
+    () => false,
+  );
+}
+
+/** Record whether `source` is currently backed by `"tabs"` or `"classic"` viewing. */
+export function setViewingSourceMode(source: symbol, mode: "tabs" | "classic"): void {
+  const prevActive = hasActiveClassicViewingSource();
+  if (viewingSourceModes.get(source) === mode) return;
+  viewingSourceModes.set(source, mode);
+  if (prevActive !== hasActiveClassicViewingSource()) {
+    notifyModeListeners();
+  }
+}
+
+/** Unregister a viewing source cleanly when its hosting shell/pane unmounts. */
+export function clearViewingSourceMode(source: symbol): void {
+  const prevActive = hasActiveClassicViewingSource();
+  if (!viewingSourceModes.delete(source)) return;
+  if (prevActive !== hasActiveClassicViewingSource()) {
+    notifyModeListeners();
+  }
 }
 
 /** Publish the classic file viewer's active file for `source`; `null` explicitly means closed. */
@@ -135,6 +164,7 @@ export function publishClassicViewingTarget(
   conversationId: string,
   rawPath: string | null | undefined,
 ): void {
+  setViewingSourceMode(source, "classic");
   if (rawPath === undefined) {
     clearClassicViewingTarget(source);
     return;
@@ -152,19 +182,16 @@ export function publishClassicViewingTarget(
   classicTargets.delete(source);
   classicTargets.set(source, { conversationId, target: normalized });
   if (previous && previous.conversationId !== conversationId) {
-    expireDismissalIfTargetChanged(previous.conversationId);
     notifySessionListeners(previous.conversationId);
   }
-  expireDismissalIfTargetChanged(conversationId);
   notifySessionListeners(conversationId);
 }
 
-/** Remove the classic file viewer registration for `source` when unmounted or switching to tabs. */
+/** Remove the classic file viewer registration for `source` when navigating away or closing. */
 export function clearClassicViewingTarget(source: symbol): void {
   const previous = classicTargets.get(source);
   if (!previous) return;
   classicTargets.delete(source);
-  expireDismissalIfTargetChanged(previous.conversationId);
   notifySessionListeners(previous.conversationId);
 }
 
@@ -187,100 +214,71 @@ export function readClassicViewingTarget(conversationId: string): {
 
 /**
  * Current raw open file for `conversationId`, before applying user setting or dismissal.
- * Classic viewer state (including `null`) takes precedence over stale tabs state.
+ * When classic mode is active (`classicTargets` or registered classic source), never fall
+ * back to stale cached `publishedTargets` when no classic target is open for `conversationId`.
  */
 export function readLiveRawViewingTarget(conversationId: string | undefined): ViewingTarget | null {
   if (!conversationId) return null;
   const classic = readClassicViewingTarget(conversationId);
   if (classic.present) return classic.target;
+  if (hasActiveClassicViewingSource()) return null;
   return publishedTargets.get(conversationId) ?? null;
 }
 
 /**
  * Resolve the effective viewing target for delivery in `conversationId` right now:
- * honors `file_browser.sendViewingMarker` and skips when `suppressedKey` or (unless
- * `ignoreComposerDismissal` is set for queued sends) the active dismissal matches.
+ * honors `file_browser.sendViewingMarker` and skips when `suppressed` or (unless
+ * `ignoreComposerDismissal` is set for queued/retry sends) the composer dismissal is active.
  */
 export function readEffectiveViewingTarget(
   conversationId: string | null | undefined,
-  options: { suppressedKey?: string | null; ignoreComposerDismissal?: boolean } = {},
+  options: { suppressed?: boolean; ignoreComposerDismissal?: boolean } = {},
 ): ViewingTarget | null {
-  if (!conversationId || !readSendViewingMarker()) return null;
-  const raw = readLiveRawViewingTarget(conversationId);
-  if (!raw) return null;
-  const key = formatViewingTargetPath(raw);
-  if (options.suppressedKey != null && options.suppressedKey === key) return null;
-  if (!options.ignoreComposerDismissal && dismissedTargets.get(conversationId)?.key === key) {
+  if (!conversationId || options.suppressed || !readSendViewingMarker()) return null;
+  if (!options.ignoreComposerDismissal && dismissedComposers.has(conversationId)) {
     return null;
   }
-  return raw;
+  return readLiveRawViewingTarget(conversationId);
 }
 
-/** Dismiss the viewing marker for the next outgoing message in `conversationId`. */
+/** Dismiss the viewing marker for the current unsent draft in `conversationId`. */
 export function dismissViewingTargetForMessage(
   conversationId: string,
-  target: ViewingTarget,
-): ViewingDismissal {
-  const key = formatViewingTargetPath(target);
-  const existing = dismissedTargets.get(conversationId);
-  if (existing && existing.key === key) return existing;
-  dismissNonceSeq += 1;
-  const record: ViewingDismissal = { key, nonce: dismissNonceSeq };
-  dismissedTargets.set(conversationId, record);
+  _target?: ViewingTarget | null,
+): void {
+  if (dismissedComposers.has(conversationId)) return;
+  dismissedComposers.add(conversationId);
   notifySessionListeners(conversationId);
-  return record;
 }
 
-/** Re-arm a dismissal when a failed or queued message is recalled while its file is still active. */
-export function dismissViewingTargetKeyIfCurrent(
-  conversationId: string,
-  key: string | null | undefined,
-): void {
-  if (!key || !readSendViewingMarker()) return;
-  const raw = readLiveRawViewingTarget(conversationId);
-  if (!raw || formatViewingTargetPath(raw) !== key) return;
-  dismissViewingTargetForMessage(conversationId, raw);
+/**
+ * Atomically claim and clear the composer's one-shot dismissal for `conversationId`,
+ * reserving the skip for that one submitted draft/queue row regardless of file switches
+ * while immediately re-arming the chip for subsequent drafts.
+ */
+export function claimViewingDismissal(conversationId: string | undefined): boolean {
+  if (!conversationId || !dismissedComposers.delete(conversationId)) return false;
+  notifySessionListeners(conversationId);
+  return true;
 }
 
 /** Clear any one-message dismissal in `conversationId`. */
 export function clearViewingTargetDismissal(conversationId: string): void {
-  if (!dismissedTargets.delete(conversationId)) return;
+  if (!dismissedComposers.delete(conversationId)) return;
   notifySessionListeners(conversationId);
 }
 
-/** Clear dismissal only when it still matches the expected file key (and optional nonce). */
-export function clearViewingTargetDismissalIfMatching(
-  conversationId: string | null | undefined,
-  key?: string | null,
-  nonce?: number,
-): void {
-  if (!conversationId || !key) return;
-  const current = dismissedTargets.get(conversationId);
-  if (!current || current.key !== key) return;
-  if (nonce !== undefined && current.nonce !== nonce) return;
-  dismissedTargets.delete(conversationId);
-  notifySessionListeners(conversationId);
+/** True when `conversationId`'s current unsent draft has dismissed the viewing marker. */
+export function isViewingTargetDismissed(conversationId: string | undefined): boolean {
+  return conversationId ? dismissedComposers.has(conversationId) : false;
 }
 
-/** Read the current dismissal record (`key` + `nonce`) for `conversationId`, if active. */
-export function readViewingDismissalRecord(
-  conversationId: string | undefined,
-): ViewingDismissal | null {
-  if (!conversationId) return null;
-  return dismissedTargets.get(conversationId) ?? null;
-}
-
-/** Read the dismissed viewing-path key for `conversationId`, if one is currently active. */
-export function readDismissedViewingTargetKey(conversationId: string | undefined): string | null {
-  return readViewingDismissalRecord(conversationId)?.key ?? null;
-}
-
-/** Subscribe reactively to the dismissed viewing-path key for `conversationId`. */
-export function useDismissedViewingTargetKey(conversationId: string | undefined): string | null {
+/** Subscribe reactively to whether `conversationId`'s composer has dismissed the viewing marker. */
+export function useIsViewingTargetDismissed(conversationId: string | undefined): boolean {
   return useSyncExternalStore(
     (listener) => subscribePublishedViewingTarget(conversationId, listener),
-    () => readDismissedViewingTargetKey(conversationId),
-    () => null,
+    () => isViewingTargetDismissed(conversationId),
+    () => false,
   );
 }
 
@@ -435,11 +433,12 @@ export function resetActiveViewingTargetsForTests(): void {
   for (const entry of classicTargets.values()) sessionIds.add(entry.conversationId);
   publishedTargets.clear();
   classicTargets.clear();
-  dismissedTargets.clear();
+  viewingSourceModes.clear();
+  dismissedComposers.clear();
   sentViewingBySession.clear();
-  dismissNonceSeq = 0;
   writeStoredSentViewing({});
   for (const sessionId of sessionIds) {
     notifySessionListeners(sessionId);
   }
+  notifyModeListeners();
 }

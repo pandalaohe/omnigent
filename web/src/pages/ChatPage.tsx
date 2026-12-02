@@ -3,10 +3,10 @@ import {
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
 import {
-  clearViewingTargetDismissalIfMatching,
-  dismissViewingTargetKeyIfCurrent,
+  claimViewingDismissal,
+  clearViewingTargetDismissal,
+  dismissViewingTargetForMessage,
   readEffectiveViewingTarget,
-  readViewingDismissalRecord,
 } from "@/lib/activeViewingTarget";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import {
@@ -16,6 +16,7 @@ import {
   carriesMessageContext,
   claimPendingViewingSubmission,
   finishPendingViewingSubmission,
+  isViewingMarkerEligiblePayload,
   prepareViewingDelivery,
   recallDraftRecord,
   type ViewingBaseDraft,
@@ -151,6 +152,7 @@ import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
   holdsInitialDraft,
+  isCompactControl,
   isStaleTempConvId,
   onPendingInitialPrompt,
   returnPendingInitialPrompt,
@@ -719,8 +721,7 @@ export function ChatPage() {
     replyDraft?: StoredReplyDraft;
     viewingEligible?: boolean;
     viewingTagsSessions?: boolean;
-    viewingDismissedKey?: string;
-    viewingDismissalNonce?: number;
+    viewingDismissed?: boolean;
   } | null>(null);
 
   // Replay the queued message once the picker's bind brings the runner
@@ -740,14 +741,13 @@ export function ChatPage() {
       replyDraft,
       viewingEligible,
       viewingTagsSessions,
-      viewingDismissedKey,
-      viewingDismissalNonce,
+      viewingDismissed,
     } = pendingResumePrompt;
     setPendingResumePrompt(null);
     const delivery = prepareViewingDelivery({ text, files, composerParts, replyDraft }, urlConvId, {
       viewingEligible,
       viewingTagsSessions,
-      suppressedKey: viewingDismissedKey,
+      suppressed: viewingDismissed,
       ignoreComposerDismissal: true,
     });
     void useChatStore.getState().send(delivery.text, agentId, files, {
@@ -756,8 +756,7 @@ export function ChatPage() {
       ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
       ...(viewingEligible !== undefined ? { viewingEligible } : {}),
       ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-      ...(viewingDismissedKey !== undefined ? { viewingDismissedKey } : {}),
-      ...(viewingDismissalNonce !== undefined ? { viewingDismissalNonce } : {}),
+      ...(viewingDismissed ? { viewingDismissed: true } : {}),
     });
   }, [pendingResumePrompt, runnerOnline, agentId, urlConvId]);
 
@@ -1099,10 +1098,10 @@ export function ChatPage() {
       composerParts?: ComposerDraftPart[],
       options?: ComposerSendOptions,
     ) => {
-      const submission = claimPendingViewingSubmission();
       if (!agentId) return;
       // No server session yet (still creating) — nothing to POST to.
       if (isTempConvId(urlConvId)) return;
+      const submission = claimPendingViewingSubmission();
       const baseText = submission ? submission.base.text : text;
       const baseFiles = submission ? submission.base.sendFiles : files;
       const baseReplyDraft = submission ? submission.base.replyDraft : replyDraft;
@@ -1111,7 +1110,7 @@ export function ChatPage() {
         ? {
             viewingEligible: submission.viewingEligible,
             ...(submission.tagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(submission.dismissal ? { viewingDismissedKey: submission.dismissal.key } : {}),
+            ...(submission.viewingDismissed ? { viewingDismissed: true } : {}),
           }
         : undefined;
       // An unbound coding clone (fork-source label) needs a directory before
@@ -1126,18 +1125,7 @@ export function ChatPage() {
           files: baseFiles ?? [],
           ...(baseParts ? { composerParts: baseParts } : {}),
           replyDraft: baseReplyDraft,
-          ...(submission
-            ? {
-                viewingEligible: submission.viewingEligible,
-                ...(submission.tagsSessions ? { viewingTagsSessions: true } : {}),
-                ...(submission.dismissal
-                  ? {
-                      viewingDismissedKey: submission.dismissal.key,
-                      viewingDismissalNonce: submission.dismissal.nonce,
-                    }
-                  : {}),
-              }
-            : {}),
+          ...viewingMeta,
         });
         setResumeDirDialogOpen(true);
         return;
@@ -1146,20 +1134,13 @@ export function ChatPage() {
       if (urlConvId && isUnreachable) {
         void reconnect();
         // Posting now could record a failed turn, so the message waits for the host.
+        // Preserve the pre-marker 5-arg call shape (no ordered composer parts) so
+        // legacy attachment order is unchanged when waiting for host reconnect.
         if (sendReconnectsArca) {
-          useChatStore
-            .getState()
-            .enqueueMessage(baseText, baseFiles, baseParts, baseReplyDraft, urlConvId, {
-              waitingForHost: true,
-              ...viewingMeta,
-            });
-          if (submission?.dismissal) {
-            clearViewingTargetDismissalIfMatching(
-              urlConvId,
-              submission.dismissal.key,
-              submission.dismissal.nonce,
-            );
-          }
+          useChatStore.getState().enqueueMessage(baseText, baseFiles, baseReplyDraft, urlConvId, {
+            waitingForHost: true,
+            ...viewingMeta,
+          });
         }
         return;
       }
@@ -1192,13 +1173,6 @@ export function ChatPage() {
         )
       ) {
         chat.enqueueMessage(baseText, baseFiles, baseParts, baseReplyDraft, viewingMeta);
-        if (submission?.dismissal && chat.conversationId) {
-          clearViewingTargetDismissalIfMatching(
-            chat.conversationId,
-            submission.dismissal.key,
-            submission.dismissal.nonce,
-          );
-        }
         return;
       }
       let sendText = text;
@@ -1207,7 +1181,10 @@ export function ChatPage() {
       let viewingBaseDraft: ViewingBaseDraft | undefined;
       if (submission) {
         if (submission.viewingEligible) {
-          const liveTarget = readEffectiveViewingTarget(chat.conversationId);
+          const liveTarget = readEffectiveViewingTarget(chat.conversationId, {
+            suppressed: submission.viewingDismissed,
+            ignoreComposerDismissal: true,
+          });
           const applied = applyViewingMarkerToOutgoing(submission.base, liveTarget, {
             tagsSessions: submission.tagsSessions,
           });
@@ -1225,18 +1202,7 @@ export function ChatPage() {
         ...(sendParts ? { composerParts: sendParts } : {}),
         replyDraft: sendReplyDraft,
         ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
-        ...(submission
-          ? {
-              viewingEligible: submission.viewingEligible,
-              ...(submission.tagsSessions ? { viewingTagsSessions: true } : {}),
-              ...(submission.dismissal
-                ? {
-                    viewingDismissedKey: submission.dismissal.key,
-                    viewingDismissalNonce: submission.dismissal.nonce,
-                  }
-                : {}),
-            }
-          : {}),
+        ...viewingMeta,
         onConversationCreated: (newId) => {
           // Eager URL update: the moment the server tells us this
           // conversation's id, promote `/` → `/c/:newId`. Replace (not
@@ -4333,8 +4299,8 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
     restoreTaggedMentionsRef.current({ files: [], sessions: recalled.sessions });
     dirtyRef.current = true;
-    if (failed.viewingDismissedKey) {
-      dismissViewingTargetKeyIfCurrent(failed.conversationId, failed.viewingDismissedKey);
+    if (failed.viewingDismissed) {
+      dismissViewingTargetForMessage(failed.conversationId);
     }
     if (failed.replaceComposer) {
       attachmentsRef.current.restoreFiles(failed.files);
@@ -4387,6 +4353,9 @@ function ComposerImpl(
     restoreTaggedMentionsRef.current(undefined);
     attachmentsRef.current.replaceFiles([]);
     dirtyRef.current = false;
+    if (restoredSendDraft.viewingDismissed) {
+      clearViewingTargetDismissal(restoredSendDraft.conversationId);
+    }
     if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
@@ -5249,14 +5218,10 @@ function ComposerImpl(
     }
 
     setCommandError(null);
-    // Gate `[Viewing: ...]` on command classification (`!`, `/side`, `/btw`, `/goal`,
-    // and any recognized slash command or skill without message context) and decide
-    // whether the send queues before attaching the marker.
-    const isRecognizedCommand =
-      highlight.kind === "shell" ||
-      (!carriesMessageContext(draft, attachedFiles, sendContext) &&
-        (highlight.kind === "command" || goalMessage !== null || skill !== null));
-    const viewingEligible = !isRecognizedCommand;
+    // Gate `[Viewing: ...]` on the built base payload's routing class (native `!`,
+    // `/side`, `/btw`, `/goal`, `/compact`, `/clear`/`/new`, or a known slash
+    // command/skill without context) and reserve any chip dismissal for this submit.
+    const hasContext = carriesMessageContext(draft, attachedFiles, sendContext);
     const tagsSessions = sendContext.mentions.some((m) => m.marker.startsWith("[Session: "));
     const base = buildOutgoingMessage(
       draft,
@@ -5265,6 +5230,15 @@ function ComposerImpl(
       files,
     );
     const chat = useChatStore.getState();
+    const viewingEligible = isViewingMarkerEligiblePayload(base, {
+      harness: chat.sessionHarness,
+      hasContext,
+      isCompact: isCompactControl(chat.sessionHarness, base.text, base.sendFiles),
+      knownCommands: slashCommandNames,
+      anyCaseCommands: hasContext ? [] : anyCaseBuiltinNames,
+      goalMatched: goalMessage !== null,
+      skillMatched: skill !== null,
+    });
     const opensSideChat =
       usesNativeSideChatFork(chat.sessionHarness) &&
       isSideChatCommand(
@@ -5285,16 +5259,16 @@ function ComposerImpl(
         opensSideChat,
         holdsInitialDraft(chat),
       );
-    const dismissal = conversationId ? readViewingDismissalRecord(conversationId) : null;
+    const viewingDismissed = conversationId ? claimViewingDismissal(conversationId) : false;
     const immediate =
-      !willQueue && viewingEligible && viewing.activeTarget
+      !willQueue && viewingEligible && !viewingDismissed && viewing.activeTarget
         ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions }).outgoing
         : base;
     beginPendingViewingSubmission({
       base,
       tagsSessions,
       viewingEligible,
-      dismissal,
+      viewingDismissed,
     });
     // Sending while a prior response is streaming is fine — the
     // server queues the message and delivers it to the running task
@@ -5308,8 +5282,7 @@ function ComposerImpl(
         sendWithParts(immediate.text, immediate.sendFiles, immediate.replyDraft, immediate.parts);
       }
     } finally {
-      const { claimed } = finishPendingViewingSubmission();
-      if (!claimed && !willQueue) viewing.consumeAfterSend();
+      finishPendingViewingSubmission();
     }
     if (goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
@@ -5566,8 +5539,8 @@ function ComposerImpl(
             restoreFiles(target.files ?? []);
             dequeueMessage(target.queueId);
             applyRecall(ta, target, target.composerParts ?? [], target.files ?? []);
-            if (conversationId && target.viewingDismissedKey) {
-              dismissViewingTargetKeyIfCurrent(conversationId, target.viewingDismissedKey);
+            if (conversationId && target.viewingDismissed) {
+              dismissViewingTargetForMessage(conversationId);
             }
             return;
           }
@@ -5684,8 +5657,8 @@ function ComposerImpl(
             if (!target) return;
             dequeueMessage(queueId);
             loadIntoComposer(target.files ?? [], { source: target });
-            if (conversationId && target.viewingDismissedKey) {
-              dismissViewingTargetKeyIfCurrent(conversationId, target.viewingDismissedKey);
+            if (conversationId && target.viewingDismissed) {
+              dismissViewingTargetForMessage(conversationId);
             }
           }}
           onSteer={(queueId) => steerMessage(queueId)}

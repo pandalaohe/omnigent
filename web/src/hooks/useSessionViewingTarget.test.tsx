@@ -74,12 +74,18 @@ describe("useSessionViewingTarget", () => {
     });
     expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/first.ts" });
 
+    // Dismissing ✕ keeps the marker hidden even when switching to another file,
+    // until consumeAfterSend/claim clears it for the next message.
     act(() => {
       result.current.dismissForNextMessage();
     });
     expect(result.current.activeTarget).toBeNull();
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/second.ts" } }, { opener: "user" });
+    });
+    expect(result.current.activeTarget).toBeNull();
+    act(() => {
+      result.current.consumeAfterSend();
     });
     expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/second.ts" });
 
@@ -189,6 +195,12 @@ describe("useSessionViewingTarget", () => {
     expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "docs/guide.md" });
 
     currentViewingPath = null;
+    act(() => rerender());
+    expect(result.current.activeTarget).toBeNull();
+
+    // Also when FileViewerContext moves to another session / classic viewing path
+    // becomes undefined, classic mode still never falls back to stale tabs state.
+    currentViewingPath = undefined;
     act(() => rerender());
     expect(result.current.activeTarget).toBeNull();
   });

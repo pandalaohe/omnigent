@@ -16,7 +16,7 @@ import {
 } from "@/shell/workspaceTabs/workspaceTabsSessions";
 import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
 import {
-  dismissViewingTargetForMessage,
+  clearViewingTargetDismissal,
   publishActiveViewingTarget,
   readEffectiveViewingTarget,
   recordSentViewingSource,
@@ -99,7 +99,7 @@ import {
   readSessionModelLabelCache,
 } from "@/lib/sessionModelLabelCache";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
-import type { ComposerDraftPart } from "@/lib/composerContent";
+import { composerPartsToText, type ComposerDraftPart } from "@/lib/composerContent";
 import { ApiError } from "@/lib/sessionsApi";
 import * as filesApi from "@/lib/filesApi";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
@@ -162,10 +162,11 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
   };
 });
 // The "@" menu's session rows read the sidebar cache and a search query; these
-// tests don't open it, so stub the source like the workspace hooks above.
+// tests don't open it unless seeded, so stub the source like the workspace hooks above.
+const composerSessionMentionEntries = vi.hoisted(() => ({ entries: [] as SessionMention[] }));
 vi.mock("@/hooks/useSessionMentionEntries", () => ({
   MENTION_SEARCH_DEBOUNCE_MS: 300,
-  useSessionMentionEntries: () => [],
+  useSessionMentionEntries: () => composerSessionMentionEntries.entries,
 }));
 
 // The /mcp panel's registry read and popup sign-in; the MCP cases script both.
@@ -370,7 +371,11 @@ import { readAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences"
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import { shouldShowEffortPicker } from "@/lib/composerCapabilities";
-import { SESSION_MENTION_HINT, withSessionMentionHint } from "@/lib/composerMentions";
+import {
+  SESSION_MENTION_HINT,
+  withSessionMentionHint,
+  type SessionMention,
+} from "@/lib/composerMentions";
 import { bubbleKey } from "@/components/chat/chatBubbleParts";
 import { EditSentMessageContext } from "@/components/chat/editSentMessage";
 import { buildBubbles } from "@/lib/renderItems";
@@ -12569,17 +12574,21 @@ describe("Composer viewing marker", () => {
       "[Attached: src/queued.ts] review this\n\n[Viewing: src/second.ts]",
     );
 
-    // 2. Clicking ✕ hides the chip for the next message only, then re-arms after sending.
+    // 2. Clicking ✕ hides the chip even across file switches, and applies only to the next submit.
     fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/third.ts" } }, { opener: "user" });
+    });
     expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
     fireEvent.change(textarea(), { target: { value: "no marker message" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(onSend.mock.calls[1]?.[0]).toBe("no marker message");
 
-    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/second.ts");
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/third.ts");
     fireEvent.change(textarea(), { target: { value: "marker returns" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(onSend.mock.calls[2]?.[0]).toBe("marker returns\n\n[Viewing: src/second.ts]");
+    expect(onSend.mock.calls[2]?.[0]).toBe("marker returns\n\n[Viewing: src/third.ts]");
 
     // 3. Closing the active file clears the chip and omits any marker.
     const tabId = store.selectedTabId()!;
@@ -12678,7 +12687,32 @@ describe("Composer viewing marker", () => {
       fireEvent.keyDown(textarea(), { key: "Enter" });
     }
 
+    // Bare `!` never gets decorated on codex-native; `!!` escaped text keeps the marker.
+    fireEvent.change(textarea(), { target: { value: "!" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.change(textarea(), { target: { value: "!!git status" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    // `/side` and `/goal` carrying an inline `@file` tag (carriesMessageContext=true) also omit the marker.
+    act(() => {
+      fireEvent.change(textarea(), { target: { value: "/side " } });
+      textarea().setSelectionRange(6, 6);
+      useChatStore.getState().addComposerAttachment({ path: "app.ts", isDir: false });
+    });
+    fireEvent.change(textarea(), { target: { value: `${textarea().value}why?` } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    act(() => {
+      fireEvent.change(textarea(), { target: { value: "/goal " } });
+      textarea().setSelectionRange(6, 6);
+      useChatStore.getState().addComposerAttachment({ path: "app.ts", isDir: false });
+    });
+    fireEvent.change(textarea(), { target: { value: `${textarea().value}fix` } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
     act(() => useChatStore.setState({ sessionHarness: "claude-native" }));
+    fireEvent.change(textarea(), { target: { value: "!" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
     for (const command of ["/btw what happened?", "/inspect README.md"]) {
       fireEvent.change(textarea(), { target: { value: command } });
       fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -12691,10 +12725,96 @@ describe("Composer viewing marker", () => {
       "/side why?",
       "/goal finish tests",
       "$inspect README.md",
+      "!",
+      "!!git status\n\n[Viewing: README.md]",
+      "/side [Attached file: app.ts] why?",
+      "/goal [Attached file: app.ts] fix",
+      "!",
       "/btw what happened?",
       "/inspect README.md",
       "explain README\n\n[Viewing: README.md]",
     ]);
+  });
+
+  it("splices [Viewing: ...] once before @session hint while keeping inline + tray attachment order", async () => {
+    const previousState = useChatStore.getState();
+    onTestFinished(() => {
+      composerChildSessions.children = [];
+      composerSessionMentionEntries.entries = [];
+      useChatStore.setState(previousState, true);
+    });
+    tabsSidebar.shows = true;
+    const { store } = workspaceTabsSession("conv_viewing_mix");
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/mix.ts" } }, { opener: "user" });
+    });
+    composerChildSessions.children = [
+      {
+        id: "sess_auth",
+        title: "AuthSvc",
+        task_summary: "Check auth",
+        tool: "developer",
+        session_name: null,
+        labels: {},
+        current_task_status: "idle",
+        last_task_error: null,
+        busy: false,
+        last_message_preview: null,
+        pending_elicitations_count: 0,
+        routed_model: null,
+      },
+    ];
+    composerSessionMentionEntries.entries = [
+      { id: "sess_auth", title: "AuthSvc", isSubagent: true },
+    ];
+    setComposerState({
+      conversationId: "conv_viewing_mix",
+      sessionHarness: "codex-native",
+      skills: [],
+    });
+    const onSend = vi.fn();
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...composerProps({ onSend })} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+
+    const inlineImg = new File(["inline"], "inline.png", { type: "image/png" });
+    const trayImg = new File(["tray"], "tray.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("composer-file-input"), {
+      target: { files: [inlineImg, trayImg] },
+    });
+    fireEvent.focus(textarea());
+    fireEvent.change(textarea(), {
+      target: { value: "check [image 1] and @Auth", selectionStart: 25 },
+    });
+    fireEvent.click(await screen.findByTitle("Tag subagent AuthSvc"));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).toHaveBeenCalledTimes(1);
+    const [sentText, sentFiles, _replyDraft, sentParts] = onSend.mock.calls[0]!;
+    expect(sentFiles).toEqual([inlineImg, trayImg]);
+    expect(sentText).toBe(
+      `check  and [Session: "AuthSvc" id=sess_auth subagent=yes]\n\n[Viewing: src/mix.ts]\n\n${SESSION_MENTION_HINT}`,
+    );
+    expect(sentParts).toHaveLength(4);
+    expect(sentParts[0]).toEqual({ type: "text", text: "check " });
+    expect(sentParts[1]).toEqual({ type: "attachment", file: inlineImg });
+    expect(sentParts[2]).toEqual({
+      type: "text",
+      text: ` and [Session: "AuthSvc" id=sess_auth subagent=yes]\n\n[Viewing: src/mix.ts]\n\n${SESSION_MENTION_HINT}`,
+    });
+    expect(sentParts[3]).toEqual({ type: "attachment", file: trayImg });
+    expect(composerPartsToText(sentParts)).toBe(sentText);
   });
 
   it("defers the marker when routing to queue and keeps authored [Viewing: ...] across recall/retry", async () => {
@@ -12765,7 +12885,7 @@ describe("Composer viewing marker", () => {
             replyDraft,
             viewingEligible: true,
             viewingTagsSessions: true,
-            viewingDismissedKey: "src/live.ts",
+            viewingDismissed: true,
           },
         ],
       }),
@@ -12782,10 +12902,7 @@ describe("Composer viewing marker", () => {
     fireEvent.change(textarea(), { target: { value: "" } });
     act(() => {
       publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/live.ts" });
-      dismissViewingTargetForMessage("conv_viewing_recall", {
-        kind: "workspace",
-        path: "src/live.ts",
-      });
+      clearViewingTargetDismissal("conv_viewing_recall");
       useChatStore.setState({
         queuedMessages: [
           {
@@ -12797,15 +12914,10 @@ describe("Composer viewing marker", () => {
             replyDraft,
             viewingEligible: true,
             viewingTagsSessions: true,
-            viewingDismissedKey: "src/live.ts",
+            viewingDismissed: true,
           },
         ],
       });
-    });
-    // Ensure chip shows first when re-published with dismissal cleared, then edit re-arms dismissal.
-    act(() => {
-      publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/new.ts" });
-      publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/live.ts" });
     });
     expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/live.ts");
     fireEvent.click(screen.getByRole("button", { name: "Edit queued message" }));
@@ -12816,8 +12928,8 @@ describe("Composer viewing marker", () => {
     // Failed send recovery on a clean composer preserves authored [Viewing: example.md] and re-arms ✕ dismissal.
     unmount();
     clearSessionDrafts();
+    clearViewingTargetDismissal("conv_viewing_recall");
     act(() => {
-      publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/new.ts" });
       publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/live.ts" });
     });
     render(
@@ -12842,7 +12954,7 @@ describe("Composer viewing marker", () => {
           text: "check this\n\n[Viewing: example.md]",
           files: [],
           stableId: "s_fail_viewing",
-          viewingDismissedKey: "src/live.ts",
+          viewingDismissed: true,
         },
       });
     });

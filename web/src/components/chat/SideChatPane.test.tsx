@@ -59,7 +59,6 @@ import {
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   publishActiveViewingTarget,
-  readEffectiveViewingTarget,
   recordSentViewingSource,
   resetActiveViewingTargetsForTests,
 } from "@/lib/activeViewingTarget";
@@ -3976,6 +3975,7 @@ describe("grid cell viewing marker regressions", () => {
       sessionStatus: "running",
       boundAgentId: "agent_side",
     });
+    renderHook(() => useSharedSessionDraft(childId));
     renderViewingGridCell();
     expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/app.ts");
 
@@ -3987,21 +3987,44 @@ describe("grid cell viewing marker regressions", () => {
       pinnedConversationId: childId,
     });
 
-    // Busy codex /compact queues without [Viewing: ...]; ordinary text queues without [Viewing: ...].
+    // Native `/side` carrying an @file tag (carriesMessageContext=true) also omits [Viewing: ...].
+    const prevEntries = mentionListing.rootEntries;
+    mentionListing.rootEntries = [
+      { path: "app.ts", name: "app.ts", type: "file", bytes: 10, modified_at: null },
+    ];
+    try {
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: "/side @app", selectionStart: 10 } });
+      fireEvent.click(await screen.findByTitle("Attach app.ts"));
+      fireEvent.change(input, {
+        target: { value: `${(input as HTMLTextAreaElement).value}why?` },
+      });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(send.mock.calls.at(-1)?.[0]).toBe("/side [Attached file: app.ts] why?");
+    } finally {
+      mentionListing.rootEntries = prevEntries;
+    }
+
+    // Busy codex /compact and bare `!` queue without [Viewing: ...]; ordinary text queues with viewingEligible.
     fireEvent.change(input, { target: { value: "/compact" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "!" } });
     fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.change(input, { target: { value: "queued follow up" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
-      "/compact",
-      "queued follow up",
+    expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.viewingEligible])).toEqual([
+      ["/compact", false],
+      ["!", false],
+      ["queued follow up", true],
     ]);
 
-    // Switch file before idle flush -> queued follow-up resolves live target at delivery time, /compact stays unmarked.
+    // Switch file before idle flush -> queued follow-up resolves live target at delivery time, /compact and `!` stay unmarked.
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/switched.ts" } }, { opener: "user" });
     });
     act(() => conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" }));
+    fireEvent.change(input, { target: { value: "!" } });
+    fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.change(input, { target: { value: "/goal finish regressions" } });
     fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.change(input, { target: { value: "$inspect src/app.ts" } });
@@ -4015,9 +4038,11 @@ describe("grid cell viewing marker regressions", () => {
     fireEvent.change(input, { target: { value: "review this" } });
     fireEvent.keyDown(input, { key: "Enter" });
 
-    expect(send.mock.calls.slice(1).map((call) => call[0])).toEqual([
+    expect(send.mock.calls.slice(2).map((call) => call[0])).toEqual([
       "/compact",
+      "!",
       "queued follow up\n\n[Viewing: src/switched.ts]",
+      "!",
       "/goal finish regressions",
       "$inspect src/app.ts",
       "/btw quick check",
@@ -4107,7 +4132,7 @@ describe("grid cell viewing marker regressions", () => {
             replyDraft: { ...replyDraft, text: `${replyDraft.text}\n\n${SESSION_MENTION_HINT}` },
             viewingEligible: true,
             viewingTagsSessions: true,
-            viewingDismissedKey: "src/app.ts",
+            viewingDismissed: true,
           },
         ],
       }),
@@ -4120,7 +4145,7 @@ describe("grid cell viewing marker regressions", () => {
     expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
   });
 
-  it("keeps ✕ suppression until the grid send succeeds and preserves it on failed-send restore", async () => {
+  it("keeps ✕ suppression across file switches, reserves per submit before settle, and restores it on failed-send restore", async () => {
     const { store } = workspaceTabsSession(childId);
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/app.ts" } }, { opener: "user" });
@@ -4132,27 +4157,50 @@ describe("grid cell viewing marker regressions", () => {
       boundAgentId: "agent_side",
     });
 
-    send.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    let resolveFirst!: (accepted: boolean) => void;
+    send.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    send.mockResolvedValueOnce(true);
     renderViewingGridCell();
     fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+
+    // Switching files while the draft is still unsent preserves ✕ dismissal.
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/other.ts" } }, { opener: "user" });
+    });
     expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
 
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "attempt 1" } });
     fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenNthCalledWith(
+      1,
+      "attempt 1",
+      "agent_side",
+      undefined,
+      expect.objectContaining({ viewingEligible: true, viewingDismissed: true }),
+    );
+
+    // Claiming attempt 1 re-arms the chip immediately for a second submit before attempt 1 settles.
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/other.ts");
+    fireEvent.change(input, { target: { value: "attempt 2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenNthCalledWith(
+      2,
+      "attempt 2\n\n[Viewing: src/other.ts]",
+      "agent_side",
+      undefined,
+      expect.not.objectContaining({ viewingDismissed: true }),
+    );
+    resolveFirst(true);
     await act(async () => {
       await Promise.resolve();
     });
-    // Failed send did NOT clear ✕ dismissal.
-    expect(readEffectiveViewingTarget(childId)).toBeNull();
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
-
-    // Retry succeeds -> dismissal clears and chip returns.
-    fireEvent.change(input, { target: { value: "attempt 2" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/app.ts"),
-    );
 
     // Failed send recovery also preserves authored [Viewing: example.md] + quote + dismissal.
     const failedReply: StoredReplyDraft = {
@@ -4169,7 +4217,7 @@ describe("grid cell viewing marker regressions", () => {
           replyDraft: failedReply,
           files: [],
           stableId: "grid_fail_view",
-          viewingDismissedKey: "src/app.ts",
+          viewingDismissed: true,
         },
       }),
     );

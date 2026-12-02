@@ -9,6 +9,7 @@ import {
   applyViewingMarkerToOutgoing,
   buildOutgoingMessage,
   carriesMessageContext,
+  isViewingMarkerEligiblePayload,
   recallDraftRecord,
 } from "./outgoingComposerMessage";
 
@@ -190,5 +191,125 @@ describe("carriesMessageContext", () => {
     ["a review comment", bare, [], { mentions: [], reviewComments: [comment] }, true],
   ])("with %s: %s", (_label, draft, files, context, expected) => {
     expect(carriesMessageContext(draft, files, context)).toBe(expected);
+  });
+});
+
+describe("spliceViewingMarkerBeforeHintInParts & mixed inline/tray attachments", () => {
+  it("splices [Viewing: ...] before @session hint when a tray attachment trails the parts list", () => {
+    const inlineFile = new File([new Uint8Array(1)], "inline.png", { type: "image/png" });
+    const trayFile = new File([new Uint8Array(1)], "tray.png", { type: "image/png" });
+    assignLabels([inlineFile, trayFile], []);
+
+    const prompt = "check [image 1] with @auth";
+    const base = buildOutgoingMessage(
+      { quotes: [], text: prompt },
+      prompt,
+      { mentions: [session], reviewComments: [], viewingTarget: null },
+      [inlineFile, trayFile],
+    );
+    expect(base.parts?.at(-1)).toEqual({ type: "attachment", file: trayFile });
+
+    const { outgoing } = applyViewingMarkerToOutgoing(
+      base,
+      { kind: "workspace", path: "src/app.ts" },
+      { tagsSessions: true },
+    );
+
+    expect(outgoing.text).toBe(
+      `check  with ${session.marker}\n\n[Viewing: src/app.ts]\n\n${SESSION_MENTION_HINT}`,
+    );
+    expect(outgoing.parts).toEqual([
+      { type: "text", text: "check " },
+      { type: "attachment", file: inlineFile },
+      {
+        type: "text",
+        text: ` with ${session.marker}\n\n[Viewing: src/app.ts]\n\n${SESSION_MENTION_HINT}`,
+      },
+      { type: "attachment", file: trayFile },
+    ]);
+    expect(composerPartsToText(outgoing.parts!)).toBe(outgoing.text);
+  });
+
+  it("keeps inline attachment at the end of user text ahead of spliced [Viewing: ...] and tray file", () => {
+    const inlineFile = new File([new Uint8Array(1)], "end-inline.png", { type: "image/png" });
+    const trayFile = new File([new Uint8Array(1)], "end-tray.png", { type: "image/png" });
+    assignLabels([inlineFile, trayFile], []);
+
+    const prompt = "ask @auth about [image 1]";
+    const base = buildOutgoingMessage(
+      { quotes: [], text: prompt },
+      prompt,
+      { mentions: [session], reviewComments: [], viewingTarget: null },
+      [inlineFile, trayFile],
+    );
+
+    const { outgoing } = applyViewingMarkerToOutgoing(
+      base,
+      { kind: "workspace", path: "src/end.ts" },
+      { tagsSessions: true },
+    );
+
+    expect(outgoing.parts).toEqual([
+      { type: "text", text: `ask ${session.marker} about` },
+      { type: "attachment", file: inlineFile },
+      { type: "text", text: `\n\n[Viewing: src/end.ts]\n\n${SESSION_MENTION_HINT}` },
+      { type: "attachment", file: trayFile },
+    ]);
+    expect(composerPartsToText(outgoing.parts!)).toBe(outgoing.text);
+  });
+});
+
+describe("isViewingMarkerEligiblePayload", () => {
+  const known = ["/clear", "/compact", "/new", "/side", "/goal", "/btw", "/login"];
+
+  it.each([
+    ["bare ! on codex-native", { text: "!" }, "codex-native", false, false],
+    ["whitespace ! on codex-native", { text: "!\n  " }, "codex-native", false, false],
+    ["!cmd on codex-native", { text: "!git status" }, "codex-native", false, false],
+    ["escaped !! on codex-native", { text: "!!git status" }, "codex-native", false, true],
+    ["quoted ! on codex-native", { text: "> q\n\n!git status" }, "codex-native", true, true],
+    ["bare ! on claude-native", { text: "!" }, "claude-native", false, false],
+    [
+      "/side with @file on codex-native",
+      { text: "/side [Attached: a.ts] why?" },
+      "codex-native",
+      true,
+      false,
+    ],
+    ["bare /side on codex-native", { text: "/side" }, "codex-native", false, false],
+    ["quoted /side on codex-native", { text: "> q\n\n/side why?" }, "codex-native", true, true],
+    [
+      "/goal with @file on codex-native",
+      { text: "/goal [Attached: a.ts] fix" },
+      "codex-native",
+      true,
+      false,
+    ],
+    ["bare /goal on codex-native", { text: "/goal" }, "codex-native", false, false],
+    [
+      "/btw with @file on claude-native",
+      { text: "/btw [Attached: a.ts]" },
+      "claude-native",
+      true,
+      false,
+    ],
+    ["/clear on pi-native", { text: "/clear" }, "pi-native", false, false],
+    ["/login on claude-native", { text: "/login" }, "claude-native", false, false],
+    ["normal message with @file", { text: "explain [Attached: a.ts]" }, "codex-native", true, true],
+  ])("%s -> %s", (_label, partial, harness, hasContext, expected) => {
+    const base = {
+      sendFiles: undefined,
+      parts: undefined,
+      replyDraft: undefined,
+      ...partial,
+    };
+    expect(
+      isViewingMarkerEligiblePayload(base, {
+        harness,
+        hasContext,
+        isCompact: base.text.trim() === "/compact",
+        knownCommands: known,
+      }),
+    ).toBe(expected);
   });
 });
