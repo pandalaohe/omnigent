@@ -228,7 +228,7 @@ async def test_session_choice_tools_registered_on_native_and_dispatch_routes(tmp
 async def test_session_create_surfaces_agent_blocked_409_without_ambiguous_warning(placement: str):
     """Scenario 29: blocked 409 returns agent_blocked_for_project for every placement."""
     blocked_msg = (
-        "Antigravity is blocked for project Alpha on host TMB. "
+        "Antigravity is blocked for project Alpha on host HOST_A. "
         "Pick another agent or remove it from the project's blocked agents."
     )
 

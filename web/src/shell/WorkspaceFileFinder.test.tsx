@@ -151,7 +151,7 @@ describe("WorkspaceFileFinder", () => {
     expect(await screen.findByTestId("file-finder-input")).toBeInTheDocument();
   });
 
-  it("does not intercept Cmd+F (preserves 26FND-003 find-in-chat) or Cmd+Alt+P (Pin)", () => {
+  it("does not intercept Cmd+F (preserves find-in-chat) or Cmd+Alt+P (Pin)", () => {
     renderFinder({ isMac: true });
 
     const cmdF = new KeyboardEvent("keydown", {

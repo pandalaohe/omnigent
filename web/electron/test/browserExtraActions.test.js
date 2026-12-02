@@ -433,10 +433,10 @@ describe("browserExtraActions — upload", () => {
     assert.equal(isBlockedUploadPath("/opt/work/project/api_token.json"), true);
     assert.equal(isBlockedUploadPath("/opt/work/project/auth.json"), true);
     assert.equal(isBlockedUploadPath("/opt/work/project/cert.pem"), true);
-    assert.equal(isBlockedUploadPath("/opt/home/.ssh/id_rsa"), true);
-    assert.equal(isBlockedUploadPath("/opt/home/vault/creds.secret.md"), true);
-    assert.equal(isBlockedUploadPath("/opt/home/vault/private.se/note.txt"), true);
-    assert.equal(isBlockedUploadPath("/opt/home/.omnigent/config.yaml"), true);
+    assert.equal(isBlockedUploadPath("/opt/work/user/.ssh/id_rsa"), true);
+    assert.equal(isBlockedUploadPath("/opt/work/user/vault/creds.secret.md"), true);
+    assert.equal(isBlockedUploadPath("/opt/work/user/vault/private.se/note.txt"), true);
+    assert.equal(isBlockedUploadPath("/opt/work/user/.omnigent/config.yaml"), true);
     assert.equal(isBlockedUploadPath("/etc/passwd"), true);
     assert.equal(isBlockedUploadPath("/opt/work/project/sample.txt"), false);
 
