@@ -2286,6 +2286,7 @@ class AgentQuotaService:
             active_on,
             codex_route_pool,
             ordered_links,
+            paused_summary,
             pool_of,
         )
 
@@ -2293,19 +2294,17 @@ class AgentQuotaService:
         host_caps = self._host_capabilities(context.owner_id, context.host_id)
         pools = []
         products: dict[str, str | None] = {}
-        for link in ordered_links(choice):
-            if link.meter:
-                pools.append(link.meter)
-                continue
-            if link.agent_id not in products:
+
+        def _product_for(agent_id: str) -> str | None:
+            if agent_id not in products:
                 probe = Conversation(
                     id="",
                     created_at=0,
                     updated_at=0,
                     root_conversation_id="",
-                    agent_id=link.agent_id,
+                    agent_id=agent_id,
                 )
-                products[link.agent_id] = quota_product_for_harness(
+                products[agent_id] = quota_product_for_harness(
                     _resolve_harness_impl(
                         probe,
                         agent_store=agent_store,
@@ -2314,18 +2313,39 @@ class AgentQuotaService:
                     ),
                     host_capabilities=host_caps,
                 )
-            pools.append(pool_of(choice, link, products[link.agent_id], groups))
+            return products[agent_id]
+
+        for link in ordered_links(choice):
+            if link.meter:
+                pools.append(link.meter)
+                continue
+            pools.append(pool_of(choice, link, _product_for(link.agent_id), groups))
         agents_payload: dict[str, dict[str, Any]] = {
             agent.key: asdict(quotas.get(agent.key, missing)) for agent in native_agents()
         }
+        session_choice_payload: dict[str, Any] = {
+            "enabled": active_on(choice, context.host_id or ""),
+            "work_types": [work.id for work in choice.work_types],
+            "pools": list(dict.fromkeys(pools)),
+        }
+        if (
+            session_choice_payload["enabled"]
+            and context.host_id
+            and requester_id == context.owner_id
+        ):
+            for rule in choice.limit_rules:
+                for scope in rule.scopes:
+                    if scope.host is None or scope.host == context.host_id:
+                        _product_for(scope.agent)
+            paused_items, paused_agents = paused_summary(choice, context.host_id, products, groups)
+            if paused_items:
+                session_choice_payload["paused"] = paused_items
+            if paused_agents:
+                session_choice_payload["paused_agents"] = paused_agents
         payload: dict[str, Any] = {
             "tiers": asdict(tiers),
             "agents": agents_payload,
-            "session_choice": {
-                "enabled": active_on(choice, context.host_id or ""),
-                "work_types": [work.id for work in choice.work_types],
-                "pools": list(dict.fromkeys(pools)),
-            },
+            "session_choice": session_choice_payload,
         }
         harness_products = self._harness_products_for_host(context.owner_id, context.host_id)
         if harness_products:

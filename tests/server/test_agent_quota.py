@@ -2980,3 +2980,63 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     preset_fallback_payload = service.payload(conv_preset_fallback)
     assert preset_fallback_payload["agents"]["codex"]["pool"] == "codex"
     assert preset_fallback_payload["agents"]["codex"]["state"] == "ok"
+
+
+def test_agent_quota_payload_reports_paused_entries_and_agent_overrides(service):
+    from omnigent.server.session_choice import PAUSED_REASON
+
+    conv = service.conversations.create_conversation(host_id=HOST, workspace="/opt/work/project")
+    owner = service.context(conv).owner_id
+    settings = {
+        "enabled": True,
+        "schemaVersion": 2,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p",
+                "name": "P",
+                "links": [
+                    {"agent": "codex-native", "model": "m-open"},
+                    {"agent": "pi", "model": "kimi"},
+                ],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "links": [
+                                {"agent": "codex-native", "model": "m-open"},
+                                {"agent": "pi", "model": "kimi"},
+                            ]
+                        }
+                    ]
+                ]
+            }
+        },
+        "limitRules": [
+            {"id": "pause-pi", "agent": "pi", "maxRunning": 0},
+            {"id": "pause-codex", "agent": "codex-native", "maxRunning": 0},
+            {
+                "id": "open-codex-model",
+                "agent": "codex-native",
+                "model": "m-open",
+                "maxRunning": 2,
+            },
+        ],
+    }
+    service.preferences.replace_session_choice(
+        owner, settings, service.preferences.session_choice(owner)["revision"]
+    )
+    sc = service.payload(conv, requester_id=owner)["session_choice"]
+    assert sc["paused_agents"]["pi"] == {"paused": True, "paused_reason": PAUSED_REASON}
+    assert sc["paused_agents"]["codex-native"] == {
+        "paused_except_models": ["m-open"],
+        "paused_reason": PAUSED_REASON,
+    }
+    assert {entry["ruleId"] for entry in sc["paused"]} == {"pause-pi", "pause-codex"}
+
+    shared_viewer_sc = service.payload(conv, requester_id="other@example.test")["session_choice"]
+    assert "paused" not in shared_viewer_sc
+    assert "paused_agents" not in shared_viewer_sc

@@ -7545,6 +7545,7 @@ async def _execute_session_create_impl(
                     "session_choice_ask",
                     "agent_busy",
                     "agent_exhausted",
+                    "agent_paused",
                     "agent_blocked_for_project",
                 )
             )
@@ -7579,6 +7580,7 @@ async def _execute_session_create_impl(
                 "session_choice_ask",
                 "agent_busy",
                 "agent_exhausted",
+                "agent_paused",
             }:
                 return json.dumps({"error": detail["code"], **detail})
     if resp.status_code >= 400:
@@ -11998,6 +12000,12 @@ async def _agent_list_via_rest(
         quota_map = _string_object_dict(quotas.get("agents")) or {}
         harness_quotas = _string_object_dict(quotas.get("harnesses")) or {}
         harness_products = _string_object_dict(quotas.get("harness_products")) or {}
+        choice_meta = _string_object_dict(quotas.get("session_choice"))
+        paused_agents = (
+            _string_object_dict(choice_meta.get("paused_agents"))
+            if choice_meta and choice_meta.get("enabled")
+            else None
+        )
         for row in listing["builtins"]:
             harness = _optional_string(row.get("harness"))
             available, reason = harness_launch_availability(harness, readiness)
@@ -12012,6 +12020,13 @@ async def _agent_list_via_rest(
             if quota is not None:
                 quota = _summarize_quota_windows(quota)
             row["quota"] = quota
+            agent_pause = (
+                _string_object_dict(paused_agents.get(str(row.get("agent_id") or "")))
+                if paused_agents
+                else None
+            )
+            if agent_pause:
+                row.update(agent_pause)
         return listing, {
             "builtins": builtins_page,
             "session_agents": sessions_page,

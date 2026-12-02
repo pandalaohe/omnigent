@@ -286,7 +286,7 @@ function GroupRuleFields({
           {...settingsControlProps(SESSION_CHOICE_ENTRY, "groupMaximum")}
           type="number"
           className="h-9 w-28"
-          min={1}
+          min={0}
           step={1}
           value={Number.isNaN(rule.maxRunning) ? "" : (rule.maxRunning ?? "")}
           onChange={(event) => {
@@ -297,6 +297,7 @@ function GroupRuleFields({
           }}
         />
         child sessions
+        {rule.maxRunning === 0 && <span className="font-medium text-warning">Paused</span>}
       </label>
     </div>
   );
@@ -346,7 +347,7 @@ function NumberPatch({
             aria-label={`${label} value`}
             type="number"
             className="h-9 w-28"
-            min={max ? 0 : 1}
+            min={0}
             max={max}
             step={max ? "any" : 1}
             value={Number.isNaN(value) ? "" : (value ?? "")}
@@ -355,6 +356,7 @@ function NumberPatch({
             }
           />
           {max ? "%" : "child sessions"}
+          {!max && value === 0 && <span className="font-medium text-warning">Paused</span>}
         </label>
       )}
     </div>
@@ -678,7 +680,9 @@ export function ChoiceLimitRules({
                     <p className="mt-1 text-sm text-muted-foreground">
                       {isGroupRule(rule) ? (
                         <>
-                          Max running: {rule.maxRunning ?? "Unlimited"} · Every matching cap applies
+                          Max running:{" "}
+                          {rule.maxRunning === 0 ? "0 (Paused)" : (rule.maxRunning ?? "Unlimited")}{" "}
+                          · Every matching cap applies
                         </>
                       ) : (
                         <>
@@ -687,7 +691,9 @@ export function ChoiceLimitRules({
                             ? "Inherit"
                             : rule.maxRunning === null
                               ? "Unlimited"
-                              : rule.maxRunning}{" "}
+                              : rule.maxRunning === 0
+                                ? "0 (Paused)"
+                                : rule.maxRunning}{" "}
                           · Warning:{" "}
                           {rule.reserve === null || rule.reserve?.pct === null
                             ? "No threshold"

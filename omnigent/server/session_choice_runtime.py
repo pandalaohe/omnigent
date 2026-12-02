@@ -28,6 +28,7 @@ from omnigent.server.model_resolution import (
 )
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
+    PAUSED_REASON,
     SLOT_LABEL,
     Choice,
     ChoiceRequest,
@@ -38,7 +39,9 @@ from omnigent.server.session_choice import (
     RunningIdentity,
     RunningSnapshot,
     SessionChoice,
+    Skipped,
     WorkType,
+    _paused_skip,
     active_on,
     candidate_lines,
     canonical_provider_route,
@@ -1452,12 +1455,18 @@ class CreateChoice:
         return {**choice_labels(self.choice, self.pool_route), SLOT_LABEL: marker}
 
 
-def _named_chain_link(settings: SessionChoice, host: str, work_type: str, agent: str) -> Link:
+def _first_named_chain_link(
+    settings: SessionChoice, host: str, work_type: str, agent: str
+) -> Link | None:
     tiers = settings.hosts.get(host, {}).get(work_type, ())
-    link = next(
+    return next(
         (link for tier in tiers for row in tier for link in row.links if link.agent_id == agent),
         None,
     )
+
+
+def _named_chain_link(settings: SessionChoice, host: str, work_type: str, agent: str) -> Link:
+    link = _first_named_chain_link(settings, host, work_type, agent)
     if link is not None and link.model:
         return link
     raise HTTPException(
@@ -1478,16 +1487,31 @@ def _with_named_pool_cap(
     pool: str | None,
     product: str | None,
     request: ChoiceRequest,
+    *,
+    host: str | None = None,
+    work_type: str | None = None,
 ) -> Link:
     if link.meter or link.max_running is not None:
         return link
     cap = pool_limits(settings, link, product, request.provider_groups).max_running
-    if pool and not cap:
+    if pool and cap is None:
+        tier_links = (
+            (
+                item
+                for tier in settings.hosts.get(host, {}).get(work_type, ())
+                for row in tier
+                for item in row.links
+            )
+            if host and work_type
+            else ()
+        )
+        preset_links = (item for preset in settings.presets for item in preset.links)
         cap = next(
             (
                 configured.max_running
-                for configured in ordered_links(settings)
-                if pool_of(
+                for configured in (*tier_links, *preset_links)
+                if configured.max_running is not None
+                and pool_of(
                     settings,
                     configured,
                     request.products.get(configured.agent_id),
@@ -1501,7 +1525,13 @@ def _with_named_pool_cap(
 
 
 def _explicit_named_link(
-    app: Any, body: Any, settings: SessionChoice, request: ChoiceRequest
+    app: Any,
+    body: Any,
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    *,
+    host: str | None = None,
+    work_type: str | None = None,
 ) -> tuple[Link, str | None, ChoiceRequest]:
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
@@ -1523,28 +1553,93 @@ def _explicit_named_link(
     if settings.schema_version == 2:
         request = replace(request, products={**request.products, link.agent_id: product})
     link = resolved_link(settings, link, request)
-    pool = pool_of_session(
-        replace(probe, model_override=link.model),
-        settings,
-        product=product,
-        model=link.model,
-        products=request.products,
-        groups=request.provider_groups,
+    tier_links = (
+        [
+            resolved_link(settings, item, request)
+            for tier in settings.hosts.get(host, {}).get(work_type, ())
+            for row in tier
+            for item in row.links
+        ]
+        if host and work_type
+        else []
     )
-    if settings.schema_version == 2 and pool is None:
-        pool = pool_of(settings, link, product, request.provider_groups)
-    meter = next(
+    preset_links = [
+        resolved_link(settings, item, request)
+        for preset in settings.presets
+        for item in preset.links
+    ]
+    scoped_links = (*tier_links, *preset_links)
+    tier_match = next(
         (
-            configured.meter
-            for configured in ordered_links(settings)
-            if configured.meter
-            and canonical_pool(configured.meter, request.provider_groups) == pool
+            item
+            for item in tier_links
+            if item.agent_id == body.agent_id
+            and (
+                item.model == link.model
+                or (
+                    item.model is not None
+                    and link.model is not None
+                    and canonical_model(item.model, request.provider_groups)
+                    == canonical_model(link.model, request.provider_groups)
+                )
+            )
         ),
         None,
+    ) or next(
+        (item for item in tier_links if item.agent_id == body.agent_id and item.model is None),
+        None,
     )
-    if meter is not None:
-        link = link.model_copy(update={"meter": meter})
-    return _with_named_pool_cap(settings, link, pool, product, request), pool, request
+    if tier_match is not None and (tier_match.meter or tier_match.max_running is not None):
+        if tier_match.meter:
+            link = link.model_copy(update={"meter": tier_match.meter})
+        else:
+            link = link.model_copy(update={"max_running": tier_match.max_running})
+    else:
+        mapped_pool = codex_route_pool(settings, link.model, product, request.provider_groups)
+        seed_pool = mapped_pool
+        if seed_pool is None and product is not None:
+            same_model_links = [
+                configured
+                for configured in scoped_links
+                if (
+                    request.products.get(configured.agent_id)
+                    or agent_key_for_harness(configured.agent_id)
+                )
+                == product
+                and canonical_model(configured.model or "", request.provider_groups)
+                == canonical_model(link.model or "", request.provider_groups)
+            ]
+            own = next(
+                (
+                    configured
+                    for configured in same_model_links
+                    if configured.agent_id == body.agent_id
+                ),
+                None,
+            )
+            picked_pool_link = own or (same_model_links[0] if same_model_links else None)
+            if picked_pool_link is not None:
+                seed_pool = pool_of(settings, picked_pool_link, product, request.provider_groups)
+        if seed_pool is not None:
+            meter = next(
+                (
+                    configured.meter
+                    for configured in scoped_links
+                    if configured.meter
+                    and canonical_pool(configured.meter, request.provider_groups) == seed_pool
+                ),
+                None,
+            )
+            if meter is not None:
+                link = link.model_copy(update={"meter": meter})
+    pool = pool_of(settings, link, product, request.provider_groups)
+    return (
+        _with_named_pool_cap(
+            settings, link, pool, product, request, host=host, work_type=work_type
+        ),
+        pool,
+        request,
+    )
 
 
 def _project_choice_effort(
@@ -1806,28 +1901,61 @@ async def admit_create(
                         ),
                     )
             work, _ = resolve_work_type(settings, body.work_type)
+            failure: Skipped | None = None
             if body.model_override is None:
-                saved_link = _named_chain_link(settings, host, work.id, body.agent_id)
-                model_was_omitted = saved_link.model is None
-                link = resolved_link(settings, saved_link, request)
-                product = request.products.get(link.agent_id)
-                pool = pool_of(settings, link, product, request.provider_groups)
-                if settings.schema_version == 1:
-                    link = _with_named_pool_cap(settings, link, pool, product, request)
+                saved_link = _first_named_chain_link(settings, host, work.id, body.agent_id)
+                if saved_link is not None and saved_link.model:
+                    model_was_omitted = False
+                    link = resolved_link(settings, saved_link, request)
+                    product = request.products.get(link.agent_id)
+                    pool = pool_of(settings, link, product, request.provider_groups)
+                    if settings.schema_version == 1:
+                        link = _with_named_pool_cap(
+                            settings, link, pool, product, request, host=host, work_type=work.id
+                        )
+                else:
+                    probe_link = resolved_link(
+                        settings,
+                        saved_link if saved_link is not None else Link(agent=body.agent_id),
+                        request,
+                    )
+                    failure = _paused_skip(settings, probe_link, request, running)
+                    if (
+                        failure is None
+                        and probe_link.model is None
+                        and settings.schema_version == 2
+                        and (effective_model := request.effective_models.get(body.agent_id))
+                        is not None
+                    ):
+                        probe_link = resolved_link(
+                            settings,
+                            probe_link.model_copy(update={"model": effective_model}),
+                            request,
+                        )
+                        failure = _paused_skip(settings, probe_link, request, running)
+                    if failure is None:
+                        _named_chain_link(settings, host, work.id, body.agent_id)
+                    link = probe_link
+                    model_was_omitted = True
+                    product = request.products.get(link.agent_id)
+                    pool = pool_of(settings, link, product, request.provider_groups)
             else:
                 model_was_omitted = False
-                link, pool, request = _explicit_named_link(app, body, settings, request)
-            failure = check_candidate_limits(
-                settings,
-                work,
-                link,
-                request,
-                readings,
-                running,
-                floors,
-                now,
-                user_named=body.user_named,
-            )
+                link, pool, request = _explicit_named_link(
+                    app, body, settings, request, host=host, work_type=work.id
+                )
+            if failure is None:
+                failure = check_candidate_limits(
+                    settings,
+                    work,
+                    link,
+                    request,
+                    readings,
+                    running,
+                    floors,
+                    now,
+                    user_named=body.user_named,
+                )
             if failure:
                 receipt = await asyncio.to_thread(
                     limit_receipt, app, settings, revision, link, request, running, now
@@ -1838,12 +1966,14 @@ async def admit_create(
                     "reserve": "agent_reserved",
                     "busy": "agent_busy",
                     "excluded": "agent_excluded",
+                    "paused": "agent_paused",
                 }.get(failure.why, failure.why)
                 raise HTTPException(
                     409,
                     {
                         **receipt,
                         "code": code,
+                        **({"reason": PAUSED_REASON} if failure.why == "paused" else {}),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
@@ -2070,6 +2200,65 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             for (user, pool), until in state_for(app).cooldowns.items()
             if user == owner
         }
+        # Re-check the live tier/preset link cap matching this queued pool so a paused link holds.
+        expected_pool = (
+            canonical_pool(bound_pool, request.provider_groups)
+            if isinstance(bound_pool, str)
+            else canonical_pool(
+                pool_of(settings, link, product, request.provider_groups),
+                request.provider_groups,
+            )
+        )
+
+        def _resolve_live_link(item: Link) -> Link:
+            if item.model is not None or link.model is None:
+                return item
+            return resolved_link(settings, item.model_copy(update={"model": link.model}), request)
+
+        def _matches_bound_pool(live_item: Link) -> bool:
+            return (
+                canonical_pool(
+                    pool_of(settings, live_item, product, request.provider_groups),
+                    request.provider_groups,
+                )
+                == expected_pool
+            )
+
+        live_tier_links = [
+            resolved_link(settings, item, request)
+            for tier in settings.hosts.get(host, {}).get(work.id, ())
+            for row in tier
+            for item in row.links
+        ]
+        live_match = next(
+            (
+                item
+                for item in live_tier_links
+                if item.agent_id == link.agent_id
+                and (
+                    item.model == link.model
+                    or (
+                        item.model is not None
+                        and link.model is not None
+                        and canonical_model(item.model, request.provider_groups)
+                        == canonical_model(link.model, request.provider_groups)
+                    )
+                )
+                and _matches_bound_pool(item)
+            ),
+            None,
+        ) or next(
+            (
+                resolved
+                for item in live_tier_links
+                if item.agent_id == link.agent_id and item.model is None
+                for resolved in (_resolve_live_link(item),)
+                if _matches_bound_pool(resolved)
+            ),
+            None,
+        )
+        if live_match is not None and _paused_skip(settings, live_match, request, running):
+            return False
         if "user_named" in record.get("flags", ()):
             failure = check_candidate_limits(
                 settings, work, link, request, readings, running, floors, now, user_named=True

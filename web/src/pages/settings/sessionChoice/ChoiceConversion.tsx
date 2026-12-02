@@ -63,7 +63,7 @@ export function ChoiceConversion({
             <p key={rule.id}>
               {agents.data?.find((agent) => agent.id === rule.agent)?.display_name ?? rule.agent} /{" "}
               {rule.model ?? "All models"} / All hosts · Max running:{" "}
-              {rule.maxRunning ?? "Unlimited"} · Warning:{" "}
+              {rule.maxRunning === 0 ? "0 (Paused)" : (rule.maxRunning ?? "Unlimited")} · Warning:{" "}
               {rule.reserve?.pct == null ? "No threshold" : `${rule.reserve.pct}%`} · Stop:{" "}
               {rule.reserve?.stopPct == null ? "No threshold" : `${rule.reserve.stopPct}%`}
             </p>

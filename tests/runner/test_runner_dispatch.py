@@ -10307,6 +10307,44 @@ async def test_sys_session_create_maps_open_rate_refusal(cap_refusal: bool) -> N
 
 
 @pytest.mark.asyncio
+async def test_sys_session_create_preserves_agent_paused_refusal() -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    attempts = 0
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "agent_id": "ag_x"})
+        attempts += 1
+        return httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "agent_paused",
+                    "reason": "Paused (maxRunning is 0)",
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "ag_x", "user_named": True}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert attempts == 1
+    assert info["error"] == "agent_paused"
+    assert info["reason"] == "Paused (maxRunning is 0)"
+
+
+@pytest.mark.asyncio
 async def test_sys_session_create_spawns_child_and_posts_first_message() -> None:
     """
     ``sys_session_create`` POSTs a JSON create with

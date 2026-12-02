@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from omnigent.entities import Conversation
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
+    PAUSED_REASON,
     SLOT_LABEL,
     ChoiceRequest,
     ChoiceRevisionConflict,
@@ -27,6 +28,7 @@ from omnigent.server.session_choice import (
     holds_slot,
     model_family,
     parse_session_choice,
+    paused_summary,
     plan_choice,
     pool_of_session,
     quota_reset_at,
@@ -177,7 +179,7 @@ def test_patch_roundtrip_preserves_absence_null_zero_empty_and_copies():
 
 @pytest.mark.parametrize(
     "change",
-    [{"maxRunning": value} for value in (0, -1, True, 1.5)]
+    [{"maxRunning": value} for value in (-1, True, 1.5)]
     + [
         {"agent": ""},
         {"host": ""},
@@ -3130,3 +3132,393 @@ def test_select_skips_project_blocked_agent_before_unavailable() -> None:
         skip.link.agent_id == "ag_blocked" and skip.why == "blocked_for_project"
         for skip in outcome.skipped
     )
+
+
+def _pause_doc(
+    *,
+    link_cap: int | None = None,
+    pool_cap: int | None = None,
+    limit_rules: list[dict[str, Any]] | None = None,
+    if_full: str = "queue",
+):
+    first_link: dict[str, Any] = {"agent": "agent-0", "model": "model-0", "meter": "pool-0"}
+    if link_cap is not None:
+        first_link.pop("meter")
+        first_link["maxRunning"] = link_cap
+    raw: dict[str, Any] = {
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work", "ifFull": if_full}],
+        "limits": {"pool-0": {"maxRunning": pool_cap}} if pool_cap is not None else {},
+        "presets": [
+            {"id": "p0", "name": "P0", "links": [first_link]},
+            {"id": "p1", "name": "P1", "links": [{"agent": "agent-1", "model": "model-1"}]},
+        ],
+        "hosts": {
+            "host-a": {
+                "work": [
+                    [{"preset": "p0", "links": [first_link]}],
+                    [{"preset": "p1", "links": [{"agent": "agent-1", "model": "model-1"}]}],
+                ]
+            }
+        },
+    }
+    if limit_rules is not None:
+        raw["schemaVersion"] = 2
+        raw["limitRules"] = limit_rules
+    return parse_session_choice(raw)
+
+
+@pytest.mark.parametrize("scope", ["link", "pool", "rule", "members"])
+def test_zero_max_running_is_accepted_and_negative_refused(scope):
+    if scope == "link":
+        doc = _pause_doc(link_cap=0)
+        assert doc.presets[0].links[0].max_running == 0
+        with pytest.raises(ValidationError):
+            _pause_doc(link_cap=-1)
+    elif scope == "pool":
+        doc = _pause_doc(pool_cap=0)
+        assert doc.limits["pool-0"].max_running == 0
+        with pytest.raises(ValidationError):
+            _pause_doc(pool_cap=-1)
+    elif scope == "rule":
+        doc = _pause_doc(limit_rules=[{"id": "r0", "agent": "agent-0", "maxRunning": 0}])
+        assert doc.limit_rules[0].max_running == 0
+        with pytest.raises(ValidationError):
+            _pause_doc(limit_rules=[{"id": "r0", "agent": "agent-0", "maxRunning": -1}])
+    else:
+        doc = _pause_doc(
+            limit_rules=[{"id": "g0", "members": [{"agent": "agent-0"}], "maxRunning": 0}]
+        )
+        assert doc.limit_rules[0].max_running == 0
+        with pytest.raises(ValidationError):
+            _pause_doc(
+                limit_rules=[{"id": "g0", "members": [{"agent": "agent-0"}], "maxRunning": -1}]
+            )
+
+
+@pytest.mark.parametrize("scope", ["link", "pool", "rule", "members"])
+def test_selection_skips_paused_link_across_scopes_and_moves_to_next_tier(scope):
+    if scope == "link":
+        doc = _pause_doc(link_cap=0)
+    elif scope == "pool":
+        doc = _pause_doc(pool_cap=0)
+    elif scope == "rule":
+        doc = _pause_doc(limit_rules=[{"id": "r0", "agent": "agent-0", "maxRunning": 0}])
+    else:
+        doc = _pause_doc(
+            limit_rules=[{"id": "g0", "members": [{"agent": "agent-0"}], "maxRunning": 0}]
+        )
+    # Even when running counts are unavailable, zero cap must skip as paused.
+    from omnigent.server.session_choice import RunningSnapshot
+
+    choice = choose(
+        doc,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        {},
+        RunningSnapshot(available=False),
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert choice.outcome == "pick"
+    assert choice.tier == 2
+    assert choice.link is not None and choice.link.agent_id == "agent-1"
+    assert [(s.link.agent_id, s.why) for s in choice.skipped] == [("agent-0", "paused")]
+
+
+def test_paused_skip_is_never_holdable_and_only_paused_refuses_with_pause_reason():
+    doc = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work", "ifFull": "queue"}],
+            "limits": {
+                "pool-0": {
+                    "maxRunning": 0,
+                    "reserve": {"mode": "total", "window": "7d", "pct": 20},
+                }
+            },
+            "presets": [
+                {
+                    "id": "p0",
+                    "name": "P0",
+                    "links": [{"agent": "agent-0", "model": "model-0", "meter": "pool-0"}],
+                },
+                {"id": "p1", "name": "P1", "links": [{"agent": "agent-1", "model": "model-1"}]},
+            ],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [
+                            {
+                                "preset": "p0",
+                                "links": [
+                                    {"agent": "agent-0", "model": "model-0", "meter": "pool-0"}
+                                ],
+                            }
+                        ],
+                        [
+                            {
+                                "preset": "p1",
+                                "links": [
+                                    {"agent": "agent-1", "model": "model-1", "maxRunning": 0}
+                                ],
+                            }
+                        ],
+                    ]
+                }
+            },
+        }
+    )
+    # Quota stop/reserve on paused link must not turn paused into a hold.
+    readings = {"pool-0": reading("pool-0", used=100)}
+    choice = choose(
+        doc,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        readings,
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert choice.outcome == "ask"
+    assert choice.reason == PAUSED_REASON
+    assert all(s.why == "paused" for s in choice.skipped)
+
+    # Requested model matching only paused link ignores model_mismatch links when naming pause.
+    model_choice = choose(
+        doc,
+        "work",
+        ChoiceRequest(OWNER, "host-a", required_model="model-0"),
+        {},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert model_choice.outcome == "ask"
+    assert PAUSED_REASON in model_choice.reason
+    assert [(s.link.agent_id, s.why) for s in model_choice.skipped] == [
+        ("agent-0", "paused"),
+        ("agent-1", "model_mismatch"),
+    ]
+
+
+def test_paused_drain_target_drops_drain_lock_cleanly():
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": "agent-0", "model": "m0"},
+                                    {
+                                        "agent": "agent-1",
+                                        "model": "m1",
+                                        "meter": "pool-1",
+                                        "fallbackMode": "drain",
+                                    },
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    readings = {"agent-0:m0": reading("agent-0:m0", used=100, state="exhausted")}
+    plan1 = plan_choice(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        readings,
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+        drain_locks={},
+    )
+    assert plan1.lock is not None
+    paused = parse_session_choice(
+        {
+            **choice_document(settings),
+            "limits": {"pool-1": {"maxRunning": 0}},
+        }
+    )
+    rev = choice_revision(choice_document(paused))
+    plan2 = plan_choice(
+        paused,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        {},
+        {},
+        {},
+        {},
+        {},
+        now=NOW + 1,
+        drain_locks={plan1.lock.key: plan1.lock.model_copy(update={"settings_revision": rev})},
+        settings_revision=rev,
+    )
+    assert len(plan2.drops) == 1
+    assert "Drain target m1 is closed" in plan2.choice.reason
+    assert plan2.choice.link is not None and plan2.choice.link.agent_id == "agent-0"
+
+
+def test_paused_summary_distinguishes_blanket_from_model_overrides():
+    doc = parse_session_choice(
+        {
+            "enabled": True,
+            "schemaVersion": 2,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {"agent": "agent-blanket", "model": "m1"},
+                                    {"agent": "agent-override", "model": "m-open"},
+                                    {"agent": "agent-model-only", "model": "m-open"},
+                                    {
+                                        "agent": "agent-tier-model",
+                                        "model": "m-opus",
+                                        "maxRunning": 0,
+                                    },
+                                    {
+                                        "agent": "agent-pinned-conflict",
+                                        "model": "m-opus",
+                                        "maxRunning": 0,
+                                    },
+                                    {"agent": "agent-modelless", "maxRunning": 0},
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+            "limitRules": [
+                {"id": "p-blanket", "agent": "agent-blanket", "maxRunning": 0},
+                {"id": "p-broad", "agent": "agent-override", "maxRunning": 0},
+                {"id": "p-open", "agent": "agent-override", "model": "m-open", "maxRunning": 2},
+                {
+                    "id": "p-pos",
+                    "agent": "agent-pinned-conflict",
+                    "model": "m-opus",
+                    "maxRunning": 2,
+                },
+                {
+                    "id": "p-model",
+                    "agent": "agent-model-only",
+                    "model": "m-paused",
+                    "maxRunning": 0,
+                },
+            ],
+        }
+    )
+    entries, by_agent = paused_summary(doc, "host-a", {})
+    assert {entry["ruleId"] for entry in entries if entry["scope"] == "rule"} == {
+        "p-blanket",
+        "p-broad",
+        "p-model",
+    }
+    assert by_agent["agent-blanket"] == {"paused": True, "paused_reason": PAUSED_REASON}
+    assert by_agent["agent-modelless"] == {"paused": True, "paused_reason": PAUSED_REASON}
+    assert by_agent["agent-tier-model"] == {
+        "paused_models": ["m-opus"],
+        "paused_reason": PAUSED_REASON,
+    }
+    assert by_agent["agent-pinned-conflict"] == {
+        "paused_models": ["m-opus"],
+        "paused_reason": PAUSED_REASON,
+    }
+    assert by_agent["agent-override"] == {
+        "paused_except_models": ["m-open"],
+        "paused_reason": PAUSED_REASON,
+    }
+    assert by_agent["agent-model-only"] == {
+        "paused_models": ["m-paused"],
+        "paused_reason": PAUSED_REASON,
+    }
+
+
+def test_paused_codex_route_without_model_reports_paused_instead_of_model_unavailable():
+    doc = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "codexRoutePools": {"official": "codex"},
+            "limits": {"codex": {"maxRunning": 0}},
+            "presets": [
+                {"id": "p", "name": "P", "links": [{"agent": "codex-native", "meter": "codex"}]}
+            ],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [{"preset": "p", "links": [{"agent": "codex-native", "meter": "codex"}]}]
+                    ]
+                }
+            },
+        }
+    )
+    choice = choose(
+        doc,
+        "work",
+        ChoiceRequest(OWNER, "host-a", products={"codex-native": "codex"}),
+        {},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert choice.outcome == "ask"
+    assert choice.reason == PAUSED_REASON
+    assert [(s.link.agent_id, s.why) for s in choice.skipped] == [("codex-native", "paused")]
+
+
+def test_paused_codex_route_respects_eligibility_filters_before_pause():
+    doc = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "abilityOrder": [["p"], ["caller-high"]],
+            "codexRoutePools": {"official": "codex"},
+            "limits": {"codex": {"maxRunning": 0}},
+            "presets": [
+                {"id": "p", "name": "P", "links": [{"agent": "codex-native", "meter": "codex"}]},
+                {
+                    "id": "caller-high",
+                    "name": "Caller",
+                    "links": [{"agent": "caller-high", "model": "m-caller"}],
+                },
+            ],
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [{"preset": "p", "links": [{"agent": "codex-native", "meter": "codex"}]}]
+                    ]
+                }
+            },
+        }
+    )
+    base = ChoiceRequest(OWNER, "host-a", products={"codex-native": "codex"})
+    for request, expected_why in (
+        (replace(base, caller_product="caller-high", caller_model="m-caller"), "above_caller"),
+        (replace(base, differ_family="gpt"), "same_family"),
+        (replace(base, exclude=("codex",)), "excluded"),
+    ):
+        choice = choose(doc, "work", request, {}, {}, {}, {}, {}, now=NOW)
+        assert choice.outcome == "ask"
+        assert choice.reason != PAUSED_REASON
+        assert [(s.link.agent_id, s.why) for s in choice.skipped] == [
+            ("codex-native", expected_why)
+        ]

@@ -595,7 +595,7 @@ def register_open_routes(
                 isinstance(exc, HTTPException)
                 and isinstance(exc.detail, dict)
                 and exc.detail.get("code")
-                in {"session_choice_ask", "agent_busy", "agent_exhausted"}
+                in {"session_choice_ask", "agent_busy", "agent_exhausted", "agent_paused"}
             ):
                 return {"error": exc.detail["code"], **exc.detail}
             detail = str(exc)

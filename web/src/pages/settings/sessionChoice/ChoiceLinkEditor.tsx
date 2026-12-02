@@ -296,16 +296,20 @@ export function ChoiceLinkEditor({
               aria-label="Link max running"
               className="h-8"
               type="number"
-              min={1}
+              min={0}
+              step={1}
               placeholder="No limit"
               value={link.maxRunning ?? ""}
               onChange={(e) =>
                 onChange({
                   ...link,
-                  maxRunning: e.target.value ? Math.max(1, Number(e.target.value)) : null,
+                  maxRunning: e.target.value === "" ? null : Number(e.target.value),
                 })
               }
             />
+            {link.maxRunning === 0 && (
+              <span className="text-xs font-medium text-warning">Paused</span>
+            )}
           </label>
         )}
       </div>
@@ -316,8 +320,12 @@ export function ChoiceLinkEditor({
       {link.meter && (
         <p className="text-xs text-muted-foreground" role="note">
           Meter max running:{" "}
-          {limits ? (limits[link.meter]?.maxRunning ?? "No pool limit") : "See Limits"}. Agent rules
-          may also apply.{" "}
+          {limits
+            ? limits[link.meter]?.maxRunning === 0
+              ? "0 (Paused)"
+              : (limits[link.meter]?.maxRunning ?? "No pool limit")
+            : "See Limits"}
+          . Agent rules may also apply.{" "}
           <a className="underline" href="#session-choice-limits">
             Edit Limits
           </a>

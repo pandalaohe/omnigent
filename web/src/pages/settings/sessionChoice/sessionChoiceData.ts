@@ -111,6 +111,7 @@ export interface ChoiceLimitRule {
 export interface ChoiceBindingCap {
   ruleId: string;
   maxRunning: number;
+  paused?: boolean;
   members: ChoiceLimitScope[];
   runningCount: number | null;
   reservedCount: number | null;
@@ -120,6 +121,7 @@ export interface ChoiceBindingCap {
 export interface ChoiceEffectiveField {
   defined: boolean;
   value: unknown;
+  paused?: boolean;
   sourceRuleId: string | null;
   specificity: number | null;
   scope: ChoiceLimitScope | null;

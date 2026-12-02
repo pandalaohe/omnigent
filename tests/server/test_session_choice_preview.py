@@ -799,3 +799,193 @@ async def test_conversion_proves_exact_pool_and_undo_preserves_later_rules(
     )
     assert stale_mapping.status_code == 409, stale_mapping.text
     assert (await env.client.get(URL)).json()["revision"] == restored.json()["revision"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_and_selection_preview_report_paused_state(preview_env):
+    from omnigent.server.session_choice import PAUSED_REASON
+
+    env = preview_env
+    env.body["settings"]["limitRules"] = [
+        {"id": "pause-base", "agent": env.agent, "maxRunning": 0}
+    ]
+    env.body["include_running"] = True
+    env.hosts.set_offline(HOST)
+    cand = (await env.client.post(URL + "/preview", json=env.body)).json()
+    assert cand["check"] == {"state": "blocked", "reason": "paused"}
+    assert cand["effectiveLimits"]["maxRunning"]["value"] == 0
+    assert cand["effectiveLimits"]["maxRunning"]["paused"] is True
+    assert cand["effectiveLimits"]["maxRunning"]["bindingRules"][0]["paused"] is True
+
+    selection = (
+        await env.client.post(
+            URL + "/preview",
+            json={
+                "mode": "selection",
+                "host_id": HOST,
+                "settings": {
+                    "enabled": True,
+                    "schemaVersion": 2,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "presets": [
+                        {
+                            "id": "p",
+                            "name": "P",
+                            "links": [{"agent": env.agent, "model": "model-x"}],
+                        }
+                    ],
+                    "hosts": {
+                        HOST: {
+                            "work": [
+                                [
+                                    {
+                                        "preset": "p",
+                                        "links": [{"agent": env.agent, "model": "model-x"}],
+                                    }
+                                ]
+                            ]
+                        }
+                    },
+                    "limitRules": [{"id": "pause-base", "agent": env.agent, "maxRunning": 0}],
+                },
+            },
+        )
+    ).json()
+    assert selection["outcome"] == "ask"
+    assert selection["reason"] == PAUSED_REASON
+    assert selection["skipped"][0]["why"] == "paused"
+
+    # Adjusted host row link cap overrides shared preset's non-zero cap in candidate preview.
+    adjusted = (
+        await env.client.post(
+            URL + "/preview",
+            json={
+                "mode": "candidate",
+                "host_id": HOST,
+                "work_type": "work",
+                "candidate": {"agent_id": env.agent, "model": "model-x"},
+                "settings": {
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "presets": [
+                        {
+                            "id": "p",
+                            "name": "P",
+                            "links": [{"agent": env.agent, "model": "model-x", "maxRunning": 2}],
+                        }
+                    ],
+                    "hosts": {
+                        HOST: {
+                            "work": [
+                                [
+                                    {
+                                        "preset": "p",
+                                        "adjusted": True,
+                                        "links": [
+                                            {
+                                                "agent": env.agent,
+                                                "model": "model-x",
+                                                "maxRunning": 0,
+                                            }
+                                        ],
+                                    }
+                                ]
+                            ]
+                        }
+                    },
+                },
+            },
+        )
+    ).json()
+    assert adjusted["check"] == {"state": "blocked", "reason": "paused"}
+    assert adjusted["legacyChecks"]["linkMaxRunning"] == 0
+
+
+@pytest.mark.asyncio
+async def test_candidate_preview_matches_paused_adjusted_row_through_provider_alias(preview_env):
+    env = preview_env
+    env.app.state.user_preferences_store.patch_namespace(
+        OWNER, "model_provider_aliases", {"pairs": [["old", "new"]]}
+    )
+    env.catalogs.upsert(HOST, "codex-native", [{"id": "new/model-x"}], int(time.time()))
+    response = await env.client.post(
+        URL + "/preview",
+        json={
+            "mode": "candidate",
+            "host_id": HOST,
+            "work_type": "work",
+            "candidate": {"agent_id": env.agent, "model": "old/model-x"},
+            "settings": {
+                "enabled": True,
+                "workTypes": [{"id": "work", "label": "Work"}],
+                "presets": [
+                    {
+                        "id": "p",
+                        "name": "P",
+                        "links": [{"agent": env.agent, "model": "old/model-x", "maxRunning": 2}],
+                    }
+                ],
+                "hosts": {
+                    HOST: {
+                        "work": [
+                            [
+                                {
+                                    "preset": "p",
+                                    "adjusted": True,
+                                    "links": [
+                                        {
+                                            "agent": env.agent,
+                                            "model": "new/model-x",
+                                            "maxRunning": 0,
+                                        }
+                                    ],
+                                }
+                            ]
+                        ]
+                    }
+                },
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["check"] == {"state": "blocked", "reason": "paused"}
+    assert body["legacyChecks"]["linkMaxRunning"] == 0
+
+
+@pytest.mark.asyncio
+async def test_candidate_preview_matches_modelless_v1_link_and_configured_in_tiers(preview_env):
+    env = preview_env
+    response = await env.client.post(
+        URL + "/preview",
+        json={
+            "mode": "candidate",
+            "host_id": HOST,
+            "work_type": "work",
+            "candidate": {"agent_id": env.agent},
+            "settings": {
+                "enabled": True,
+                "schemaVersion": 1,
+                "workTypes": [{"id": "work", "label": "Work"}],
+                "presets": [{"id": "p", "name": "P", "links": [{"agent": env.agent}]}],
+                "hosts": {
+                    HOST: {
+                        "work": [
+                            [
+                                {
+                                    "preset": "p",
+                                    "adjusted": True,
+                                    "links": [{"agent": env.agent, "maxRunning": 0}],
+                                }
+                            ]
+                        ]
+                    }
+                },
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["configuredInTiers"] is True
+    assert body["check"] == {"state": "blocked", "reason": "paused"}
+    assert body["legacyChecks"]["linkMaxRunning"] == 0

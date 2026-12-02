@@ -21,6 +21,7 @@ from omnigent.server.session_choice import (
     active_on,
     candidate_lines,
     evaluate_binding_caps,
+    needs_route_model,
     ordered_links,
     parse_session_choice,
     pool_limits,
@@ -101,6 +102,7 @@ def explain_limits(
             entry: dict[str, Any] = {
                 "ruleId": item.cap.rule_id,
                 "maxRunning": item.cap.max_running,
+                "paused": item.paused,
                 "members": [scope.model_dump(exclude_none=True) for scope in item.cap.scopes],
                 "runningCount": len(ids) if ids is not None else None,
                 "reservedCount": _reserved_count(ids, sessions, now),
@@ -114,6 +116,7 @@ def explain_limits(
         result["maxRunning"] = {
             "defined": True,
             "value": tightest.cap.max_running,
+            "paused": tightest.paused,
             "sourceRuleId": tightest.cap.rule_id,
             "specificity": tightest.cap.specificity,
             "scope": None if tightest.cap.is_members_rule else top["members"][0],
@@ -134,6 +137,7 @@ def explain_limits(
     if ids is not None and sessions is None and load_sessions is not None:
         sessions = load_sessions(list(ids))
     result["maxRunning"].update(
+        paused=bool(source.defined and source.value == 0),
         runningCount=len(ids) if ids is not None else None,
         reservedCount=_reserved_count(ids, sessions, now),
         countState="known"
@@ -274,21 +278,8 @@ async def candidate_preview(
     resolved = model or context.effective_models.get(agent_id)
     if resolved is None:
         raise HTTPException(409, {"code": "candidate_unresolved"})
-    links = [
-        link
-        for link in ordered_links(settings)
-        if link.agent_id == agent_id
-        and (link.model or context.effective_models.get(agent_id)) == resolved
-    ]
-    # A request never supplies its own pool. Follow the first exact runtime link.
-    link = _candidate_link(
-        settings,
-        (links[0] if links else Link(agent=agent_id)).model_copy(update={"model": resolved}),
-        context,
-    )
-    resolved = link.model
-    now = time.time()
-    readings, running, floors = await asyncio.to_thread(inputs, app, settings, context, now)
+    resolved = _candidate_link(settings, Link(agent=agent_id, model=resolved), context).model
+    assert resolved is not None
     work, flags = (
         resolve_work_type(settings, work_type)
         if settings.work_types
@@ -297,6 +288,55 @@ async def candidate_preview(
             ("work_type_unconfigured",),
         )
     )
+    host_work_links = (
+        link
+        for tier in settings.hosts.get(host, {}).get(work.id, ())
+        for row in tier
+        for link in row.links
+    )
+    other_host_links = (
+        link
+        for wid, tiers in settings.hosts.get(host, {}).items()
+        if wid != work.id
+        for tier in tiers
+        for row in tier
+        for link in row.links
+    )
+
+    def _preview_link_model(item: Link) -> str | None:
+        candidate = _candidate_link(settings, item, context)
+        if (
+            candidate.model is None
+            and settings.schema_version == 1
+            and not needs_route_model(
+                settings,
+                item,
+                context.products.get(item.agent_id),
+                context.provider_groups,
+            )
+        ):
+            candidate = _candidate_link(
+                settings,
+                item.model_copy(update={"model": context.effective_models.get(item.agent_id)}),
+                context,
+            )
+        return candidate.model
+
+    links = [
+        link
+        for link in (*host_work_links, *other_host_links, *ordered_links(settings))
+        if link.agent_id == agent_id and _preview_link_model(link) == resolved
+    ]
+    # A request never supplies its own pool. Follow the first exact runtime link.
+    matched = links[0] if links else Link(agent=agent_id)
+    link = _candidate_link(
+        settings,
+        matched if matched.model is not None else matched.model_copy(update={"model": resolved}),
+        context,
+    )
+    resolved = link.model
+    now = time.time()
+    readings, running, floors = await asyncio.to_thread(inputs, app, settings, context, now)
     from omnigent.server.session_choice import state_for
     from omnigent.stores.host_store import host_is_live
 
@@ -347,8 +387,7 @@ async def candidate_preview(
         "flags": list(flags),
         "policyActive": active_on(settings, host),
         "configuredInTiers": any(
-            item.agent_id == agent_id
-            and _candidate_link(settings, item, context).model == resolved
+            item.agent_id == agent_id and _preview_link_model(item) == resolved
             for tiers in settings.hosts.get(host, {}).values()
             for tier in tiers
             for row in tier

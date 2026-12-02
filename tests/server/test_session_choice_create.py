@@ -4683,3 +4683,392 @@ async def test_legacy_pool_max_running_ignores_running_top_level_sessions(
     meters = await choice_settings_client.get(f"{CHOICE_URL}/meters", params={"host_id": HOST})
     assert meters.status_code == 200, meters.text
     assert meters.json()["running"]["pool-0"] == [first.json()["id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_flag", ["user_named", "choice_reason"])
+@pytest.mark.parametrize("scope", ["link", "pool", "rule"])
+async def test_paused_agent_refuses_named_create_skips_auto_and_keeps_running(
+    choice_env, named_flag, scope
+):
+    from omnigent.server.session_choice import PAUSED_REASON
+
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+    agent1 = env.agents[1]["id"]
+    now = int(time.time())
+    running_conv = env.store.create_conversation(
+        agent_id=agent0,
+        parent_conversation_id=env.parent.id,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        model_override="test-model",
+    )
+    env.store.set_runner_id(running_conv.id, "9" * 32)
+    env.store.touch_runner_liveness(["9" * 32], now)
+    env.store.set_session_live_status(running_conv.id, "running")
+
+    if scope == "link":
+        env.settings["hosts"][HOST]["work"][0][0]["links"][0] = {
+            "agent": agent0,
+            "model": "test-model",
+            "maxRunning": 0,
+        }
+    elif scope == "pool":
+        env.settings["limits"] = {"pool-0": {"maxRunning": 0}}
+    else:
+        env.settings.update(
+            schemaVersion=2,
+            limits={},
+            limitRules=[{"id": "pause-0", "agent": agent0, "maxRunning": 0}],
+        )
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    auto = await create(env)
+    assert auto.status_code == 201, auto.text
+    assert auto.json()["agent_id"] == agent1
+    assert auto.json()["session_choice"]["skipped"][0]["why"] == "paused"
+
+    named_kwargs = (
+        {"agent_id": agent0, "user_named": True}
+        if named_flag == "user_named"
+        else {"agent_id": agent0, "choice_reason": "Want paused agent"}
+    )
+    refused = await create(env, **named_kwargs)
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["code"] == "agent_paused"
+    assert detail["reason"] == PAUSED_REASON
+    assert detail["next"]["outcome"] == "pick"
+    assert detail["next"]["agent"] == agent1
+
+    explicit_model = await create(env, **named_kwargs, model_override="test-model")
+    assert explicit_model.status_code == 409, explicit_model.text
+    assert explicit_model.json()["detail"]["code"] == "agent_paused"
+
+    # Existing running session is never touched by setting maxRunning=0.
+    kept = env.store.get_conversation(running_conv.id)
+    assert kept is not None and not kept.archived_at
+    assert kept.live_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_paused_all_tiers_refuses_without_queuing_even_when_if_full_is_queue(choice_env):
+    from omnigent.server.session_choice import PAUSED_REASON
+
+    env = choice_env
+    env.settings["hosts"][HOST]["work"] = [
+        [{"links": [{"agent": env.agents[0]["id"], "model": "test-model", "maxRunning": 0}]}]
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    auto = await create(env)
+    assert auto.status_code == 409, auto.text
+    detail = auto.json()["detail"]
+    assert detail["code"] == "session_choice_ask"
+    assert detail["outcome"] == "ask"
+    assert detail["reason"] == PAUSED_REASON
+
+
+@pytest.mark.asyncio
+async def test_named_create_without_model_reports_paused_on_unconditional_v2_rule(choice_env):
+    from omnigent.server.session_choice import PAUSED_REASON
+
+    env = choice_env
+    agent1 = env.agents[1]["id"]
+    env.settings["hosts"][HOST]["work"].pop()
+    env.settings.update(
+        schemaVersion=2,
+        limits={},
+        limitRules=[{"id": "pause-a1", "agent": agent1, "maxRunning": 0}],
+    )
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    refused = await create(env, agent_id=agent1, user_named=True)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "agent_paused"
+    assert refused.json()["detail"]["reason"] == PAUSED_REASON
+
+
+@pytest.mark.asyncio
+async def test_named_create_ignores_zero_cap_on_other_host(choice_env):
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+    env.settings["limits"] = {"pool-other": {"maxRunning": 0}}
+    env.settings["presets"][0]["links"] = [{"agent": agent0, "model": "test-model"}]
+    env.settings["hosts"][HOST]["work"] = [[{"links": [{"agent": agent0, "model": "test-model"}]}]]
+    env.settings["hosts"]["2" * 32] = {
+        "work": [
+            [
+                {
+                    "links": [
+                        {
+                            "agent": agent0,
+                            "model": "test-model",
+                            "meter": "pool-other",
+                        }
+                    ]
+                }
+            ]
+        ]
+    }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    allowed = await create(
+        env, agent_id=agent0, model_override="test-model", choice_reason="Needs host A"
+    )
+    assert allowed.status_code == 201, allowed.text
+    assert allowed.json()["session_choice"]["pool"] == "claude:test-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["rule", "link"])
+async def test_queued_session_stays_held_while_paused_and_releases_when_reopened(
+    choice_env, monkeypatch, scope
+):
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+
+    def set_cap(cap: int) -> None:
+        if scope == "rule":
+            save_rules(env, [{"id": "cap", "agent": agent0, "maxRunning": cap}])
+            return
+        env.settings["limits"] = {}
+        env.settings["presets"][0]["links"] = [{"agent": agent0, "model": "test-model"}]
+        env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]
+        env.settings["hosts"][HOST]["work"][0][0]["links"] = [
+            {"agent": agent0, "model": "test-model", "maxRunning": cap}
+        ]
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL,
+            env.settings,
+            env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+        )
+
+    set_cap(1)
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    env.store.set_runner_id(first_id, "8" * 32)
+    env.store.touch_runner_liveness(["8" * 32], int(time.time()))
+    env.store.set_session_live_status(first_id, "running")
+
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    second_id = second.json()["id"]
+    assert second.json()["session_choice"]["outcome"] == "hold"
+
+    # Pause while first finishes: held session must remain queued instead of admitting.
+    env.store.set_session_live_status(first_id, "idle")
+    set_cap(0)
+    queue = HostLoadQueue(env.store)
+    monkeypatch.setattr(queue, "_start", AsyncMock())
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    assert not await queue.release(env.app, second_id, HOST)
+    queue._start.assert_not_awaited()
+
+    # Reopen cap to 1: held session admits cleanly.
+    set_cap(1)
+    assert await queue.release(env.app, second_id, HOST)
+    queue._start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_named_create_v1_ignores_other_host_pool_without_presets(choice_env):
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+    agent1 = env.agents[1]["id"]
+    env.settings["schemaVersion"] = 1
+    env.settings["limits"] = {"other-pool": {"maxRunning": 0}}
+    env.settings["presets"] = []
+    # Host ID sorting before active HOST must not leak its meter/pool into HOST's named create.
+    env.settings["hosts"] = {
+        "0" * 32: {
+            "work": [
+                [{"links": [{"agent": agent0, "model": "test-model", "meter": "other-pool"}]}]
+            ]
+        },
+        HOST: {"work": [[{"links": [{"agent": agent1, "model": "test-model"}]}]]},
+    }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    allowed = await create(
+        env, agent_id=agent0, model_override="test-model", choice_reason="Needs host A"
+    )
+    assert allowed.status_code == 201, allowed.text
+    assert allowed.json()["session_choice"]["pool"] == "claude:test-model"
+
+
+@pytest.mark.asyncio
+async def test_queued_session_matches_recorded_bound_pool_against_live_links(
+    choice_env, monkeypatch
+):
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+
+    def configure(*, pool_a_cap: int, tier1_link_cap: int) -> None:
+        env.settings["presets"] = [
+            {
+                "id": "p0",
+                "name": "Pool A",
+                "links": [{"agent": agent0, "model": "test-model", "meter": "pool-a"}],
+            },
+            {
+                "id": "p1",
+                "name": "Direct",
+                "links": [{"agent": agent0, "model": "test-model"}],
+            },
+        ]
+        env.settings["limits"] = {"pool-a": {"maxRunning": pool_a_cap}}
+        env.settings["hosts"][HOST]["work"] = [
+            [
+                {
+                    "preset": "p0",
+                    "links": [{"agent": agent0, "model": "test-model", "meter": "pool-a"}],
+                }
+            ],
+            [
+                {
+                    "preset": "p1",
+                    "links": [
+                        {
+                            "agent": agent0,
+                            "model": "test-model",
+                            "maxRunning": tier1_link_cap,
+                        }
+                    ],
+                }
+            ],
+        ]
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL,
+            env.settings,
+            env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+        )
+
+    # Hold second session on Tier 1 (claude:test-model) while Tier 0 (pool-a) is paused.
+    configure(pool_a_cap=0, tier1_link_cap=1)
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    assert first.json()["session_choice"]["pool"] == "claude:test-model"
+    env.store.set_runner_id(first_id, "8" * 32)
+    env.store.touch_runner_liveness(["8" * 32], int(time.time()))
+    env.store.set_session_live_status(first_id, "running")
+
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    second_id = second.json()["id"]
+    assert second.json()["session_choice"]["outcome"] == "hold"
+    assert second.json()["session_choice"]["pool"] == "claude:test-model"
+
+    env.store.set_session_live_status(first_id, "idle")
+    queue = HostLoadQueue(env.store)
+    monkeypatch.setattr(queue, "_start", AsyncMock())
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+
+    # Tier 0 opens while bound Tier 1 link is paused: must stay held.
+    configure(pool_a_cap=1, tier1_link_cap=0)
+    assert not await queue.release(env.app, second_id, HOST)
+    queue._start.assert_not_awaited()
+
+    # Tier 0 pauses while bound Tier 1 link reopens: must admit cleanly.
+    configure(pool_a_cap=0, tier1_link_cap=1)
+    assert await queue.release(env.app, second_id, HOST)
+    queue._start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_queued_codex_routed_session_ignores_unmapped_modelless_meter_pause(
+    choice_env, db_uri, monkeypatch
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = choice_env
+    agent0 = env.agents[0]["id"]
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *a, **kw: "codex-native",
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    env.app.state.host_model_catalog_cache_store = catalogs
+    catalogs.upsert(HOST, "codex-native", [{"id": "route-b/gpt-example"}], int(time.time()))
+
+    env.settings["codexRoutePools"] = {"route-b": "pool-b"}
+    env.settings["presets"] = [
+        {
+            "id": "p0",
+            "name": "Routed",
+            "links": [{"agent": agent0, "model": "route-b/gpt-example"}],
+        }
+    ]
+    env.settings["limits"] = {"pool-b": {"maxRunning": 1}}
+    env.settings["hosts"][HOST]["work"] = [
+        [{"preset": "p0", "links": [{"agent": agent0, "model": "route-b/gpt-example"}]}]
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    assert first.json()["session_choice"]["pool"] == "pool-b"
+    env.store.set_runner_id(first_id, "8" * 32)
+    env.store.touch_runner_liveness(["8" * 32], int(time.time()))
+    env.store.set_session_live_status(first_id, "running")
+
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    second_id = second.json()["id"]
+    assert second.json()["session_choice"]["outcome"] == "hold"
+    assert second.json()["session_choice"]["pool"] == "pool-b"
+
+    env.store.set_session_live_status(first_id, "idle")
+    # Model-less fallback row carries unmapped meter="pool-a"; only bound pool-b's pause applies.
+    env.settings["presets"] = [
+        {"id": "p0", "name": "Fallback", "links": [{"agent": agent0, "meter": "pool-a"}]}
+    ]
+    env.settings["hosts"][HOST]["work"] = [
+        [{"preset": "p0", "links": [{"agent": agent0, "meter": "pool-a"}]}]
+    ]
+    queue = HostLoadQueue(env.store)
+    monkeypatch.setattr(queue, "_start", AsyncMock())
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+
+    env.settings["limits"] = {"pool-a": {"maxRunning": 1}, "pool-b": {"maxRunning": 0}}
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    assert not await queue.release(env.app, second_id, HOST)
+    queue._start.assert_not_awaited()
+
+    env.settings["limits"] = {"pool-a": {"maxRunning": 0}, "pool-b": {"maxRunning": 1}}
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    assert await queue.release(env.app, second_id, HOST)
+    queue._start.assert_awaited_once()
