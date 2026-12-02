@@ -3908,3 +3908,71 @@ async def test_r1_f5_scoped_active_host_pin_and_invalid_inferred_host_guards(
             assert res.status_code >= 400
         assert "__sandbox__" not in seen_lookups
         assert "not-a-uuid-host" not in seen_lookups
+
+
+@pytest.mark.asyncio
+async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(db_uri, tmp_path):
+    """With active host and configured profile, pinned project reports session_choice_pinned."""
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    host_a = "1" * 32
+    agent_a = "a" * 32
+    agent_b = "b" * 32
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_a, "host-alpha", OWNER)
+    projects = SqlAlchemyProjectStore(db_uri)
+    app = _preferences_app(
+        db_uri, tmp_path, host_store=hosts, permission_store=SqlAlchemyPermissionStore(db_uri)
+    )
+    app.state.project_store = projects
+    app.state.agent_store.create(agent_a, "Agent A", "test:///a")
+    app.state.agent_store.create(agent_b, "Agent B", "test:///b")
+
+    pin_proj = projects.create(
+        "7" * 31 + "1",
+        "PinnedActiveProfileProj",
+        OWNER,
+        {"orchestration": {"session_choice": {"pin": "p-b"}}},
+    )
+    prefs = app.state.user_preferences_store
+    rev = prefs.session_choice(OWNER)["revision"]
+    prefs.replace_session_choice(
+        OWNER,
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "presets": [
+                {"id": "p-a", "name": "PA", "links": [{"agent": agent_a, "model": "m-a"}]},
+                {"id": "p-b", "name": "PB", "links": [{"agent": agent_b, "model": "m-b"}]},
+            ],
+            "hosts": {
+                host_a: {
+                    "work": [[{"preset": "p-a", "links": [{"agent": agent_a, "model": "m-a"}]}]]
+                }
+            },
+            "limitRules": [],
+        },
+        rev,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        for params in (
+            {"target_host": host_a, "project": pin_proj.id, "profile": "work"},
+            {"target_host": host_a, "project": pin_proj.id},
+        ):
+            res = await client.get("/v1/me/session-choice", params=params)
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["policyActive"] is True
+            assert body["available"] is False
+            assert body["reason"] == "session_choice_pinned"
+            assert body["project"]["override"] == {"pin": "p-b"}
+            assert body["selection"] is None
+            assert body["resolvedRow"] is None

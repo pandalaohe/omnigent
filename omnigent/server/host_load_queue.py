@@ -96,17 +96,18 @@ async def decide_hold(
     return None
 
 
-def host_load_summary(hub: Any, host_id: str | None) -> dict[str, Any]:
+def host_load_summary(hub: Any, host_id: str | None, *, read_only: bool = False) -> dict[str, Any]:
     """Build the API ``host_load`` summary dictionary for *host_id*."""
-    load: dict[str, Any] = (
-        hub.host_load(current_workspace_id(), host_id or "")
-        if hub is not None
-        else {
+    if hub is None:
+        load: dict[str, Any] = {
             "level": "unknown",
             "load_per_core": None,
             "lines": {"heavy": FACTORY_LINES.heavy, "new_session": FACTORY_LINES.new_session},
         }
-    )
+    elif read_only and hasattr(hub, "peek_host_load"):
+        load = hub.peek_host_load(current_workspace_id(), host_id or "")
+    else:
+        load = hub.host_load(current_workspace_id(), host_id or "")
     return {
         "host_id": host_id,
         **{key: load[key] for key in ("load_per_core", "level", "lines")},

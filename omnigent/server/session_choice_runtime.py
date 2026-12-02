@@ -903,14 +903,39 @@ async def observe_external_admission(
             )
 
 
-def external_route_inputs(app, owner, host, now):
+def _pool_readings(
+    service: Any, context: QuotaContext, *, now: float, read_only: bool
+) -> dict[str, Any]:
+    """Read pool tiles, disabling evidence persistence when ``read_only`` is supported."""
+    if not read_only:
+        return service.pool_readings(context, now=now)
+    import inspect
+
+    fn = service.pool_readings
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "record_evidence" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        return fn(context, now=now, record_evidence=False)
+    return fn(context, now=now)
+
+
+def external_route_inputs(app, owner, host, now, *, read_only: bool = False):
     service = getattr(app.state, "agent_quota_service", None)
     prefs = getattr(app.state, "user_preferences_store", None)
     readings = _read(
         app,
         owner,
         "external route quota",
-        lambda: service.pool_readings(QuotaContext(owner, host), now=now) if service else {},
+        lambda: (
+            _pool_readings(service, QuotaContext(owner, host), now=now, read_only=read_only)
+            if service
+            else {}
+        ),
         None,
     )
     floors = _read(
@@ -934,7 +959,9 @@ def external_link_exclusions(app, settings, request, now, *, prune: bool = True)
     if prune:
         state.prune(now)
     readings, floors = (
-        external_route_inputs(app, request.owner, request.host, now)
+        external_route_inputs(
+            app, request.owner, request.host, now, read_only=bool(request.preview or not prune)
+        )
         if any(
             scope[:2] == (request.owner, request.host) and item.until > now
             for scope, item in state.exclusions.items()
@@ -1344,7 +1371,12 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
             app,
             request.owner,
             "quota",
-            lambda: service.pool_readings(QuotaContext(request.owner, request.host), now=now),
+            lambda: _pool_readings(
+                service,
+                QuotaContext(request.owner, request.host),
+                now=now,
+                read_only=bool(request.preview),
+            ),
             {},
         )
         if service
@@ -1421,6 +1453,7 @@ class CreateChoice:
     committed_drain: bool = False
     permission_tier_source: PermissionTierSource = "host_default"
     inherit_project_effort: bool = False
+    choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
 
     async def project_effort(
         self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
@@ -2285,6 +2318,7 @@ async def admit_create(
                 and link.effort is None
                 and "reasoning_effort" not in body.model_fields_set
             ),
+            choice_source="explicit_agent" if named else "session_choice",
         )
 
 

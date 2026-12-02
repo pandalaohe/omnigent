@@ -5518,3 +5518,101 @@ async def test_r1_f2_strict_admission_uses_effective_project_once_for_admission_
     assert admitted.json()["project_id"] == active_proj.id
     assert admitted.json()["session_choice"]["work_type"] == "work"
     assert active_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_r2_2_non_strict_cross_project_workspace_keeps_f1_admission_and_filing(
+    project_choice_env, monkeypatch
+):
+    """Non-strict create admits under caller's project while filing into workspace project."""
+    from omnigent.server.routes._sessions import orchestration
+
+    env = project_choice_env
+    projects = env.projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+
+    parent_proj = projects.create(
+        "e" * 31 + "3",
+        "ParentActiveProj",
+        None,
+        {"calling_defaults": {HOST: {"agent_id": agent_a}}},
+    )
+    ws_off_proj = projects.create(
+        "e" * 31 + "4",
+        "WorkspaceOffOtherProj",
+        None,
+        {
+            "calling_defaults": {HOST: {"agent_id": agent_b}},
+            "orchestration": {"session_choice": "off"},
+        },
+    )
+
+    env.store.set_conversation_project(env.parent.id, parent_proj.id)
+    env.parent = env.store.get_conversation(env.parent.id)
+    env.app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(hello=SimpleNamespace(configured_harnesses=None, capabilities=()))
+            if hid == HOST
+            else None
+        )
+    )
+
+    async def resolve_ws_proj(**_kwargs):
+        return ws_off_proj
+
+    monkeypatch.setattr(orchestration, "project_owning_workspace", resolve_ws_proj)
+
+    # Non-strict (omitted/False): F1 admits via parent's policy and files into ws_off_proj.
+    omitted_res = await create(env, workspace="/opt/work/other-proj", work_type="work")
+    assert omitted_res.status_code == 201, omitted_res.text
+    assert omitted_res.json()["project_id"] == ws_off_proj.id
+    assert omitted_res.json()["session_choice"]["outcome"] == "pick"
+
+    explicit_false = await create(
+        env, workspace="/opt/work/other-proj", work_type="work", require_work_type=False
+    )
+    assert explicit_false.status_code == 201, explicit_false.text
+    assert explicit_false.json()["project_id"] == ws_off_proj.id
+    assert explicit_false.json()["session_choice"]["outcome"] == "pick"
+
+    # Strict create on the exact same cross-project workspace admits under ws_off_proj -> 409 off.
+    strict_res = await create(
+        env, workspace="/opt/work/other-proj", work_type="work", require_work_type=True
+    )
+    assert strict_res.status_code == 409, strict_res.text
+    assert strict_res.json()["detail"]["code"] == "session_choice_off"
+
+
+@pytest.mark.asyncio
+async def test_r2_5_empty_choice_reason_admitted_automatically_reports_session_choice(choice_env):
+    """Empty choice_reason falls back to automatic admission and choice_source='session_choice'."""
+    env = choice_env
+    res = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1", "X-Omnigent-Create-Origin": "agent"},
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": env.agents[1]["id"],
+            "choice_reason": "",
+            "work_type": "work",
+        },
+    )
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["session_choice"]["outcome"] == "pick"
+    assert body["agent_id"] == env.agents[0]["id"]
+    assert body["choice_source"] == "session_choice"
+
+    named = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1", "X-Omnigent-Create-Origin": "agent"},
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": env.agents[1]["id"],
+            "choice_reason": "need specialized model",
+            "work_type": "work",
+        },
+    )
+    assert named.status_code == 201, named.text
+    assert named.json()["choice_source"] == "explicit_agent"

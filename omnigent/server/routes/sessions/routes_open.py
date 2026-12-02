@@ -204,7 +204,7 @@ def _open_receipt_extras(
     if host_load is None:
         hub = getattr(app_state, "system_status", None)
         if hub is not None:
-            host_load = host_load_summary(hub, host_id)
+            host_load = host_load_summary(hub, host_id, read_only=True)
     if host_load is not None:
         extras["host_load"] = host_load
     paused = getattr(created, "paused", None)
@@ -672,12 +672,26 @@ def register_open_routes(
                     detail.setdefault("paused", True)
                 if code in _F1_CHOICE_REFUSAL_CODES:
                     return {"error": code, **detail}
-                message = str(detail.get("message") or detail.get("reason") or code)
+                exc_detail = str(exc)
+                reason = (
+                    "branch_exists"
+                    if (body.from_ref or body.branch) and "already exists" in exc_detail.lower()
+                    else "create_failed"
+                )
+                message = f"Could not open the session: {exc_detail}"
+                if reason == "branch_exists":
+                    message += " To join that branch's worktree, pass workspace=<its directory>."
+                extra = {
+                    key: value
+                    for key, value in detail.items()
+                    if key not in {"state", "reason", "message"}
+                }
                 return {
-                    **_problem("refused", code, message),
-                    **{k: v for k, v in detail.items() if k not in {"state", "reason", "message"}},
+                    **extra,
                     "error": code,
                     "code": code,
+                    "choice_detail": detail,
+                    **_problem("failed", reason, message),
                 }
             detail = str(exc)
             reason = (

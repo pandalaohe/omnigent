@@ -415,6 +415,9 @@ _KNOWN_CHOICE_409_CODES = frozenset(
         "session_choice_configuration",
     }
 )
+_F1_LEGACY_PASSTHROUGH_CHOICE_409_CODES = frozenset(
+    {"agent_stopped", "agent_reserved", "agent_excluded"}
+)
 _CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile"})
 
 
@@ -446,8 +449,24 @@ def _normalized_choice_refusal(detail: Mapping[str, object]) -> dict[str, object
     return normalized
 
 
+def _choice_409_detail(resp: httpx.Response) -> dict[str, object] | None:
+    """Extract a known structured choice-refusal detail payload from a 409 response."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    detail = payload.get("detail")
+    if isinstance(detail, dict) and detail.get("code") in _KNOWN_CHOICE_409_CODES:
+        return detail
+    return None
+
+
 def _is_known_create_409(resp: httpx.Response) -> bool:
     """Return whether a 409 response carries a known structured project/choice refusal code."""
+    if _choice_409_detail(resp) is not None:
+        return True
     try:
         payload = resp.json()
     except ValueError:
@@ -455,10 +474,7 @@ def _is_known_create_409(resp: httpx.Response) -> bool:
     if not isinstance(payload, dict):
         return False
     err = payload.get("error")
-    if isinstance(err, dict) and err.get("code") == "agent_blocked_for_project":
-        return True
-    detail = payload.get("detail")
-    return isinstance(detail, dict) and detail.get("code") in _KNOWN_CHOICE_409_CODES
+    return isinstance(err, dict) and err.get("code") == "agent_blocked_for_project"
 
 
 def _pending_created_session(
@@ -6917,8 +6933,6 @@ async def _complete_created_session(
                 "detail": registration_error,
             }
 
-    from omnigent.entities.session_startup import public_startup_receipt
-
     if initial_message is not None and initial_message.get("status") in {"failed", "pending"}:
         initial_message["guidance"] = _UNCONFIRMED_FIRST_TASK_GUIDANCE
 
@@ -6948,17 +6962,7 @@ async def _complete_created_session(
             "harness": _optional_string(meta.get("harness")) if meta is not None else None,
             **({"initial_message": initial_message} if initial_message is not None else {}),
             **({"host_load": data["host_load"]} if "host_load" in data else {}),
-            **(
-                {
-                    "startup": (
-                        _public_startup
-                        if (_public_startup := public_startup_receipt(data["startup"])) is not None
-                        else data["startup"]
-                    )
-                }
-                if "startup" in data
-                else {}
-            ),
+            **({"startup": data["startup"]} if "startup" in data else {}),
             **(
                 {"permission_tier": data["permission_tier"]}
                 if data.get("permission_tier") is not None
@@ -7673,6 +7677,20 @@ async def _execute_session_create_impl(
         # Host loss can be reported before persistence or during the later launch.
         if is_wrong_replica(resp) or (resp.status_code == 409 and not _is_known_create_409(resp)):
             return json.dumps(unconfirmed_creation)
+        if resp.status_code == 409:
+            choice_detail = _choice_409_detail(resp)
+            if (
+                choice_detail is not None
+                and choice_detail.get("code") in _F1_LEGACY_PASSTHROUGH_CHOICE_409_CODES
+            ):
+                normalized = _normalized_choice_refusal(choice_detail)
+                return json.dumps(
+                    {
+                        **{k: v for k, v in normalized.items() if k not in unconfirmed_creation},
+                        "choice_refusal": normalized,
+                        **unconfirmed_creation,
+                    }
+                )
     if placement_mode != "child" and resp.status_code in (404, 405):
         return json.dumps(
             {
@@ -7699,7 +7717,19 @@ async def _execute_session_create_impl(
                 return json.dumps({"error": err["code"], "message": err.get("message", "")})
             detail = payload.get("detail")
             if isinstance(detail, dict) and detail.get("code") in _KNOWN_CHOICE_409_CODES:
-                return json.dumps(_normalized_choice_refusal(detail))
+                normalized = _normalized_choice_refusal(detail)
+                if detail.get("code") in _F1_LEGACY_PASSTHROUGH_CHOICE_409_CODES:
+                    return json.dumps(
+                        {
+                            **{
+                                k: v for k, v in normalized.items() if k not in {"error", "detail"}
+                            },
+                            "choice_refusal": normalized,
+                            "error": f"sys_session_create returned {resp.status_code}",
+                            "detail": resp.text,
+                        }
+                    )
+                return json.dumps(normalized)
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text}

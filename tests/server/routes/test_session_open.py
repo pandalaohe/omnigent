@@ -1634,27 +1634,26 @@ async def test_r1_f6_open_choice_refusal_keeps_state_reason_message_and_legacy_s
         "message": "Paused on host",
     }
 
-    # New F2 refusal codes preserve the standard _problem refusal envelope plus extra keys.
-    _patch_create(
-        env,
-        monkeypatch,
-        error=HTTPException(
-            409,
-            {
-                "code": "agent_stopped",
-                "reason": "Quota stop threshold reached",
-                "savedRevision": "rev-1",
-            },
-        ),
+    # F1 envelope comparison: fell through to _problem("failed", "create_failed", f"...: {exc}").
+    err = HTTPException(
+        409,
+        {
+            "code": "agent_stopped",
+            "reason": "Quota stop threshold reached",
+            "savedRevision": "rev-1",
+        },
     )
+    expected_f1_message = f"Could not open the session: {err}"
+    _patch_create(env, monkeypatch, error=err)
     async with await _client(env) as client:
         stopped = await _post(client, env["sender"].id, env["sender_token"])
-    assert stopped["state"] == "refused"
-    assert stopped["reason"] == "agent_stopped"
-    assert stopped["message"] == "Quota stop threshold reached"
+    assert stopped["state"] == "failed"
+    assert stopped["reason"] == "create_failed"
+    assert stopped["message"] == expected_f1_message
     assert stopped["error"] == "agent_stopped"
     assert stopped["code"] == "agent_stopped"
     assert stopped["savedRevision"] == "rev-1"
+    assert stopped["choice_detail"]["reason"] == "Quota stop threshold reached"
 
 
 @pytest.mark.asyncio
@@ -1828,3 +1827,87 @@ async def test_r1_f8_open_startup_receipt_strips_internal_ids(
         "work_started": False,
     }
     assert data["startup_hold"] == {"reason": "host_load", "host_id": HOST_ID, "since": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["agent_stopped", "agent_reserved", "agent_excluded"])
+async def test_r2_4_open_stop_reserve_exclude_match_f1_failed_envelope(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """stop/reserve/exclude preserve F1 state='failed', reason='create_failed', message."""
+    env = open_env
+    detail = {"code": code, "reason": f"Detail for {code}", "savedRevision": "rev-f1"}
+    err = HTTPException(409, detail)
+    expected_message = f"Could not open the session: {err}"
+    _patch_create(env, monkeypatch, error=err)
+    async with await _client(env) as client:
+        out = await _post(client, env["sender"].id, env["sender_token"])
+    assert out["state"] == "failed"
+    assert out["reason"] == "create_failed"
+    assert out["message"] == expected_message
+    assert out["error"] == code
+    assert out["code"] == code
+    assert out["savedRevision"] == "rev-f1"
+    assert out["choice_detail"] == detail
+
+
+@pytest.mark.asyncio
+async def test_r2_7_open_receipt_does_not_mutate_stale_host_load_or_enqueue_transition(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Open receipt reads host_load without expiring entry or queuing transitions."""
+    from omnigent.host.frames import CAP_LOAD_LEVEL_V1, CAP_RESOURCE_SNAPSHOT
+    from omnigent.server.system_status import SystemStatusHub
+
+    env = open_env
+    hub = SystemStatusHub(tmp_path / "sys-status", None)
+    try:
+        stale_ts = time.time() - 1000.0
+        hub.host_changed(
+            host_id=HOST_ID,
+            workspace_id=0,
+            owner=ALICE,
+            name=HOST_NAME,
+            conn_capabilities=[CAP_LOAD_LEVEL_V1, CAP_RESOURCE_SNAPSHOT],
+            now=stale_ts,
+        )
+        entry = hub._entries[(0, HOST_ID)]
+        entry.level = "normal"
+        entry.reason = "below"
+        entry.level_since = "2026-01-01T00:00:00+00:00"
+        hub.drain_level_changes()
+        env["app"].state.system_status = hub
+
+        async def fake_create(*args: Any, **kwargs: Any) -> Any:
+            body = args[3]
+            sid = kwargs["conversation_id"]
+            conv = env["conversations"].create_conversation(
+                conversation_id=sid,
+                agent_id=env["agent_id"],
+                title="opened",
+                host_id=body.host_id,
+                workspace=body.workspace,
+                project_id=body.project_id,
+                runner_id=token_bound_runner_id(secrets.token_hex(16)),
+            )
+            resp = SessionResponse(
+                id=sid,
+                agent_id=env["agent_id"],
+                agent_name="test-agent",
+                status="idle",
+                created_at=int(time.time()),
+            )
+            return resp, conv, body
+
+        monkeypatch.setattr(routes_open, "_create_session_from_existing_agent", fake_create)
+        async with await _client(env) as client:
+            out = await _post(client, env["sender"].id, env["sender_token"], agent=None)
+
+        assert out["state"] == "opened"
+        assert out["host_load"]["level"] == "unknown"
+        assert entry.level == "normal"
+        assert entry.reason == "below"
+        assert entry.level_since == "2026-01-01T00:00:00+00:00"
+        assert hub.drain_level_changes() == []
+    finally:
+        hub.close()

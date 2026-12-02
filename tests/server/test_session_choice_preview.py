@@ -1135,19 +1135,30 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
     """Scoped GET is strictly read-only: no catalog sync/upsert or exclusion pruning."""
     from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
     from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SessionChoice
     from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
-    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 
     env = preview_env
-    agents: SqlAlchemyAgentStore = env.app.state.agent_store
-    agent2 = agents.create("a" * 31 + "2", "agent-two", "test:///two")
+    agent2_created = await create_test_agent(
+        env.client,
+        name="pi-two",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    agent2_id = agent2_created["id"]
     now = time.time()
 
-    # Persisted catalog is intentionally stale (>300s old) with online host advertising capability.
+    # Persisted catalogs are intentionally stale/missing with online host advertising capability.
     env.catalogs.upsert(
         HOST,
         "codex-native",
         [{"id": "model-persisted", "isDefault": True}],
+        1,
+    )
+    env.catalogs.upsert(
+        HOST,
+        "pi-native",
+        [{"id": "pi-stale-model", "isDefault": True}],
         1,
     )
     env.app.state.host_registry = SimpleNamespace(
@@ -1188,7 +1199,7 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
                 "name": "P0",
                 "links": [
                     {"agent": env.agent, "model": "model-persisted"},
-                    {"agent": agent2.id, "model": "model-missing-in-stale-cache"},
+                    {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
                 ],
             }
         ],
@@ -1200,7 +1211,7 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
                             "preset": "p0",
                             "links": [
                                 {"agent": env.agent, "model": "model-persisted"},
-                                {"agent": agent2.id, "model": "model-missing-in-stale-cache"},
+                                {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
                             ],
                         }
                     ]
@@ -1221,7 +1232,7 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
     ext_rule = settings["externalAdmission"][0]
     parsed_rule = ExternalAdmission.model_validate(ext_rule)
     active_key = (OWNER, HOST, env.agent)
-    expired_key = (OWNER, HOST, agent2.id)
+    expired_key = (OWNER, HOST, agent2_id)
     pending_expired_key = ("resp-expired", "err-expired")
     state.external_admission.exclusions[active_key] = ExternalRefusal(
         active_key, parsed_rule, now + 400, None
@@ -1237,7 +1248,7 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
     assert scoped.status_code == 200, scoped.text
     assert upsert_calls == []
     assert (
-        next(row for row in env.catalogs.list([HOST]) if row["harness"] == "codex-native")[
+        next(row for row in env.catalogs.list([HOST]) if row["harness"] == "pi-native")[
             "fetched_at"
         ]
         == 1
@@ -1246,8 +1257,17 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
     assert expired_key in state.external_admission.exclusions
     assert pending_expired_key in state.external_admission.pending
     assert env.agent in scoped.json()["exclusions"]
-    assert agent2.id not in scoped.json()["exclusions"]
-    assert callable(session_choice_runtime.context_request)
+    assert agent2_id not in scoped.json()["exclusions"]
+    # Prove this exact stale pi-native fixture DOES trip _sync_pair when refresh_catalogs=True.
+    with pytest.raises(AssertionError, match="_sync_pair must not run on scoped GET"):
+        await session_choice_runtime.context_request(
+            env.app,
+            OWNER,
+            HOST,
+            SessionChoice.model_validate(settings),
+            None,
+            refresh_catalogs=True,
+        )
 
 
 @pytest.mark.asyncio
@@ -1320,3 +1340,115 @@ async def test_r1_f9_resolved_preset_carries_winning_row_identity_not_agent_mode
     body = scoped.json()
     assert body["available"] is True
     assert body["resolvedRow"]["preset"] == "preset-winner"
+
+
+@pytest.mark.asyncio
+async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
+    preview_env, db_uri, monkeypatch
+):
+    """Scoped GET reads pool quota without persisting tier events or snapshots."""
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+    from omnigent.stores.usage_evidence_store import UsageEvidenceStore
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    env = preview_env
+    evidence = UsageEvidenceStore(db_uri)
+    service = env.app.state.agent_quota_service
+    service.event_store = evidence
+    now = time.time()
+
+    ext_rule = {
+        "host": HOST,
+        "agent": env.agent,
+        "admittedByRouter": True,
+        "routeTiles": ["pool-low"],
+    }
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "review", "label": "Review"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P0",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "pool-low"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "review": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "pool-low"}
+                            ],
+                        }
+                    ]
+                ]
+            }
+        },
+        "externalAdmission": [ext_rule],
+        "limitRules": [
+            {
+                "id": "rule-stop",
+                "agent": env.agent,
+                "model": "model-x",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            }
+        ],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+
+    # 99% used pushes remaining_pct below low_below_pct, which record_quota_tiers would persist.
+    service.report_account(
+        OWNER,
+        "pool-low",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 99,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    # Activate an external exclusion so external_link_exclusions ALSO evaluates quota readings.
+    state = state_for(env.app)
+    state.external_admission.exclusions[(OWNER, HOST, env.agent)] = ExternalRefusal(
+        (OWNER, HOST, env.agent),
+        ExternalAdmission.model_validate(ext_rule),
+        now + 400,
+        None,
+    )
+
+    writes: list[tuple[str, object]] = []
+    orig_insert = evidence.insert_events_in_session
+    orig_snap_write = UsageSnapshotStore.write_in_session
+
+    def spy_insert(*args, **kwargs):
+        writes.append(("insert", args))
+        return orig_insert(*args, **kwargs)
+
+    def spy_snap_write(session, owner, key, payload):
+        writes.append(("snapshot", key))
+        return orig_snap_write(session, owner, key, payload)
+
+    monkeypatch.setattr(evidence, "insert_events_in_session", spy_insert)
+    monkeypatch.setattr(UsageSnapshotStore, "write_in_session", staticmethod(spy_snap_write))
+
+    assert evidence.read_events(OWNER)[0] == []
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    assert writes == []
+    assert evidence.read_events(OWNER)[0] == []
+    assert "usage.events.tiers" not in UsageSnapshotStore(db_uri).read(OWNER)

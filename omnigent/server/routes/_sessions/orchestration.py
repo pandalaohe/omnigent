@@ -17812,6 +17812,24 @@ async def _create_session_from_existing_agent(
         return await _create_session_from_existing_agent_impl(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
+    if not getattr(body, "require_work_type", False):
+        caller_id = body.parent_session_id or kwargs.get("created_by_session_id")
+        caller = (
+            await asyncio.to_thread(conversation_store.get_conversation, caller_id)
+            if caller_id
+            else None
+        )
+        async with admit_create(request.app, body, caller, kwargs.get("user_id")) as selection:
+            return await _create_session_from_existing_agent_impl(
+                conversation_store,
+                agent_store,
+                runner_router,
+                selection.body if selection else body,
+                request,
+                choice_admission=selection if isinstance(selection, CreateChoice) else None,
+                **kwargs,
+            )
+
     user_id = kwargs.get("user_id")
     permission_store = kwargs.get("permission_store")
     project_store = kwargs.get("project_store") or getattr(
@@ -17826,7 +17844,7 @@ async def _create_session_from_existing_agent(
         permission_store=permission_store,
         project_store=project_store,
         created_by_project_id=created_by_project_id,
-        require_missing_parent_access=not getattr(body, "require_work_type", False),
+        require_missing_parent_access=False,
     )
     if (
         "project_id" in project_ctx.request_fields_set
@@ -18023,10 +18041,14 @@ async def _create_session_from_existing_agent_impl(
     if body.sub_agent_name is not None:
         effective_choice_source = None
     elif choice_admission is not None:
-        named_explicit = getattr(body, "agent_id", None) is not None and (
-            getattr(body, "user_named", False) or getattr(body, "choice_reason", None) is not None
-        )
-        effective_choice_source = "explicit_agent" if named_explicit else "session_choice"
+        admitted_source = getattr(choice_admission, "choice_source", None)
+        if admitted_source in {"session_choice", "explicit_agent"}:
+            effective_choice_source = admitted_source
+        else:
+            named_explicit = getattr(body, "agent_id", None) is not None and (
+                getattr(body, "user_named", False) or bool(getattr(body, "choice_reason", None))
+            )
+            effective_choice_source = "explicit_agent" if named_explicit else "session_choice"
     elif "agent_id" in body.model_fields_set and getattr(body, "agent_id", None) is not None:
         effective_choice_source = "explicit_agent"
     else:

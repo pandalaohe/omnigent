@@ -20680,7 +20680,11 @@ async def test_f2_create_schema_exposes_require_work_type_and_refusal_codes() ->
     assert strict_refused["error"] == "unknown_work_type"
     assert strict_refused["eligible_work_types"] == ["work", "review"]
     assert "conversation_id" not in strict_refused
-    assert stop_refused["error"] == "agent_stopped"
+    # F1 parity: same_host 409 agent_stopped keeps F1 unconfirmed_creation error + extras.
+    assert stop_refused["error"].startswith("Session creation could not be confirmed")
+    assert stop_refused["agent_id"] == "ag_x"
+    assert stop_refused["code"] == "agent_stopped"
+    assert stop_refused["choice_refusal"]["reason"] == "Quota stop line"
     assert indep_strict["error"] == "work_type_unsupported"
     assert len(seen_bodies) == 2, "independent require_work_type refuses before POST"
 
@@ -21056,3 +21060,120 @@ async def test_r1_f8_create_startup_receipts_strip_internal_ids() -> None:
         assert startup["reason"] == "waiting_runtime"
         assert startup["evidence"]["runtime_ready"] is True
         assert receipt["startup_hold"]["reason"] == "host_load"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["agent_stopped", "agent_reserved", "agent_excluded"])
+async def test_r2_4_runner_stop_reserve_exclude_preserve_f1_child_and_independent_shapes(
+    code: str,
+) -> None:
+    """Runner keeps F1 child error & independent unconfirmed shape for stop/reserve/exclude."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    raw_body = json.dumps({"detail": {"code": code, "reason": f"Limit {code}"}})
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/projects":
+            return httpx.Response(200, json={"projects": []})
+        if request.method == "POST" and path in {"/v1/sessions", "/v1/sessions/orchestrated"}:
+            return httpx.Response(409, text=raw_body)
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        child_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "user_named": True}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+        indep_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "placement": "same_host"}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+
+    assert child_out["error"] == "sys_session_create returned 409"
+    assert child_out["detail"] == raw_body
+    assert child_out["code"] == code
+    assert child_out["choice_refusal"] == {"error": code, "code": code, "reason": f"Limit {code}"}
+
+    assert indep_out["error"].startswith("Session creation could not be confirmed")
+    assert indep_out["agent_id"] == "ag_x"
+    assert indep_out["title"] is None
+    assert indep_out["code"] == code
+    assert indep_out["choice_refusal"] == {"error": code, "code": code, "reason": f"Limit {code}"}
+
+
+@pytest.mark.asyncio
+async def test_r2_6_child_keeps_f1_startup_while_new_receipts_strip_ids() -> None:
+    """F1 normal child create keeps startup verbatim; F2 new receipts strip internal IDs."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.tool_dispatch import _pending_created_session, execute_tool
+
+    raw_startup = {
+        "id": "internal_startup_row_id",
+        "attempt_id": "internal_attempt_id",
+        "input_id": "internal_input_id",
+        "host_id": "host_a",
+        "state": "verifying",
+        "reason": "waiting_runtime",
+        "elapsed_seconds": 4,
+    }
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "POST" and path == "/v1/sessions":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "conv_child_f1",
+                    "agent_id": "ag_x",
+                    "agent_name": "worker",
+                    "status": "idle",
+                    "startup": raw_startup,
+                },
+            )
+        if request.method == "GET" and path == "/v1/sessions/conv_child_f1":
+            return httpx.Response(
+                200, json={"id": "conv_child_f1", "parent_session_id": "conv_caller", "labels": {}}
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        try:
+            child_out = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps({"agent_id": "ag_x"}),
+                    server_client=client,
+                    conversation_id="conv_caller",
+                )
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_child_f1")
+            runner_app._session_inboxes_ref.pop("conv_caller", None)
+
+    assert child_out["startup"] == raw_startup
+    pending_out = json.loads(
+        _pending_created_session(
+            {"id": "conv_pending", "agent_id": "ag_x", "startup": raw_startup},
+            {"title": "t"},
+        )
+    )
+    assert "id" not in pending_out["startup"]
+    assert "attempt_id" not in pending_out["startup"]
+    assert "input_id" not in pending_out["startup"]

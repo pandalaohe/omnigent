@@ -753,6 +753,8 @@ async def scoped_choice_diagnostics(
         reason = "host_unconfigured"
     elif matched_wt is not None and not settings.hosts.get(host_id, {}).get(matched_wt.id):
         reason = "profile_unconfigured_on_host"
+    elif pin is not None:
+        reason = "session_choice_pinned"
     elif matched_wt is not None:
         selector_state = state if state is not None else ChoiceState()
         plan = selector_state.select(
