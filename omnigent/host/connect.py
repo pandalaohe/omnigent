@@ -153,6 +153,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostPostBindHookFrame,
     HostPostBindHookResultFrame,
+    HostPresenceReport,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
@@ -201,11 +202,15 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.host_telemetry import (
     HostTelemetrySampler,
+    LivePlayHookCache,
     probe_nvidia_smi_sync,
+    read_display_required_and_lock,
 )
 from omnigent.host.identity import (
     CONFIG_PATH,
     HostIdentity,
+    host_config_path,
+    load_active_cpu_share,
     load_elevated_terminals_method,
     load_or_create_host_identity,
 )
@@ -228,6 +233,13 @@ from omnigent.host.maintenance import (
 )
 from omnigent.host.post_bind_hook import PostBindHookRunner
 from omnigent.host.pre_launch_command import run_pre_launch_command
+from omnigent.host.presence import (
+    DEFAULT_ACTIVE_CPU_SHARE,
+    PRESENCE_MAX_AGE_S,
+    PresenceSignals,
+    PresenceSnapshot,
+    PresenceState,
+)
 from omnigent.host.resource_sampler import ResourceSampler
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
@@ -1687,6 +1699,12 @@ class HostProcess:
         self._load_lines_synced_at: str | None = None
         self._load_report: LoadLevelReport | None = None
         self._load_report_reading_at: float | None = None
+        self._presence_state = PresenceState()
+        self._live_play_cache = LivePlayHookCache()
+        self._presence_snapshot: PresenceSnapshot | None = None
+        self._presence_reading_at: float | None = None
+        self._active_cpu_share_stat: tuple[int, int] | None = None
+        self._active_cpu_share_value: float = DEFAULT_ACTIVE_CPU_SHARE
         # Number of host-owned ``subprocess`` operations (e.g. the git worktree
         # commands in :mod:`omnigent.host.git_worktree`) currently in flight.
         # The orphan reaper skips its sweep while this is >0 so it never
@@ -7305,9 +7323,18 @@ class HostProcess:
             try:
                 now_mono = time.monotonic()
                 if now_mono >= next_tick:
-                    await loop.run_in_executor(self._resource_executor_for(), self._tick_telemetry)
+                    presence_changed = await loop.run_in_executor(
+                        self._resource_executor_for(), self._tick_telemetry
+                    )
                     now_mono = time.monotonic()
                     next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
+                    if presence_changed:
+                        # Escalation/transition publishes host-load.json immediately (<= 2 s).
+                        next_publish = 0.0
+                        earliest_push = max(
+                            now_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
+                        )
+                        next_snapshot = min(next_snapshot, earliest_push)
 
                 if now_mono >= next_publish:
                     level_changed = await loop.run_in_executor(
@@ -7362,10 +7389,64 @@ class HostProcess:
                 # Fast-sampling lease woke the loop: schedule snapshot now.
                 next_snapshot = time.monotonic()
 
-    def _tick_telemetry(self) -> None:
+    def _step_presence(self, now_mono: float, now_wall: float) -> bool:
+        user_idle_s = self._telemetry.refresh_user_idle()
+        display_required, session_locked = read_display_required_and_lock()
+        live_play, live_play_reason, _ = self._live_play_cache.read(data_dir(), now=now_wall)
+        snapshot, changed = self._presence_state.step(
+            now_mono,
+            now_wall,
+            PresenceSignals(
+                user_idle_s=user_idle_s,
+                display_required=display_required,
+                session_locked=session_locked,
+                live_play=live_play,
+                live_play_reason=live_play_reason,
+            ),
+        )
+        self._presence_snapshot = snapshot
+        self._presence_reading_at = self._presence_state.reading_at
+        return changed
+
+    def _current_active_cpu_share(self) -> float:
+        cfg_path = host_config_path(self._config_path)
+        try:
+            st = cfg_path.stat()
+            stat_key: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._active_cpu_share_stat = None
+            self._active_cpu_share_value = DEFAULT_ACTIVE_CPU_SHARE
+            return DEFAULT_ACTIVE_CPU_SHARE
+        if stat_key != getattr(self, "_active_cpu_share_stat", None):
+            self._active_cpu_share_value = load_active_cpu_share(cfg_path)
+            self._active_cpu_share_stat = stat_key
+        return getattr(self, "_active_cpu_share_value", DEFAULT_ACTIVE_CPU_SHARE)
+
+    def _resolved_presence_report(self, now_wall: float) -> HostPresenceReport | None:
+        pres_snap = getattr(self, "_presence_snapshot", None)
+        if pres_snap is None:
+            return None
+        pres_read = getattr(self, "_presence_reading_at", None)
+        if pres_snap.state != "unknown" and (
+            pres_read is None or not 0.0 <= now_wall - pres_read <= PRESENCE_MAX_AGE_S
+        ):
+            return HostPresenceReport(state="unknown", since=None, reading_at=None, signals=None)
+        return HostPresenceReport(
+            state=pres_snap.state,
+            since=pres_snap.since,
+            reading_at=pres_snap.reading_at,
+            signals=pres_snap.signals.to_dict(),
+        )
+
+    def _tick_telemetry(self) -> bool:
         started = time.thread_time()
-        self._telemetry.tick_1hz(time.monotonic(), time.time())
-        self._tick_cpu_ms += max(0.0, (time.thread_time() - started) * 1000.0)
+        try:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            self._telemetry.tick_1hz(now_mono, now_wall)
+            return self._step_presence(now_mono, now_wall)
+        finally:
+            self._tick_cpu_ms += max(0.0, (time.thread_time() - started) * 1000.0)
 
     def _gpu_executor_for(self) -> concurrent.futures.ThreadPoolExecutor:
         executor = self._gpu_executor
@@ -7451,8 +7532,23 @@ class HostProcess:
         try:
             now_mono = time.monotonic()
             now_wall = time.time()
-            self._telemetry.refresh_user_idle()
+            if self._presence_snapshot is None:
+                self._step_presence(now_mono, now_wall)
+            else:
+                self._telemetry.refresh_user_idle()
             snap = self._telemetry.snapshot(now_mono)
+            active_cpu_share = self._current_active_cpu_share()
+            pres_report = self._resolved_presence_report(now_wall)
+            presence_dict = (
+                {
+                    "state": pres_report.state,
+                    "since": pres_report.since,
+                    "reading_at": pres_report.reading_at,
+                    "signals": pres_report.signals,
+                }
+                if pres_report is not None
+                else None
+            )
             try:
                 cpu_count = psutil.cpu_count(logical=True)
             except Exception:  # noqa: BLE001
@@ -7509,6 +7605,8 @@ class HostProcess:
                 gpu=asdict(snap.gpu) if snap.gpu is not None else None,
                 user_idle_s=snap.user_idle_s,
                 report=report,
+                presence=presence_dict,
+                active_cpu_share=active_cpu_share,
             )
             if previous is None:
                 return report.level != "unknown"
@@ -7588,6 +7686,8 @@ class HostProcess:
         gpu: dict[str, Any] | None,
         user_idle_s: float | None,
         report: LoadLevelReport,
+        presence: dict[str, Any] | None = None,
+        active_cpu_share: float | None = None,
     ) -> None:
         path = data_dir() / "run" / "host-load.json"
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
@@ -7616,6 +7716,14 @@ class HostProcess:
             "lines_synced_at": report.lines_synced_at,
             "gpu": gpu,
             "user_idle_s": user_idle_s,
+            "active_cpu_share": (
+                active_cpu_share if active_cpu_share is not None else DEFAULT_ACTIVE_CPU_SHARE
+            ),
+            "presence": (
+                presence
+                if presence is not None
+                else {"state": "unknown", "since": None, "reading_at": None, "signals": None}
+            ),
             "path": str(path),
         }
         try:
@@ -7685,6 +7793,10 @@ class HostProcess:
                     )
                     self._load_report = report
             frame.load_level = report
+            now_p = time.time()
+            frame.presence = HostProcess._resolved_presence_report(self, now_p)
+            if hasattr(self, "_config_path"):
+                frame.active_cpu_share = HostProcess._current_active_cpu_share(self)
         else:
             now = time.time()
             machine = frame.machine
@@ -7715,6 +7827,15 @@ class HostProcess:
                     else self._load_state.reading_at
                 )
             frame.load_level = report
+            pres_report = HostProcess._resolved_presence_report(self, now)
+            frame.presence = pres_report
+            active_cpu_share = (
+                HostProcess._current_active_cpu_share(self)
+                if hasattr(self, "_config_path")
+                else None
+            )
+            if active_cpu_share is not None:
+                frame.active_cpu_share = active_cpu_share
             if publish:
                 reading_at = (
                     snap.reading_at
@@ -7724,6 +7845,16 @@ class HostProcess:
                         if use_cpu_basis and cpu_state is not None
                         else self._load_state.reading_at
                     )
+                )
+                presence_dict = (
+                    {
+                        "state": pres_report.state,
+                        "since": pres_report.since,
+                        "reading_at": pres_report.reading_at,
+                        "signals": pres_report.signals,
+                    }
+                    if pres_report is not None
+                    else None
                 )
                 HostProcess._write_host_load_file(
                     self,
@@ -7739,6 +7870,8 @@ class HostProcess:
                     gpu=asdict(machine.gpu) if machine.gpu is not None else None,
                     user_idle_s=machine.user_idle_s,
                     report=report,
+                    presence=presence_dict,
+                    active_cpu_share=active_cpu_share,
                 )
         text = encode_host_frame(frame)
         accumulated = getattr(self, "_tick_cpu_ms", 0.0)

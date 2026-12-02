@@ -56,6 +56,11 @@ from omnigent.host.load_level import (
     LoadBasis,
     LoadLines,
 )
+from omnigent.host.presence import (
+    PRESENCE_MODES,
+    PresenceMode,
+    valid_active_cpu_share,
+)
 from omnigent.inner.native_attachments import (
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_FILESYSTEM_ATTACHMENTS,
@@ -818,6 +823,16 @@ class HostStatusEntry:
 
 
 @dataclass
+class HostPresenceReport:
+    """Additive host user-presence summary carried on resource snapshots."""
+
+    state: PresenceMode
+    since: str | None = None
+    reading_at: str | None = None
+    signals: dict[str, Any] | None = None
+
+
+@dataclass
 class ResourceMachine:
     """Machine-wide resource metrics for one host snapshot.
 
@@ -942,6 +957,8 @@ class HostResourceSnapshotFrame:
     monitor_rss_delta: int
     load_level: LoadLevelReport | None = None
     status_entries: list[HostStatusEntry] = field(default_factory=list)
+    presence: HostPresenceReport | None = None
+    active_cpu_share: float | None = None
 
 
 @dataclass
@@ -3392,6 +3409,12 @@ def encode_host_frame(frame: HostFrame) -> str:
                     _encode_load_level(frame.load_level) if frame.load_level is not None else None
                 ),
                 "status_entries": [asdict(entry) for entry in frame.status_entries],
+                **({"presence": asdict(frame.presence)} if frame.presence is not None else {}),
+                **(
+                    {"active_cpu_share": frame.active_cpu_share}
+                    if frame.active_cpu_share is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostLoadLinesFrame):
@@ -5480,7 +5503,41 @@ def _decode_resource_snapshot(msg: _JsonObject) -> HostResourceSnapshotFrame:
         monitor_rss_delta=_required_int(msg, "monitor_rss_delta"),
         load_level=_decode_load_level(msg),
         status_entries=_decode_status_entries(msg),
+        presence=_decode_presence(msg),
+        active_cpu_share=_decode_active_cpu_share(msg),
     )
+
+
+def _decode_presence(msg: _JsonObject) -> HostPresenceReport | None:
+    raw = msg.get("presence")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("presence must be an object or null")
+    state = _required_str(raw, "state")
+    if state not in PRESENCE_MODES:
+        raise ValueError(f"Unsupported presence state: {state}")
+    since = _optional_nullable_str(raw, "since")
+    reading_at = _optional_nullable_str(raw, "reading_at")
+    signals_raw = raw.get("signals")
+    if signals_raw is not None and not isinstance(signals_raw, dict):
+        raise ValueError("presence.signals must be an object or null")
+    return HostPresenceReport(
+        state=cast(PresenceMode, state),
+        since=since if state != "unknown" else None,
+        reading_at=reading_at,
+        signals=dict(signals_raw) if isinstance(signals_raw, dict) else None,
+    )
+
+
+def _decode_active_cpu_share(msg: _JsonObject) -> float | None:
+    raw = msg.get("active_cpu_share")
+    if raw is None:
+        return None
+    validated = valid_active_cpu_share(raw)
+    if validated is None:
+        raise ValueError(f"Invalid active_cpu_share: {raw!r}")
+    return validated
 
 
 def _decode_resource_gpu(raw: object) -> ResourceGpu | None:

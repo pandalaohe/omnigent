@@ -31,6 +31,7 @@ from typing import Any
 import psutil
 
 from omnigent.host.load_level import MAX_READING_AGE_S
+from omnigent.host.presence import LIVE_PLAY_MAX_TTL_S
 
 _logger = logging.getLogger(__name__)
 
@@ -411,9 +412,15 @@ def _load_macos_idle_libs() -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
         iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
         iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
         iokit.IOObjectRelease.restype = ctypes.c_int
+        if hasattr(iokit, "IOPMCopyAssertionsStatus"):
+            iokit.IOPMCopyAssertionsStatus.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            iokit.IOPMCopyAssertionsStatus.restype = ctypes.c_int
 
         cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
         cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        if hasattr(cf, "CFDictionaryGetValue"):
+            cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            cf.CFDictionaryGetValue.restype = ctypes.c_void_p
         cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
         cf.CFGetTypeID.restype = ctypes.c_ulong
         cf.CFNumberGetTypeID.argtypes = []
@@ -508,6 +515,121 @@ def read_user_idle_seconds() -> float | None:
     return None
 
 
+_WIN_SYSTEM_EXECUTION_STATE = 16
+_WIN_ES_DISPLAY_REQUIRED = 0x00000002
+_WIN_QUNS_NOT_PRESENT = 1
+_MACOS_DISPLAY_ASSERTION_KEYS = (
+    b"PreventUserIdleDisplaySleep",
+    b"NoDisplaySleepAssertion",
+    b"UserIsActive",
+)
+
+_win_presence_dlls: tuple[Any, Any] | None = None
+_win_presence_dlls_failed = False
+
+
+def _load_windows_presence_dlls() -> tuple[Any, Any] | None:
+    global _win_presence_dlls, _win_presence_dlls_failed
+    if _win_presence_dlls is not None or _win_presence_dlls_failed:
+        return _win_presence_dlls
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        _win_presence_dlls_failed = True
+        return None
+    try:
+        powrprof = win_dll("powrprof", use_last_error=True)
+        shell32 = win_dll("shell32", use_last_error=True)
+    except Exception:
+        _logger.debug("Win32 presence DLLs unavailable", exc_info=True)
+        _win_presence_dlls_failed = True
+        return None
+    _win_presence_dlls = (powrprof, shell32)
+    return _win_presence_dlls
+
+
+def _windows_display_required_and_lock() -> tuple[bool | None, bool | None]:
+    dlls = _load_windows_presence_dlls()
+    if dlls is None:
+        return None, None
+    powrprof, shell32 = dlls
+    display_required: bool | None = None
+    session_locked: bool | None = None
+    try:
+        state = ctypes.c_uint32(0)
+        rc = powrprof.CallNtPowerInformation(
+            _WIN_SYSTEM_EXECUTION_STATE,
+            None,
+            0,
+            ctypes.byref(state),
+            ctypes.sizeof(state),
+        )
+        if rc == 0:
+            display_required = bool(state.value & _WIN_ES_DISPLAY_REQUIRED)
+    except Exception:
+        _logger.debug("CallNtPowerInformation(SystemExecutionState) failed", exc_info=True)
+    try:
+        quns = ctypes.c_int(0)
+        hr = shell32.SHQueryUserNotificationState(ctypes.byref(quns))
+        if hr == 0:
+            session_locked = quns.value == _WIN_QUNS_NOT_PRESENT
+    except Exception:
+        _logger.debug("SHQueryUserNotificationState failed", exc_info=True)
+    return display_required, session_locked
+
+
+def _macos_display_required() -> bool | None:
+    libs = _load_macos_idle_libs()
+    if libs is None:
+        return None
+    iokit, cf = libs
+    if not hasattr(iokit, "IOPMCopyAssertionsStatus") or not hasattr(cf, "CFDictionaryGetValue"):
+        return None
+    dict_ref = ctypes.c_void_p(None)
+    try:
+        if int(iokit.IOPMCopyAssertionsStatus(ctypes.byref(dict_ref))) != 0 or not dict_ref.value:
+            return None
+        active = False
+        for key_bytes in _MACOS_DISPLAY_ASSERTION_KEYS:
+            key_ref = cf.CFStringCreateWithCString(None, key_bytes, 0x08000100)
+            if not key_ref:
+                continue
+            try:
+                val_ref = cf.CFDictionaryGetValue(dict_ref.value, key_ref)
+                if val_ref:
+                    count = ctypes.c_int64(0)
+                    # kCFNumberSInt64Type = 4
+                    if cf.CFNumberGetValue(val_ref, 4, ctypes.byref(count)) and count.value > 0:
+                        active = True
+                        break
+            finally:
+                cf.CFRelease(key_ref)
+        return active
+    except Exception:
+        _logger.debug("macOS IOPMCopyAssertionsStatus probe failed", exc_info=True)
+        return None
+    finally:
+        if dict_ref.value:
+            cf.CFRelease(dict_ref.value)
+
+
+def read_display_required_and_lock() -> tuple[bool | None, bool | None]:
+    """Return ``(display_required, session_locked)`` from OS power/session APIs.
+
+    Windowless and subprocess-free:
+    - Windows: ``CallNtPowerInformation(SystemExecutionState)`` checking
+      ``ES_DISPLAY_REQUIRED`` (never ``ES_SYSTEM_REQUIRED``) +
+      ``SHQueryUserNotificationState`` (``QUNS_NOT_PRESENT``).
+    - macOS: ``IOPMCopyAssertionsStatus`` for display-sleep / active-user
+      assertions (``session_locked`` is ``None``).
+    - Linux/other: ``(None, None)``.
+    """
+    if sys.platform == "win32":
+        return _windows_display_required_and_lock()
+    if sys.platform == "darwin":
+        return _macos_display_required(), None
+    return None, None
+
+
 def _clean_text(value: object, *, max_len: int, required: bool) -> tuple[str | None, bool]:
     if value is None:
         return (None, not required)
@@ -532,7 +654,10 @@ def _parse_aware_iso(value: object) -> tuple[str | None, float | None]:
         return None, None
     if parsed.utcoffset() is None:
         return None, None
-    return value, parsed.timestamp()
+    try:
+        return value, parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None, None
 
 
 def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> StatusHookEntry | None:
@@ -658,3 +783,94 @@ def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
         if validated is not None:
             entries.append(validated)
     return entries
+
+
+_LIVE_PLAY_HOOK_FILE = "live-play.json"
+
+
+class LivePlayHookCache:
+    """Stat-cached reader for the optional ``run/host-status.d/live-play.json`` hook.
+
+    Never creates or cleans ``run/host-status.d/``. Reuses the hardened lstat /
+    opened-fd fstat reader and re-evaluates ``expires_at`` against ``now`` on
+    every 1 Hz call even on a stat cache hit.
+    """
+
+    def __init__(self) -> None:
+        self._stat_key: tuple[str, int, int, int, int] | None = None
+        self._cached: tuple[float, str | None, str | None] | None = None
+
+    def read(self, data_dir: Path, *, now: float) -> tuple[bool, str | None, str | None]:
+        """Return ``(active, reason, since)`` for a fresh ``live-play.json`` hook."""
+        hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+        hook_path = hook_dir / _LIVE_PLAY_HOOK_FILE
+        try:
+            dir_st = os.lstat(hook_dir)
+            if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+                self._stat_key = None
+                self._cached = None
+                return False, None, None
+            file_st = os.lstat(hook_path)
+            if (
+                _is_symlink_or_reparse(file_st)
+                or not stat.S_ISREG(file_st.st_mode)
+                or file_st.st_size > STATUS_HOOK_MAX_BYTES
+            ):
+                self._stat_key = None
+                self._cached = None
+                return False, None, None
+        except OSError:
+            self._stat_key = None
+            self._cached = None
+            return False, None, None
+
+        key = (
+            str(hook_path),
+            file_st.st_mtime_ns,
+            file_st.st_ctime_ns,
+            file_st.st_size,
+            file_st.st_ino,
+        )
+        if key == self._stat_key:
+            if self._cached is None:
+                return False, None, None
+            expires_ts, reason, since = self._cached
+            if 0.0 < expires_ts - now <= LIVE_PLAY_MAX_TTL_S:
+                return True, reason, since
+            return False, None, None
+
+        try:
+            raw_bytes = _read_bounded_regular_file(hook_path, max_bytes=STATUS_HOOK_MAX_BYTES)
+            if raw_bytes is None:
+                self._stat_key = None
+                self._cached = None
+                return False, None, None
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            validated = validate_status_hook_dict("live-play", payload, now=now)
+        except Exception:
+            _logger.debug("ignoring unreadable live-play status hook", exc_info=True)
+            self._stat_key = key
+            self._cached = None
+            return False, None, None
+
+        if validated is None or validated.label != "live_play" or validated.value != "on":
+            self._stat_key = key
+            self._cached = None
+            return False, None, None
+        try:
+            expires_ts = datetime.fromisoformat(validated.expires_at).timestamp()
+        except (ValueError, OverflowError, OSError):
+            self._stat_key = key
+            self._cached = None
+            return False, None, None
+        if not 0.0 < expires_ts - now <= LIVE_PLAY_MAX_TTL_S:
+            _logger.debug(
+                "ignoring live-play status hook with out-of-range TTL (%.1f s)",
+                expires_ts - now,
+            )
+            self._stat_key = key
+            self._cached = None
+            return False, None, None
+        self._stat_key = key
+        self._cached = (expires_ts, validated.reason, validated.since)
+        return True, validated.reason, validated.since

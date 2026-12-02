@@ -46,6 +46,11 @@ from omnigent.host.load_level import (
     Level,
     LoadLines,
 )
+from omnigent.host.presence import (
+    normalize_presence_dict,
+    unknown_presence_dict,
+    valid_active_cpu_share,
+)
 from omnigent.server.performance_metrics import (
     ServerMetricsSnapshot,
     ServerPerformanceMetrics,
@@ -196,6 +201,8 @@ class _HostEntry:
     last_sampled_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
     status_entries: list[dict[str, Any]] = field(default_factory=list)
+    presence: dict[str, Any] | None = None
+    active_cpu_share: float | None = None
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -360,6 +367,10 @@ class SystemStatusHub:
             snapshot = asdict(frame)
             raw_hooks = snapshot.pop("status_entries", None)
             entry.status_entries = raw_hooks if isinstance(raw_hooks, list) else []
+            raw_presence = snapshot.pop("presence", None)
+            entry.presence = raw_presence if isinstance(raw_presence, dict) else None
+            raw_share = snapshot.pop("active_cpu_share", None)
+            entry.active_cpu_share = valid_active_cpu_share(raw_share)
             entry.last_snapshot = snapshot
             entry.last_received_at = now
             try:
@@ -1219,6 +1230,11 @@ class SystemStatusHub:
                 validated = validate_status_hook_dict(writer, item, now=effective_now)
                 if validated is not None:
                     status_entries.append(asdict(validated))
+        presence_out = (
+            normalize_presence_dict(entry.presence, now=effective_now)
+            if fresh_snapshot and entry is not None and entry.presence is not None
+            else unknown_presence_dict()
+        )
         load: dict[str, Any] = {
             "load_per_core": machine.get("load_per_core"),
             "load_equiv": machine.get("load_equiv"),
@@ -1238,6 +1254,10 @@ class SystemStatusHub:
             "gpu": machine.get("gpu") if fresh_snapshot else None,
             "user_idle_s": machine.get("user_idle_s") if fresh_snapshot else None,
             "status_entries": status_entries,
+            "presence": presence_out,
+            "active_cpu_share": (
+                entry.active_cpu_share if fresh_snapshot and entry is not None else None
+            ),
             "sampled_at": snapshot.get("sampled_at"),
         }
         if include_decision and load["level"] != "unknown":
@@ -1453,6 +1473,8 @@ class SystemStatusHub:
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
         entry.status_entries = []
+        entry.presence = None
+        entry.active_cpu_share = None
         entry.last_runner_count = 0
         entry.points = []
         entry.minute_buffer = []

@@ -12685,6 +12685,16 @@ def host_load(json_output: bool) -> None:
                     f"lines: heavy {payload['lines']['heavy']} / "
                     f"new session {payload['lines']['new_session']}"
                 )
+            presence = payload.get("presence")
+            if isinstance(presence, dict) and isinstance(presence.get("state"), str):
+                p_since = f"  since {presence['since']}" if presence.get("since") else ""
+                share = payload.get("active_cpu_share")
+                share_text = (
+                    f"  active_cpu_share {share:g}%"
+                    if isinstance(share, (int, float)) and not isinstance(share, bool)
+                    else ""
+                )
+                click.echo(f"presence: {presence['state']}{p_since}{share_text}")
             click.echo(f"path: {payload['path']}")
     except BrokenPipeError:
         _silence_broken_stdout()

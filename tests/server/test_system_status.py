@@ -1661,3 +1661,55 @@ def test_view_omits_status_entries_from_nested_last_snapshot(tmp_path: Path) -> 
         assert [e["writer"] for e in live["status_entries"]] == ["live"]
     finally:
         hub.close()
+
+
+def test_host_load_exposes_presence_omits_raw_snapshot_copy_and_expires(tmp_path: Path) -> None:
+    """S3: hub exposes presence + active_cpu_share once, degrades stale/offline to unknown."""
+    from omnigent.host.frames import HostPresenceReport
+
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_win", now=now, workspace_id=1)
+        frame = replace(
+            _frame(),
+            sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            presence=HostPresenceReport(
+                state="active",
+                since=datetime.fromtimestamp(now - 60, UTC).isoformat(),
+                reading_at=datetime.fromtimestamp(now, UTC).isoformat(),
+                signals={
+                    "user_idle_s": 5.0,
+                    "display_required": False,
+                    "session_locked": False,
+                    "live_play": False,
+                    "live_play_reason": None,
+                },
+            ),
+            active_cpu_share=60.0,
+        )
+        hub.ingest(host_id="host_win", workspace_id=1, frame=frame, now=now)
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=1,
+            summary=False,
+        )
+        host_row = next(row for row in view["hosts"] if row["host_id"] == "host_win")
+        assert host_row["last_snapshot"] is not None
+        assert "presence" not in host_row["last_snapshot"]
+        assert "active_cpu_share" not in host_row["last_snapshot"]
+
+        fresh = hub.host_load(1, "host_win", now=now + 10)
+        assert fresh["presence"]["state"] == "active"
+        assert fresh["active_cpu_share"] == 60.0
+
+        # Past MAX_READING_AGE_S -> presence degrades to unknown and active_cpu_share clears.
+        stale = hub.host_load(1, "host_win", now=now + 200)
+        assert stale["presence"]["state"] == "unknown"
+        assert stale["presence"]["since"] is None
+        assert stale["active_cpu_share"] is None
+    finally:
+        hub.close()

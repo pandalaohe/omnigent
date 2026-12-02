@@ -4084,3 +4084,141 @@ def test_cpu_reason_encodes_legacy_valid_wire_reason_with_additive_detail() -> N
     assert decoded.load_level is not None
     assert decoded.load_level.reason == "cpu"
     assert decoded.load_level.basis == "cpu"
+
+
+def test_resource_snapshot_presence_round_trip_and_base_server_compat() -> None:
+    """S3 additive presence/active_cpu_share round-trip and are accepted by base server decoder."""
+    from omnigent.host.frames import (
+        HostPresenceReport,
+        HostResourceSnapshotFrame,
+        LoadLevelReport,
+        ResourceMachine,
+    )
+
+    frame = HostResourceSnapshotFrame(
+        sampled_at="2026-12-02T15:50:00+00:00",
+        interval_s=60,
+        machine=ResourceMachine(
+            cpu_pct=45.0,
+            mem_used=1024,
+            mem_total=2048,
+            disk_used=100,
+            disk_total=200,
+            load1=None,
+            cpu_count=24,
+            cpu_pct_10s=45.0,
+            cpu_pct_60s=42.0,
+        ),
+        processes=[],
+        runner_count=1,
+        sampler_cpu_ms=1.2,
+        monitor_rss_delta=0,
+        load_level=LoadLevelReport(
+            level="heavy_hold",
+            reason="cpu",
+            since="2026-12-02T15:48:00+00:00",
+            heavy=4.0,
+            new_session=5.0,
+            lines_synced_at=None,
+            basis="cpu",
+            cpu_heavy=85.0,
+            cpu_new_session=95.0,
+            decision_cpu_pct=88.0,
+            decision_mem_pct=50.0,
+        ),
+        presence=HostPresenceReport(
+            state="active",
+            since="2026-12-02T15:10:00+00:00",
+            reading_at="2026-12-02T15:50:00+00:00",
+            signals={
+                "user_idle_s": 5.0,
+                "display_required": False,
+                "session_locked": False,
+                "live_play": False,
+                "live_play_reason": None,
+            },
+        ),
+        active_cpu_share=65.0,
+    )
+    encoded = encode_host_frame(frame)
+    wire = json.loads(encoded)
+    assert wire["presence"]["state"] == "active"
+    assert wire["active_cpu_share"] == 65.0
+
+    # Exact base-version server decoder (pre-S1 / 3ec61bbc4f / af66ec699f rules)
+    # run against the UNMODIFIED S3 wire JSON carrying presence + active_cpu_share.
+    base_msg = json.loads(encoded)
+    assert isinstance(base_msg, dict)
+    assert base_msg.get("kind") == "host.resource_snapshot"
+    assert isinstance(base_msg.get("sampled_at"), str)
+    assert isinstance(base_msg.get("interval_s"), int) and not isinstance(
+        base_msg.get("interval_s"), bool
+    )
+    base_machine = base_msg.get("machine")
+    assert isinstance(base_machine, dict)
+    for req_int in ("mem_used", "mem_total", "disk_used", "disk_total"):
+        val = base_machine.get(req_int)
+        assert isinstance(val, int) and not isinstance(val, bool)
+    assert isinstance(base_machine.get("cpu_pct"), (int, float))
+    assert isinstance(base_msg.get("processes"), list)
+    assert isinstance(base_msg.get("runner_count"), int)
+    assert isinstance(base_msg.get("sampler_cpu_ms"), (int, float))
+    assert isinstance(base_msg.get("monitor_rss_delta"), int)
+    base_ll = base_msg.get("load_level")
+    assert isinstance(base_ll, dict)
+    assert base_ll.get("level") in ("spare", "normal", "heavy_hold", "new_session_hold", "unknown")
+    assert base_ll.get("reason") in (None, "load", "memory")
+    assert isinstance(base_ll.get("since"), str)
+    assert isinstance(base_ll.get("heavy"), (int, float))
+    assert isinstance(base_ll.get("new_session"), (int, float))
+    # Reconstruct base-era HostResourceSnapshotFrame from the unmodified wire JSON:
+    # additive presence / active_cpu_share / reason_detail keys are ignored, never rejected.
+    base_frame = HostResourceSnapshotFrame(
+        sampled_at=base_msg["sampled_at"],
+        interval_s=base_msg["interval_s"],
+        machine=ResourceMachine(
+            cpu_pct=float(base_machine["cpu_pct"]),
+            mem_used=base_machine["mem_used"],
+            mem_total=base_machine["mem_total"],
+            disk_used=base_machine["disk_used"],
+            disk_total=base_machine["disk_total"],
+            load1=base_machine.get("load1"),
+            cpu_count=base_machine.get("cpu_count"),
+            load_per_core=base_machine.get("load_per_core"),
+            swap_used=base_machine.get("swap_used"),
+            swap_total=base_machine.get("swap_total"),
+            load_equiv=base_machine.get("load_equiv"),
+            estimate=bool(base_machine.get("estimate", False)),
+        ),
+        processes=[],
+        runner_count=base_msg["runner_count"],
+        sampler_cpu_ms=float(base_msg["sampler_cpu_ms"]),
+        monitor_rss_delta=base_msg["monitor_rss_delta"],
+        load_level=LoadLevelReport(
+            level=base_ll["level"],
+            reason=base_ll.get("reason"),
+            since=base_ll["since"],
+            heavy=float(base_ll["heavy"]),
+            new_session=float(base_ll["new_session"]),
+            lines_synced_at=base_ll.get("lines_synced_at"),
+            decision_load_per_core=base_ll.get("decision_load_per_core"),
+            decision_mem_pct=base_ll.get("decision_mem_pct"),
+        ),
+    )
+    assert base_frame.load_level is not None
+    assert base_frame.load_level.level == "heavy_hold"
+    assert base_frame.load_level.reason == "load"
+
+    # Legacy host frame (omitting presence / active_cpu_share) still decodes on S3 server.
+    base_only_wire = {k: v for k, v in wire.items() if k not in {"presence", "active_cpu_share"}}
+    base_decoded = decode_host_frame(json.dumps(base_only_wire))
+    assert isinstance(base_decoded, HostResourceSnapshotFrame)
+    assert base_decoded.presence is None
+    assert base_decoded.active_cpu_share is None
+
+    # Current server decodes full S3 payload cleanly, and ignores future additive keys.
+    future_wire = dict(wire, future_additive_field={"nested": True})
+    decoded = decode_host_frame(json.dumps(future_wire))
+    assert isinstance(decoded, HostResourceSnapshotFrame)
+    assert decoded.presence == frame.presence
+    assert decoded.active_cpu_share == 65.0

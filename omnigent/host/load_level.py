@@ -349,6 +349,12 @@ def _valid_aware_iso(value: object, *, allow_none: bool) -> bool:
 
 def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
     """Read schema 2 (or legacy schema 1); unreadable, invalid or stale data becomes unknown."""
+    from omnigent.host.presence import (
+        normalize_presence_dict,
+        unknown_presence_dict,
+        valid_active_cpu_share,
+    )
+
     fallback: dict[str, Any] = {
         "schema_version": HOST_LOAD_SCHEMA_VERSION,
         "schema": HOST_LOAD_SCHEMA_VERSION,
@@ -374,6 +380,8 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
         "lines_synced_at": None,
         "gpu": None,
         "user_idle_s": None,
+        "active_cpu_share": None,
+        "presence": unknown_presence_dict(),
         "path": str(path),
     }
     v1_required = {
@@ -469,6 +477,18 @@ def read_local_load(path: Path, *, now: float) -> tuple[dict[str, Any], bool]:
         reading = payload["reading_at"]
         age = now - datetime.fromisoformat(reading).timestamp() if reading else math.inf
         fresh = payload["level"] != "unknown" and 0 <= age <= MAX_READING_AGE_S
+        sampled_raw = payload.get("sampled_at")
+        sampled_age = (
+            now - datetime.fromisoformat(sampled_raw).timestamp()
+            if isinstance(sampled_raw, str)
+            else math.inf
+        )
+        file_fresh = 0 <= sampled_age <= MAX_READING_AGE_S
+        payload["presence"] = normalize_presence_dict(payload.get("presence"), now=now)
+        raw_share = payload.get("active_cpu_share")
+        payload["active_cpu_share"] = (
+            valid_active_cpu_share(raw_share) if file_fresh and raw_share is not None else None
+        )
         payload["path"] = str(path)
         if not fresh:
             payload.update(level="unknown", reason=None, since=None)

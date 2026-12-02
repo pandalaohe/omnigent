@@ -11839,6 +11839,8 @@ async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None
         "gpu",
         "user_idle_s",
         "status_entries",
+        "presence",
+        "active_cpu_share",
         "queued_children",
         "sampled_at",
         "level_since",

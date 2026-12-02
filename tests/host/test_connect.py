@@ -15361,6 +15361,108 @@ async def test_snapshot_emits_unknown_when_published_report_reading_expired(
         _cleanup_host(host)
 
 
+async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires_on_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3: live-play escalates to host-load.json <= 2 s, config reloads, stale reuse -> unknown."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.load_level import MAX_READING_AGE_S
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 55\n", encoding="utf-8")
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(telemetry_mod, "read_display_required_and_lock", lambda: (False, False))
+    # Slow down periodic publish so escalation MUST trigger an immediate write (< 2 s).
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        # Initial unattended publish -> away with active_cpu_share=55.0.
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert load_path.exists()
+        initial = json.loads(load_path.read_text(encoding="utf-8"))
+        assert initial["presence"]["state"] == "away"
+        assert initial["active_cpu_share"] == 55.0
+
+        # Drop fresh live-play.json between 30 s periodic publishes -> must publish within <= 2 s.
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        t_drop = time.monotonic()
+        now_w = time.time()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "bench.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated = None
+        while time.monotonic() - t_drop < 2.0:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                escalated = data
+                break
+            await asyncio.sleep(0.05)
+        assert escalated is not None, "presence escalation did not publish within 2 s"
+        assert escalated["presence"]["signals"]["live_play"] is True
+        assert escalated["presence"]["signals"]["live_play_reason"] == "bench.exe"
+    finally:
+        await _cancel(run_task)
+
+    # Config mtime reload picks up updated active_cpu_share on next publish without restart.
+    cfg.write_text("host:\n  active_cpu_share: 70\n", encoding="utf-8")
+    stat_res = cfg.stat()
+    os.utime(cfg, (stat_res.st_atime, stat_res.st_mtime + 2.0))
+    host._publish_local_load()
+    reloaded = json.loads(load_path.read_text(encoding="utf-8"))
+    assert reloaded["active_cpu_share"] == 70.0
+
+    # Stale cached presence (> MAX_READING_AGE_S) emits unknown on classify=False snapshot reuse.
+    future_wall = time.time() + MAX_READING_AGE_S + 10.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: future_wall)
+    stale_frame = decode_host_frame(
+        host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+    )
+    assert isinstance(stale_frame, HostResourceSnapshotFrame)
+    assert stale_frame.presence is not None
+    assert stale_frame.presence.state == "unknown"
+    assert stale_frame.presence.since is None
+    _cleanup_host(host)
+
+
 async def test_posix_publisher_feeds_level_state_only_from_5s_publish_not_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

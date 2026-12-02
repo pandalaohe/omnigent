@@ -177,3 +177,62 @@ async def test_host_load_empty_scope_and_server_failures_are_observable(status, 
         assert result == expected
     else:
         assert expected in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_sys_host_load_passes_through_presence_and_active_cpu_share():
+    """S3: sys_host_load includes presence and active_cpu_share for every host."""
+    presence = {
+        "state": "live_play",
+        "since": "2026-12-02T15:40:00+00:00",
+        "reading_at": "2026-12-02T15:50:00+00:00",
+        "signals": {
+            "user_idle_s": 0.0,
+            "display_required": True,
+            "session_locked": False,
+            "live_play": True,
+            "live_play_reason": "game.exe",
+        },
+    }
+    status_payload = {
+        "hosts": [
+            {
+                "name": "win-host",
+                "host_id": "host-win",
+                "state": "online",
+                "cpu_count": 24,
+                "cpu_pct": {"10s": 35.0, "60s": 30.0},
+                "level_basis": "cpu",
+                "level": "spare",
+                "reason": None,
+                "lines": {"heavy": 4.0, "new_session": 5.0},
+                "lines_source": "factory",
+                "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+                "cpu_lines_source": "factory",
+                "mem_pct": 40.0,
+                "gpu": None,
+                "user_idle_s": 0.0,
+                "status_entries": [],
+                "queued_children": 0,
+                "sampled_at": "2026-12-02T15:50:00+00:00",
+                "level_since": "2026-12-02T15:00:00+00:00",
+                "presence": presence,
+                "active_cpu_share": 65.0,
+            }
+        ]
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=status_payload)),
+        base_url="http://server",
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_host_load",
+                arguments="{}",
+                server_client=client,
+                agent_spec=AgentSpec(spec_version=1, spawn=True),
+            )
+        )
+    host_row = result["hosts"][0]
+    assert host_row["presence"] == presence
+    assert host_row["active_cpu_share"] == 65.0

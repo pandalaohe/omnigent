@@ -61,6 +61,19 @@ def test_host_load_contract(state: str, tmp_path: Path, monkeypatch: pytest.Monk
         "lines_synced_at": None,
         "gpu": None,
         "user_idle_s": 5.0,
+        "active_cpu_share": 50.0,
+        "presence": {
+            "state": "active",
+            "since": utc_iso(now - 60),
+            "reading_at": utc_iso(now),
+            "signals": {
+                "user_idle_s": 5.0,
+                "display_required": False,
+                "session_locked": False,
+                "live_play": False,
+                "live_play_reason": None,
+            },
+        },
         "path": str(path),
     }
     if state == "warmup":
@@ -258,3 +271,89 @@ def test_host_load_windows_nul_eof_einval_exits_quietly_through_shutdown(
     assert proc.stderr == ""
     assert not marker.exists()
     assert not list((tmp_path / "crashes").glob("crash-*.md"))
+
+
+def test_host_load_json_and_text_include_presence_and_active_cpu_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3: omnigent host load --json and text expose presence + active_cpu_share and expire."""
+    from datetime import UTC, datetime
+
+    from click.testing import CliRunner
+
+    from omnigent.cli import cli
+
+    now = 1_800_000_000.0
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli.time.time", lambda: now)
+
+    runner = CliRunner()
+    # Missing file -> exit 3 with presence.state=unknown and active_cpu_share=None.
+    missing = runner.invoke(cli, ["host", "load", "--json"])
+    assert missing.exit_code == 3
+    missing_payload = json.loads(missing.output)
+    assert missing_payload["presence"]["state"] == "unknown"
+    assert missing_payload["active_cpu_share"] is None
+
+    # Fresh file with presence + active_cpu_share.
+    load_path = tmp_path / "run" / "host-load.json"
+    load_path.parent.mkdir(parents=True, exist_ok=True)
+    iso_now = datetime.fromtimestamp(now, UTC).isoformat()
+    iso_since = datetime.fromtimestamp(now - 120, UTC).isoformat()
+    payload = {
+        "schema_version": 2,
+        "schema": 2,
+        "host_id": "11111111111111111111111111111111",
+        "sampled_at": iso_now,
+        "reading_at": iso_now,
+        "cpu_count": 24,
+        "cpu_pct": {"10s": 25.0, "60s": 22.0},
+        "load1": None,
+        "load_equiv": None,
+        "estimate": False,
+        "load_per_core": None,
+        "mem_pct": 45.0,
+        "level_basis": "cpu",
+        "level": "spare",
+        "reason": None,
+        "since": iso_since,
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+        "lines_synced_at": None,
+        "gpu": None,
+        "user_idle_s": 12.0,
+        "active_cpu_share": 65.0,
+        "presence": {
+            "state": "active",
+            "since": iso_since,
+            "reading_at": iso_now,
+            "signals": {
+                "user_idle_s": 12.0,
+                "display_required": False,
+                "session_locked": False,
+                "live_play": False,
+                "live_play_reason": None,
+            },
+        },
+        "path": str(load_path),
+    }
+    load_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    res_json = runner.invoke(cli, ["host", "load", "--json"])
+    assert res_json.exit_code == 0
+    parsed = json.loads(res_json.output)
+    assert parsed["presence"]["state"] == "active"
+    assert parsed["presence"]["since"] == iso_since
+    assert parsed["active_cpu_share"] == 65.0
+
+    res_text = runner.invoke(cli, ["host", "load"])
+    assert res_text.exit_code == 0
+    assert "presence: active" in res_text.output
+    assert "65%" in res_text.output or "65.0%" in res_text.output
+
+    # Stale presence.reading_at degrades presence.state to unknown even when level is fresh.
+    payload["presence"]["reading_at"] = datetime.fromtimestamp(now - 300, UTC).isoformat()
+    load_path.write_text(json.dumps(payload), encoding="utf-8")
+    res_stale = runner.invoke(cli, ["host", "load", "--json"])
+    assert res_stale.exit_code == 0
+    assert json.loads(res_stale.output)["presence"]["state"] == "unknown"
