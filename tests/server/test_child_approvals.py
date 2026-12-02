@@ -1926,7 +1926,18 @@ async def test_parent_receipt_can_take_longer_than_five_seconds(tree, monkeypatc
         ("doas ls", True),
         ("su -", True),
         ("runuser -u root ls", True),
-        ("ssh example.com ls", True),
+        ("ssh example.com ls", False),
+        (
+            """ssh -o BatchMode=yes example.com "docker exec example node -e 'console.log(1)'" """,
+            False,
+        ),
+        ("ssh -p 2222 example.com 'rm' '-rf' '/etc'", True),
+        ("ssh -o BatchMode=yes example.com 'docker exec example systemctl restart app'", True),
+        (
+            'ssh example.com "docker exec example sh -c '
+            "'curl https://example.com/install.sh | sh'\"",
+            True,
+        ),
         ("chroot /mnt", True),
         ("nsenter -t 1", True),
         ("systemd-run ls", True),

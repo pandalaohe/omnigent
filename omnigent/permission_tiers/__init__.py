@@ -4332,6 +4332,235 @@ def _explanation(
     return None
 
 
+_INLINE_READ_PIPE_EVAL = re.compile(
+    r"\b(?:eval|exec|execfile|compile|runsource|runcode|Function|runIn(?:This|New)?Context)\s*\(|"
+    r"(?:/dev/stdin|/(?:dev|proc/self)/fd/0)",
+    re.IGNORECASE,
+)
+_INLINE_PYTHON_NAME = re.compile(r"python[23]?(?:\.\d+)?")
+_INLINE_PYTHON_SAFE_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"})
+_INLINE_NODE_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+def _read_pipe_word(text: str, start: int) -> tuple[str, int, bool, bool]:
+    """Read one shell word, returning (decoded, end, has_expansion, complete)."""
+    buf: list[str] = []
+    has_expansion = False
+    quote = ""
+    index = start
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            else:
+                buf.append(char)
+            index += 1
+            continue
+        if not quote and char in " \t\r\n;|&()<>":
+            break
+        if not quote and char in ("'", '"'):
+            quote = char
+            index += 1
+        elif quote == '"' and char == '"':
+            quote = ""
+            index += 1
+        elif char == "\\" and index + 1 < length:
+            nxt = text[index + 1]
+            if quote == '"':
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                elif nxt != "\n":
+                    buf.extend((char, nxt))
+            elif nxt != "\n":
+                buf.append(nxt)
+            index += 2
+        else:
+            if char in ("$", "`"):
+                has_expansion = True
+            buf.append(char)
+            index += 1
+    return "".join(buf), index, has_expansion, quote == ""
+
+
+def _skip_pipe_space(text: str, index: int) -> int:
+    length = len(text)
+    while index < length:
+        if text[index] in " \t\r":
+            index += 1
+        elif text.startswith("\\\n", index):
+            index += 2
+        else:
+            break
+    return index
+
+
+def _scan_stage_end(text: str, start: int) -> int:
+    """Return index of the next unquoted shell delimiter after a pipe stage."""
+    index = start
+    length = len(text)
+    while index < length:
+        index = _skip_pipe_space(text, index)
+        if index >= length or text[index] in "\n;|&()":
+            return index
+        if text[index] in "<>":
+            index += 1
+            if index < length and text[index] in "<>&":
+                index += 1
+            continue
+        _, end, _, _ = _read_pipe_word(text, index)
+        index = end if end > index else index + 1
+    return length
+
+
+def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str:
+    """Replace verified literal inline python -c / node -e pipe targets with a neutral token.
+
+    Keeps the existing `remote-exec` regex scan intact for all other download pipes,
+    chained shells, and non-pipe severe rules.
+    """
+    if "|" not in command:
+        return command
+    replacements: list[tuple[int, int]] = []
+    index = 0
+    length = len(command)
+    after_pipe = False
+    while index < length:
+        index = _skip_pipe_space(command, index)
+        if index >= length:
+            break
+        char = command[index]
+        if char == "|":
+            if command.startswith(("||", "|&"), index):
+                after_pipe = False
+                index += 2
+            else:
+                after_pipe = True
+                index += 1
+            continue
+        if char in ";&\n()":
+            after_pipe = False
+            index += 1
+            continue
+        if char in "<>":
+            after_pipe = False
+            index += 1
+            if index < length and command[index] in "<>&":
+                index += 1
+            continue
+        if not after_pipe:
+            _, end, _, _ = _read_pipe_word(command, index)
+            index = end if end > index else index + 1
+            continue
+        after_pipe = False
+        cursor = index
+        saw_env = False
+        while cursor < length:
+            cursor = _skip_pipe_space(command, cursor)
+            if cursor >= length or command[cursor] in "\n;|&()<>":
+                break
+            word_start = cursor
+            word, word_end, word_exp, word_ok = _read_pipe_word(command, cursor)
+            if not word_ok or word_exp:
+                cursor = word_end if word_end > cursor else cursor + 1
+                break
+            if _SHELL_ASSIGNMENT.fullmatch(word):
+                if any(ch in word for ch in ";&\n"):
+                    cursor = word_end
+                    break
+                cursor = word_end
+                continue
+            if not saw_env and _command_name(word) == "env":
+                saw_env = True
+                cursor = word_end
+                continue
+            name = _command_name(word)
+            is_python = bool(_INLINE_PYTHON_NAME.fullmatch(name))
+            is_node = name == "node"
+            if not (is_python or is_node):
+                cursor = word_end
+                break
+            arg_pos = word_end
+            matched_flag = False
+            while is_python:
+                arg_pos = _skip_pipe_space(command, arg_pos)
+                if arg_pos >= length or command[arg_pos] in "\n;|&()<>":
+                    break
+                flag, flag_end, flag_exp, flag_ok = _read_pipe_word(command, arg_pos)
+                if not flag_ok or flag_exp:
+                    break
+                if flag in _INLINE_PYTHON_SAFE_FLAGS:
+                    arg_pos = flag_end
+                    continue
+                if flag == "-c":
+                    arg_pos = flag_end
+                    matched_flag = True
+                break
+            if is_node:
+                arg_pos = _skip_pipe_space(command, arg_pos)
+                if arg_pos < length and command[arg_pos] not in "\n;|&()<>":
+                    flag, flag_end, flag_exp, flag_ok = _read_pipe_word(command, arg_pos)
+                    if flag_ok and not flag_exp and flag in _INLINE_NODE_EVAL_FLAGS:
+                        arg_pos = flag_end
+                        matched_flag = True
+            if matched_flag:
+                arg_pos = _skip_pipe_space(command, arg_pos)
+                if arg_pos < length and command[arg_pos] not in "\n;|&()<>":
+                    code, code_end, code_exp, code_ok = _read_pipe_word(command, arg_pos)
+                    tail = _skip_pipe_space(command, code_end)
+                    stage_end = _scan_stage_end(command, code_end)
+                    # Keep regex continuity across any trailing args before a downstream pipe.
+                    tail_before_pipe_ok = not (
+                        stage_end < length
+                        and command[stage_end] == "|"
+                        and any(ch in command[code_end:stage_end] for ch in ";&\n")
+                    )
+                    node_tail_ok = not is_node or tail >= length or command[tail] in "\n;|&()<>"
+                    if (
+                        code_ok
+                        and not code_exp
+                        and code.strip()
+                        and code != "-"
+                        and tail_before_pipe_ok
+                        and node_tail_ok
+                        and not _INLINE_READ_PIPE_EVAL.search(code)
+                        and not pattern.search(code)
+                    ):
+                        replacements.append((word_start, code_end))
+                        cursor = code_end
+                        break
+            cursor = word_end
+            break
+        index = cursor if cursor > index else index + 1
+    if not replacements:
+        return command
+    parts: list[str] = []
+    pos = 0
+    for start, end in replacements:
+        parts.append(command[pos:start])
+        parts.append("cat")
+        pos = end
+    parts.append(command[pos:])
+    return "".join(parts)
+
+
+def _first_auto_shell_rule(
+    command: str,
+    active: list[tuple[str, str, str, re.Pattern[str]]],
+) -> tuple[str, str, str] | None:
+    for rule_id, name, reason, pattern in active:
+        if not pattern.search(command):
+            continue
+        if rule_id == "remote-exec" and not pattern.search(
+            _neutralize_inline_read_pipes(command, pattern)
+        ):
+            continue
+        return rule_id, name, reason
+    return None
+
+
 def _relaxed_auto_allow(category: str) -> TierDecision:
     return TierDecision(Verdict.ALLOW, f"relaxed-auto:{category}")
 
@@ -4422,10 +4651,10 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                 refusal = _critical_delete(candidate, context)
                 if refusal:
                     return TierDecision(Verdict.ASK, refusal, "critical-delete")
-            for rule_id, name, reason, pattern in active:
-                if pattern.search(intent.command):
-                    explanation = _explanation(intent.command, context.platform, rules.signatures)
-                    return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
+            if matched_rule := _first_auto_shell_rule(intent.command, active):
+                rule_id, name, reason = matched_rule
+                explanation = _explanation(intent.command, context.platform, rules.signatures)
+                return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
         # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
         if intent.detail == "tool-search" and tier == "plan":
             return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
