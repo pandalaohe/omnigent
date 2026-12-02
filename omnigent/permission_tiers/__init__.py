@@ -4340,6 +4340,9 @@ _INLINE_READ_PIPE_EVAL = re.compile(
 _INLINE_PYTHON_NAME = re.compile(r"python[23]?(?:\.\d+)?")
 _INLINE_PYTHON_SAFE_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"})
 _INLINE_NODE_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_QUOTED_SEARCH_COMMANDS = frozenset(
+    {"select-string", "sls", "grep", "egrep", "fgrep", "rg", "findstr"}
+)
 _SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 
 
@@ -4416,23 +4419,25 @@ def _scan_stage_end(text: str, start: int) -> int:
 
 
 def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str:
-    """Replace verified literal inline python -c / node -e pipe targets with a neutral token.
+    """Replace verified inline data-pipe targets and literal search patterns with neutral tokens.
 
     Keeps the existing `remote-exec` regex scan intact for all other download pipes,
     chained shells, and non-pipe severe rules.
     """
-    if "|" not in command:
-        return command
-    replacements: list[tuple[int, int]] = []
+    replacements: list[tuple[int, int, str]] = []
     index = 0
     length = len(command)
+    at_stage_start = True
     after_pipe = False
+    in_quoted_search = False
     while index < length:
         index = _skip_pipe_space(command, index)
         if index >= length:
             break
         char = command[index]
         if char == "|":
+            in_quoted_search = False
+            at_stage_start = True
             if command.startswith(("||", "|&"), index):
                 after_pipe = False
                 index += 2
@@ -4441,6 +4446,8 @@ def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str
                 index += 1
             continue
         if char in ";&\n()":
+            in_quoted_search = False
+            at_stage_start = True
             after_pipe = False
             index += 1
             continue
@@ -4450,10 +4457,15 @@ def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str
             if index < length and command[index] in "<>&":
                 index += 1
             continue
-        if not after_pipe:
-            _, end, _, _ = _read_pipe_word(command, index)
+        if not at_stage_start:
+            word_start = index
+            _, end, word_exp, word_ok = _read_pipe_word(command, index)
+            if in_quoted_search and word_ok and not word_exp and command[word_start] in ("'", '"'):
+                replacements.append((word_start, end, '""'))
             index = end if end > index else index + 1
             continue
+        at_stage_start = False
+        was_piped = after_pipe
         after_pipe = False
         cursor = index
         saw_env = False
@@ -4472,11 +4484,18 @@ def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str
                     break
                 cursor = word_end
                 continue
-            if not saw_env and _command_name(word) == "env":
+            name = _command_name(word)
+            if was_piped and not saw_env and name == "env":
                 saw_env = True
                 cursor = word_end
                 continue
-            name = _command_name(word)
+            if name in _QUOTED_SEARCH_COMMANDS:
+                in_quoted_search = True
+                cursor = word_end
+                break
+            if not was_piped:
+                cursor = word_end
+                break
             is_python = bool(_INLINE_PYTHON_NAME.fullmatch(name))
             is_node = name == "node"
             if not (is_python or is_node):
@@ -4528,7 +4547,7 @@ def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str
                         and not _INLINE_READ_PIPE_EVAL.search(code)
                         and not pattern.search(code)
                     ):
-                        replacements.append((word_start, code_end))
+                        replacements.append((word_start, code_end, "cat"))
                         cursor = code_end
                         break
             cursor = word_end
@@ -4538,9 +4557,9 @@ def _neutralize_inline_read_pipes(command: str, pattern: re.Pattern[str]) -> str
         return command
     parts: list[str] = []
     pos = 0
-    for start, end in replacements:
+    for start, end, token in replacements:
         parts.append(command[pos:start])
-        parts.append("cat")
+        parts.append(token)
         pos = end
     parts.append(command[pos:])
     return "".join(parts)
