@@ -2315,6 +2315,7 @@ async def _finalize_codex_model_discovery_process(
 ) -> None:
     # A timed-out launch may leave these workers running. Keep the owner lock
     # and registry entry until their final state is known.
+    check_owner_registry = True
     try:
         if kill_worker is not None:
             await kill_worker
@@ -2343,11 +2344,27 @@ async def _finalize_codex_model_discovery_process(
             and discovery.process.returncode is not None
             and group_empty
         ):
-            await asyncio.to_thread(unregister_codex_native_process, discovery.session_tag)
+            owner_lock_path = (
+                discovery.owner_lock.path if discovery.owner_lock is not None else None
+            )
+            try:
+                await asyncio.to_thread(
+                    unregister_codex_native_process,
+                    discovery.session_tag,
+                    owner_lock_path=owner_lock_path,
+                    raise_on_lock_timeout=True,
+                )
+                if owner_lock_path is not None:
+                    check_owner_registry = False
+            except _RegistryLockTimeout as error:
+                log_registry_lock_timeout("unregistration", error)
+                check_owner_registry = False
     finally:
         try:
             if discovery.owner_lock is not None:
-                await asyncio.to_thread(discovery.owner_lock.close)
+                await asyncio.to_thread(
+                    discovery.owner_lock.close, check_registry=check_owner_registry
+                )
         finally:
             try:
                 await asyncio.wait({discovery.stderr_tail}, timeout=1.0)
@@ -3298,7 +3315,6 @@ class CodexNativeAppServer:
     _context_closing: bool = field(default=False, init=False, repr=False)
     _context_history_unknown: bool = field(default=False, init=False, repr=False)
     _skip_launch_registry: bool = field(default=False, init=False, repr=False)
-    _process_registered: bool = field(default=True, init=False, repr=False)
 
     def bind_context_client(self, client: CodexAppServerClient) -> None:
         incarnation, generation = self.resident_incarnation_id, self._start_generation
@@ -3372,7 +3388,6 @@ class CodexNativeAppServer:
     async def _spawn_app_server_process(self, resolved_listen: str) -> None:
         """Spawn one owned app-server incarnation on the selected transport."""
         self.process_registry_tag = f"codex-native-{uuid.uuid4().hex}"
-        self._process_registered = False
         config_overrides = [*self.config_overrides]
         if self.workspace_profile is not None:
             config_overrides.extend(self.workspace_profile.config_overrides)
@@ -3427,7 +3442,7 @@ class CodexNativeAppServer:
         self.process_group_id = _process_group_id(self.proc)
         if self.process_owner_lock is not None and not self._skip_launch_registry:
             try:
-                registered = register_codex_native_process(
+                register_codex_native_process(
                     pid=self.proc.pid,
                     pgid=self.process_group_id,
                     session_tag=self.process_registry_tag,
@@ -3439,9 +3454,6 @@ class CodexNativeAppServer:
                 self._skip_launch_registry = True
                 self.process_owner_lock.close(check_registry=False, remove_owner_evidence=True)
                 self.process_owner_lock = None
-            else:
-                if registered:
-                    self._process_registered = True
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
             self._stderr_loop(),
@@ -4169,7 +4181,7 @@ class CodexNativeAppServer:
             group_exit_confirmed = os.name == "posix" and group_empty
             check_owner_registry = True
             if (
-                self._process_registered
+                not self._skip_launch_registry
                 and self.process_registry_tag is not None
                 and (group_exit_confirmed or windows_reaped)
             ):

@@ -232,6 +232,35 @@ def test_windows_msvcrt_lock_holder_respects_bound_and_logs_warning(
 
 
 @_HANG_GUARD
+@pytest.mark.skipif(not registry.IS_WINDOWS, reason="exercises Windows FileLock oplock deadline")
+def test_windows_oplock_attempt_honours_remaining_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oplock break in progress during Windows open never overruns _REGISTRY_LOCK_TIMEOUT_S."""
+    from filelock import _windows as filelock_windows
+
+    reg_path = tmp_path / "registry.json"
+    monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.15, raising=False)
+    monkeypatch.setattr(
+        filelock_windows,
+        "_nt_open",
+        lambda *_args, **_kwargs: (-1, filelock_windows._STATUS_OPLOCK_BREAK_IN_PROGRESS),
+    )
+    started = time.monotonic()
+    registered = registry.register_codex_native_process(
+        pid=200,
+        pgid=200,
+        session_tag="oplock-tag",
+        owner_lock_path=tmp_path / "new.lock",
+        registry_path=reg_path,
+    )
+    elapsed = time.monotonic() - started
+    assert registered is False
+    assert elapsed < 0.35
+
+
+@_HANG_GUARD
 @pytest.mark.posix_only
 def test_posix_flock_holder_respects_bound_and_logs_warning(
     tmp_path: Path,

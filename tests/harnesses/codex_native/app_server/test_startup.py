@@ -2142,7 +2142,6 @@ async def test_unregister_timeout_retains_evidence_and_skips_respawn(
         assert register_calls == 1
         assert unregister_calls == 1
         assert server._skip_launch_registry is True
-        assert server._process_registered is False
         assert server.process_owner_lock is None
         if process_registry.IS_WINDOWS:
             owner_path = owner_lock_paths[0]
@@ -2153,3 +2152,47 @@ async def test_unregister_timeout_retains_evidence_and_skips_respawn(
         finally:
             if holder is not None:
                 _stop_stalled_registry_holder(holder, holder_pid)
+
+
+@(pytest.mark.timeout(5, method="signal") if os.name == "posix" else pytest.mark.timeout(30))
+async def test_non_timeout_registration_failure_still_unregisters_on_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary register failure keeps the owner lock and still runs unregister at close."""
+    from omnigent.harnesses.codex_native import app_server as module
+    from omnigent.harnesses.codex_native import process_registry
+
+    _disable_codex_startup_rpc(monkeypatch)
+    monkeypatch.setattr(module, "_codex_cli_version", AsyncMock(return_value=(0, 164, 0)))
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(state_dir))
+
+    monkeypatch.setattr(process_registry, "_write_registry", lambda *_args: False)
+    unregister_tags: list[str] = []
+
+    def _spy_unregister(session_tag: str, **_kwargs: object) -> None:
+        unregister_tags.append(session_tag)
+
+    monkeypatch.setattr(module, "unregister_codex_native_process", _spy_unregister)
+    monkeypatch.setattr(
+        CodexNativeAppServer, "_wait_until_ready", AsyncMock(return_value=_FakeStartupClient())
+    )
+
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    server.reconcile_process_registry = False
+    try:
+        await asyncio.wait_for(server.start(), timeout=5.0)
+        assert server._skip_launch_registry is False
+        assert server.process_owner_lock is not None
+        tag = server.process_registry_tag
+        assert tag is not None
+    finally:
+        await asyncio.wait_for(server.close(), timeout=2.0)
+
+    assert unregister_tags == [tag]

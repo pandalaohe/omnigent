@@ -10,13 +10,14 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from filelock import FileLock
+from filelock import BaseFileLock, FileLock, lock_descriptor
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.harnesses.codex_native.state import _codex_native_state_root
@@ -42,6 +43,7 @@ _MODEL_PROBE_TAG_PREFIX = "codex-model-probe-"
 _MODEL_PROBE_ORPHAN_MIN_AGE_S = 300.0
 _REGISTRY_LOCK_TIMEOUT_S = 2.0
 _REGISTRY_LOCK_POLL_S = 0.01
+_WINDOWS_OPLOCK_WAIT_S = 0.5
 
 
 class _RegistryLockTimeout(TimeoutError):
@@ -582,6 +584,46 @@ def _reap_windows_entry(
     return bool(matches) or reaped if scan.complete and reaped_ok else None
 
 
+def _windows_registry_file_lock(lock_path: Path, deadline: float) -> BaseFileLock:
+    if sys.platform != "win32":
+        return FileLock(str(lock_path))
+    from filelock import WindowsFileLock
+    from filelock import _windows as filelock_windows
+
+    if FileLock is not WindowsFileLock:
+        return FileLock(str(lock_path))
+
+    class _BoundedWindowsFileLock(WindowsFileLock):
+        def _acquire(self) -> None:
+            filelock_windows.raise_on_not_writable_file(self._lock_path)
+            oplock_wait = min(
+                _WINDOWS_OPLOCK_WAIT_S,
+                max(0.0, deadline - time.monotonic()),
+            )
+            try:
+                fd = filelock_windows._open_non_reparse_fd(
+                    self._lock_path,
+                    self._open_mode(),
+                    oplock_wait=oplock_wait,
+                )
+            except BlockingIOError:
+                return
+            if fd is None:
+                return
+            try:
+                locked = lock_descriptor(fd, blocking=False)
+                if locked:
+                    self._mark_descriptor_owned(fd)
+            except BaseException:
+                self._mark_descriptor_released()
+                os.close(fd)
+                raise
+            if not locked:
+                os.close(fd)
+
+    return _BoundedWindowsFileLock(str(lock_path))
+
+
 @contextlib.contextmanager
 def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[None, None, None]:
     """
@@ -604,13 +646,18 @@ def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[No
     effective_deadline = cap_deadline if deadline is None else min(deadline, cap_deadline)
     if IS_WINDOWS:
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        timeout = max(0.0, effective_deadline - time.monotonic())
-        try:
-            acquired = FileLock(str(lock_path)).acquire(
-                timeout=timeout, poll_interval=_REGISTRY_LOCK_POLL_S
-            )
-        except TimeoutError as error:
-            raise _RegistryLockTimeout(lock_path) from error
+        lock = _windows_registry_file_lock(lock_path, effective_deadline)
+        while True:
+            try:
+                acquired = lock.acquire(blocking=False)
+                break
+            except TimeoutError as error:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _RegistryLockTimeout(lock_path) from error
+                time.sleep(min(_REGISTRY_LOCK_POLL_S, remaining))
+                if time.monotonic() >= effective_deadline:
+                    raise _RegistryLockTimeout(lock_path) from error
         with acquired:
             yield
         return
