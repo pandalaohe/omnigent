@@ -29,8 +29,6 @@ const MARKERLESS_DISPLAYS = new Set([
 const ALLOWED: Record<string, string> = {
   // Draws ▶/▼ from its open state rather than a group-open: class.
   "components/AgentInfo.tsx": "own indicator from state",
-  // System status page, not Settings: Idle CLIs fold has no indicator yet.
-  "components/CliRetentionSettings.tsx": "debt outside Settings",
 };
 
 function classText(opening: ts.JsxOpeningElement): string | undefined {
