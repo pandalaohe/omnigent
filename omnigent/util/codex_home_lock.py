@@ -73,8 +73,11 @@ def _held_locks() -> set[Path]:
 
 
 @contextmanager
-def home_lock(config_path: Path) -> Iterator[None]:
-    """Hold the publisher's exclusive lock, reentrant within one thread."""
+def home_lock(config_path: Path, *, timeout: float | None = None) -> Iterator[None]:
+    """Hold the publisher's exclusive lock, reentrant within one thread.
+
+    :param timeout: Maximum wait for a competing publisher. None uses the default.
+    """
     path = config_path.parent.resolve() / config_path.name
     snapshots = _snapshots()
     lock_path = path.parent / ".collab-generations" / "home.lock"
@@ -87,7 +90,7 @@ def home_lock(config_path: Path) -> Iterator[None]:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
-        deadline = time.monotonic() + _TIMEOUT
+        deadline = time.monotonic() + (_TIMEOUT if timeout is None else timeout)
         while True:
             try:
                 _lock(handle.fileno())

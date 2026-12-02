@@ -200,12 +200,12 @@ def test_gateway_headers_reach_real_cli_requests(
                 f"#!{sys.executable}\n"
                 "import os, sys\n"
                 "from pathlib import Path\n"
-                f"policy = Path({str(policy_path)!r}).read_text()\n"
+                "policy = Path(sys.argv[1]).read_text()\n"
                 f"os.execv({executable!r}, [{executable!r}, '-c', 'model_provider=\"Inherited\"', "
-                "'-c', 'model_providers.Inherited=' + policy, *sys.argv[1:]])\n"
+                "'-c', 'model_providers.Inherited=' + policy, *sys.argv[2:]])\n"
             )
             wrapper.chmod(0o700)
-            command = (str(wrapper),)
+            command = (str(wrapper), str(policy_path))
             generated_overrides = [f"model={json.dumps(_MODEL)}"]
         else:
             generated_overrides = _databricks_codex_config_overrides(
@@ -235,7 +235,7 @@ def test_gateway_headers_reach_real_cli_requests(
         else:
             config["model_providers"]["omnigent_databricks"]["base_url"] = destination
             path.write_text(tomlkit.dumps(config))
-        args = []
+        args = list(command[1:])
         for override in overrides:
             args.extend(("-c", override))
         args.extend(("exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"))

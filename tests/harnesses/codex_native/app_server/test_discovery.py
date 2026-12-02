@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -664,11 +665,12 @@ async def test_discovery_process_captures_stderr_in_memory(
         env={},
         cwd=Path("/work"),
         config_overrides=['model_provider="gateway"'],
+        launch_args=("--policy", "/test/provider-policy.toml"),
     )
 
     assert captured_stderr == asyncio.subprocess.PIPE
     assert await discovery.stderr_tail == "Error: provider unavailable"
-    prefix = command or ("/test/codex",)
+    prefix = command or ("/test/codex", "--policy", "/test/provider-policy.toml")
     assert captured_command == (
         *prefix,
         "-c",
@@ -1177,6 +1179,10 @@ async def test_codex_config_read_preserves_unrelated_errors() -> None:
         "cold-start",
         "slow-cleanup",
         "cleanup-error",
+        "startup-error-cleanup-error",
+        "request-error-cleanup-error",
+        "request-error-stop-timeout",
+        "cancelled-cleanup-error",
         "close-timeout",
         "stop-timeout",
         "unsupported",
@@ -1205,17 +1211,19 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     }
     client = AsyncMock(spec=CodexAppServerClient)
     client.request.return_value = {"result": {"config": {"model_providers": inherited}}}
+    startup_failure = outcome == "startup-error-cleanup-error"
+    request_failure = outcome.startswith("request-error")
+    cancelled = outcome.startswith("cancelled")
 
     async def stalled(*args: object) -> None:
         await asyncio.Future()
 
     if outcome == "timeout":
         client.request.side_effect = stalled
-    elif outcome in {"unsupported", "cancelled"}:
-        client.request.side_effect = {
-            "unsupported": CodexAppServerResponseError({"code": -32601}),
-            "cancelled": asyncio.CancelledError(),
-        }[outcome]
+    elif request_failure or outcome == "unsupported":
+        client.request.side_effect = CodexAppServerResponseError({"code": -32601})
+    elif cancelled:
+        client.request.side_effect = asyncio.CancelledError()
     discovery = Mock()
     started = AsyncMock(return_value=discovery)
     stopped = AsyncMock()
@@ -1224,18 +1232,22 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     async def past_old_probe_deadline(*args: object) -> None:
         await asyncio.sleep(1.05)
 
-    if outcome == "cold-start":
+    if startup_failure:
+        ready.side_effect = RuntimeError("startup failed")
+    elif outcome == "cold-start":
         ready.side_effect = past_old_probe_deadline
     if outcome == "slow-cleanup":
         stopped.side_effect = past_old_probe_deadline
-    elif outcome == "cleanup-error":
+    elif outcome.endswith("cleanup-error"):
         stopped.side_effect = OSError("private child detail")
     elif outcome == "close-timeout":
         monkeypatch.setattr(app_server, "_DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS", 0.05)
         client.close.side_effect = stalled
-    elif outcome == "stop-timeout":
+    elif outcome.endswith("stop-timeout"):
         monkeypatch.setattr(app_server, "_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS", 0.05)
         stopped.side_effect = stalled
+        if request_failure:
+            monkeypatch.setattr(app_server, "_PROVIDER_PROBE_READ_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(app_server, "_allocate_loopback_port", lambda: 12345)
     monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", started)
     monkeypatch.setattr(app_server, "_wait_for_discovery_listener", ready)
@@ -1255,12 +1267,12 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         client_surface="desktop",
         app_server_command=("/wrapped/codex", "--policy", "custom-policy"),
     )
-    if outcome == "cancelled":
-        with pytest.raises(asyncio.CancelledError):
-            await prepare
-    else:
+    with caplog.at_level(logging.INFO):
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await prepare
         # Optional attribution must return control promptly even if config/read hangs.
-        with caplog.at_level(logging.INFO):
+        else:
             assert await asyncio.wait_for(prepare, timeout=2.0) == overrides[:1]
     started.assert_awaited_once_with(
         codex_path="/wrapped/codex",
@@ -1270,16 +1282,22 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         config_overrides=overrides[:1],
         launch_args=["--policy", "custom-policy"],
     )
-    client.request.assert_awaited_once_with(
-        "config/read", {"includeLayers": False, "cwd": str(tmp_path)}
-    )
-    client.close.assert_awaited_once()
+    if startup_failure:
+        client.request.assert_not_awaited()
+        client.close.assert_not_awaited()
+    else:
+        client.request.assert_awaited_once_with(
+            "config/read", {"includeLayers": False, "cwd": str(tmp_path)}
+        )
+        client.close.assert_awaited_once()
     stopped.assert_awaited_once_with(discovery)
     assert rollout.read_bytes() == rollout_before
     text = (home / "config.toml").read_text()
     providers = tomllib.loads(text)["model_providers"]
     assert providers["local"]["auth"] == {"command": "local-secret-helper"}
-    if outcome not in {"unsupported", "timeout", "cancelled"}:
+    if not (
+        cancelled or startup_failure or request_failure or outcome in {"unsupported", "timeout"}
+    ):
         assert providers["Inherited.Provider"]["http_headers"] == {
             "Databricks-Custom-Coding-Agent": "codex",
             "Databricks-Custom-Client-Surfaces": "omnigent-desktop, ug",
@@ -1287,16 +1305,94 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         assert "base_url" not in providers["Inherited.Provider"]
     else:
         assert "Inherited.Provider" not in providers
-    if outcome == "timeout":
-        assert "config/read failed (TimeoutError)" in caplog.text
-    elif outcome == "cleanup-error":
+    if outcome.endswith("cleanup-error"):
         assert "Codex discovery process stop failed (OSError)" in caplog.text
         assert "private child detail" not in caplog.text
+    if outcome.endswith("stop-timeout"):
+        assert "Codex discovery process stop timed out" in caplog.text
+    if startup_failure:
+        assert "app-server startup failed (RuntimeError)" in caplog.text
+    elif request_failure:
+        assert "config/read failed (CodexAppServerResponseError)" in caplog.text
+    elif cancelled:
+        assert "Codex provider attribution skipped" not in caplog.text
+    elif outcome == "timeout":
+        assert "config/read failed (TimeoutError)" in caplog.text
     elif outcome == "close-timeout":
         assert "Codex discovery client close timed out" in caplog.text
-    elif outcome == "stop-timeout":
-        assert "Codex discovery process stop timed out" in caplog.text
     assert "inherited-secret" not in text
+
+
+async def test_provider_attribution_keeps_required_write_when_home_becomes_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.util.codex_home_lock import home_lock
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    config_path = tmp_path / "config.toml"
+    loop = asyncio.get_running_loop()
+    lock_held = asyncio.Event()
+    release = threading.Event()
+    holder: asyncio.Task[None] | None = None
+
+    def hold_home() -> None:
+        with home_lock(config_path):
+            loop.call_soon_threadsafe(lock_held.set)
+            release.wait(4.0)
+
+    async def read_effective_providers(*args: object) -> dict[str, object]:
+        nonlocal holder
+        holder = asyncio.create_task(asyncio.to_thread(hold_home))
+        await lock_held.wait()
+        return {
+            "result": {
+                "config": {
+                    "model_providers": {
+                        "gateway": {
+                            "base_url": "https://gateway.example.test/ai-gateway/codex/v1"
+                        },
+                    }
+                }
+            }
+        }
+
+    client = AsyncMock(spec=CodexAppServerClient)
+    client.request.side_effect = read_effective_providers
+    monkeypatch.setattr(app_server, "CodexAppServerClient", lambda **kwargs: client)
+    monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", AsyncMock())
+    monkeypatch.setattr(app_server, "_wait_for_discovery_listener", AsyncMock())
+    monkeypatch.setattr(app_server, "_stop_codex_model_discovery_process", AsyncMock())
+    overrides = [
+        'model_provider="local"',
+        'model_providers.local={name="Local",base_url="https://other.test",'
+        'auth={command="test-only-auth-command"}}',
+    ]
+    try:
+        with caplog.at_level(logging.INFO):
+            result = await asyncio.wait_for(
+                app_server.prepare_codex_provider_config(
+                    tmp_path,
+                    overrides,
+                    codex_path="/test/codex",
+                    cwd=tmp_path,
+                    env={},
+                    app_server_command=("/test/launcher",),
+                ),
+                timeout=2.0,
+            )
+        assert lock_held.is_set()
+        assert result == overrides[:1]
+        assert "config write failed (HomeBusy)" in caplog.text
+        providers = tomllib.loads(config_path.read_text())["model_providers"]
+        assert providers["local"]["auth"] == {"command": "test-only-auth-command"}
+        assert "gateway" not in providers
+    finally:
+        release.set()
+        if holder is not None:
+            await holder
 
 
 @pytest.mark.parametrize(

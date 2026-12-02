@@ -46,6 +46,7 @@ from omnigent.util.codex_home_lock import (
     config_journal,
     config_writer,
     copy_config,
+    home_lock,
     remove_config,
     write_config,
 )
@@ -209,6 +210,7 @@ _PICKER_CATALOG_WAIT_SECONDS = 2.0
 # config/read. The request stays short even when the server takes time to start.
 _PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS = 2.0
 _PROVIDER_PROBE_READ_TIMEOUT_SECONDS = 1.0
+_PROVIDER_ATTRIBUTION_LOCK_TIMEOUT_SECONDS = 0.1
 _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0
 _MODEL_DISCOVERY_STDERR_TAIL_BYTES = 64 * 1024
@@ -2039,6 +2041,7 @@ async def _discovery_app_server_client(
     client_name: str,
     config_overrides: Sequence[str] = (),
     launch_args: Sequence[str] = (),
+    startup_timeout: float | None = None,
 ) -> AsyncIterator[CodexAppServerClient]:
     """Run a short-lived loopback app-server and yield a connected client.
 
@@ -2047,19 +2050,21 @@ async def _discovery_app_server_client(
     """
     port = _allocate_loopback_port()
     listen_url = f"ws://127.0.0.1:{port}"
-    discovery = await _start_codex_model_discovery_process(
-        codex_path=codex_path,
-        listen_url=listen_url,
-        env=env,
-        cwd=cwd,
-        config_overrides=config_overrides,
-        launch_args=launch_args,
-    )
+    discovery: _CodexModelDiscoveryProcess | None = None
     client: CodexAppServerClient | None = None
     try:
-        await _wait_for_discovery_listener(discovery, port)
-        client = CodexAppServerClient(ws_url=listen_url, client_name=client_name)
-        await client.connect()
+        async with asyncio.timeout(startup_timeout):
+            discovery = await _start_codex_model_discovery_process(
+                codex_path=codex_path,
+                listen_url=listen_url,
+                env=env,
+                cwd=cwd,
+                config_overrides=config_overrides,
+                launch_args=launch_args,
+            )
+            await _wait_for_discovery_listener(discovery, port)
+            client = CodexAppServerClient(ws_url=listen_url, client_name=client_name)
+            await client.connect()
         yield client
     finally:
         try:
@@ -2068,11 +2073,12 @@ async def _discovery_app_server_client(
                     client.close(), "client close", _DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS
                 )
         finally:
-            await _finish_discovery_cleanup(
-                _stop_codex_model_discovery_process(discovery),
-                "process stop",
-                _DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS,
-            )
+            if discovery is not None:
+                await _finish_discovery_cleanup(
+                    _stop_codex_model_discovery_process(discovery),
+                    "process stop",
+                    _DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS,
+                )
 
 
 async def _finish_discovery_cleanup(
@@ -2110,13 +2116,13 @@ async def _start_codex_model_discovery_process(
     # probe reaps a previous host's orphaned discovery tree.
     await asyncio.to_thread(reconcile_codex_native_process_registry)
     session_tag = codex_model_probe_session_tag()
-    executable, *launch_args = _configured_app_server_command() or (codex_path,)
+    executable, *spawn_args = _configured_app_server_command() or (codex_path, *launch_args)
     argv = _build_native_codex_app_server_argv(
         codex_argv0=Path(executable).name,
         session_tag=session_tag,
         listen_url=listen_url,
         config_overrides=config_overrides,
-        launch_args=launch_args,
+        launch_args=spawn_args,
     )
     owner_lock = acquire_codex_native_process_owner_lock()
     read_fd: int | None = None
@@ -2523,26 +2529,20 @@ async def prepare_codex_provider_config(
     executable, *launch_args = app_server_command or (codex_path,)
     stage = "app-server startup"
     try:
-        async with (
-            asyncio.timeout(_PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS) as deadline,
-            _discovery_app_server_client(
-                codex_path=executable,
-                env={**env, "CODEX_HOME": str(codex_home)},
-                cwd=cwd,
-                client_name="omnigent-codex-config-probe",
-                config_overrides=overrides,
-                launch_args=launch_args,
-            ) as client,
-        ):
+        async with _discovery_app_server_client(
+            codex_path=executable,
+            env={**env, "CODEX_HOME": str(codex_home)},
+            cwd=cwd,
+            client_name="omnigent-codex-config-probe",
+            config_overrides=overrides,
+            launch_args=launch_args,
+            startup_timeout=_PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS,
+        ) as client:
             stage = "config/read"
-            deadline.reschedule(
-                asyncio.get_running_loop().time() + _PROVIDER_PROBE_READ_TIMEOUT_SECONDS
-            )
-            response = await client.request(
-                "config/read", {"includeLayers": False, "cwd": str(cwd)}
-            )
-            # Discovery has separate cleanup deadlines once the reply is in hand.
-            deadline.reschedule(None)
+            async with asyncio.timeout(_PROVIDER_PROBE_READ_TIMEOUT_SECONDS):
+                response = await client.request(
+                    "config/read", {"includeLayers": False, "cwd": str(cwd)}
+                )
     except Exception as exc:  # noqa: BLE001 - attribution must not prevent a launch
         _logger.info(
             "Codex provider attribution skipped: %s failed (%s)",
@@ -2555,14 +2555,27 @@ async def prepare_codex_provider_config(
     providers = config.get("model_providers") if isinstance(config, dict) else None
     if not isinstance(providers, dict) or not providers:
         return overrides
-    return materialize_codex_provider_config(
-        codex_home,
-        overrides,
-        retry_policy=retry_policy,
-        source_home=source_home,
-        client_surface=client_surface,
-        effective_providers=providers,
-    )
+
+    def write_attribution() -> list[str]:
+        with home_lock(
+            codex_home / "config.toml", timeout=_PROVIDER_ATTRIBUTION_LOCK_TIMEOUT_SECONDS
+        ):
+            return materialize_codex_provider_config(
+                codex_home,
+                overrides,
+                retry_policy=retry_policy,
+                source_home=source_home,
+                client_surface=client_surface,
+                effective_providers=providers,
+            )
+
+    try:
+        return await asyncio.to_thread(write_attribution)
+    except Exception as exc:  # noqa: BLE001 - the required write already supplied safe overrides
+        _logger.info(
+            "Codex provider attribution skipped: config write failed (%s)", type(exc).__name__
+        )
+        return overrides
 
 
 def _codex_may_inherit_provider(
