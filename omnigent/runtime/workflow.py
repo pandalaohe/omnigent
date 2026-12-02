@@ -1854,6 +1854,11 @@ def _build_pi_spawn_env(
     env["HARNESS_PI_SKILLS_FILTER"] = json.dumps(spec.skills_filter)
     env["HARNESS_PI_CONTEXT_FILES"] = json.dumps(spec.executor.config.get("context_files", True))
     env["HARNESS_PI_SYSTEM_PROMPT_MODE"] = spec.executor.config.get("system_prompt_mode", "append")
+    # Explicitly enable permission bootstrap and usage reporting on ordinary Pi
+    # launches so an inherited runner environment cannot disable them; synthetic
+    # background-title spawns opt out after copying this env.
+    env["HARNESS_PI_PERMISSION_CONTROLLED"] = "1"
+    env["HARNESS_PI_USAGE_REPORTING"] = "1"
     if spec.name:
         env["HARNESS_PI_AGENT_NAME"] = spec.name
     if cwd is not None:

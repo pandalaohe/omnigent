@@ -3242,6 +3242,7 @@ class PiExecutor(Executor):
         preserve_model_ids: bool = False,
         model_metadata: Mapping[str, Mapping[str, int]] | None = None,
         permission_controlled: bool = False,
+        usage_reporting: bool = True,
     ) -> None:
         """Create a PiExecutor.
 
@@ -3318,6 +3319,7 @@ class PiExecutor(Executor):
             raise ValueError("system_prompt_mode must be 'append' or 'replace'")
         self._system_prompt_mode = system_prompt_mode
         self._permission_controlled = permission_controlled
+        self._usage_reporting = usage_reporting
         self._permission_session_id: str | None = None
         resolved_pi = pi_path or _find_pi_cli()
         if not resolved_pi:
@@ -4858,7 +4860,9 @@ class PiExecutor(Executor):
         tool_server = self._tool_server
         tool_server_token = tool_server.token if tool_server is not None else None
         usage_token = (
-            tool_server.issue_pi_usage_token(session_key) if tool_server is not None else None
+            tool_server.issue_pi_usage_token(session_key)
+            if self._usage_reporting and tool_server is not None
+            else None
         )
         try:
             subprocess_config = self._build_env_and_dir(
@@ -4867,7 +4871,7 @@ class PiExecutor(Executor):
                 tool_server_token,
                 models_json,
                 permission_session_id=session_key if self._permission_controlled else None,
-                usage_session_id=session_key,
+                usage_session_id=session_key if self._usage_reporting else None,
                 usage_token=usage_token,
             )
         except Exception:

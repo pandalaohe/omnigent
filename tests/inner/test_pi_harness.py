@@ -548,3 +548,202 @@ def test_bundle_dir_unset_passes_none(
 
     assert captured["bundle_dir"] is None
     assert captured["agent_name"] is None
+
+
+def test_pi_harness_synthetic_env_disables_permission_and_usage_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic title-generation env vars turn off permission checks and usage relay."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    monkeypatch.setenv("HARNESS_PI_PERMISSION_CONTROLLED", "0")
+    monkeypatch.setenv("HARNESS_PI_USAGE_REPORTING", "0")
+    captured: dict[str, Any] = {}
+    adapters: list[ExecutorAdapter] = []
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        self._permission_controlled = kwargs["permission_controlled"]
+        self._usage_reporting = kwargs["usage_reporting"]
+        self._pi_session_event = None
+        self._scoped_launchers = {}
+
+    def _capture_adapter(**kwargs: Any) -> ExecutorAdapter:
+        adapter = ExecutorAdapter(**kwargs)
+        adapters.append(adapter)
+        return adapter
+
+    monkeypatch.setattr(pi_harness, "ExecutorAdapter", _capture_adapter)
+    with patch("omnigent.inner.pi_harness.PiExecutor.__init__", _fake_init):
+        executor = pi_harness._build_pi_executor()
+        assert captured["permission_controlled"] is False
+        assert captured["usage_reporting"] is False
+        assert isinstance(executor, pi_harness.PiExecutor)
+
+        app = pi_harness.create_app()
+        app.state.conversation_id = "0" * 32
+        built = adapters[0]._ensure_executor()
+        assert isinstance(built, pi_harness.PiExecutor)
+        assert built._permission_controlled is False
+        assert built._usage_reporting is False
+        assert built._pi_session_event is None
+
+
+def test_pi_harness_defaults_keep_permission_and_usage_reporting_loud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative check: unset env keeps normal Pi permission checks and usage relay active."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    monkeypatch.delenv("HARNESS_PI_PERMISSION_CONTROLLED", raising=False)
+    monkeypatch.delenv("HARNESS_PI_USAGE_REPORTING", raising=False)
+    captured: dict[str, Any] = {}
+    adapters: list[ExecutorAdapter] = []
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        self._permission_controlled = kwargs["permission_controlled"]
+        self._usage_reporting = kwargs["usage_reporting"]
+        self._pi_session_event = None
+        self._scoped_launchers = {}
+
+    def _capture_adapter(**kwargs: Any) -> ExecutorAdapter:
+        adapter = ExecutorAdapter(**kwargs)
+        adapters.append(adapter)
+        return adapter
+
+    monkeypatch.setattr(pi_harness, "ExecutorAdapter", _capture_adapter)
+    with patch("omnigent.inner.pi_harness.PiExecutor.__init__", _fake_init):
+        app = pi_harness.create_app()
+        app.state.conversation_id = "1" * 32
+        built = adapters[0]._ensure_executor()
+
+    assert isinstance(built, pi_harness.PiExecutor)
+    assert captured["permission_controlled"] is True
+    assert captured["usage_reporting"] is True
+    assert built._pi_session_event is not None
+
+
+@pytest.mark.asyncio
+async def test_pi_executor_usage_reporting_disabled_skips_usage_hooks_while_enabled_warns(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``usage_reporting=False`` omits Pi extensions on spawn; enabled bridge still warns."""
+    from omnigent.inner import pi_executor as pi_exec_mod
+    from omnigent.inner.pi_executor import PiExecutor, _ToolServer
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version",
+        lambda *_args, **_kwargs: (0, 68, 0),
+    )
+
+    synthetic = PiExecutor(
+        cwd=str(tmp_path),
+        pi_path="/opt/bin/pi",
+        permission_controlled=False,
+        usage_reporting=False,
+    )
+    assert synthetic._permission_controlled is False
+    assert synthetic._usage_reporting is False
+
+    spawned: list[tuple[list[str], str]] = []
+
+    async def _fake_start(self: Any, *_args: Any, **kwargs: Any) -> None:
+        extra = list(kwargs.get("extra_args") or ())
+        ext_body = ""
+        if "--extension" in extra:
+            ext_path = pi_exec_mod.pathlib.Path(extra[extra.index("--extension") + 1])
+            ext_body = ext_path.read_text(encoding="utf-8")
+        spawned.append((extra, ext_body))
+
+    async def _fake_close(self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pi_exec_mod._PiRpcSession, "start", _fake_start)
+    monkeypatch.setattr(pi_exec_mod._PiRpcSession, "close", _fake_close)
+
+    await synthetic._ensure_rpc("conv-bg", "", None, [])
+    await synthetic.close()
+    assert len(spawned) == 1
+    bg_args, bg_ext_body = spawned[0]
+    assert "--extension" not in bg_args
+    assert "-e" not in bg_args
+    assert bg_ext_body == ""
+
+    # Enabled ordinary Pi spawn writes and passes the bridge extension with both hooks.
+    enabled = PiExecutor(
+        cwd=str(tmp_path),
+        pi_path="/opt/bin/pi",
+        permission_controlled=True,
+        usage_reporting=True,
+    )
+    await enabled._ensure_rpc("conv-real", "", None, [])
+    await enabled.close()
+    assert len(spawned) == 2
+    real_args, real_ext_body = spawned[1]
+    assert "--extension" in real_args
+    assert "pi_usage_event" in real_ext_body
+    assert "extension_sha256" in real_ext_body
+
+    # Negative: a real Pi session with usage reporting still logs WARNING when relay fails.
+    server = _ToolServer()
+
+    async def _boom(_sid: str, _data: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("Pi session usage relay unavailable")
+
+    server._pi_session_event = _boom
+    with caplog.at_level("WARNING", logger="omnigent.inner.pi_executor"):
+        reply = await server._report_pi_session_event(
+            {
+                "id": "req-1",
+                "kind": "pi_usage_event",
+                "session_id": "conv-real",
+                "data": {"context_tokens": 100},
+            }
+        )
+    assert reply == {"id": "req-1", "accepted": False, "allowed": False}
+    assert any("Pi session usage bridge failed" in rec.message for rec in caplog.records)
+
+
+def test_ordinary_pi_launch_enables_permission_and_usage_despite_inherited_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inherited opt-out env vars cannot disable ordinary Pi; non-Pi harnesses stay untouched."""
+    from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
+    from omnigent.runtime.workflow import _build_pi_spawn_env
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.setenv("HARNESS_PI_PERMISSION_CONTROLLED", "0")
+    monkeypatch.setenv("HARNESS_PI_USAGE_REPORTING", "0")
+
+    spec = AgentSpec(spec_version=1, name="ordinary-pi", executor=ExecutorSpec(type="pi"))
+    ordinary_env = _build_pi_spawn_env(spec)
+    assert ordinary_env["HARNESS_PI_PERMISSION_CONTROLLED"] == "1"
+    assert ordinary_env["HARNESS_PI_USAGE_REPORTING"] == "1"
+
+    merged_ordinary = _build_harness_spawn_env(ordinary_env, harness="pi")
+    assert merged_ordinary["HARNESS_PI_PERMISSION_CONTROLLED"] == "1"
+    assert merged_ordinary["HARNESS_PI_USAGE_REPORTING"] == "1"
+
+    # A bare Pi spawn without per-spawn overrides strips inherited opt-outs.
+    merged_bare_pi = _build_harness_spawn_env(None, harness="pi")
+    assert "HARNESS_PI_PERMISSION_CONTROLLED" not in merged_bare_pi
+    assert "HARNESS_PI_USAGE_REPORTING" not in merged_bare_pi
+
+    # Non-Pi harness spawns are NOT stripped of unrelated env vars.
+    merged_codex = _build_harness_spawn_env(None, harness="codex")
+    assert merged_codex["HARNESS_PI_PERMISSION_CONTROLLED"] == "0"
+    assert merged_codex["HARNESS_PI_USAGE_REPORTING"] == "0"
+
+    # Explicit per-spawn opt-out (background titles) still passes through for Pi.
+    merged_bg = _build_harness_spawn_env(
+        {
+            "HARNESS_PI_PERMISSION_CONTROLLED": "0",
+            "HARNESS_PI_USAGE_REPORTING": "0",
+        },
+        harness="pi",
+    )
+    assert merged_bg["HARNESS_PI_PERMISSION_CONTROLLED"] == "0"
+    assert merged_bg["HARNESS_PI_USAGE_REPORTING"] == "0"

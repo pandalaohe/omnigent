@@ -15,8 +15,14 @@ import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import {
+  isPollingBackoffStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "@/hooks/useAuthPollingPaused";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import {
+  RunnerOfflineError,
   browseLocationBase,
   browseLocationSegment,
   useWorkspaceServeable,
@@ -245,6 +251,12 @@ function cancelResponseBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }
 
+function httpStatusError(response: Response): Error & { status: number } {
+  return Object.assign(new Error(`${response.status} ${response.statusText}`), {
+    status: response.status,
+  });
+}
+
 /**
  * Read a raw `?download=true` response into a `Blob` up to `maxBytes`.
  *
@@ -415,7 +427,7 @@ export async function fetchWorkspaceBinaryPreview(
         throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
       }
       cancelResponseBody(res);
-      throw new Error(`${res.status} ${res.statusText}`);
+      throw httpStatusError(res);
     } else if (res.status === 206) {
       const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
       if (parsed && parsed.start === 0) {
@@ -506,7 +518,7 @@ export async function fetchWorkspaceBinaryPreview(
         throw new RawDownloadUnavailableError(`${fullRes.status} ${fullRes.statusText}`);
       }
       cancelResponseBody(fullRes);
-      throw new Error(`${fullRes.status} ${fullRes.statusText}`);
+      throw httpStatusError(fullRes);
     }
     if (fullRes.status !== 200) {
       cancelResponseBody(fullRes);
@@ -531,7 +543,7 @@ export async function fetchWorkspaceBinaryPreview(
       throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
     }
     cancelResponseBody(res);
-    throw new Error(`${res.status} ${res.statusText}`);
+    throw httpStatusError(res);
   }
   const result = await readBoundedBinaryPreviewResponse(res, path, { signal, maxBytes });
   recordResponseEtag(result, res);
@@ -579,7 +591,7 @@ async function fetchFileContentConditional(
     recordResponseEtag(cached, res);
     return cached;
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw httpStatusError(res);
   // Older servers ignore scope; automatic previews must fail closed there.
   if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
     throw new Error("Workspace-constrained file reads are unavailable");
@@ -900,6 +912,10 @@ export function useFileContent(
   // read the workspace from disk — keeps the viewer live while the agent is
   // asleep. `false` only when neither source can answer.
   const serveable = useWorkspaceServeable(serverId);
+  const authPaused = useAuthPollingRecovery(
+    ["file-content", serverId, path],
+    !!serverId && !!path && serveable !== false,
+  );
   const queryClient = useQueryClient();
 
   const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
@@ -939,11 +955,26 @@ export function useFileContent(
       return fetchFileContentConditional(serverId!, path!, { signal, cached });
     },
     enabled: !!serverId && !!path && serveable !== false,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    refetchInterval:
+      visible && !authPaused
+        ? (query) => {
+            const baseInterval = fileContentPollInterval(
+              query.state.data,
+              query.state.status === "error",
+            );
+            if (baseInterval === false) return false;
+            // Deleted-file 404 keeps FILE_CONTENT_FAILING_POLL_MS (30 s); 409/offline back off to 60 s.
+            if (
+              query.state.error instanceof RunnerOfflineError ||
+              isPollingBackoffStatus(query.state.error, [409])
+            ) {
+              return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
+            }
+            return baseInterval;
+          }
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
     structuralSharing: (oldData, newData) => {
       const shared = replaceEqualDeep(oldData, newData);
       propagateResponseEtag(oldData, newData, shared);
@@ -979,6 +1010,10 @@ export function useBinaryFilePreview(
     (sessionStatus === "running" || sessionStatus === "waiting");
   const runnerOnline = useSessionRunnerOnline(serverId);
   const serveable = useWorkspaceServeable(serverId);
+  const authPaused = useAuthPollingRecovery(
+    ["file-binary-preview", serverId, path],
+    !!serverId && !!path && serveable !== false,
+  );
   const queryClient = useQueryClient();
 
   const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
@@ -1022,7 +1057,7 @@ export function useBinaryFilePreview(
       recordResponseEtag(cached, res);
       return cached;
     }
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw httpStatusError(res);
     const data = (await res.json()) as FileContentResponse;
     const contentType = previewMimeTypeForPath(path!, data.content_type);
     const previewKind = resolveBinaryPreviewKind(path!, contentType);
@@ -1077,10 +1112,24 @@ export function useBinaryFilePreview(
     enabled: !!serverId && !!path && serveable !== false,
     staleTime: 5_000,
     gcTime: BINARY_PREVIEW_GC_MS,
-    refetchInterval: visible
-      ? (query) => binaryPreviewPollInterval(query.state.data, query.state.status === "error")
-      : false,
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchInterval:
+      visible && !authPaused
+        ? (query) => {
+            const baseInterval = binaryPreviewPollInterval(
+              query.state.data,
+              query.state.status === "error",
+            );
+            if (baseInterval === false) return false;
+            if (
+              query.state.error instanceof RunnerOfflineError ||
+              isPollingBackoffStatus(query.state.error)
+            ) {
+              return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
+            }
+            return baseInterval;
+          }
+        : false,
+    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
     retry: retryOption,
     structuralSharing: (oldData, newData) => {
       const prev = oldData as BinaryPreviewResponse | undefined;

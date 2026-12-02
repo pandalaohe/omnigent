@@ -1,6 +1,13 @@
+import { useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  errorHttpStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { isTempConvId } from "@/lib/tempConversationId";
 import type { AgentTier, TerminalInfo } from "@/lib/terminals";
 
 export interface LinkedTerminal {
@@ -42,21 +49,39 @@ export function linkedTerminalTarget(id: string): { hostId: string; terminalId: 
 
 export function useLinkedTerminals(sessionId: string | null) {
   const client = useQueryClient();
+  const serverId = isTempConvId(sessionId) ? null : sessionId;
+  const enabled = Boolean(serverId);
+  const queryKey = linkedTerminalsKey(serverId ?? "");
+  const authPaused = useAuthPollingRecovery(queryKey, enabled);
+  const lastHttpStatusRef = useRef<{ id: string | null; status: number | null }>({
+    id: serverId,
+    status: null,
+  });
+  if (lastHttpStatusRef.current.id !== serverId) {
+    lastHttpStatusRef.current = { id: serverId, status: null };
+  }
   return useQuery({
-    queryKey: linkedTerminalsKey(sessionId ?? ""),
-    enabled: Boolean(sessionId),
+    queryKey,
+    enabled,
     retry: false,
     queryFn: async ({ signal }) => {
-      const res = await authenticatedFetch(linkedTerminalsPath(sessionId!), { signal });
+      const res = await authenticatedFetch(linkedTerminalsPath(serverId!), { signal });
+      lastHttpStatusRef.current = { id: serverId, status: res.status };
       if (res.status === 404) return [];
       if (!res.ok) throw await apiErrorFromResponse(res);
       const body = (await res.json()) as { terminals: LinkedTerminal[]; complete: boolean };
       const incoming = body.terminals.map(linkedTerminalInfo);
       if (body.complete) return incoming;
-      const previous = client.getQueryData<TerminalInfo[]>(linkedTerminalsKey(sessionId!)) ?? [];
+      const previous = client.getQueryData<TerminalInfo[]>(linkedTerminalsKey(serverId!)) ?? [];
       return [...new Map([...previous, ...incoming].map((t) => [t.id, t])).values()];
     },
-    refetchInterval: 15_000,
+    refetchInterval:
+      enabled && !authPaused
+        ? (query) => {
+            const status = errorHttpStatus(query.state.error) ?? lastHttpStatusRef.current.status;
+            return status === 404 || status === 409 ? RECOVERABLE_POLL_BACKOFF_MS : 15_000;
+          }
+        : false,
   });
 }
 

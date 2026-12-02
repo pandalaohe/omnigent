@@ -1401,6 +1401,8 @@ async def test_background_title_uses_isolated_pi_process(
         "HARNESS_PI_SKILLS_FILTER": '"none"',
         "HARNESS_PI_CONTEXT_FILES": "false",
         "HARNESS_PI_SYSTEM_PROMPT_MODE": "replace",
+        "HARNESS_PI_PERMISSION_CONTROLLED": "0",
+        "HARNESS_PI_USAGE_REPORTING": "0",
         "OMNIGENT_CLIENT_SURFACE": "unknown",
     }
     assert process_manager.released == [process_key]

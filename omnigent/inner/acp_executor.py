@@ -4936,6 +4936,41 @@ class AcpExecutor(Executor):
 
         return None, None, kind
 
+    def _is_confirmed_bridge_permission_tool(self, params: _AcpJsonObject) -> bool:
+        """Return True when *params* names a confirmed advertised Omnigent MCP bridge alias.
+
+        An empty :attr:`_bridge_tool_aliases` set confirms nothing (so lookalike
+        ``mcp_omnigent_*`` tools from external servers or unadvertised sessions still
+        warn as unclassified). OS-environment tools (``sys_os_*``) are excluded so they
+        always go through local OS command/path classification.
+        """
+        if not self._bridge_tool_aliases:
+            return False
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        call_id = (
+            tool_call.get("toolCallId") if isinstance(tool_call.get("toolCallId"), str) else None
+        )
+        observed = self._permission_calls.get(call_id) if call_id else None
+        raw_name = (
+            tool_call.get("name")
+            or (observed.get("name") if isinstance(observed, dict) else None)
+            or tool_call.get("title")
+            or (self._tool_names.get(call_id) if call_id else None)
+        )
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return False
+        candidate = raw_name.strip()
+        title_match = _AGY_TITLE_TOOL_RE.match(candidate)
+        if title_match is not None:
+            candidate = title_match.group(1)
+        if candidate not in self._bridge_tool_aliases:
+            return False
+        for prefix in _ACP_OMNIGENT_PREFIXES:
+            if candidate.startswith(prefix):
+                tool = candidate.removeprefix(prefix)
+                return bool(tool) and tool not in _ACP_OMNIGENT_OS_KINDS
+        return False
+
     async def _evaluate_tiered_permission(
         self,
         tier: str,
@@ -4997,12 +5032,20 @@ class AcpExecutor(Executor):
 
         if tier in ("auto", "accept-edits"):
             if cls_name is None or cls_args is None:
-                logger.warning(
-                    "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
-                    tier,
-                    tool_name,
-                    kind,
-                )
+                if self._is_confirmed_bridge_permission_tool(params):
+                    logger.debug(
+                        "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
+                        tier,
+                        tool_name,
+                        kind,
+                    )
+                else:
+                    logger.warning(
+                        "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
+                        tier,
+                        tool_name,
+                        kind,
+                    )
                 return True, allow_once, None
             state = HostPermissionState(
                 session_id=self._session_id or "acp",
@@ -6013,6 +6056,23 @@ class AcpExecutor(Executor):
                 else:
                     name = raw_fallback_name
                     result = update.get("content") or update.get("rawOutput")
+                if (
+                    self._is_agy_acp
+                    and status == _TOOL_STATUS_COMPLETED
+                    and result is None
+                    and name
+                    in (
+                        "manage_task",
+                        "update_steps",
+                        "enter_plan_mode",
+                        "exit_plan_mode",
+                    )
+                ):
+                    logger.debug(
+                        "ag-acp ToolCallComplete for %s completed with empty payload",
+                        name,
+                    )
+                    result = ""
                 events.append(
                     ToolCallComplete(
                         name=name,

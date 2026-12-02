@@ -1,4 +1,9 @@
 import { createComment, type Comment } from "./useComments";
+import {
+  errorHttpStatus,
+  RECOVERABLE_POLL_BACKOFF_MS,
+  useAuthPollingRecovery,
+} from "./useAuthPollingPaused";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -445,6 +450,8 @@ export function pullRequestNotFoundReason(
     : "no_os_env";
 }
 
+const pullRequestHttpStatus = new WeakMap<PullRequestInfo, number>();
+
 export async function fetchPullRequestInfo(
   conversationId: string,
   prUrl?: string,
@@ -468,19 +475,23 @@ export async function fetchPullRequestInfo(
     } catch {
       // Non-JSON body — fall back to the generic reason.
     }
-    return normalizePullRequestInfo({
+    const notFound = normalizePullRequestInfo({
       object: "session.github.info",
       available: false,
       reason: pullRequestNotFoundReason(message),
       // The host answered without naming a provider, so none is assumed.
       provider: null,
     });
+    pullRequestHttpStatus.set(notFound, 404);
+    return notFound;
   }
   if (res.status === 503 && (await isRunnerUnavailable503(res))) {
     throw new RunnerOfflineError();
   }
   if (!res.ok) throw await errorFromResponse(res);
-  return normalizePullRequestInfo((await res.json()) as PullRequestInfo);
+  const info = normalizePullRequestInfo((await res.json()) as PullRequestInfo);
+  pullRequestHttpStatus.set(info, res.status);
+  return info;
 }
 
 /** Poll cadence while the panel is open and the GitHub state can still change.
@@ -581,9 +592,11 @@ function usePullRequestQueryContext(rawConversationId: string | undefined) {
   // A `temp:*` id (navigate-first new-chat window) has no server session.
   const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
+  const enabled = !!conversationId && serveable !== false;
+  const authPaused = useAuthPollingRecovery(["github-info", conversationId], enabled);
   // Use the health poll so hovering sidebar rows does not load their session snapshots.
   const retry = useRunnerOfflineRetry(serveable !== false);
-  return { conversationId, enabled: !!conversationId && serveable !== false, retry };
+  return { conversationId, enabled, retry, authPaused };
 }
 
 /** The query key of a session's pull request info, or one of its pull requests' by URL. */
@@ -710,7 +723,7 @@ export function usePullRequestReadPriority(
 }
 
 function pullRequestInfoQueryOptions(
-  { conversationId, enabled, retry }: ReturnType<typeof usePullRequestQueryContext>,
+  { conversationId, enabled, retry, authPaused }: ReturnType<typeof usePullRequestQueryContext>,
   options?: { poll?: boolean | "list" | "linked"; prUrl?: string },
 ) {
   const prUrl = options?.prUrl;
@@ -730,14 +743,31 @@ function pullRequestInfoQueryOptions(
     retryDelay: runnerOfflineRetryDelay,
     staleTime: 30_000,
     gcTime: 30 * 60_000,
-    refetchInterval: options?.poll
-      ? (query) => {
-          const info = query.state.data;
-          if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-          if (options.poll === "list") return computePullRequestPollInterval(info, true);
-          return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
-        }
-      : false,
+    refetchInterval:
+      options?.poll && !authPaused
+        ? (query) => {
+            const info = query.state.data;
+            const baseInterval =
+              options.poll === "linked"
+                ? computeLinkedPullRequestPollInterval(info)
+                : options.poll === "list"
+                  ? computePullRequestPollInterval(info, true)
+                  : info?.tracking_available
+                    ? 10_000
+                    : computePullRequestPollInterval(info);
+            if (baseInterval === false) return false;
+            const infoStatus = info ? (pullRequestHttpStatus.get(info) ?? null) : null;
+            const status = errorHttpStatus(query.state.error) ?? infoStatus;
+            if (
+              query.state.error instanceof RunnerOfflineError ||
+              status === 404 ||
+              status === 409
+            ) {
+              return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
+            }
+            return baseInterval;
+          }
+        : false,
     refetchIntervalInBackground: false,
   });
 }

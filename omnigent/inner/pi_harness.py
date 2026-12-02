@@ -123,6 +123,8 @@ _ENV_GATEWAY_BASE_URLS = "HARNESS_PI_GATEWAY_BASE_URLS"
 _ENV_GATEWAY_OPENAI_WIRE_API = "HARNESS_PI_GATEWAY_OPENAI_WIRE_API"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_PI_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_PI_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
+_ENV_PERMISSION_CONTROLLED = "HARNESS_PI_PERMISSION_CONTROLLED"
+_ENV_USAGE_REPORTING = "HARNESS_PI_USAGE_REPORTING"
 
 # Truthy strings the wrap accepts for boolean env vars. Must
 # match the claude-sdk and codex wraps' parsers for consistency
@@ -217,7 +219,8 @@ def _build_pi_executor() -> Executor:
         skills_filter=_resolve_skills_filter(),
         context_files=_parse_truthy(_ENV_CONTEXT_FILES, default=True),
         system_prompt_mode=os.environ.get(_ENV_SYSTEM_PROMPT_MODE, "append"),
-        permission_controlled=True,
+        permission_controlled=_parse_truthy(_ENV_PERMISSION_CONTROLLED, default=True),
+        usage_reporting=_parse_truthy(_ENV_USAGE_REPORTING, default=True),
     )
 
 
@@ -334,7 +337,8 @@ def create_app() -> FastAPI:
             return await _post_pi_session_usage(bound_session_id, data)
 
         if isinstance(executor, PiExecutor):
-            executor._pi_session_event = report_pi_session_event
+            if executor._usage_reporting:
+                executor._pi_session_event = report_pi_session_event
         return executor
 
     adapter = ExecutorAdapter(executor_factory=build_executor)

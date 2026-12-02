@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode, Ref } from "react";
 
+import { syncAuthConnectionId } from "./authPollingGate.ts";
 import { getBasePath, withBasePath } from "./basePath.ts";
 import { updatesRoutingKey } from "./sessionHost.ts";
 import { clientRoutingKey, SLICE_KEY_HEADER, SLICE_KEY_PARAM } from "./routingKey.ts";
@@ -232,6 +233,7 @@ export function setOmnigentHostConfig(config: OmnigentHostConfig): void {
   if (!config?.fetcher && hostConfig.fetcher) return;
   hostConfig = config ?? {};
   hostConfigGeneration += 1;
+  syncAuthConnectionId(getOmnigentServerIdentity() ?? `__unidentified__:${hostConfigGeneration}`);
 }
 
 export function getOmnigentHostConfig(): OmnigentHostConfig {

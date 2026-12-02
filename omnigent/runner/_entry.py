@@ -13,6 +13,7 @@ import contextlib
 import functools
 import gc
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -2097,6 +2098,67 @@ def create_app(
     return app
 
 
+_WINERROR_CONNRESET = 10054
+
+
+def _is_loopback_endpoint(endpoint: object) -> bool | None:
+    """Return True/False for a ``(host, ...)`` socket endpoint, or None if absent/unparseable."""
+    if not isinstance(endpoint, tuple) or not endpoint or not isinstance(endpoint[0], str):
+        return None
+    host = endpoint[0].split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if address.is_loopback:
+        return True
+    ipv4_mapped = getattr(address, "ipv4_mapped", None)
+    return bool(ipv4_mapped is not None and ipv4_mapped.is_loopback)
+
+
+def _is_expected_windows_loopback_connection_lost(
+    exc: object,
+    callback: object,
+    context: dict[str, object],
+) -> bool:
+    """Match only CPython Windows Proactor ``_call_connection_lost`` WinError 10054 on loopback."""
+    if not isinstance(exc, ConnectionResetError):
+        return False
+    if getattr(exc, "winerror", None) != _WINERROR_CONNRESET:
+        return False
+    if getattr(callback, "__name__", None) != "_call_connection_lost":
+        return False
+    qualname = getattr(callback, "__qualname__", "")
+    if not isinstance(qualname, str) or not qualname.endswith("._call_connection_lost"):
+        return False
+    transport = getattr(callback, "__self__", None) or context.get("transport")
+    module = getattr(callback, "__module__", "") or ""
+    transport_type = type(transport).__name__ if transport is not None else ""
+    if "proactor" not in str(module).lower() and "proactor" not in transport_type.lower():
+        return False
+    if transport is None:
+        return False
+    peername: object = None
+    sockname: object = None
+    get_extra = getattr(transport, "get_extra_info", None)
+    if callable(get_extra):
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            peername = get_extra("peername")
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            sockname = get_extra("sockname")
+    sock = getattr(transport, "_sock", None)
+    if peername is None:
+        getpeername = getattr(sock, "getpeername", None)
+        if callable(getpeername):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                peername = getpeername()
+    if _is_loopback_endpoint(peername) is not True:
+        return False
+    if sockname is not None and _is_loopback_endpoint(sockname) is False:
+        return False
+    return True
+
+
 def _handle_loop_exception(
     loop: asyncio.AbstractEventLoop,  # noqa: ARG001 — asyncio handler signature
     context: dict[str, object],
@@ -2131,6 +2193,10 @@ def _handle_loop_exception(
     )
     if isinstance(exc, asyncio.CancelledError | ConnectionClosedOK):
         _logger.debug("asyncio teardown completed", exc_info=exc, extra=extra)
+    elif isinstance(exc, BaseException) and _is_expected_windows_loopback_connection_lost(
+        exc, callback, context
+    ):
+        _logger.debug("asyncio loopback teardown reset", exc_info=exc, extra=extra)
     elif isinstance(exc, BaseException):
         _logger.error("asyncio callback or task failed", exc_info=exc, extra=extra)
     else:

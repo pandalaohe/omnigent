@@ -896,3 +896,63 @@ def test_main_surfaces_install_command_on_stderr_without_recovery_hint(
     output = stderr.getvalue()
     assert "omnigent[postgres]" in output  # corrective command reaches the terminal
     assert "stale host processes" not in output  # no misleading recovery hint
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["host", "load", "--json"],
+        ["host", "status", "--json"],
+        ["version"],
+    ],
+)
+def test_main_skips_cli_log_for_readonly_status_probes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> None:
+    """Read-only CLI status probes must not spawn single-line ``cli-*.log`` files."""
+    import omnigent.cli as cli
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "cli", lambda **_kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["omnigent", *argv])
+
+    cli.main()
+
+    cli_log_dir = tmp_path / "logs" / "cli"
+    assert not cli_log_dir.exists() or list(cli_log_dir.glob("cli-*.log")) == []
+
+
+def test_main_keeps_cli_log_for_normal_commands_and_preserves_probe_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Negative checks: normal commands still create ``cli-*.log``; probe failures stay loud."""
+    import contextlib
+    import io
+
+    import click
+
+    import omnigent.cli as cli
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    called_with: list[list[str]] = []
+    monkeypatch.setattr(
+        "omnigent.cli_diagnostics.setup_cli_logging",
+        lambda argv: called_with.append(list(argv)),
+    )
+    monkeypatch.setattr(cli, "cli", lambda **_kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["omnigent", "host", "enable"])
+
+    cli.main()
+    assert called_with == [["host", "enable"]]
+
+    # A failing read-only probe still reports its error to stderr and exits non-zero.
+    def _fail_probe(*_args: object, **_kwargs: object) -> None:
+        raise click.ClickException("host load file corrupt")
+
+    monkeypatch.setattr(cli, "cli", _fail_probe)
+    monkeypatch.setattr(sys, "argv", ["omnigent", "host", "load", "--json"])
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr), pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 1
+    assert "host load file corrupt" in stderr.getvalue()

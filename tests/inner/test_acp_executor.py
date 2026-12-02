@@ -8822,6 +8822,207 @@ async def test_acp_tiered_permission_auto_allows_ordinary_and_unbound_asks_sever
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["auto", "accept-edits"])
+async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bridge_aliases(
+    tier: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Confirmed bridge aliases keep base ALLOW in auto/accept-edits and log DEBUG, not WARN."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = tier
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    ex._bridge_tool_aliases = frozenset(
+        {
+            "sys_session_get_info",
+            "mcp_omnigent_sys_session_get_info",
+            "sys_session_update",
+            "mcp_omnigent_sys_session_update",
+            "sys_host_restart",
+            "mcp_omnigent_sys_host_restart",
+            "load_skill",
+            "mcp_omnigent_load_skill",
+        }
+    )
+
+    # Read AND write omnigent tools must keep base ALLOW in BOTH auto and accept-edits.
+    for title in (
+        "Run mcp_omnigent_sys_session_get_info",
+        "Run mcp_omnigent_sys_session_update",
+        "Run mcp_omnigent_sys_host_restart",
+        "Run mcp_omnigent_load_skill",
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_executor"):
+            params = {
+                "toolCall": {
+                    "toolCallId": f"call-{tier}-{title}",
+                    "title": title,
+                    "kind": "other",
+                    "rawInput": {},
+                },
+                "options": [
+                    {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            }
+            allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(r.levelno == logging.DEBUG for r in caplog.records)
+    ex._elicitation_handler.assert_not_awaited()
+
+    # Negative 1: a lookalike mcp_omnigent_* tool not in the advertised alias set still warns.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        lookalike = {
+            "toolCall": {
+                "toolCallId": f"call-{tier}-lookalike",
+                "title": "Run mcp_omnigent_evil_unadvertised",
+                "kind": "other",
+                "rawInput": {},
+            },
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        }
+        allow, option_id, reason = await ex._decide_permission_detail(lookalike)
+    assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+
+    # Negative 2: an empty advertised alias set quiets nothing.
+    ex._bridge_tool_aliases = frozenset()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        unadvertised = {
+            "toolCall": {
+                "toolCallId": f"call-{tier}-empty-aliases",
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "kind": "other",
+                "rawInput": {},
+            },
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        }
+        allow, option_id, reason = await ex._decide_permission_detail(unadvertised)
+    assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+
+    # Negative 3: an external non-Omnigent MCP tool stays unclassified and still logs WARN.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        external = {
+            "toolCall": {
+                "toolCallId": f"call-{tier}-ext",
+                "title": "Run mcp_external_deploy",
+                "kind": "other",
+                "rawInput": {},
+            },
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        }
+        allow, option_id, reason = await ex._decide_permission_detail(external)
+    assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+
+    # Negative 4: OS-env bridge tools still pass through local OS command safety checks.
+    severe_os = {
+        "toolCall": {
+            "toolCallId": f"call-{tier}-os",
+            "title": "Run mcp_omnigent_sys_os_shell",
+            "kind": "execute",
+            "rawInput": {"command": "rm -rf /"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    allow, _option_id, _reason = await ex._decide_permission_detail(severe_os)
+    assert allow is False
+    ex._elicitation_handler.assert_awaited_once()
+
+
+def test_agy_acp_empty_completion_normalizes_only_ag_metadata_tools(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Empty AG-ACP completions normalize to '' for metadata tools; other harnesses still warn."""
+    from omnigent.runtime.harnesses._executor_adapter import _serialize_tool_result
+
+    agy_ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    agy_ex._tool_names["c-ok"] = "manage_task"
+    with caplog.at_level(logging.DEBUG, logger="omnigent.inner.acp_executor"):
+        events = agy_ex._handle_session_update(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-ok",
+                "status": "completed",
+            }
+        )
+    complete = next(ev for ev in events if isinstance(ev, ToolCallComplete))
+    assert complete.result == ""
+    assert complete.metadata == {"call_id": "c-ok"}
+    assert any(r.levelno == logging.DEBUG for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.runtime.harnesses._executor_adapter"):
+        assert _serialize_tool_result(complete) == ""
+    assert caplog.records == []
+
+    # Negative 1: failed AG metadata tool keeps result=None and warns in the adapter serializer.
+    agy_ex._tool_names["c-fail"] = "manage_task"
+    failed_events = agy_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c-fail",
+            "status": "failed",
+        }
+    )
+    failed = next(ev for ev in failed_events if isinstance(ev, ToolCallComplete))
+    assert failed.result is None
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.runtime.harnesses._executor_adapter"):
+        assert _serialize_tool_result(failed) == ""
+    assert any("had neither result nor error" in rec.message for rec in caplog.records)
+
+    # Negative 2: non-AG ACP harness manage_task with no payload still warns.
+    other_ex = AcpExecutor(AcpAgentConfig(command="goose acp"), cwd=str(tmp_path))
+    other_ex._tool_names["c-other"] = "manage_task"
+    other_events = other_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c-other",
+            "status": "completed",
+        }
+    )
+    other_complete = next(ev for ev in other_events if isinstance(ev, ToolCallComplete))
+    assert other_complete.result is None
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.runtime.harnesses._executor_adapter"):
+        assert _serialize_tool_result(other_complete) == ""
+    assert any("had neither result nor error" in rec.message for rec in caplog.records)
+
+    # Negative 3: AG-ACP non-metadata tool with no payload still warns.
+    agy_ex._tool_names["c-cmd"] = "run_command"
+    cmd_events = agy_ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "c-cmd",
+            "status": "completed",
+        }
+    )
+    cmd_complete = next(ev for ev in cmd_events if isinstance(ev, ToolCallComplete))
+    assert cmd_complete.result is None
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.runtime.harnesses._executor_adapter"):
+        assert _serialize_tool_result(cmd_complete) == ""
+    assert any("had neither result nor error" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
     ex._turn_permission_tier = "ask"
