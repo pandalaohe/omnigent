@@ -2611,6 +2611,8 @@ class AcpExecutor(Executor):
         self._load_supported: bool = False
         self._native_system_prompt_append: bool = False
         self._native_system_prompt_sent: bool = False
+        self._browser_guidance_sent: bool = False
+        self._panel_guidance_sent: bool = False
         self._replaying_load: bool = False
         self._last_session_title: str | None = None
         self._pending_auto_title: str | None = None
@@ -3619,6 +3621,79 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id, timeout=rpc_timeout)
         return await self._rpc(method, params, timeout=rpc_timeout)
 
+    def _has_advertised_browser_tools(self) -> bool:
+        """Whether the live post-fit Omnigent MCP relay advertises any ``browser_*`` tool."""
+        names = self._mcp.advertised_tool_names
+        return bool(names and any(name.startswith("browser_") for name in names))
+
+    def _has_advertised_panel_tool(self) -> bool:
+        """Whether the live post-fit Omnigent MCP relay advertises ``open_in_panel``."""
+        names = self._mcp.advertised_tool_names
+        return bool(names and "open_in_panel" in names)
+
+    def _effective_system_prompt(
+        self,
+        system_prompt: str,
+        *,
+        instruction_parts: Sequence[Any] | None = None,
+    ) -> tuple[str, bool, bool]:
+        """Gate generated browser and panel guidance on the post-fit advertised catalog.
+
+        When structured ``instruction_parts`` are carried, only generated
+        framework guidance parts are filtered/latched so authored paragraphs
+        containing identical wording are never stripped.
+
+        :returns: ``(effective_prompt, carries_browser, carries_panel)``.
+        """
+        from omnigent.runtime.prompt import (
+            EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+            EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+            PANEL_FILE_REVIEW_INSTRUCTION,
+            filter_guidance_parts,
+        )
+
+        has_browser = self._has_advertised_browser_tools()
+        has_panel = self._has_advertised_panel_tool()
+        if instruction_parts is not None:
+            filtered, carries_browser, carries_panel = filter_guidance_parts(
+                instruction_parts,
+                has_browser=has_browser,
+                has_panel=has_panel,
+            )
+            effective = "\n\n".join(part.text for part in filtered if part.text is not None)
+            return effective, carries_browser, carries_panel
+
+        if not system_prompt:
+            return system_prompt, False, False
+        if has_browser and has_panel:
+            return (
+                system_prompt,
+                EMBEDDED_BROWSER_ONLY_INSTRUCTION in system_prompt,
+                PANEL_FILE_REVIEW_INSTRUCTION in system_prompt,
+            )
+
+        rewritten: list[str] = []
+        changed = False
+        for part in system_prompt.split("\n\n"):
+            if part == EMBEDDED_BROWSER_PRIORITY_INSTRUCTION:
+                changed = True
+                if has_browser:
+                    rewritten.append(EMBEDDED_BROWSER_ONLY_INSTRUCTION)
+                elif has_panel:
+                    rewritten.append(PANEL_FILE_REVIEW_INSTRUCTION)
+            elif (part == EMBEDDED_BROWSER_ONLY_INSTRUCTION and not has_browser) or (
+                part == PANEL_FILE_REVIEW_INSTRUCTION and not has_panel
+            ):
+                changed = True
+            else:
+                rewritten.append(part)
+        effective = "\n\n".join(rewritten) if changed else system_prompt
+        return (
+            effective,
+            EMBEDDED_BROWSER_ONLY_INSTRUCTION in effective,
+            PANEL_FILE_REVIEW_INSTRUCTION in effective,
+        )
+
     def _session_system_prompt_meta(self, system_prompt: str) -> _AcpJsonObject | None:
         """Build native ``_meta`` system-prompt append payload when advertised."""
         if (
@@ -3678,6 +3753,7 @@ class AcpExecutor(Executor):
         *,
         resume_session_id: str | None = None,
         system_prompt: str = "",
+        instruction_parts: Sequence[Any] | None = None,
     ) -> str:
         if self._session_id is not None:
             return self._session_id
@@ -3687,6 +3763,7 @@ class AcpExecutor(Executor):
                 attempt,
                 resume_session_id=resume_session_id,
                 system_prompt=system_prompt,
+                instruction_parts=instruction_parts,
             )
         except BaseException:
             self._context_source.failed(attempt)
@@ -3698,6 +3775,7 @@ class AcpExecutor(Executor):
         *,
         resume_session_id: str | None = None,
         system_prompt: str = "",
+        instruction_parts: Sequence[Any] | None = None,
     ) -> str:
         """Reattach (``session/resume`` or ``session/load``) or create an ACP session.
 
@@ -3709,7 +3787,13 @@ class AcpExecutor(Executor):
             return self._session_id
 
         mcp_servers = self._session_mcp_servers()
-        sp_meta = self._session_system_prompt_meta(system_prompt)
+        effective_system_prompt, sp_has_browser, sp_has_panel = self._effective_system_prompt(
+            system_prompt,
+            instruction_parts=instruction_parts,
+        )
+        sp_meta = self._session_system_prompt_meta(effective_system_prompt)
+        sp_carries_browser_guidance = sp_meta is not None and sp_has_browser
+        sp_carries_panel_guidance = sp_meta is not None and sp_has_panel
         candidate_id = resume_session_id or self._last_session_id
 
         if candidate_id:
@@ -3761,6 +3845,10 @@ class AcpExecutor(Executor):
                     self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
+                    if sp_carries_browser_guidance:
+                        self._browser_guidance_sent = True
+                    if sp_carries_panel_guidance:
+                        self._panel_guidance_sent = True
                     return session_id
                 logger.info(
                     "acp[%s] session/resume failed for %s (%s); trying fallback",
@@ -3819,6 +3907,10 @@ class AcpExecutor(Executor):
                     self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
+                    if sp_carries_browser_guidance:
+                        self._browser_guidance_sent = True
+                    if sp_carries_panel_guidance:
+                        self._panel_guidance_sent = True
                     return session_id
                 logger.info(
                     "acp[%s] session/load failed for %s (%s); falling back to cold session/new",
@@ -3864,6 +3956,10 @@ class AcpExecutor(Executor):
             method=_AGENT_METHOD_SESSION_NEW,
         )
         self._native_system_prompt_sent = sp_meta is not None
+        if sp_carries_browser_guidance:
+            self._browser_guidance_sent = True
+        if sp_carries_panel_guidance:
+            self._panel_guidance_sent = True
         return session_id
 
     def _note_session_models(self, models: object) -> None:
@@ -5825,6 +5921,8 @@ class AcpExecutor(Executor):
         self._model_options = []
         self._system_prompt_sent = False
         self._native_system_prompt_sent = False
+        self._browser_guidance_sent = False
+        self._panel_guidance_sent = False
         self._replaying_load = False
         self._last_session_title = None
         self._pending_auto_title = None
@@ -7255,6 +7353,13 @@ class AcpExecutor(Executor):
         When ``omnigent_mcp`` is ``False`` the relay is disabled, so the schemas
         serve no purpose and are discarded immediately rather than stored.
         """
+        from omnigent.runtime.prompt import deserialize_instruction_parts
+
+        parsed_instruction_parts = (
+            deserialize_instruction_parts(config.extra.get("instruction_parts"))
+            if config is not None
+            else None
+        )
         # Only keep builtin tools when the relay is enabled — they exist solely
         # to back the MCP relay. Storing them when the relay is disabled would
         # let stale data accidentally reach the session/prompt path (#4917).
@@ -7280,6 +7385,7 @@ class AcpExecutor(Executor):
                     session_id = await self._ensure_session(
                         resume_session_id=resume_session_id,
                         system_prompt=system_prompt,
+                        instruction_parts=parsed_instruction_parts,
                     )
             finally:
                 self._initialization_deadline = None
@@ -7474,6 +7580,7 @@ class AcpExecutor(Executor):
         # thread. A ``/model`` switch no longer respawns — it reconfigures the
         # live session (see ``_apply_model_override``) — so it never reaches here.
         fresh_context_parts: list[str] = []
+        has_history_prefix = False
         if (
             not is_compact_turn
             and fresh_session
@@ -7483,6 +7590,7 @@ class AcpExecutor(Executor):
             history_prefix = self._history_prefix(messages[:latest_user_idx])
             if history_prefix:
                 fresh_context_parts.append(history_prefix)
+                has_history_prefix = True
 
         # ACP has no system-prompt field. When inject_system_prompt is enabled
         # (the default), fold the Omnigent system prompt into the first turn so
@@ -7490,39 +7598,73 @@ class AcpExecutor(Executor):
         # Pi forks like omp that fully own their own system prompt), skip the
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
+        from omnigent.runtime.prompt import (
+            EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+            EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+            PANEL_FILE_REVIEW_INSTRUCTION,
+        )
+
+        effective_system_prompt, effective_has_browser, effective_has_panel = (
+            self._effective_system_prompt(
+                system_prompt,
+                instruction_parts=parsed_instruction_parts,
+            )
+        )
+        sending_browser_guidance = False
+        sending_panel_guidance = False
         if not is_compact_turn and fresh_session:
             if (
-                system_prompt
+                effective_system_prompt
                 and self._config.inject_system_prompt
                 and not self._native_system_prompt_sent
             ):
-                fresh_context_parts.insert(0, system_prompt)
+                fresh_context_parts.insert(0, effective_system_prompt)
+                sending_browser_guidance = effective_has_browser
+                sending_panel_guidance = effective_has_panel
             self._system_prompt_sent = True
-
-        if not is_compact_turn and fresh_context_parts and not is_advertised_command:
-            if len(fresh_context_parts) == 2:
-                joined_prefix = f"{fresh_context_parts[0]}\n\n{fresh_context_parts[1]}"
-                user_text = f"{joined_prefix}\n\nuser: {user_text}" if user_text else joined_prefix
-            elif (
-                latest_user_idx is not None
-                and latest_user_idx > 0
-                and not (
-                    system_prompt
-                    and self._config.inject_system_prompt
-                    and not self._native_system_prompt_sent
+        elif not is_compact_turn and self._config.inject_system_prompt:
+            # A live ACP session that started without browser_* or open_in_panel
+            # receives the corresponding guidance once on the first turn those
+            # tools appear in the post-fit advertised catalog.
+            if parsed_instruction_parts is not None:
+                eligible_browser = any(
+                    p.generated_guidance in {"browser", "browser_panel"}
+                    for p in parsed_instruction_parts
                 )
-            ):
-                user_text = (
-                    f"{fresh_context_parts[0]}\n\nuser: {user_text}"
-                    if user_text
-                    else fresh_context_parts[0]
+                eligible_panel = any(
+                    p.generated_guidance in {"panel", "browser_panel"}
+                    for p in parsed_instruction_parts
                 )
             else:
-                user_text = (
-                    f"{fresh_context_parts[0]}\n\n{user_text}"
-                    if user_text
-                    else fresh_context_parts[0]
-                )
+                eligible_browser = EMBEDDED_BROWSER_ONLY_INSTRUCTION in system_prompt
+                eligible_panel = PANEL_FILE_REVIEW_INSTRUCTION in system_prompt
+            need_browser = (
+                not self._browser_guidance_sent
+                and self._has_advertised_browser_tools()
+                and eligible_browser
+            )
+            need_panel = (
+                not self._panel_guidance_sent
+                and self._has_advertised_panel_tool()
+                and eligible_panel
+            )
+            if need_browser and need_panel:
+                fresh_context_parts.insert(0, EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
+                sending_browser_guidance = True
+                sending_panel_guidance = True
+            elif need_browser:
+                fresh_context_parts.insert(0, EMBEDDED_BROWSER_ONLY_INSTRUCTION)
+                sending_browser_guidance = True
+            elif need_panel:
+                fresh_context_parts.insert(0, PANEL_FILE_REVIEW_INSTRUCTION)
+                sending_panel_guidance = True
+
+        if not is_compact_turn and fresh_context_parts and not is_advertised_command:
+            joined_prefix = "\n\n".join(fresh_context_parts)
+            if has_history_prefix:
+                user_text = f"{joined_prefix}\n\nuser: {user_text}" if user_text else joined_prefix
+            else:
+                user_text = f"{joined_prefix}\n\n{user_text}" if user_text else joined_prefix
 
         if is_compact_turn:
             prompt_blocks = [{"type": "text", "text": compact_command or "/compact"}]
@@ -7645,6 +7787,10 @@ class AcpExecutor(Executor):
                     },
                 }
             )
+            if sending_browser_guidance:
+                self._browser_guidance_sent = True
+            if sending_panel_guidance:
+                self._panel_guidance_sent = True
 
             opening_settled()
             tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)

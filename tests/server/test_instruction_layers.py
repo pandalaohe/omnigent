@@ -94,14 +94,187 @@ async def test_session_choice_line_is_injected_with_blank_parent_layer(instructi
     route = InstructionRoute(
         "host-a", "codex", "codex-native", AgentSpec(spec_version=1, spawn=True)
     )
-    text = route_session_text(
-        instructions, route, has_parent=False, choice_line=line + " Quota: account-a low 7d 4%."
-    )
-    assert text.count("Session choice is on:") == 1
+    text = route_session_text(instructions, route, has_parent=False, choice_line=line)
+    assert text.count("Session choice:") == 1
     assert "work_type=<design|implementation>" in text
-    assert "design: Visual work." in text
-    assert "implementation:" not in text
-    assert "Quota: account-a low 7d 4%." in text
+    assert "Design: design=new direction." in text
+    assert "Build: implementation=approved work." in text
+    assert "Visual work." not in text
+    assert "Scoped limits:" not in text
+    assert "Quota:" not in text
+
+
+def test_generated_choice_hint_covers_nine_live_ids_within_budget():
+    from omnigent.server.session_choice import generated_line, parse_session_choice
+
+    ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+    ]
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [
+                {"id": work_id, "label": work_id, "definition": "verbose routing prose"}
+                for work_id in ids
+            ],
+        }
+    )
+    line = generated_line(settings)
+    assert len(line) == 592
+    assert "|".join(ids) in line
+    assert "verbose routing prose" not in line
+    for fragment in (
+        "Design: design=new direction, small-design=one slice.",
+        "Build: implementation=approved work, mechanical=specified fix.",
+        "Investigate: debug=unknown defect, research=open investigation/audit.",
+        "Review: review=code.",
+        "Create: writing=prose.",
+        "Security: security=audits/testing.",
+    ):
+        assert fragment in line
+
+
+def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
+    import random
+
+    from omnigent.server.session_choice import generated_line, parse_session_choice
+
+    long_ids = [f"work-type-long-identifier-{i:02d}-xyz" for i in range(24)]
+    assert all(len(work_id) == 32 for work_id in long_ids)
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": work_id, "label": work_id} for work_id in long_ids],
+        }
+    )
+    line = generated_line(settings)
+    assert len(line) <= 600
+    assert "sys_session_choice_read" in line
+    marker_start = line.index("work_type=<") + len("work_type=<")
+    marker_end = line.index(">", marker_start)
+    rendered_tokens = line[marker_start:marker_end].split("|")
+    assert rendered_tokens[-1] == "..."
+    assert len(rendered_tokens) > 1
+    assert all(token in long_ids for token in rendered_tokens[:-1])
+
+    # Boundary case where full_header + FULL_TAIL == 600 but group hint overflows
+    # into MORE_TAIL (1 char longer): must reserve MORE_TAIL before taking group branch.
+    boundary_ids = [
+        "design",
+        *[f"boundary-work-type-id-num-{i:02d}-xyz" for i in range(10)],
+        "boundary-tail-21chars",
+    ]
+    assert all(len(work_id) == 32 for work_id in boundary_ids[1:-1])
+    assert len(boundary_ids[-1]) == 21
+    boundary_line = generated_line(
+        parse_session_choice(
+            {
+                "enabled": True,
+                "workTypes": [{"id": work_id, "label": work_id} for work_id in boundary_ids],
+            }
+        )
+    )
+    assert len(boundary_line) <= 600
+    assert "sys_session_choice_read" in boundary_line
+
+    mixed_ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+        *[f"custom-work-type-long-id-{i:02d}-abcd" for i in range(15)],
+    ]
+    mixed_settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": work_id, "label": work_id} for work_id in mixed_ids],
+        }
+    )
+    mixed_line = generated_line(mixed_settings)
+    assert len(mixed_line) <= 600
+    assert "sys_session_choice_read" in mixed_line
+
+    # Randomized configurations across 1..24 work types and lengths 1..32 stay <= 600 chars.
+    known_ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+    ]
+    rng = random.Random(26019)
+    for case_idx in range(200):
+        count = rng.randint(1, 24)
+        ids: list[str] = []
+        seen: set[str] = set()
+        for slot in range(count):
+            if rng.random() < 0.3:
+                candidate = rng.choice(known_ids)
+                if candidate not in seen:
+                    ids.append(candidate)
+                    seen.add(candidate)
+                    continue
+            length = rng.randint(1, 32)
+            prefix = f"t{case_idx % 10}{slot:02d}"
+            if length <= len(prefix):
+                candidate = (
+                    f"{chr(ord('a') + (slot % 26))}{''.join(rng.choices('abc012', k=length - 1))}"
+                )
+            else:
+                candidate = prefix + "-" + "x" * (length - len(prefix) - 1)
+            candidate = candidate[:length].rstrip("-") or "a"
+            if candidate not in seen:
+                ids.append(candidate)
+                seen.add(candidate)
+        if not ids:
+            ids = ["work"]
+        rand_line = generated_line(
+            parse_session_choice(
+                {
+                    "enabled": True,
+                    "workTypes": [{"id": work_id, "label": work_id} for work_id in ids],
+                }
+            )
+        )
+        assert len(rand_line) <= 600, f"case {case_idx} exceeded 600 ({len(rand_line)}): {ids}"
+        assert "sys_session_choice_read" in rand_line
+
+
+@pytest.mark.asyncio
+async def test_child_create_refusal_suppresses_choice_even_with_spawn_spec(instructions):
+    from omnigent.server.instruction_layers import InstructionRoute, route_session_text
+
+    resolver = Mock(return_value="Session choice: should not be sent")
+    child = conversation(parent_conversation_id="parent")
+    text = await session_instructions_text(child, session_choice_resolver=resolver)
+    assert text == "S\n\nA\n\nH\n\nChild"
+    resolver.assert_not_called()
+    route = InstructionRoute(
+        "host-a", "codex", "codex-native", AgentSpec(spec_version=1, spawn=True)
+    )
+    assert (
+        route_session_text(
+            instructions, route, has_parent=True, choice_line="Session choice: should not be sent"
+        )
+        == "S\n\nA\n\nH\n\nChild"
+    )
 
 
 @pytest.mark.asyncio

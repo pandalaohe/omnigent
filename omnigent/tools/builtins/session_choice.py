@@ -74,16 +74,17 @@ class SysSessionChoiceReadTool(_ChoiceTool):
 class SysSessionChoiceUpdateTool(_ChoiceTool):
     tool_name = "sys_session_choice_update"
     tool_description = (
-        "Replace the session choice document after reading it. Pass expected_revision; "
-        "stale saves return 409. Null clears the document. Requires user approval by default. "
-        "In schemaVersion 2, each limitRules entry accepts either single-scope "
-        "{id, agent, host?, model?, maxRunning?, reserve?, reserveExempt?} or multi-member "
-        "{id, members: [{agent, host?, model?}, ...], maxRunning?} (1..n exact scopes; "
-        "maxRunning caps the summed running child sessions across all members; every matching cap "
-        "holds and the tightest decides; reserve and reserveExempt are refused on multi-member "
-        "rules). Any preset or row link may also carry optional permissionTier "
-        "(ask | plan | accept-edits | auto), used when sys_session_create omits permission_tier "
-        "and validated like an explicit tier (absent uses the host default)."
+        "Replace the session choice document after reading it. Pass "
+        "expected_revision; stale saves return 409. Null clears it. Requires "
+        "user approval by default. Schema v2 limitRules accepts single-scope "
+        "{id, agent, host?, model?, maxRunning?, reserve?, reserveExempt?} or "
+        "multi-member {id, members: [{agent, host?, model?}, ...], maxRunning?}. "
+        "Multi-member maxRunning sums running children across all members; "
+        "every matching cap holds and the tightest wins. reserve/reserveExempt "
+        "are single-scope only. Links may carry permissionTier (ask | plan | "
+        "accept-edits | auto), used when create omits permission_tier and "
+        "validated like an explicit tier. conversion_proof is fresh preview "
+        "metadata, never write authorization."
     )
     properties = {
         "settings": {

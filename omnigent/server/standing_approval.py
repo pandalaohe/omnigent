@@ -266,7 +266,7 @@ class StandingApprovalService:
             conversation = parent
         return conversation
 
-    def resolve(self, conversation: Conversation) -> StandingApproval:
+    def _resolve(self, conversation: Conversation, *, persist: bool) -> StandingApproval:
         root = self.root(conversation)
         raw = _record_text(root.labels)
         if raw is not None:
@@ -288,10 +288,10 @@ class StandingApprovalService:
         if predecessor_id and (prepared or receipt is not None):
             if predecessor is None:
                 raise ValueError("standing approval predecessor no longer exists")
-            initial = deepcopy(self.resolve(predecessor))
-            if receipt is None:
-                # Prepared successors may initialize before the source is frozen.
-                # Read through until succession locks the predecessor's final pass.
+            initial = deepcopy(self._resolve(predecessor, persist=persist))
+            if receipt is None or not persist:
+                # Prepared successors may initialize before the source is frozen,
+                # and read-only previews never materialize labels.
                 return initial
             op, source = "carry", predecessor_id
         else:
@@ -329,13 +329,28 @@ class StandingApprovalService:
         initial["events"].append(
             {"op": op, "kinds": list(initial["kinds"]), "source": source, "at": int(time.time())}
         )
+        if not persist:
+            return initial
         return mutate_standing_approval(self.store, root.id, lambda current: current or initial)
+
+    def resolve(self, conversation: Conversation) -> StandingApproval:
+        return self._resolve(conversation, persist=True)
+
+    def preview_resolve(self, conversation: Conversation) -> StandingApproval:
+        """Project the session's effective standing approval without writing labels."""
+        return self._resolve(conversation, persist=False)
 
     def line(self, conversation: Conversation) -> str:
         return standing_approval_line(self.resolve(conversation))
 
+    def preview_line(self, conversation: Conversation) -> str:
+        """Render the standing-approval line without persisting initial labels."""
+        return standing_approval_line(self.preview_resolve(conversation))
+
     def first_message(
-        self, conversation: Conversation, body: SessionEventInput
+        self,
+        conversation: Conversation,
+        body: SessionEventInput,
     ) -> SessionEventInput:
         if (
             conversation.parent_conversation_id is None

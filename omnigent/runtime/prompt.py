@@ -126,8 +126,8 @@ WORKTREE_INSTRUCTION = (
     "{worktree}: make code changes, run git and tests there."
 )
 
-# Prefer the user-visible embedded browser; retain the file-review surface.
-EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
+# Prefer the user-visible embedded browser when ``browser_*`` tools are advertised.
+EMBEDDED_BROWSER_ONLY_INSTRUCTION = (
     "Embedded browser: the browser_navigate / browser_snapshot / "
     "browser_click / browser_type / browser_screenshot tools drive the "
     "Omnigent app's embedded browser pane, which the user can watch "
@@ -137,8 +137,17 @@ EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
     "or launching a separate browser) so the user sees the page as you "
     "work. Fall back to other web tooling only when the embedded browser "
     "is unavailable (its tools fail because no Omnigent app window is "
-    "attached) or for non-interactive bulk fetching. Show files the user "
-    "should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+    "attached) or for non-interactive bulk fetching."
+)
+
+# Direct user-readable files to the right panel when ``open_in_panel`` is advertised.
+PANEL_FILE_REVIEW_INSTRUCTION = (
+    "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+)
+
+# Combined text emitted when both ``browser_*`` and ``open_in_panel`` are advertised.
+EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
+    f"{EMBEDDED_BROWSER_ONLY_INSTRUCTION} {PANEL_FILE_REVIEW_INSTRUCTION}"
 )
 
 WORKSPACE_IMAGE_INSTRUCTION = (
@@ -149,7 +158,92 @@ WORKSPACE_IMAGE_INSTRUCTION = (
 )
 
 
-def _framework_instructions_for(spec: AgentSpec, *, has_parent: bool = False) -> list[str]:
+def _tool_schema_name(schema: dict[str, Any]) -> str | None:
+    function = schema.get("function")
+    name = function.get("name") if isinstance(function, dict) else None
+    if name is None:
+        name = schema.get("name")
+    return name if isinstance(name, str) else None
+
+
+def _browser_tools_advertised(tool_schemas: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        (name := _tool_schema_name(schema)) is not None and name.startswith("browser_")
+        for schema in tool_schemas
+    )
+
+
+def _panel_tools_advertised(tool_schemas: Sequence[dict[str, Any]]) -> bool:
+    return any(_tool_schema_name(schema) == "open_in_panel" for schema in tool_schemas)
+
+
+def opencode_startup_tool_schemas(spec: AgentSpec) -> list[dict[str, Any]]:
+    """Tool schemas OpenCode's Omnigent relay advertises at session startup."""
+    schemas: list[dict[str, Any]] = [
+        {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}
+    ]
+    if spec.tool_groups.browser:
+        schemas.append(
+            {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}
+        )
+    return schemas
+
+
+def _framework_instruction_parts_for(
+    spec: AgentSpec,
+    *,
+    has_parent: bool = False,
+    browser_tools_advertised: bool = False,
+    panel_tools_advertised: bool = False,
+) -> list[InstructionPart]:
+    """Build spec-level framework parts, tagging generated browser/panel guidance."""
+    parts: list[InstructionPart] = []
+    # _child_session_create_refusal blocks spawn-only children; declared
+    # agents and web_fetch still dispatch through the inbox.
+    spawn_only_child = (
+        has_parent
+        and not spec.tools.agents
+        and not any(entry.name == "web_fetch" for entry in spec.tools.builtins)
+    )
+    if spec_dispatches_subagents(spec) and not spawn_only_child:
+        parts.append(InstructionPart("framework", SUBAGENT_WAKE_NOTICE_INSTRUCTION))
+    browser_ok = bool(spec.tool_groups.browser and browser_tools_advertised)
+    panel_ok = bool(panel_tools_advertised)
+    if browser_ok and panel_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+                generated_guidance="browser_panel",
+            )
+        )
+    elif browser_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+                generated_guidance="browser",
+            )
+        )
+    elif panel_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                PANEL_FILE_REVIEW_INSTRUCTION,
+                generated_guidance="panel",
+            )
+        )
+    parts.append(InstructionPart("framework", WORKSPACE_IMAGE_INSTRUCTION))
+    return parts
+
+
+def _framework_instructions_for(
+    spec: AgentSpec,
+    *,
+    has_parent: bool = False,
+    browser_tools_advertised: bool = False,
+    panel_tools_advertised: bool = False,
+) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
 
@@ -160,27 +254,23 @@ def _framework_instructions_for(spec: AgentSpec, *, has_parent: bool = False) ->
     ``ToolManager._register_async_inbox_tools`` keeps the inbox drain.
 
     The embedded-browser priority guidance follows the ``browser_*``
-    registration gate (``ToolManager._register_browser_tools``): every
-    agent unless the spec sets ``tool_groups.browser: false``, in which
-    case the prompt must not steer the model toward tools it lacks.
+    registration gate (``ToolManager._register_browser_tools``) and whether a
+    ``browser_*`` tool is advertised; the right-panel file-review sentence
+    follows whether ``open_in_panel`` is advertised.
 
     :param spec: The parsed AgentSpec.
     :returns: The applicable spec-level framework instructions.
     """
-    instructions: list[str] = []
-    # _child_session_create_refusal blocks spawn-only children; declared
-    # agents and web_fetch still dispatch through the inbox.
-    spawn_only_child = (
-        has_parent
-        and not spec.tools.agents
-        and not any(entry.name == "web_fetch" for entry in spec.tools.builtins)
-    )
-    if spec_dispatches_subagents(spec) and not spawn_only_child:
-        instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
-    if spec.tool_groups.browser:
-        instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
-    instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
-    return instructions
+    return [
+        part.text
+        for part in _framework_instruction_parts_for(
+            spec,
+            has_parent=has_parent,
+            browser_tools_advertised=browser_tools_advertised,
+            panel_tools_advertised=panel_tools_advertised,
+        )
+        if part.text is not None
+    ]
 
 
 def append_framework_instructions(
@@ -212,6 +302,100 @@ class InstructionPart:
 
     kind: str
     text: str | None
+    generated_guidance: str | None = None
+
+
+def filter_guidance_parts(
+    parts: Sequence[InstructionPart],
+    *,
+    has_browser: bool,
+    has_panel: bool,
+) -> tuple[list[InstructionPart], bool, bool]:
+    """Filter only generated browser/panel guidance parts; never touch authored text.
+
+    :returns: ``(filtered_parts, carries_browser, carries_panel)``.
+    """
+    filtered: list[InstructionPart] = []
+    carries_browser = False
+    carries_panel = False
+    for part in parts:
+        tag = part.generated_guidance
+        if tag == "browser_panel":
+            if has_browser and has_panel:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+                        generated_guidance="browser_panel",
+                    )
+                )
+                carries_browser = True
+                carries_panel = True
+            elif has_browser:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+                        generated_guidance="browser",
+                    )
+                )
+                carries_browser = True
+            elif has_panel:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        PANEL_FILE_REVIEW_INSTRUCTION,
+                        generated_guidance="panel",
+                    )
+                )
+                carries_panel = True
+        elif tag == "browser":
+            if has_browser:
+                filtered.append(part)
+                carries_browser = True
+        elif tag == "panel":
+            if has_panel:
+                filtered.append(part)
+                carries_panel = True
+        else:
+            filtered.append(part)
+    return filtered, carries_browser, carries_panel
+
+
+def serialize_instruction_parts(parts: Sequence[InstructionPart]) -> list[dict[str, Any]]:
+    """Serialize concrete ``InstructionPart`` items for runner-to-harness transport."""
+    return [
+        {
+            "kind": part.kind,
+            "text": part.text,
+            **(
+                {"generated_guidance": part.generated_guidance}
+                if part.generated_guidance is not None
+                else {}
+            ),
+        }
+        for part in parts
+        if part.text is not None
+    ]
+
+
+def deserialize_instruction_parts(raw: object) -> list[InstructionPart] | None:
+    """Parse serialized instruction parts back into ``InstructionPart`` instances."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    parsed: list[InstructionPart] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("kind")
+        text = item.get("text")
+        tag = item.get("generated_guidance")
+        if not isinstance(kind, str) or not isinstance(text, str):
+            return None
+        if tag is not None and not isinstance(tag, str):
+            return None
+        parsed.append(InstructionPart(kind, text, generated_guidance=tag))
+    return parsed
 
 
 def instruction_parts(
@@ -248,9 +432,11 @@ def instruction_parts(
     if not parts and fallback:
         parts.append(InstructionPart("author", "You are a helpful assistant."))
     for part in [
-        *(
-            InstructionPart("framework", text)
-            for text in _framework_instructions_for(spec, has_parent=has_parent)
+        *_framework_instruction_parts_for(
+            spec,
+            has_parent=has_parent,
+            browser_tools_advertised=_browser_tools_advertised(tool_schemas),
+            panel_tools_advertised=_panel_tools_advertised(tool_schemas),
         ),
         *(
             part if isinstance(part, InstructionPart) else InstructionPart("framework", part)
@@ -260,7 +446,13 @@ def instruction_parts(
         if part.text is None:
             parts.append(part)
         elif part.text.strip():
-            parts.append(InstructionPart(part.kind, part.text.strip()))
+            parts.append(
+                InstructionPart(
+                    part.kind,
+                    part.text.strip(),
+                    generated_guidance=part.generated_guidance,
+                )
+            )
     return parts
 
 
@@ -496,6 +688,8 @@ def native_startup_instruction_parts(
     *,
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
+    browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> list[InstructionPart]:
     """Keep native startup whitespace and framework ordering for delivery and preview."""
     parts: list[InstructionPart] = []
@@ -504,8 +698,18 @@ def native_startup_instruction_parts(
         if author:
             parts.append(InstructionPart("author", author))
         parts.extend(
-            InstructionPart("framework", text)
-            for text in _framework_instructions_for(spec, has_parent=has_parent)
+            _framework_instruction_parts_for(
+                spec,
+                has_parent=has_parent,
+                browser_tools_advertised=(
+                    spec.tool_groups.browser
+                    if browser_tools_advertised is None
+                    else browser_tools_advertised
+                ),
+                panel_tools_advertised=(
+                    True if panel_tools_advertised is None else panel_tools_advertised
+                ),
+            )
         )
     else:
         parts.append(InstructionPart("framework", WORKSPACE_IMAGE_INSTRUCTION))
@@ -525,6 +729,8 @@ def native_startup_instructions(
     global_instructions: str | None = None,
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
+    browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> str | None:
     """Compose the text a native harness's startup channel carries for ``spec``.
 
@@ -550,6 +756,8 @@ def native_startup_instructions(
                 [InstructionPart("user_layers", global_instructions)],
                 has_parent=has_parent,
                 peer_messaging_enabled=peer_messaging_enabled,
+                browser_tools_advertised=browser_tools_advertised,
+                panel_tools_advertised=panel_tools_advertised,
             )
             if part.text is not None
         )

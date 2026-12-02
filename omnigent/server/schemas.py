@@ -1517,6 +1517,7 @@ class CreateResponseRequest(BaseModel):
     background: bool = False
     store: bool = True
     instructions: str | None = None
+    instruction_parts: list[dict[str, Any]] | None = None
     previous_response_id: str | None = None
     # Correlation id for a mid-turn injection (RUNNER_MESSAGE_INGEST.md
     # Part B). Stamped by the runner when it forwards a buffered message

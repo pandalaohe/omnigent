@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.runtime.instruction_layers import (
     compose_role,
@@ -13,11 +14,14 @@ from omnigent.runtime.instruction_layers import (
     select_role_layers,
 )
 from omnigent.runtime.prompt import (
+    WORKSPACE_IMAGE_INSTRUCTION,
     InstructionPart,
     instruction_parts,
     native_startup_instruction_parts,
+    opencode_startup_tool_schemas,
     session_instruction_parts,
 )
+from omnigent.runtime.workflow import resolve_acp_flags
 from omnigent.spec import AgentSpec
 from omnigent.stores.global_instructions_store import GlobalInstructionRevision
 
@@ -61,6 +65,17 @@ def _framework_part(part: InstructionPart) -> dict[str, Any]:
     }
 
 
+def _unresolved_part(kind: str) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "text": None,
+        "chars": 0,
+        "sent": False,
+        "unresolved": True,
+        "readonly": True,
+    }
+
+
 def preview_instructions(
     revisions: Sequence[GlobalInstructionRevision],
     *,
@@ -73,6 +88,11 @@ def preview_instructions(
     spawn: bool,
     peer: bool,
     quota_line: str = "",
+    choice_line: str = "",
+    standing_approval_line: str = "",
+    session_prompt: str = "",
+    browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> dict[str, Any]:
     """Render known delivery bytes and label every visible revision."""
     candidates = _route_layers(revisions, host_id, agent_key)
@@ -81,6 +101,10 @@ def preview_instructions(
     role_layers = select_role_layers(revisions, role, host_id, agent_key) if role else []
     role_text = compose_role(role_layers)
     sent_layers = list(effective.revisions) + role_layers
+    if has_parent or not spawn:
+        choice_line = ""
+    if choice_line:
+        quota_line = ""
     global_text = compose_session_text(
         effective.text,
         has_parent=has_parent,
@@ -89,16 +113,56 @@ def preview_instructions(
         child_text=role_text if role == "child" else "",
         quota_line=quota_line,
     )
+    global_text = "\n\n".join(
+        part for part in (global_text, choice_line, standing_approval_line) if part
+    )
+    global_text = compose_session_text(
+        global_text,
+        has_parent=False,
+        spawn=False,
+        session_text=session_prompt,
+    )
     sent_user_parts = [_layer_part(r, sent=True) for r in sent_layers]
-    if role == "parent" and role_layers and quota_line:
+    if role == "parent" and role_text.strip() and quota_line:
         sent_user_parts.append(_framework_part(InstructionPart("quota_line", quota_line)))
+    if choice_line:
+        sent_user_parts.append(_framework_part(InstructionPart("session_choice", choice_line)))
+    if standing_approval_line:
+        sent_user_parts.append(
+            _framework_part(InstructionPart("standing_approval", standing_approval_line))
+        )
+    if session_prompt:
+        sent_user_parts.append(_framework_part(InstructionPart("session_prompt", session_prompt)))
     replaced = [_layer_part(r, sent=False) for r in candidates if r not in sent_layers]
+    terminal = native_terminal_name(harness)
+    canonical = canonicalize_harness(harness)
+    acp_flags = (
+        resolve_acp_flags(harness, spec, allow_host_config=False)
+        if is_acp_harness(canonical)
+        else None
+    )
+    acp_inject_suppressed = acp_flags is not None and acp_flags.inject_system_prompt is False
+    acp_inject_unresolved = (
+        acp_flags is not None
+        and not acp_inject_suppressed
+        and (acp_flags.inject_system_prompt is None or acp_flags.runner_env_can_disable_inject)
+    )
+    acp_mcp_disabled = acp_flags is not None and acp_flags.omnigent_mcp is False
     if spec is None:
+        if acp_inject_suppressed:
+            user_parts = [{**part, "sent": False} for part in sent_user_parts]
+            rendered_text = ""
+        elif acp_inject_unresolved:
+            user_parts = [{**part, "sent": False, "unresolved": True} for part in sent_user_parts]
+            rendered_text = global_text
+        else:
+            user_parts = sent_user_parts
+            rendered_text = global_text
         return {
             "subject": {"name": name, "harness": harness},
-            "parts": sent_user_parts + replaced,
-            "text": global_text,
-            "total_chars": len(global_text),
+            "parts": user_parts + replaced,
+            "text": rendered_text,
+            "total_chars": len(rendered_text),
             "framework_unavailable": True,
         }
     session = session_instruction_parts(
@@ -108,24 +172,83 @@ def preview_instructions(
         peer_messaging_enabled=peer,
         has_parent=has_parent,
     )
-    terminal = native_terminal_name(harness)
-    canonical = canonicalize_harness(harness)
     native = terminal is not None and terminal != "opencode"
+    browser_unresolved = False
+    panel_unresolved = False
     if native:
         delivered = native_startup_instruction_parts(
             spec,
             session,
             has_parent=has_parent and terminal in {"claude", "codex", "pi", "antigravity"},
             peer_messaging_enabled=peer,
+            browser_tools_advertised=browser_tools_advertised,
+            panel_tools_advertised=panel_tools_advertised,
         )
     else:
-        # SDK/OpenCode receives one runner-folded session block. The builder
+        # SDK/OpenCode/ACP receives one runner-folded session block. The builder
         # strips only its outer whitespace; never strip each user layer.
         folded = "\n\n".join(p.text for p in session if p.text is not None)
+        preview_tools: list[dict[str, Any]] = []
+        if terminal == "opencode":
+            if browser_tools_advertised is None and panel_tools_advertised is None:
+                preview_tools = opencode_startup_tool_schemas(spec)
+            else:
+                if panel_tools_advertised is not False:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "open_in_panel", "parameters": {}},
+                        }
+                    )
+                if (
+                    spec.tool_groups.browser
+                    if browser_tools_advertised is None
+                    else browser_tools_advertised
+                ):
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "browser_navigate", "parameters": {}},
+                        }
+                    )
+        elif is_acp_harness(canonical):
+            if not acp_inject_suppressed and not acp_mcp_disabled:
+                if panel_tools_advertised is True:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "open_in_panel", "parameters": {}},
+                        }
+                    )
+                elif panel_tools_advertised is None:
+                    panel_unresolved = True
+                if browser_tools_advertised is True:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "browser_navigate", "parameters": {}},
+                        }
+                    )
+                elif browser_tools_advertised is None and spec.tool_groups.browser:
+                    browser_unresolved = True
+        else:
+            if panel_tools_advertised is not False:
+                preview_tools.append(
+                    {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}
+                )
+            if browser_tools_advertised is True:
+                preview_tools.append(
+                    {
+                        "type": "function",
+                        "function": {"name": "browser_navigate", "parameters": {}},
+                    }
+                )
+            elif browser_tools_advertised is None and spec.tool_groups.browser:
+                browser_unresolved = True
         delivered = instruction_parts(
             spec,
             None,
-            [],
+            preview_tools,
             framework_instructions=[InstructionPart("user_layers", folded)] if folded else [],
             has_parent=has_parent,
             fallback=terminal != "opencode" and canonical not in {"hermes", "kimi"},
@@ -166,14 +289,27 @@ def preview_instructions(
                         sent[-1]["chars"] = len(sent[-1]["text"])
             parts.extend(expanded)
         else:
+            if part.kind == "framework" and part.text == WORKSPACE_IMAGE_INSTRUCTION:
+                if browser_unresolved:
+                    parts.append(_unresolved_part("browser_guidance"))
+                    browser_unresolved = False
+                if panel_unresolved:
+                    parts.append(_unresolved_part("panel_guidance"))
+                    panel_unresolved = False
             parts.append(_framework_part(part))
     if not inserted_turn_placeholders:
         parts.extend(turn_placeholders)
     if not inserted_placeholders:
         parts.extend(session_placeholders)
     parts.append(_framework_part(InstructionPart("routing_note", None)))
+    if acp_inject_suppressed:
+        parts = [{**part, "sent": False} for part in parts]
+    elif acp_inject_unresolved:
+        parts = [{**part, "sent": False, "unresolved": True} for part in parts]
     parts.extend(replaced)
-    composed = "\n\n".join(p["text"] for p in parts if p["sent"] and p["text"] is not None)
+    composed = "\n\n".join(
+        p["text"] for p in parts if (p["sent"] or p.get("unresolved")) and p["text"] is not None
+    )
     return {
         "subject": {"name": name, "harness": harness},
         "parts": parts,

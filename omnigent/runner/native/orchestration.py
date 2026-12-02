@@ -9655,7 +9655,11 @@ def _opencode_session_instructions(
         text, or ``None``/blank when none is set.
     :returns: The composed session text, or ``None`` when there is none.
     """
-    from omnigent.runtime.prompt import build_instructions_nullable, native_startup_instructions
+    from omnigent.runtime.prompt import (
+        build_instructions_nullable,
+        native_startup_instructions,
+        opencode_startup_tool_schemas,
+    )
 
     global_framework = (
         [global_instructions] if global_instructions and global_instructions.strip() else []
@@ -9663,7 +9667,12 @@ def _opencode_session_instructions(
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     if spec is None:
         return native_startup_instructions(None, global_instructions=global_instructions)
-    return build_instructions_nullable(spec, None, [], framework_instructions=global_framework)
+    return build_instructions_nullable(
+        spec,
+        None,
+        opencode_startup_tool_schemas(spec),
+        framework_instructions=global_framework,
+    )
 
 
 async def _native_startup_instructions(

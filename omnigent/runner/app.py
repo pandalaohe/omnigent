@@ -283,7 +283,10 @@ from omnigent.runtime.prompt import (
     append_framework_instructions,
     build_instructions,
     build_instructions_nullable,
+    instruction_parts,
+    opencode_startup_tool_schemas,
     raw_author_instructions,
+    serialize_instruction_parts,
     session_instruction_parts,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
@@ -11711,10 +11714,15 @@ def create_runner_app(
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
             if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+                _initial_tools = (
+                    opencode_startup_tool_schemas(cached_spec)
+                    if harness_name == "opencode-native"
+                    else []
+                )
                 instructions = build_instructions_nullable(
                     cached_spec,
                     _raw_per_request_instructions,
-                    [],
+                    _initial_tools,
                     has_parent=_session_has_parent.get(conv, False),
                     framework_instructions=_global_framework_instructions(
                         _session_global_instructions.get(conv)
@@ -12087,6 +12095,27 @@ def create_runner_app(
         if not _turn_allow_terminals:
             _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
+        if cached_spec is not None and not is_native_harness(harness_name):
+            # ACP/SDK startup text must follow the tools advertised for this
+            # turn, including renderer-driven browser availability.
+            _turn_parts = instruction_parts(
+                cached_spec,
+                _raw_per_request_instructions,
+                merged_tools,
+                has_parent=_session_has_parent.get(conv, False),
+                framework_instructions=_global_framework_instructions(
+                    _session_global_instructions.get(conv)
+                ),
+                fallback=harness_name not in _GATED_COMPOSED_INSTRUCTION_HARNESSES,
+            )
+            instructions = "\n\n".join(p.text for p in _turn_parts if p.text is not None) or None
+            if instructions:
+                harness_body["instructions"] = instructions
+                if is_acp_harness(harness_name):
+                    harness_body["instruction_parts"] = serialize_instruction_parts(_turn_parts)
+            else:
+                harness_body.pop("instructions", None)
+                harness_body.pop("instruction_parts", None)
         if merged_tools:
             harness_body["tools"] = merged_tools
         _spec_names = {
@@ -12735,36 +12764,58 @@ def create_runner_app(
                     if _instr_spec_ds is not None:
                         _per_req_instr = cast(str | None, body.get("instructions"))
                         _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
+                        _ds_tools = (
+                            opencode_startup_tool_schemas(_instr_spec_ds)
+                            if harness_name == "opencode-native"
+                            else []
+                            if is_native_harness(harness_name)
+                            else cast(list[_JsonObject], body.get("tools") or [])
+                        )
+                        _ds_parts = instruction_parts(
+                            _instr_spec_ds,
+                            _per_req_instr,
+                            _ds_tools,
+                            has_parent=_session_has_parent.get(conv_id, False),
+                            framework_instructions=_global_framework_instructions(
+                                _session_global_instructions.get(conv_id)
+                            ),
+                            fallback=False,
+                        )
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,
-                            composed=build_instructions_nullable(
-                                _instr_spec_ds,
-                                _per_req_instr,
-                                [],
-                                has_parent=_session_has_parent.get(conv_id, False),
-                                framework_instructions=_global_framework_instructions(
-                                    _session_global_instructions.get(conv_id)
-                                ),
-                            ),
+                            composed="\n\n".join(p.text for p in _ds_parts if p.text is not None)
+                            or None,
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
                         if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
                             _instr_val = _ic_ds.composed
                             if _instr_val is not None:
                                 _instr_body = {**body, "instructions": _instr_val}
+                                if is_acp_harness(harness_name):
+                                    _instr_body["instruction_parts"] = serialize_instruction_parts(
+                                        _ds_parts
+                                    )
                         elif _ic_ds.composed is not None:
+                            _ds_full_parts = instruction_parts(
+                                _instr_spec_ds,
+                                _per_req_instr,
+                                _ds_tools,
+                                has_parent=_session_has_parent.get(conv_id, False),
+                                framework_instructions=_global_framework_instructions(
+                                    _session_global_instructions.get(conv_id)
+                                ),
+                                fallback=True,
+                            )
                             _instr_body = {
                                 **body,
-                                "instructions": build_instructions(
-                                    _instr_spec_ds,
-                                    _per_req_instr,
-                                    [],
-                                    has_parent=_session_has_parent.get(conv_id, False),
-                                    framework_instructions=_global_framework_instructions(
-                                        _session_global_instructions.get(conv_id)
-                                    ),
+                                "instructions": "\n\n".join(
+                                    p.text for p in _ds_full_parts if p.text is not None
                                 ),
                             }
+                            if is_acp_harness(harness_name):
+                                _instr_body["instruction_parts"] = serialize_instruction_parts(
+                                    _ds_full_parts
+                                )
                         if _authored_ds and harness_name:
                             _ds_caps = harness_capabilities().get(harness_name)
                             _ds_delivery = (
